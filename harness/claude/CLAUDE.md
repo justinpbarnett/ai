@@ -10,6 +10,10 @@ Stop and ask before production deploys, merges to `main`, deleting data, or anyt
 
 Run checks locally first and push only passing work; cloud CI runs are limited.
 
+## Prevent bug classes
+
+Whenever you find and fix a bug, security vulnerability, or architectural smell, add a linter, static/AST rule, or automated CI check that blocks that entire category of issue going forward—not only a point test for the one instance.
+
 ## Issues and tickets
 
 When asked to file an issue or ticket, file it and stop. Do not start implementing until asked.

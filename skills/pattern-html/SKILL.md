@@ -18,6 +18,7 @@ Use the kit for the deliverable's visual design, including the templates and fig
 Other skills can still supply its content and structure.
 A look Justin specifies takes precedence.
 
+- **Interactive web apps, local consoles, and UI prototypes** use Justin's simplified Kyber-aligned software style (`~/dev/workshop/context/ui-style.md` — calm first load, generous whitespace, progressive disclosure, slate-charcoal `#0C0E10`/`#13171A`, muted amber `#E5A93C`), not dense Pattern 26 wireframe dashboards, unless Justin explicitly requests Pattern 26.
 - **Employer or client work** uses the organization's brand, even when Justin is the first reader.
 - **Existing sites and apps, and routine edits to HTML-generating code** keep their current style.
 - **HTML email** uses its own styling by default.

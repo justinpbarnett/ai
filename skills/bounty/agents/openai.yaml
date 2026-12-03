@@ -1,0 +1,5 @@
+interface:
+  display_name: "Bounty"
+  short_description: "Vet, locally reproduce, and package responsible bug bounty submissions"
+policy:
+  allow_implicit_invocation: false

@@ -1,0 +1,5 @@
+interface:
+  display_name: "Fuzz"
+  short_description: "Adversarially fuzz a repo, fix all issues, and add class-level guards"
+policy:
+  allow_implicit_invocation: false

@@ -337,6 +337,7 @@ def evaluate_gate(
     test_cmd: str,
     cwd: Path,
     allow_comment_only: bool = False,
+    allow_split: bool = False,
     hypothesis: str = "",
     ledger_path: Path | None = None,
 ) -> dict[str, Any]:
@@ -361,15 +362,13 @@ def evaluate_gate(
             lane, baseline, current, base_files, curr_files, modified, added, touched
         )
     )
-    for p in modified + deleted:
-        lost = list(
-            (
-                Counter(base_files[p].get("directives", []))
-                - Counter(curr_files.get(p, {}).get("directives", []))
-            ).elements()
-        )
-        if lost:
-            reasons.append(f"directive_deleted: {p} removed {lost[0]!r}")
+    # Diff directive multisets across the target so moving a function + its directive
+    # into a new sibling file during a SPLIT is preserved, while deletion still fails.
+    base_dirs = Counter(d for f in base_files.values() for d in f.get("directives", []))
+    curr_dirs = Counter(d for f in curr_files.values() for d in f.get("directives", []))
+    lost_dirs = list((base_dirs - curr_dirs).elements())
+    if lost_dirs:
+        reasons.append(f"directive_deleted: removed {lost_dirs[0]!r}")
 
     reasons.extend(_check_anti_golf(bm, cm, base_files, curr_files, modified))
     reasons.extend(_check_anti_collapse(bm, cm, base_files, curr_files, modified))
@@ -379,8 +378,18 @@ def evaluate_gate(
         bm.get(ast_key, bm.get("total_ast_nodes", 0)),
         cm.get(ast_key, cm.get("total_ast_nodes", 0)),
     )
+    split_improved = (
+        allow_split
+        and lane == "prod"
+        and (
+            cm.get("files_over_400", 0) < bm.get("files_over_400", 0)
+            or cm.get("max_file_sloc", 0) <= bm.get("max_file_sloc", 0) - 50
+        )
+        and c_ast <= int(b_ast * 1.02) + 50
+    )
     if not (
         c_ast < b_ast
+        or split_improved
         or (
             allow_comment_only
             and cm.get("comment_lines", 0) < bm.get("comment_lines", 0)
@@ -433,3 +442,115 @@ def evaluate_gate(
     if test_tail:
         out["test_output_tail"] = test_tail
     return out
+
+
+def build_report(
+    baseline: dict[str, Any],
+    current: dict[str, Any],
+    ledger_path: Path | None = None,
+) -> dict[str, Any]:
+    """Summarize cumulative deltas, ledger counts, and per-lane plateau status."""
+    bm, cm = baseline["metrics"], current["metrics"]
+    keys = (
+        "total_code_sloc",
+        "prod_code_sloc",
+        "test_code_sloc",
+        "total_ast_nodes",
+        "comment_lines",
+        "sum_cog_complexity",
+        "max_file_sloc",
+        "files_over_400",
+    )
+    summary: dict[str, dict[str, Any]] = {}
+    for k in keys:
+        b, c = bm.get(k, 0), cm.get(k, 0)
+        delta = c - b
+        pct = round((delta / b) * 100.0, 2) if b else 0.0
+        summary[k] = {"before": b, "after": c, "delta": delta, "pct": pct}
+
+    rows: list[dict[str, Any]] = []
+    if ledger_path and ledger_path.exists():
+        for ln in ledger_path.read_text(encoding="utf-8").splitlines()[1:]:
+            parts = ln.split("\t")
+            if len(parts) < 9:
+                continue
+            try:
+                d_sloc, d_ast = int(parts[4]), int(parts[5])
+            except ValueError:
+                continue
+            rows.append(
+                {
+                    "lane": parts[2],
+                    "verdict": parts[3],
+                    "delta_code_sloc": d_sloc,
+                    "delta_ast_nodes": d_ast,
+                    "hypothesis": parts[8],
+                }
+            )
+
+    lanes: dict[str, dict[str, Any]] = {}
+    for lane in ("prod", "test"):
+        lrows = [r for r in rows if r["lane"] == lane]
+        keeps = [r for r in lrows if r["verdict"] == "KEEP"]
+        reverts = [r for r in lrows if r["verdict"] == "REVERT"]
+        base_ast = max(
+            bm.get("prod_ast_nodes" if lane == "prod" else "test_ast_nodes", 0)
+            or bm.get("total_ast_nodes", 0),
+            1,
+        )
+        reason = ""
+        if len(lrows) >= 2 and all(r["verdict"] == "REVERT" for r in lrows[-2:]):
+            reason = "2 consecutive REVERTs"
+        elif len(keeps) >= 2 and all(
+            (-r["delta_ast_nodes"] / base_ast) < 0.02 for r in keeps[-2:]
+        ):
+            reason = "2 consecutive KEEPs <2% AST drop"
+        lanes[lane] = {
+            "keeps": len(keeps),
+            "reverts": len(reverts),
+            "plateau_reached": bool(reason),
+            "plateau_reason": reason,
+        }
+
+    return {
+        "target": current.get("target") or baseline.get("target", ""),
+        "lock_mode": baseline.get("lock_mode", "standard"),
+        "summary": summary,
+        "lanes": lanes,
+        "iterations": len(rows),
+    }
+
+
+def format_report_md(rep: dict[str, Any]) -> str:
+    """Format a build_report payload as a concise Before/After markdown table."""
+    s = rep["summary"]
+    lines = [
+        "| Metric | Before | After | Delta |",
+        "|---|---:|---:|---:|",
+    ]
+    labels = (
+        ("total_code_sloc", "Total Code SLOC"),
+        ("prod_code_sloc", "Prod Code SLOC"),
+        ("test_code_sloc", "Test Code SLOC"),
+        ("total_ast_nodes", "Total AST Nodes"),
+        ("comment_lines", "Comment Lines"),
+        ("sum_cog_complexity", "Cognitive Complexity"),
+        ("max_file_sloc", "Max File SLOC"),
+        ("files_over_400", "Files >400 SLOC"),
+    )
+    for k, label in labels:
+        row = s[k]
+        sign = "+" if row["delta"] > 0 else ""
+        lines.append(
+            f"| {label} | {row['before']} | {row['after']} | {sign}{row['delta']} ({sign}{row['pct']}%) |"
+        )
+    lines.append("")
+    for lane in ("prod", "test"):
+        st = rep["lanes"][lane]
+        plat = (
+            f"PLATEAU ({st['plateau_reason']})" if st["plateau_reached"] else "active"
+        )
+        lines.append(
+            f"- Lane `{lane}`: {st['keeps']} KEEP, {st['reverts']} REVERT — {plat}"
+        )
+    return "\n".join(lines)

@@ -33,6 +33,7 @@ def run_gate(
     lane: str = "prod",
     test_cmd: str = "true",
     allow_comment_only: bool = False,
+    allow_split: bool = False,
     hypothesis: str = "",
     skip_format: bool = True,
 ) -> tuple[int, dict[str, Any]]:
@@ -48,6 +49,8 @@ def run_gate(
     ]
     if allow_comment_only:
         args.append("--allow-comment-only")
+    if allow_split:
+        args.append("--allow-split")
     if hypothesis:
         args.extend(["--hypothesis", hypothesis])
     if skip_format:
@@ -633,6 +636,155 @@ class TestShrinkEngine(unittest.TestCase):
                 any("locked_test_deleted" in r for r in report["reasons"]),
                 report["reasons"],
             )
+
+    def test_dead_internal_exports_and_test_only_symbols(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Go module root with internal/ + cmd/
+            (root / "go.mod").write_text(
+                "module example.com/app\n\ngo 1.24\n", encoding="utf-8"
+            )
+            (root / "cmd" / "app").mkdir(parents=True)
+            (root / "internal" / "core").mkdir(parents=True)
+            (root / "cmd" / "app" / "main.go").write_text(
+                'package main\n\nimport "example.com/app/internal/core"\n\n'
+                "func main() { _ = core.UsedExport(1) }\n",
+                encoding="utf-8",
+            )
+            (root / "internal" / "core" / "core.go").write_text(
+                "package core\n\n"
+                "func UsedExport(x int) int { return x + 1 }\n"
+                "func DeadExport(x int) int { return x + 2 }\n"
+                "func TestOnlyExport(x int) int { return x + 3 }\n"
+                "func testOnlyHelper(x int) int { return x + 4 }\n",
+                encoding="utf-8",
+            )
+            (root / "internal" / "core" / "core_test.go").write_text(
+                'package core\n\nimport "testing"\n\n'
+                "func TestCore(t *testing.T) {\n"
+                "\tif TestOnlyExport(1)+testOnlyHelper(1) == 0 { t.Fatal() }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # Python multi-file app
+            (root / "pyapp").mkdir()
+            (root / "pyapp" / "lib.py").write_text(
+                '__all__ = ["exported_api"]\n\n'
+                "def route(fn):\n    return fn\n\n"
+                "def used_fn(x):\n    return x + 1\n\n"
+                "def dead_public(x):\n    return x + 2\n\n"
+                "def test_only_public(x):\n    return x + 3\n\n"
+                "def exported_api(x):\n    return x + 4\n\n"
+                "@route\n"
+                "def decorated_handler(x):\n    return x + 5\n",
+                encoding="utf-8",
+            )
+            (root / "pyapp" / "caller.py").write_text(
+                "from lib import used_fn\n\ndef main():\n    return used_fn(1)\n",
+                encoding="utf-8",
+            )
+            (root / "pyapp" / "test_lib.py").write_text(
+                "from lib import test_only_public\n\n"
+                "def test_only():\n    assert test_only_public(1) == 4\n",
+                encoding="utf-8",
+            )
+
+            rc, out, err = run_cli("scan", str(root), "--top", "50", "--json", cwd=root)
+            self.assertEqual(rc, 0, err)
+            cands = {(c["kind"], c["symbol"]) for c in json.loads(out)["candidates"]}
+            self.assertIn(("dead_internal_export", "DeadExport"), cands)
+            self.assertIn(("test_only_symbol", "TestOnlyExport"), cands)
+            self.assertIn(("test_only_symbol", "testOnlyHelper"), cands)
+            self.assertNotIn(("dead_internal_export", "UsedExport"), cands)
+            self.assertIn(("dead_internal_export", "dead_public"), cands)
+            self.assertIn(("test_only_symbol", "test_only_public"), cands)
+            self.assertNotIn(("dead_internal_export", "used_fn"), cands)
+            self.assertNotIn(("dead_internal_export", "exported_api"), cands)
+            self.assertNotIn(("dead_internal_export", "decorated_handler"), cands)
+
+            # Scanning a single internal package without go.mod must NOT false-positive UsedExport
+            rc, out, err = run_cli(
+                "scan",
+                str(root / "internal" / "core"),
+                "--top",
+                "50",
+                "--json",
+                cwd=root,
+            )
+            self.assertEqual(rc, 0, err)
+            sub_kinds = {c["kind"] for c in json.loads(out)["candidates"]}
+            self.assertNotIn("dead_internal_export", sub_kinds)
+
+    def test_gate_allow_split_directive_move_and_report_plateau(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            part_a = (
+                ["# SAFETY: preserve bounds check", "def part_a(x):"]
+                + [f"    a{i} = x + {i}" for i in range(215)]
+                + ["    return a0"]
+            )
+            part_b = (
+                ["def part_b(x):"]
+                + [f"    b{i} = x + {i}" for i in range(215)]
+                + ["    return b0"]
+            )
+            (root / "big.py").write_text(
+                "\n".join(part_a + [""] + part_b) + "\n", encoding="utf-8"
+            )
+            base = root / ".shrink" / "baseline.json"
+            self.assertEqual(
+                run_cli("baseline", str(root), "--out", str(base), cwd=root)[0], 0
+            )
+
+            # Split big.py into big.py + split_b.py, moving SAFETY directive and adding import overhead
+            (root / "big.py").write_text(
+                "from split_b import part_b\n\n" + "\n".join(part_a[1:]) + "\n",
+                encoding="utf-8",
+            )
+            (root / "split_b.py").write_text(
+                "# SAFETY: preserve bounds check\n" + "\n".join(part_b) + "\n",
+                encoding="utf-8",
+            )
+            # Without --allow-split, small AST header overhead fails no_improvement
+            rc, verdict = run_gate(root, base, lane="prod")
+            self.assertEqual(rc, 1, verdict)
+            self.assertTrue(any("no_improvement" in r for r in verdict["reasons"]))
+            self.assertFalse(any("directive_deleted" in r for r in verdict["reasons"]))
+
+            # With --allow-split, files_over_400 drops 1->0 and moved SAFETY directive passes
+            rc, verdict = run_gate(root, base, lane="prod", allow_split=True)
+            self.assertEqual(rc, 0, verdict)
+
+            # Deleting the SAFETY directive during a split still fails directive_deleted
+            (root / "split_b.py").write_text("\n".join(part_b) + "\n", encoding="utf-8")
+            rc, verdict = run_gate(root, base, lane="prod", allow_split=True)
+            self.assertEqual(rc, 1, verdict)
+            self.assertTrue(any("directive_deleted" in r for r in verdict["reasons"]))
+
+            # Report command computes summary + plateau after 2 consecutive <2% KEEP iterations
+            ledger = root / ".shrink" / "results.tsv"
+            ledger.write_text(
+                "timestamp\tcommit\tlane\tverdict\tdelta_code_sloc\tdelta_ast_nodes\tdelta_comment_lines\tdelta_cog\thypothesis\treasons\n"
+                "2026-12-04T00:00:00Z\tabc\tprod\tKEEP\t-2\t-5\t0\t0\ttiny1\t\n"
+                "2026-12-04T00:01:00Z\tdef\tprod\tKEEP\t-2\t-4\t0\t0\ttiny2\t\n",
+                encoding="utf-8",
+            )
+            rc, out, err = run_cli(
+                "report",
+                str(root),
+                "--baseline",
+                str(base),
+                "--ledger",
+                str(ledger),
+                "--json",
+                cwd=root,
+            )
+            self.assertEqual(rc, 0, err)
+            rep = json.loads(out)
+            self.assertEqual(rep["summary"]["files_over_400"]["before"], 1)
+            self.assertEqual(rep["summary"]["files_over_400"]["after"], 0)
+            self.assertTrue(rep["lanes"]["prod"]["plateau_reached"])
+            self.assertEqual(rep["lanes"]["prod"]["keeps"], 2)
 
 
 if __name__ == "__main__":

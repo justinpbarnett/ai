@@ -160,9 +160,14 @@ func scanTarget(target, lockMode string) (ScanOutput, error) {
 		LockedFiles: []string{}, LockedFingerprints: map[string]string{},
 	}
 	var parsed []parsedFile
-	pkgRefs := map[string]map[string]int{}
+	pkgProdRefs := map[string]map[string]int{}
+	pkgTestRefs := map[string]map[string]int{}
+	repoProdRefs := map[string]int{}
+	repoTestRefs := map[string]int{}
 	pkgTrivial := map[string]map[string]bool{}
 	cloneMap := map[string][]blockLoc{}
+	_, goModErr := os.Stat(filepath.Join(root, "go.mod"))
+	isModuleRoot := goModErr == nil
 
 	for _, p := range paths {
 		src, err := os.ReadFile(p)
@@ -199,10 +204,15 @@ func scanTarget(target, lockMode string) (ScanOutput, error) {
 				out.Candidates = append(out.Candidates, *c)
 			}
 		}
-		if pkgRefs[dir] == nil {
-			pkgRefs[dir] = map[string]int{}
+		if pkgProdRefs[dir] == nil {
+			pkgProdRefs[dir] = map[string]int{}
+			pkgTestRefs[dir] = map[string]int{}
 		}
-		collectIdentRefs(af, pkgRefs[dir])
+		if isTest {
+			collectIdentRefs(af, pkgTestRefs[dir], repoTestRefs)
+		} else {
+			collectIdentRefs(af, pkgProdRefs[dir], repoProdRefs)
+		}
 		collectCloneWindows(fset, af, rel, isTest, cloneMap)
 	}
 
@@ -212,7 +222,7 @@ func scanTarget(target, lockMode string) (ScanOutput, error) {
 	}
 	for _, pf := range parsed {
 		if !pf.isTest {
-			emitHelperCandidates(pf, pkgRefs[pf.dir], &out.Candidates)
+			emitHelperCandidates(pf, pkgProdRefs[pf.dir], pkgTestRefs[pf.dir], repoProdRefs, repoTestRefs, isModuleRoot, &out.Candidates)
 		} else {
 			analyzeTestFile(pf, pkgTrivial[pf.dir], activeLockedRe, &out)
 		}
@@ -223,10 +233,15 @@ func scanTarget(target, lockMode string) (ScanOutput, error) {
 	return out, nil
 }
 
-func emitHelperCandidates(pf parsedFile, refs map[string]int, cands *[]Candidate) {
+func isInternalPath(rel string) bool {
+	return strings.HasPrefix(rel, "internal/") || strings.Contains(rel, "/internal/")
+}
+
+func emitHelperCandidates(pf parsedFile, pkgProd, pkgTest, repoProd, repoTest map[string]int, isModuleRoot bool, cands *[]Candidate) {
+	inInternal := isModuleRoot && isInternalPath(pf.rel)
 	for _, d := range pf.file.Decls {
 		fd, ok := d.(*ast.FuncDecl)
-		if !ok || fd.Recv != nil || fd.Body == nil || fd.Name.IsExported() {
+		if !ok || fd.Recv != nil || fd.Body == nil {
 			continue
 		}
 		name := fd.Name.Name
@@ -235,10 +250,25 @@ func emitHelperCandidates(pf parsedFile, refs map[string]int, cands *[]Candidate
 		}
 		sloc := declCodeLines(pf.fset, fd, pf.hasCode)
 		s, e := pf.fset.Position(fd.Pos()).Line, pf.fset.Position(fd.End()).Line
-		if refs[name] == 0 {
-			*cands = append(*cands, newCand("dead_helper", "prod", "DELETE", pf.rel, s, e, name, sloc, "unexported helper with 0 package callers"))
-		} else if refs[name] == 1 && sloc <= 20 {
-			*cands = append(*cands, newCand("single_caller_helper", "prod", "INLINE", pf.rel, s, e, name, max(sloc/2, 2), fmt.Sprintf("unexported helper (%d SLOC) with 1 caller", sloc)))
+		if !fd.Name.IsExported() {
+			pRefs, tRefs := pkgProd[name], pkgTest[name]
+			if pRefs == 0 && tRefs == 0 {
+				*cands = append(*cands, newCand("dead_helper", "prod", "DELETE", pf.rel, s, e, name, sloc, "unexported helper with 0 package callers"))
+			} else if pRefs == 0 && tRefs > 0 {
+				*cands = append(*cands, newCand("test_only_symbol", "prod", "DELETE", pf.rel, s, e, name, sloc, fmt.Sprintf("unexported helper called only by tests (%d test refs, 0 prod callers)", tRefs)))
+			} else if pRefs+tRefs == 1 && sloc <= 20 {
+				*cands = append(*cands, newCand("single_caller_helper", "prod", "INLINE", pf.rel, s, e, name, max(sloc/2, 2), fmt.Sprintf("unexported helper (%d SLOC) with 1 caller", sloc)))
+			}
+			continue
+		}
+		if !inInternal {
+			continue
+		}
+		pRefs, tRefs := repoProd[name], repoTest[name]
+		if pRefs == 0 && tRefs == 0 {
+			*cands = append(*cands, newCand("dead_internal_export", "prod", "DELETE", pf.rel, s, e, name, sloc, "internal/ exported func with 0 module callers"))
+		} else if pRefs == 0 && tRefs > 0 {
+			*cands = append(*cands, newCand("test_only_symbol", "prod", "DELETE", pf.rel, s, e, name, sloc, fmt.Sprintf("internal/ exported func called only by tests (%d test refs, 0 prod callers)", tRefs)))
 		}
 	}
 }
@@ -545,7 +575,7 @@ func calcCogComplexity(body *ast.BlockStmt) (int, int) {
 	return cog, maxNest
 }
 
-func collectIdentRefs(f *ast.File, refs map[string]int) {
+func collectIdentRefs(f *ast.File, pkgRefs, repoRefs map[string]int) {
 	declNames := map[*ast.Ident]bool{}
 	for _, d := range f.Decls {
 		if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil {
@@ -554,16 +584,21 @@ func collectIdentRefs(f *ast.File, refs map[string]int) {
 	}
 	ast.Inspect(f, func(n ast.Node) bool {
 		if sel, ok := n.(*ast.SelectorExpr); ok {
+			if sel.Sel != nil {
+				repoRefs[sel.Sel.Name]++
+			}
 			ast.Inspect(sel.X, func(inner ast.Node) bool {
 				if id, ok := inner.(*ast.Ident); ok && !declNames[id] {
-					refs[id.Name]++
+					pkgRefs[id.Name]++
+					repoRefs[id.Name]++
 				}
 				return true
 			})
 			return false
 		}
 		if id, ok := n.(*ast.Ident); ok && !declNames[id] {
-			refs[id.Name]++
+			pkgRefs[id.Name]++
+			repoRefs[id.Name]++
 		}
 		return true
 	})

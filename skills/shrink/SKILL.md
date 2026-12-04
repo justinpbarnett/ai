@@ -21,7 +21,7 @@ Drive every scan, gate, and mutation check with `python3 <skill-dir>/scripts/shr
 
 ## Lane 0 — Deterministic Auto-Shrink (zero LLM)
 
-1. Run `shrink_engine.py auto-fix <target>` (language modernizers and canonical formatter; skips `LOCKED` tests).
+1. Run `shrink_engine.py auto-fix <target>` (language modernizers and canonical formatter; skips `LOCKED` tests and automatically rolls back `go fix` if `go build ./...` fails).
 2. Run `--test-cmd`. If green and `git diff` is non-empty, commit (`shrink(auto): deterministic modernizers and format`) and refresh `shrink_engine.py baseline <target>`. If red, revert immediately.
 
 **Done when:** deterministic auto-shrink is applied and committed (if changed), verification is green, and `.shrink/baseline.json` reflects `HEAD`.
@@ -30,10 +30,10 @@ Drive every scan, gate, and mutation check with `python3 <skill-dir>/scripts/shr
 
 Read [GATES.md](GATES.md) before editing. Work top-down through the deterministic candidate queue:
 
-1. **Dead code & single-caller helpers** — apply the **deletion test**; delete or inline pass-throughs.
+1. **Dead code, dead internal exports & test-only symbols** — apply the **deletion test**; delete `dead_helper`, `dead_internal_export`, and `test_only_symbol` (dead prod code kept alive only by tests — cut its orphaned tests in Lane 2), or inline `single_caller_helper`.
 2. **Duplicate blocks & rules** — extract one deep **module** with high **leverage** and **locality**.
 3. **Shallow wrappers & speculative seams** — deepen by shrinking the **interface**; keep a **seam** only where two **adapters** earn it.
-4. **God functions & god files** — cut cognitive complexity and nesting while keeping **locality** cohesive.
+4. **God functions & god files** — cut cognitive complexity and nesting while keeping **locality** cohesive (pass `--allow-split` to `gate` for pure god-file decompositions that add small file-header AST overhead).
 5. **Narrating comments** — replace with self-documenting names, types, and extractions, then remove stale comments (pass `--allow-comment-only` for comment-only cleanup; preserve every directive in [GATES.md](GATES.md)).
 
 Run one coherent hypothesis per iteration (or one 2-step **macro-move transaction** per [GATES.md](GATES.md)) and gate it with `shrink_engine.py gate <target> --lane prod --baseline .shrink/baseline.json --test-cmd "<cmd>" --hypothesis "<text>"`:
@@ -59,6 +59,6 @@ Skip if `prod only` was passed. Read [TEST-PRUNING.md](TEST-PRUNING.md) before e
 
 1. Run a fresh-context audit (fresh subagent when available) over `git diff <baseline-sha>..HEAD` checking for silent behavior changes, dropped error/security guards, code-golf density, or god-file collapse. Fix or revert any defect and re-run the full local verification gate until green.
 2. Keep all commits local on the working branch; leave pushing, merging to `main`, and PRs to the user.
-3. Report: **Metrics table** (`.shrink/initial.json` vs final `scan`: `prod_code_sloc`, `prod_ast_nodes`, `test_code_sloc`, `test_ast_nodes`, `sum_cog_complexity`, `max_func_cog`, `max_file_sloc`, `comment_lines`, `locked_test_count`), **kept commits**, **test-pruning ledger**, `.shrink/bugs.md` findings, and **Macro Feature-Cut Proposals (audit-only)** for any high-LOC/low-leverage subsystems or hand-rolled components where major reduction requires a human-approved feature cut or tool delegation.
+3. Run `shrink_engine.py report <target> --baseline .shrink/initial.json --ledger .shrink/results.tsv` and report: **Metrics table** (before/after deltas + plateau status), **kept commits**, **test-pruning ledger**, `.shrink/bugs.md` findings, and **Macro Feature-Cut Proposals (audit-only)** for any high-LOC/low-leverage subsystems or hand-rolled components where major reduction requires a human-approved feature cut or tool delegation.
 
 **Done when:** fresh contrastive diff audit is clean, the full repo verification gate passes green, working tree is clean, and the final report is delivered.

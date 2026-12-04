@@ -516,7 +516,9 @@ def scan_python(target: Path, *, lock_mode: str = "standard") -> dict[str, Any]:
     locked_files: list[str] = []
     locked_fp: dict[str, str] = {}
     parsed: list[tuple[str, bool, ast.Module, list[str], list[tuple[int, str]]]] = []
-    name_refs: dict[str, int] = {}
+    prod_refs: dict[str, int] = {}
+    test_refs: dict[str, int] = {}
+    all_exports: set[str] = set()
     trivial_syms: set[str] = set()
     clones: dict[str, list[tuple[str, int, int, bool]]] = {}
 
@@ -532,13 +534,28 @@ def scan_python(target: Path, *, lock_mode: str = "standard") -> dict[str, Any]:
             src
         )
         parsed.append((rel, is_test, tree, src.splitlines(), comments))
+        refs_bucket = test_refs if is_test else prod_refs
         ast_nodes = 0
         for node in ast.walk(tree):
             ast_nodes += 1
             if isinstance(node, ast.Name):
-                name_refs[node.id] = name_refs.get(node.id, 0) + 1
+                refs_bucket[node.id] = refs_bucket.get(node.id, 0) + 1
             elif isinstance(node, ast.Attribute):
-                name_refs[node.attr] = name_refs.get(node.attr, 0) + 1
+                refs_bucket[node.attr] = refs_bucket.get(node.attr, 0) + 1
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    refs_bucket[alias.name] = refs_bucket.get(alias.name, 0) + 1
+        for st in tree.body:
+            if (
+                isinstance(st, ast.Assign)
+                and any(
+                    isinstance(t, ast.Name) and t.id == "__all__" for t in st.targets
+                )
+                and isinstance(st.value, (ast.List, ast.Tuple, ast.Set))
+            ):
+                for elt in st.value.elts:
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                        all_exports.add(elt.value)
         exported = sum(
             1
             for st in tree.body
@@ -597,46 +614,97 @@ def scan_python(target: Path, *, lock_mode: str = "standard") -> dict[str, Any]:
                     )
                 )
 
+    prod_file_count = sum(1 for _, is_t, _, _, _ in parsed if not is_t)
     for rel, is_test, tree, src_lines, comments in parsed:
         if not is_test:
+            is_init = Path(rel).name == "__init__.py"
             for st in tree.body:
-                if (
-                    not isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef))
-                    or not st.name.startswith("_")
-                    or (st.name.startswith("__") and st.name.endswith("__"))
+                if not isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)) or (
+                    st.name.startswith("__") and st.name.endswith("__")
                 ):
                     continue
-                refs = name_refs.get(st.name, 0)
+                p_refs = prod_refs.get(st.name, 0)
+                t_refs = test_refs.get(st.name, 0)
                 end_ln = st.end_lineno or st.lineno
                 sloc = end_ln - st.lineno + 1
-                if refs == 0:
-                    candidates.append(
-                        cand(
-                            "dead_helper",
-                            "prod",
-                            "DELETE",
-                            rel,
-                            st.lineno,
-                            end_ln,
-                            st.name,
-                            sloc,
-                            "private helper with 0 references",
+                if st.name.startswith("_"):
+                    if p_refs == 0 and t_refs == 0:
+                        candidates.append(
+                            cand(
+                                "dead_helper",
+                                "prod",
+                                "DELETE",
+                                rel,
+                                st.lineno,
+                                end_ln,
+                                st.name,
+                                sloc,
+                                "private helper with 0 references",
+                            )
                         )
-                    )
-                elif refs == 1 and sloc <= 20:
-                    candidates.append(
-                        cand(
-                            "single_caller_helper",
-                            "prod",
-                            "INLINE",
-                            rel,
-                            st.lineno,
-                            end_ln,
-                            st.name,
-                            max(sloc // 2, 2),
-                            f"private helper ({sloc} SLOC) with 1 caller",
+                    elif p_refs == 0 and t_refs > 0:
+                        candidates.append(
+                            cand(
+                                "test_only_symbol",
+                                "prod",
+                                "DELETE",
+                                rel,
+                                st.lineno,
+                                end_ln,
+                                st.name,
+                                sloc,
+                                f"private helper called only by tests ({t_refs} test refs, 0 prod callers)",
+                            )
                         )
-                    )
+                    elif p_refs + t_refs == 1 and sloc <= 20:
+                        candidates.append(
+                            cand(
+                                "single_caller_helper",
+                                "prod",
+                                "INLINE",
+                                rel,
+                                st.lineno,
+                                end_ln,
+                                st.name,
+                                max(sloc // 2, 2),
+                                f"private helper ({sloc} SLOC) with 1 caller",
+                            )
+                        )
+                elif (
+                    prod_file_count >= 2
+                    and not is_init
+                    and not st.decorator_list
+                    and st.name != "main"
+                    and st.name not in all_exports
+                ):
+                    if p_refs == 0 and t_refs == 0:
+                        candidates.append(
+                            cand(
+                                "dead_internal_export",
+                                "prod",
+                                "DELETE",
+                                rel,
+                                st.lineno,
+                                end_ln,
+                                st.name,
+                                sloc,
+                                "top-level function with 0 references in target",
+                            )
+                        )
+                    elif p_refs == 0 and t_refs > 0:
+                        candidates.append(
+                            cand(
+                                "test_only_symbol",
+                                "prod",
+                                "DELETE",
+                                rel,
+                                st.lineno,
+                                end_ln,
+                                st.name,
+                                sloc,
+                                f"top-level function called only by tests ({t_refs} test refs, 0 prod callers)",
+                            )
+                        )
         else:
             _analyze_py_test(
                 tree,

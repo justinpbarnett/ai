@@ -25,10 +25,12 @@ from py_scan import scan_python  # noqa: E402
 from scan_common import run_cmd  # noqa: E402
 from shrink_gate import (  # noqa: E402
     attach_file_fingerprints,
+    build_report,
     canonical_format_files,
     changed_files,
     ensure_git_exclude,
     evaluate_gate,
+    format_report_md,
     git_head,
 )
 from ts_scan import enrich_optional_tools, scan_ts_js  # noqa: E402
@@ -37,6 +39,8 @@ KIND_WEIGHT = {
     "dead_helper": 3.0,
     "dead_code_rta": 3.0,
     "unused_file": 3.0,
+    "dead_internal_export": 2.8,
+    "test_only_symbol": 2.6,
     "duplicate_block": 2.4,
     "shallow_wrapper": 2.2,
     "single_caller_helper": 2.0,
@@ -297,9 +301,45 @@ def _cmd_auto_fix(args: argparse.Namespace) -> int:
 
     try:
         if "go" in langs and shutil.which("go"):
-            run_step(
-                "go fix", ["go", "fix", "./..." if target.is_dir() else str(target)]
-            )
+            go_cmd = ["go", "fix", "./..." if target.is_dir() else str(target)]
+            if args.dry_run:
+                steps.append({"step": "go fix", "cmd": go_cmd, "status": "dry_run"})
+            else:
+                go_snap = {
+                    root / f["path"]: (root / f["path"]).read_bytes()
+                    for f in snap["files"]
+                    if f["lang"] == "go" and (root / f["path"]).is_file()
+                }
+                proc = run_cmd(go_cmd, cwd=root, timeout=180)
+                build_ok, build_err = True, ""
+                if proc.returncode == 0 and (
+                    (root / "go.mod").exists()
+                    or any((p / "go.mod").exists() for p in root.parents)
+                ):
+                    chk = run_cmd(
+                        ["go", "build", "./..." if target.is_dir() else "."],
+                        cwd=root,
+                        timeout=180,
+                    )
+                    build_ok = chk.returncode == 0
+                    build_err = chk.stderr.strip()[-200:] if not build_ok else ""
+                if proc.returncode != 0 or not build_ok:
+                    for p, orig in go_snap.items():
+                        if p.exists() and p.read_bytes() != orig:
+                            p.write_bytes(orig)
+                    steps.append(
+                        {
+                            "step": "go fix",
+                            "cmd": go_cmd,
+                            "status": "reverted_compile_error",
+                            "exit_code": proc.returncode,
+                            "stderr": (build_err or proc.stderr.strip())[-200:],
+                        }
+                    )
+                else:
+                    steps.append(
+                        {"step": "go fix", "cmd": go_cmd, "exit_code": 0, "stderr": ""}
+                    )
         if unlocked("go") and shutil.which("gofmt"):
             run_step("gofmt -s", ["gofmt", "-s", "-w", *unlocked("go")])
         if unlocked("python") and shutil.which("ruff"):
@@ -389,10 +429,32 @@ def _cmd_gate(args: argparse.Namespace) -> int:
         test_cmd=args.test_cmd,
         cwd=cwd,
         allow_comment_only=args.allow_comment_only,
+        allow_split=args.allow_split,
         hypothesis=args.hypothesis,
         ledger_path=ledger,
     )
     return _emit(verdict, code=0 if verdict["verdict"] == "KEEP" else 1)
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    baseline_path = Path(args.baseline)
+    if not baseline_path.exists():
+        return _emit(
+            {"error": f"baseline not found: {baseline_path}"}, pretty=False, code=2
+        )
+    baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+    lock_mode = baseline.get("lock_mode", "standard")
+    current = run_scan(Path(args.target).resolve(), top=0, lock_mode=lock_mode)
+    ledger = (
+        Path(args.ledger)
+        if Path(args.ledger).is_absolute()
+        else Path.cwd() / args.ledger
+    )
+    rep = build_report(baseline, current, ledger)
+    if args.json:
+        return _emit(rep)
+    print(format_report_md(rep))
+    return 0
 
 
 def _cmd_mutate_check(args: argparse.Namespace) -> int:
@@ -450,9 +512,19 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--baseline", required=True)
     sp.add_argument("--test-cmd", required=True)
     sp.add_argument("--allow-comment-only", action="store_true")
+    sp.add_argument("--allow-split", action="store_true")
     sp.add_argument("--hypothesis", default="")
     sp.add_argument("--ledger", default=".shrink/results.tsv")
     sp.add_argument("--skip-format", action="store_true")
+
+    sp = add_sub(
+        "report",
+        "Summarize before/after deltas and plateau status from ledger",
+        _cmd_report,
+        has_json=True,
+    )
+    sp.add_argument("--baseline", required=True)
+    sp.add_argument("--ledger", default=".shrink/results.tsv")
 
     sp = add_sub(
         "mutate-check",

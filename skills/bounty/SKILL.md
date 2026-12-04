@@ -7,13 +7,13 @@ disable-model-invocation: true
 
 # Bounty
 
-Method first. Stack second. Keep every unpatched finding **private** until coordinated disclosure completes, and stop at human review before any external submission.
+Method first. Stack second. Be the researcher every security team wants to invite back: polite, concise, locally verified, conservative on severity, and genuinely helpful to the engineer fixing the bug. Keep every unpatched finding **private** until coordinated disclosure completes, and stop at human review before any external submission.
 
 Three hard gates control the pipeline:
 
 1. **Stage 1 — Scope & policy (`in-scope`).** Confirm active program rules, asset eligibility, and AI/automation policy before auditing.
-2. **Stage 6 — Local reproduction (`red`).** Prove every candidate **red** on the latest upstream version in an isolated environment. No repro, no submission.
-3. **Stage 8 — Signal & platform shape (`signal`).** Match accepted platform disclosures, verify conservative CVSS/VRT severity, and strip all filler.
+2. **Stage 6 — Local reproduction & fix verification (`red → green`).** Prove every candidate **red** on the latest upstream version in an isolated environment, and whenever source is available, prepare a minimal defensive fix diff + regression test that turns it **green** locally. No repro, no submission.
+3. **Stage 8 — Signal, etiquette & anti-ban check (`signal`).** Match accepted platform disclosures, verify conservative CVSS/VRT severity, strip all filler, and enforce batch-pacing and anti-ban rules.
 
 ## Input
 
@@ -77,11 +77,11 @@ Filter every raw candidate against `scope.md` and [PROGRAM-RULES.md](PROGRAM-RUL
 Interrogate each surviving candidate relentlessly before investing reproduction time:
 
 1. What exact security boundary is crossed (attacker role → unauthorized capability or data)?
-2. Does every middleware, router guard, secondary permission check, and caller along the path actually permit this?
+2. Does every middleware, router guard, secondary permission check, and **upstream caller/token issuer** (e.g., Rails auth service for a microservice, host app RBAC for a plugin) actually permit this end-to-end?
 3. What would falsify the claim?
 4. What is the smallest deterministic local reproduction on the latest upstream version?
 5. Could tests, comments, or docs show this behavior is intentional?
-6. Does this share a root cause with another candidate? Collapse shared root causes into one stronger submission; keep distinct root causes as separate submissions so each earns independent triage/payout.
+6. Does this share a root cause with another candidate, and are there sibling endpoints/queries with the same pattern? Collapse shared root causes into one stronger submission listing every affected path (and note confirmed-safe siblings so maintainers don't re-audit them); keep distinct root causes separate.
 
 Drop every candidate that fails any question. Assign each survivor a concise `<slug>`.
 
@@ -101,13 +101,13 @@ Before reproducing, verify each survivor is net-new on latest upstream:
 **No repro, no submission.** Prove every surviving candidate **red** in an isolated local environment (Docker Compose on `127.0.0.1`, local test server, or failing integration test against unmodified upstream).
 
 Rules:
-- Keep all testing strictly local or within explicitly authorized test environments using only your own test accounts (`principal_a` ↔ `principal_b`). Never probe production instances or other users' data.
+- Keep all testing strictly local or within explicitly authorized test environments using only your own test accounts (`principal_a` ↔ `principal_b`). Never probe production instances, public cloud services, or other users' data—especially when a local Docker/unit reproduction is possible.
 - Require **2× clean, deterministic red runs** with zero flakiness (`raven finding bounty-check` when using RAVEN).
 - Save minimal, redacted proof artifacts (exact command sequence, HTTP request/response excerpts, server logs, or failing test output) inside `~/dev/bounties/<repo>/submissions/<YYYYMMDD>/<slug>-proof/`.
-- When straightforward, verify a minimal defensive patch turns the exact repro **green** locally (keep the patch as a diff snippet for the report—never push it publicly).
+- **Engineer-ready fix & regression test (strong maintainer signal):** For source-available targets, write a minimal, idiomatic defensive patch (no unrelated refactors) + a drop-in regression test matching the repo's test style, verify locally that the repro flips **red → green** and existing package tests stay green, export the clean unified diff (`git diff`) into the report, and revert the local working tree so the clone stays clean. Never push or open a public PR with an unpatched fix.
 - Drop any candidate that fails to reproduce cleanly.
 
-**Done when:** every surviving candidate has 2× verified **red** local proof on latest upstream HEAD and saved redacted evidence.
+**Done when:** every surviving candidate has 2× verified **red** local proof on latest upstream HEAD, saved redacted evidence, and (for OSS targets) a clean locally verified minimal fix diff + regression test.
 
 ## Stage 7: Re-examine intentional behavior & calibrate severity
 
@@ -138,29 +138,31 @@ Each submission file must follow [REPORT-FORMAT.md](REPORT-FORMAT.md) and includ
 - Preconditions and attacker role
 - Exact step-by-step local reproduction (clean, minimal, reproducible by a triager in <5 minutes)
 - Observed vs. expected behavior + redacted proof excerpts
-- Root cause (`file:line` call chain) and concrete defensive remediation (minimal patch diff if verified)
-- Program-required disclosures (if any)
+- Root cause (`file:line` call chain) and **Related Code Paths Checked** (affected siblings collapsed here + confirmed-safe siblings to save engineer time)
+- Concrete defensive remediation: minimal unified patch diff + drop-in regression test snippet (verified green locally when possible)
+- Program-required disclosures (if any) + brief, polite, collaborative closing note
 
 **Done when:** every surviving root cause has a complete, leak-checked standalone submission file and `INDEX.md` summarizes the full batch.
 
-## Stage 10: Human viability review & manual submit (Hard Stop)
+## Stage 10: Human viability review, pacing & manual submit (Hard Stop)
 
 Stop here and hand off cleanly. Never submit to any external platform automatically.
 
 Present to the human:
-- Ranked batch table (`# | Slug | Target | VRT / CVSS | Est. Value | Local Repro | File`)
+- Ranked batch table (`# | Slug | Target | VRT / CVSS | Est. Value | Local Repro | Fix Diff | File`)
+- **Recommended submission pacing:** Never flood a program with a large batch at once. Recommend submitting the **top 1–3 strongest, cleanest findings first**, waiting for initial triage calibration, and staggering remaining reports so triage queues aren't overwhelmed and any shared scope nuance is caught early.
 - Summary of discarded candidates and why (proves filtering rigor)
 - Expected triager objections or duplicate risks per finding
-- Exact submission portal URL and any program rules to double-check before clicking Submit
+- Exact submission portal URL and any program rules (AI disclosure, custom headers, SLA expectations) to double-check before clicking Submit
 
 Wait for explicit human review, edits, and confirmation that submissions were sent.
 
 ## Stage 11: Triage follow-up & coordinated disclosure (`--from=11`)
 
 When resumed after triager feedback, vendor questions, or patch release:
-1. Answer technical questions concisely with direct code/repro evidence—never argue with triagers.
-2. If the vendor ships a patch, verify locally that the original **red** repro turns **green** and check for sibling bypasses (any net-new bypass starts a fresh run).
-3. Accept valid duplicate, informative, or out-of-scope closures cleanly to protect long-term platform **signal**.
+1. **Be the easiest researcher to work with:** Reply promptly, appreciatively, and concisely with direct code/repro evidence. Never nag before the program's published SLA window, never demand higher bounties, and never threaten disclosure.
+2. **Handle disagreements with evidence, once:** If you believe impact was misunderstood, present one calm, factual clarification with concrete proof—then accept the program's final severity or duplicate/informative ruling gracefully to protect long-term **signal** and private-invite eligibility.
+3. **Offer pre-release fix verification:** When the vendor shares a candidate patch or ships a fix, re-run your local repro to confirm **red → green**, check for sibling bypasses (any net-new bypass starts a fresh run), and thank the team once confirmed.
 4. For accepted bugs on non-CNA vendors, track coordinated CVE reservation/publication via MITRE CNA-LR only after the vendor's patch and agreed grace window (see [PROGRAM-RULES.md](PROGRAM-RULES.md)).
 
 ## Output format

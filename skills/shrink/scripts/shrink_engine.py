@@ -45,7 +45,7 @@ KIND_WEIGHT = {
     "shallow_wrapper": 2.2,
     "single_caller_helper": 2.0,
     "god_function": 1.6,
-    "god_file": 1.5,
+    "god_file": 0.6,
     "narrating_comments": 0.8,
     "weak_assertion_test": 2.2,
     "mock_heavy_test": 2.1,
@@ -148,8 +148,119 @@ def compute_p95(values: list[int]) -> int:
     return s[min(len(s) - 1, max(0, math.ceil(0.95 * len(s)) - 1))] if s else 0
 
 
+CANDIDATE_BUCKETS: tuple[tuple[str, frozenset[str], float], ...] = (
+    (
+        "delete",
+        frozenset(
+            {
+                "dead_helper",
+                "dead_code_rta",
+                "unused_file",
+                "dead_internal_export",
+                "test_only_symbol",
+            }
+        ),
+        0.24,
+    ),
+    ("dedup", frozenset({"duplicate_block"}), 0.30),
+    (
+        "simplify",
+        frozenset(
+            {
+                "shallow_wrapper",
+                "single_caller_helper",
+                "god_function",
+                "narrating_comments",
+            }
+        ),
+        0.26,
+    ),
+    (
+        "test",
+        frozenset(
+            {
+                "weak_assertion_test",
+                "mock_heavy_test",
+                "trivial_target_test",
+                "private_whitebox_test",
+                "sibling_clone_test",
+            }
+        ),
+        0.12,
+    ),
+    ("split", frozenset({"god_file"}), 0.08),
+)
+
+
+def select_top_candidates(
+    candidates: list[dict[str, Any]],
+    top: int,
+    *,
+    kind_filter: str | None = None,
+) -> list[dict[str, Any]]:
+    """Stratify top-N candidates so god_file splits never starve line-reducing edits."""
+    if top <= 0 or len(candidates) <= top or kind_filter:
+        return candidates[:top] if top > 0 else candidates
+
+    max_splits = min(max(2, top // 8), top)
+    grouped: dict[str, list[dict[str, Any]]] = {b: [] for b, _, _ in CANDIDATE_BUCKETS}
+    other: list[dict[str, Any]] = []
+    for c in candidates:
+        placed = False
+        for bucket, kinds, _ in CANDIDATE_BUCKETS:
+            if c["kind"] in kinds:
+                grouped[bucket].append(c)
+                placed = True
+                break
+        if not placed:
+            other.append(c)
+
+    chosen: list[dict[str, Any]] = []
+    chosen_ids: set[int] = set()
+    for bucket, _, share in CANDIDATE_BUCKETS:
+        quota = max_splits if bucket == "split" else max(1, round(top * share))
+        for item in grouped[bucket][:quota]:
+            if len(chosen) >= top:
+                break
+            chosen.append(item)
+            chosen_ids.add(id(item))
+
+    if len(chosen) < top:
+        leftovers = [
+            c for c in candidates if id(c) not in chosen_ids and c["kind"] != "god_file"
+        ]
+        for item in leftovers:
+            if len(chosen) >= top:
+                break
+            chosen.append(item)
+            chosen_ids.add(id(item))
+    if len(chosen) < top:
+        for item in grouped["split"]:
+            if len(chosen) >= top:
+                break
+            if id(item) not in chosen_ids:
+                chosen.append(item)
+                chosen_ids.add(id(item))
+
+    chosen.sort(
+        key=lambda c: (
+            1 if c["kind"] == "god_file" else 0,
+            -c["score"],
+            c["file"],
+            c["line"],
+        )
+    )
+    return chosen
+
+
 def run_scan(
-    target: Path, *, deep: bool = False, top: int = 25, lock_mode: str = "standard"
+    target: Path,
+    *,
+    deep: bool = False,
+    top: int = 25,
+    lock_mode: str = "standard",
+    kind: str | None = None,
+    lane: str | None = None,
 ) -> dict[str, Any]:
     target = target.resolve()
     parts = [
@@ -173,9 +284,20 @@ def run_scan(
             ),
         )
         candidates.extend(extra)
+    if lane:
+        candidates = [c for c in candidates if c.get("lane") == lane]
+    if kind:
+        candidates = [c for c in candidates if c.get("kind") == kind]
     for c in candidates:
         c["score"] = round(c.get("est_savings", 1) * KIND_WEIGHT.get(c["kind"], 1.0), 2)
     candidates.sort(key=lambda c: (-c["score"], c["file"], c["line"]))
+    raw_kind_counts: dict[str, int] = {}
+    for c in candidates:
+        k = c["kind"]
+        raw_kind_counts[k] = raw_kind_counts.get(k, 0) + 1
+    counts_by_kind = dict(
+        sorted(raw_kind_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    )
 
     locked_tests = sorted({t for part in parts for t in part["locked_tests"]})
     locked_files = sorted({f for part in parts for f in part["locked_files"]})
@@ -220,7 +342,8 @@ def run_scan(
         },
         "files": files,
         "packages": compute_packages(files),
-        "candidates": candidates[:top] if top > 0 else candidates,
+        "candidate_counts_by_kind": counts_by_kind,
+        "candidates": select_top_candidates(candidates, top, kind_filter=kind),
         "locked_tests": locked_tests,
         "locked_files": locked_files,
         "locked_fingerprints": locked_fp,
@@ -232,7 +355,12 @@ def run_scan(
 
 def _cmd_scan(args: argparse.Namespace) -> int:
     snap = run_scan(
-        Path(args.target), deep=args.deep, top=args.top, lock_mode=args.lock_mode
+        Path(args.target),
+        deep=args.deep,
+        top=args.top,
+        lock_mode=args.lock_mode,
+        kind=args.kind,
+        lane=args.lane,
     )
     if args.json:
         return _emit(snap)
@@ -250,6 +378,11 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     )
     if snap.get("unavailable_deep_tools"):
         print(f"Deep tools unavailable: {', '.join(snap['unavailable_deep_tools'])}")
+    if snap.get("candidate_counts_by_kind"):
+        summary = ", ".join(
+            f"{k}={v}" for k, v in snap["candidate_counts_by_kind"].items()
+        )
+        print(f"Candidates ({m['candidate_count']}): {summary}")
     if m["total_code_sloc"] > 10_000 and len(snap["packages"]) > 1:
         print("\nLarge target (>10k SLOC) — shard package-by-package (top packages):")
         for g in snap["packages"][:8]:
@@ -510,6 +643,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--top", type=int, default=25)
     sp.add_argument("--deep", action="store_true")
     sp.add_argument("--lock-mode", choices=["standard", "minimal"], default="standard")
+    sp.add_argument("--kind", default=None)
+    sp.add_argument("--lane", choices=["prod", "test"], default=None)
 
     sp = add_sub(
         "auto-fix",

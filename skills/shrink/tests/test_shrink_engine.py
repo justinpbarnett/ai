@@ -973,6 +973,84 @@ class TestShrinkEngine(unittest.TestCase):
             self.assertEqual(json.loads(out)["status"], "KILLED")
             self.assertEqual(cs_file.read_text(encoding="utf-8"), cs_orig)
 
+    def test_god_files_do_not_starve_line_reducing_candidates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Create 30 god files (>450 SLOC each) plus real dead/dup/wrapper/test candidates
+            big_body = "\n".join(f"X_{i} = {i}" for i in range(460)) + "\n"
+            for i in range(30):
+                (root / f"big_{i:02d}.py").write_text(big_body, encoding="utf-8")
+
+            dup_body = (
+                "    a = x + 1\n"
+                "    b = a * 2\n"
+                "    c = b - 3\n"
+                "    d = c + 4\n"
+                "    e = d * 5\n"
+                "    f = e - 6\n"
+                "    return f + a + b\n"
+            )
+            (root / "hot.py").write_text(
+                "\n".join(
+                    f"def _dead_orphan_{i}(x):\n    return x * {i + 2}\n"
+                    for i in range(10)
+                )
+                + "\n"
+                + "\n".join(f"def dup_{i}(x):\n{dup_body}" for i in range(10))
+                + "\n"
+                + "\n".join(
+                    f"def wrap_{i}(x):\n    return dup_0(x)\n" for i in range(10)
+                ),
+                encoding="utf-8",
+            )
+            (root / "test_hot.py").write_text(
+                "from hot import dup_0\n\ndef test_weak():\n    dup_0(1)\n",
+                encoding="utf-8",
+            )
+
+            rc, out, err = run_cli("scan", str(root), "--top", "25", "--json", cwd=root)
+            self.assertEqual(rc, 0, err)
+            data = json.loads(out)
+            counts = data["candidate_counts_by_kind"]
+            self.assertGreaterEqual(counts.get("god_file", 0), 30)
+            self.assertGreaterEqual(counts.get("dead_helper", 0), 1)
+            self.assertGreaterEqual(counts.get("duplicate_block", 0), 1)
+            self.assertGreaterEqual(counts.get("shallow_wrapper", 0), 1)
+
+            top_cands = data["candidates"]
+            self.assertEqual(len(top_cands), 25)
+            god_in_top = [c for c in top_cands if c["kind"] == "god_file"]
+            self.assertLessEqual(len(god_in_top), 3, god_in_top)
+            top_kinds = {c["kind"] for c in top_cands}
+            self.assertTrue(
+                {"dead_helper", "duplicate_block", "shallow_wrapper"}.issubset(
+                    top_kinds
+                ),
+                top_kinds,
+            )
+
+            # --kind and --lane filters work deterministically
+            rc, out, err = run_cli(
+                "scan",
+                str(root),
+                "--kind",
+                "duplicate_block",
+                "--json",
+                cwd=root,
+            )
+            self.assertEqual(rc, 0, err)
+            dup_only = json.loads(out)["candidates"]
+            self.assertTrue(dup_only)
+            self.assertTrue(all(c["kind"] == "duplicate_block" for c in dup_only))
+
+            rc, out, err = run_cli(
+                "scan", str(root), "--lane", "test", "--json", cwd=root
+            )
+            self.assertEqual(rc, 0, err)
+            test_only = json.loads(out)["candidates"]
+            self.assertTrue(test_only)
+            self.assertTrue(all(c["lane"] == "test" for c in test_only))
+
 
 if __name__ == "__main__":
     unittest.main()

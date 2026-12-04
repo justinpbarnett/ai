@@ -28,7 +28,7 @@ Drive every scan, gate, and mutation check with `python3 <skill-dir>/scripts/shr
 
 ## Lane 1 — Production Code Shrink (tests READ-ONLY)
 
-Read [GATES.md](GATES.md) before editing. Work top-down through the deterministic candidate queue:
+Read [GATES.md](GATES.md) before editing. Work top-down through the deterministic candidate queue (use `shrink_engine.py scan <target> --lane prod --kind duplicate_block --top 40` or `--kind shallow_wrapper` to drill into high-yield categories reported in `Candidates (...)`):
 
 1. **Dead code, dead internal exports & test-only symbols** — apply the **deletion test**; delete `dead_helper`, `dead_internal_export`, and `test_only_symbol` (dead prod code kept alive only by tests — cut its orphaned tests in Lane 2), or inline `single_caller_helper`.
 2. **Duplicate blocks & rules** — extract one deep **module** with high **leverage** and **locality**.
@@ -48,7 +48,7 @@ Run one coherent hypothesis per iteration (or one 2-step **macro-move transactio
 
 Skip if `prod only` was passed. Read [TEST-PRUNING.md](TEST-PRUNING.md) before editing tests.
 
-1. Re-run `shrink_engine.py scan <target> --top 25` so test candidates reflect final production code.
+1. Re-run `shrink_engine.py scan <target> --lane test --top 25` so test candidates reflect final production code.
 2. Keep every `LOCKED` suite untouched; triage flagged clusters into `KEEP`, table-driven `CONSOLIDATE`, or 3-question-gated `DELETE` per [TEST-PRUNING.md](TEST-PRUNING.md).
 3. For every deleted test covering a non-trivial function (CC >= 2), run `shrink_engine.py mutate-check <file> --func <name> --test-cmd "<cmd>"` (require exit `0` / `KILLED`; treat exit `2` as `ERROR`).
 4. Gate every logical cluster with `shrink_engine.py gate <target> --lane test --baseline .shrink/baseline.json --test-cmd "<cmd>" --hypothesis "<text>"`; commit on `KEEP` and refresh baseline, or revert on `REVERT`.

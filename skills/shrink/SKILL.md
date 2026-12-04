@@ -1,0 +1,64 @@
+---
+name: shrink
+description: Iteratively shrink code bloat, complexity, and redundant tests behind deterministic keep/revert gates.
+argument-hint: "[target path|repo|package] [audit only | prod only | --max-iters N]"
+disable-model-invocation: true
+---
+
+# Shrink
+
+Drive every scan, gate, and mutation check with `python3 <skill-dir>/scripts/shrink_engine.py` (invoked from this skill's directory). Design for **deep modules**: shrink the **interface**, apply the **deletion test**, keep **locality** tight, and require two **adapters** to earn a **seam**. Keep every shrink commit strictly behavior-preserving.
+
+## Step 0 — Target, Branch & Baseline
+
+1. **Resolve target** from arguments (explicit path, `./<name>`, `../<name>`, `~/dev/<name>`, or `cwd`); track repo root and optional focus path.
+2. **Isolate branch safely**: inspect `git status` and current branch. If clean on `main`/`master`, create `shrink/<YYYYMMDD-HHMM>`. If on a feature branch or dirty, stay put and preserve existing changes.
+3. **Discover verification commands** from repo docs, manifests, `Makefile`, and CI workflows (tests, race, lint, typecheck, invariant checks). Run them once to confirm a green baseline and record any pre-existing failures.
+4. **Snapshot baseline & hotspots**: record baseline commit SHA, run `shrink_engine.py baseline <target>`, copy `.shrink/baseline.json` to `.shrink/initial.json`, and run `shrink_engine.py scan <target> --top 25` (add `--deep` for optional external dead-code/clone tools).
+5. If `audit only` was passed, stop here and report the baseline metrics and ranked candidates.
+
+**Done when:** target scope, branch safety, green `--test-cmd`, baseline SHA, `.shrink/initial.json`, `.shrink/baseline.json`, and the ranked candidate queue are recorded.
+
+## Lane 0 — Deterministic Auto-Shrink (zero LLM)
+
+1. Run `shrink_engine.py auto-fix <target>` (language modernizers and canonical formatter; skips `LOCKED` tests).
+2. Run `--test-cmd`. If green and `git diff` is non-empty, commit (`shrink(auto): deterministic modernizers and format`) and refresh `shrink_engine.py baseline <target>`. If red, revert immediately.
+
+**Done when:** deterministic auto-shrink is applied and committed (if changed), verification is green, and `.shrink/baseline.json` reflects `HEAD`.
+
+## Lane 1 — Production Code Shrink (tests READ-ONLY)
+
+Read [GATES.md](GATES.md) before editing. Work top-down through the deterministic candidate queue:
+
+1. **Dead code & single-caller helpers** — apply the **deletion test**; delete or inline pass-throughs.
+2. **Duplicate blocks & rules** — extract one deep **module** with high **leverage** and **locality**.
+3. **Shallow wrappers & speculative seams** — deepen by shrinking the **interface**; keep a **seam** only where two **adapters** earn it.
+4. **God functions & god files** — cut cognitive complexity and nesting while keeping **locality** cohesive.
+5. **Narrating comments** — replace with self-documenting names, types, and extractions, then remove stale comments (pass `--allow-comment-only` for comment-only cleanup; preserve every directive in [GATES.md](GATES.md)).
+
+Run one coherent hypothesis per iteration (or one 2-step **macro-move transaction** per [GATES.md](GATES.md)) and gate it with `shrink_engine.py gate <target> --lane prod --baseline .shrink/baseline.json --test-cmd "<cmd>" --hypothesis "<text>"`:
+
+- **Exit `0` (`KEEP`):** commit (`shrink: <hypothesis>`) and refresh `shrink_engine.py baseline <target>`.
+- **Exit `1` (`REVERT`):** revert all working-tree changes from this step immediately.
+- **Latent bugs, plateau stop & context reset:** follow `.shrink/bugs.md`, stop triggers, and the 10-iteration context reset in [GATES.md](GATES.md).
+
+**Done when:** a stop trigger fired, every kept commit passed `gate --lane prod` with zero test-file edits, working tree is clean, and any latent bugs are recorded in `.shrink/bugs.md`.
+
+## Lane 2 — Business-Rule Test Pruning (prod READ-ONLY, runs LAST)
+
+Skip if `prod only` was passed. Read [TEST-PRUNING.md](TEST-PRUNING.md) before editing tests.
+
+1. Re-run `shrink_engine.py scan <target> --top 25` so test candidates reflect final production code.
+2. Keep every `LOCKED` suite untouched; triage flagged clusters into `KEEP`, table-driven `CONSOLIDATE`, or 3-question-gated `DELETE` per [TEST-PRUNING.md](TEST-PRUNING.md).
+3. For every deleted test covering a non-trivial function (CC >= 2), run `shrink_engine.py mutate-check <file> --func <name> --test-cmd "<cmd>"` (require exit `0` / `KILLED`; treat exit `2` as `ERROR`).
+4. Gate every logical cluster with `shrink_engine.py gate <target> --lane test --baseline .shrink/baseline.json --test-cmd "<cmd>" --hypothesis "<text>"`; commit on `KEEP` and refresh baseline, or revert on `REVERT`.
+
+**Done when:** every flagged test cluster is triaged, every deleted non-trivial target returned `KILLED` from `mutate-check`, every kept cluster passed `gate --lane test` with zero production edits, and `LOCKED` counts are unchanged.
+
+## Lane 3 — Fresh Contrastive Verification & Report
+
+1. Run a fresh-context audit (fresh subagent when available) over `git diff <baseline-sha>..HEAD` checking for silent behavior changes, dropped error/security guards, code-golf density, or god-file collapse. Fix or revert any defect and re-run the full local verification gate until green.
+2. Keep all commits local on the working branch; leave pushing, merging to `main`, and PRs to the user.
+3. Report: **Metrics table** (`.shrink/initial.json` vs final `scan`: `prod_code_sloc`, `prod_ast_nodes`, `test_code_sloc`, `test_ast_nodes`, `sum_cog_complexity`, `max_func_cog`, `max_file_sloc`, `comment_lines`, `locked_test_count`), **kept commits**, **test-pruning ledger**, and `.shrink/bugs.md` findings.
+
+**Done when:** fresh contrastive diff audit is clean, the full repo verification gate passes green, working tree is clean, and the final report is delivered.

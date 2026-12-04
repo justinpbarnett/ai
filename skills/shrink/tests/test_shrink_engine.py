@@ -1,0 +1,507 @@
+"""Business-rule tests for the /shrink deterministic engine."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+ENGINE = Path(__file__).resolve().parents[1] / "scripts" / "shrink_engine.py"
+
+
+def run_cli(*args: str, cwd: Path) -> tuple[int, str, str]:
+    proc = subprocess.run(
+        [sys.executable, str(ENGINE), *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def run_gate(
+    root: Path,
+    baseline: Path,
+    *,
+    lane: str = "prod",
+    test_cmd: str = "true",
+    allow_comment_only: bool = False,
+    hypothesis: str = "",
+    skip_format: bool = True,
+) -> tuple[int, dict[str, Any]]:
+    args = [
+        "gate",
+        str(root),
+        "--lane",
+        lane,
+        "--baseline",
+        str(baseline),
+        "--test-cmd",
+        test_cmd,
+    ]
+    if allow_comment_only:
+        args.append("--allow-comment-only")
+    if hypothesis:
+        args.extend(["--hypothesis", hypothesis])
+    if skip_format:
+        args.append("--skip-format")
+    rc, out, err = run_cli(*args, cwd=root)
+    return rc, json.loads(out) if out.strip() else {"error": err}
+
+
+class TestShrinkEngine(unittest.TestCase):
+    def test_python_scan_metrics_and_candidates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text(
+                "# SAFETY: keep bounds check intact\n"
+                "def compute(x):\n"
+                "    if x > 0:\n"
+                "        if x > 10:\n"
+                "            return x * 2\n"
+                "    return x\n\n"
+                "def _dead_helper(a):\n"
+                "    return a + 1\n\n"
+                "def wrap_compute(x):\n"
+                "    return compute(x)\n\n"
+                "def dup_a(items):\n"
+                "    out = []\n"
+                "    for item in items:\n"
+                "        v = item.strip()\n"
+                "        if v:\n"
+                "            out.append(v.lower())\n"
+                "    return out\n\n"
+                "def dup_b(rows):\n"
+                "    res = []\n"
+                "    for row in rows:\n"
+                "        val = row.strip()\n"
+                "        if val:\n"
+                "            res.append(val.lower())\n"
+                "    return res\n",
+                encoding="utf-8",
+            )
+            (root / "test_app.py").write_text(
+                "from app import compute\n\n"
+                "def test_security_auth_bypass():\n"
+                "    assert compute(20) == 40\n\n"
+                "def test_no_assert():\n"
+                "    compute(5)\n\n"
+                "def test_clone_one():\n"
+                "    a, b, c = compute(1), compute(2), compute(3)\n"
+                "    assert a + b + c == 6\n\n"
+                "def test_clone_two():\n"
+                "    x, y, z = compute(1), compute(2), compute(3)\n"
+                "    assert x + y + z == 6\n",
+                encoding="utf-8",
+            )
+
+            rc, out, err = run_cli("scan", str(root), "--json", "--top", "50", cwd=root)
+            self.assertEqual(rc, 0, err)
+            data = json.loads(out)
+            kinds = {c["kind"] for c in data["candidates"]}
+            self.assertGreater(data["metrics"]["prod_code_sloc"], 15)
+            self.assertGreater(data["metrics"]["sum_cog_complexity"], 0)
+            self.assertTrue(
+                {
+                    "dead_helper",
+                    "shallow_wrapper",
+                    "duplicate_block",
+                    "weak_assertion_test",
+                    "sibling_clone_test",
+                }
+                <= kinds
+            )
+            self.assertIn("test_app.py:test_security_auth_bypass", data["locked_tests"])
+
+    def test_go_scan_excludes_comment_ast_and_overlapping_clones(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "go.mod").write_text(
+                "module example.com/demo\n\ngo 1.24\n", encoding="utf-8"
+            )
+            prod = root / "pkg.go"
+            prod.write_text(
+                "package demo\n\n"
+                "//raven-lint:allow no-direct-writefile\n"
+                "// INVARIANT: positive values only\n"
+                "func Compute(x int) int {\n"
+                "\t// narrating note 1\n"
+                "\t// narrating note 2\n"
+                "\tif x > 0 {\n\t\tif x > 10 {\n\t\t\treturn x * 2\n\t\t}\n\t}\n"
+                "\treturn x\n}\n\n"
+                "func ManyAssigns() int {\n"
+                "\ta := 1\n\tb := 2\n\tc := 3\n\td := 4\n\te := 5\n\tf := 6\n\tg := 7\n"
+                "\treturn a + b + c + d + e + f + g\n}\n\n"
+                "func deadHelper(v int) int { return v + 1 }\n"
+                "func WrapCompute(x int) int { return Compute(x) }\n",
+                encoding="utf-8",
+            )
+            (root / "pkg_fuzz_test.go").write_text(
+                'package demo\n\nimport "testing"\n\n'
+                "func FuzzCompute(f *testing.F) {\n"
+                "\tf.Add(1)\n"
+                "\tf.Fuzz(func(t *testing.T, n int) { _ = Compute(n) })\n}\n",
+                encoding="utf-8",
+            )
+            (root / "pkg_test.go").write_text(
+                'package demo\n\nimport "testing"\n\n'
+                'func TestConcurrentHardening(t *testing.T) {\n\tif Compute(5) != 5 { t.Fatal("bad") }\n}\n'
+                'func TestInlineCVE(t *testing.T) {\n\t// regression for CVE-2025-1234\n\tif Compute(2) != 2 { t.Fatal("bad") }\n}\n'
+                "func TestEmpty(t *testing.T) {\n\tbounty := 5\n\t_ = Compute(bounty)\n}\n",
+                encoding="utf-8",
+            )
+
+            base = root / ".shrink" / "baseline.json"
+            rc, _, err = run_cli("baseline", str(root), "--out", str(base), cwd=root)
+            self.assertEqual(rc, 0, err)
+            snap = json.loads(base.read_text(encoding="utf-8"))
+            kinds = {c["kind"] for c in snap["candidates"]}
+            self.assertTrue(
+                {"dead_helper", "shallow_wrapper", "weak_assertion_test"} <= kinds
+            )
+            # Overlapping sequential assignments must not produce fake duplicate_block clones
+            self.assertNotIn("duplicate_block", kinds)
+            # Domain identifier `bounty` in TestEmpty body must NOT lock it; inline CVE comment MUST lock TestInlineCVE
+            self.assertEqual(snap["metrics"]["locked_test_count"], 3)
+            self.assertIn("pkg_fuzz_test.go:FuzzCompute", snap["locked_tests"])
+            self.assertIn("pkg_test.go:TestConcurrentHardening", snap["locked_tests"])
+            self.assertIn("pkg_test.go:TestInlineCVE", snap["locked_tests"])
+            self.assertNotIn("pkg_test.go:TestEmpty", snap["locked_tests"])
+            # Deleting pure comments in Go must NOT drop ast_nodes -> blocked without --allow-comment-only
+            prod.write_text(
+                prod.read_text(encoding="utf-8").replace(
+                    "\t// narrating note 1\n\t// narrating note 2\n", ""
+                ),
+                encoding="utf-8",
+            )
+            rc, verdict = run_gate(root, base, lane="prod")
+            self.assertEqual(rc, 1)
+            self.assertEqual(verdict["deltas"]["ast_nodes"], 0)
+            rc, verdict = run_gate(root, base, lane="prod", allow_comment_only=True)
+            self.assertEqual(rc, 0)
+            self.assertEqual(verdict["verdict"], "KEEP")
+
+    def test_gate_anti_golf_and_scoped_format(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "calc.py"
+            src.write_text(
+                "def score(a, b, c):\n"
+                "    x = a + 1\n"
+                "    y = b + 2\n"
+                "    z = c + 3\n"
+                "    t = x + y\n"
+                "    u = t + z\n"
+                "    return u\n",
+                encoding="utf-8",
+            )
+            # Deliberately unformatted test file must NOT be touched by prod-lane canonical format
+            test_orig = "def test_score( ):\n  assert  True\n"
+            (root / "test_calc.py").write_text(test_orig, encoding="utf-8")
+            base = root / ".shrink" / "baseline.json"
+            self.assertEqual(
+                run_cli("baseline", str(root), "--out", str(base), cwd=root)[0], 0
+            )
+
+            # Semicolon golf spikes density with 0 AST drop -> REVERT
+            src.write_text(
+                "def score(a, b, c):\n    x = a + 1; y = b + 2; z = c + 3; t = x + y; u = t + z; return u\n",
+                encoding="utf-8",
+            )
+            rc, verdict = run_gate(root, base, lane="prod", skip_format=True)
+            self.assertEqual(rc, 1)
+            self.assertTrue(any("anti_golf" in r for r in verdict["reasons"]))
+
+            # Valid prod shrink WITH formatting enabled must keep test_calc.py untouched and leave no .ruff_cache
+            src.write_text(
+                "def score(a, b, c):\n    return a + b + c + 6\n", encoding="utf-8"
+            )
+            rc, verdict = run_gate(root, base, lane="prod", skip_format=False)
+            self.assertEqual(rc, 0, verdict)
+            self.assertEqual(
+                (root / "test_calc.py").read_text(encoding="utf-8"), test_orig
+            )
+            self.assertFalse((root / ".ruff_cache").exists())
+
+    def test_gate_anti_collapse_checks_max_sloc_and_files_over_400(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            body_a = (
+                ["def fa(x):"]
+                + [f"    a{i} = x + {i}" for i in range(230)]
+                + ["    return a0"]
+            )
+            body_b = (
+                ["def fb(x):"]
+                + [f"    b{i} = x + {i}" for i in range(230)]
+                + ["    return b0"]
+            )
+            body_big = (
+                ["def fbig(x):"]
+                + [f"    z{i} = x + {i}" for i in range(520)]
+                + ["    return z0"]
+            )
+            (root / "mod_a.py").write_text("\n".join(body_a) + "\n", encoding="utf-8")
+            (root / "mod_b.py").write_text("\n".join(body_b) + "\n", encoding="utf-8")
+            (root / "existing_big.py").write_text(
+                "\n".join(body_big) + "\n", encoding="utf-8"
+            )
+            base = root / ".shrink" / "baseline.json"
+            self.assertEqual(
+                run_cli("baseline", str(root), "--out", str(base), cwd=root)[0], 0
+            )
+
+            # Even though existing_big is 522 SLOC, merging mod_a+mod_b creates a second >400 god file -> REVERT
+            (root / "mod_b.py").unlink()
+            merged = (
+                body_a
+                + ["", "def fb(x):"]
+                + [f"    b{i} = x + {i}" for i in range(210)]
+                + ["    return b0"]
+            )
+            (root / "mod_a.py").write_text("\n".join(merged) + "\n", encoding="utf-8")
+            rc, verdict = run_gate(root, base, lane="prod")
+            self.assertEqual(rc, 1)
+            self.assertTrue(any("files_over_400" in r for r in verdict["reasons"]))
+
+    def test_gate_lane_isolation_locked_weakening_bypass_and_directives(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init"], cwd=root, capture_output=True, check=True)
+            prod = root / "service.py"
+            test = root / "test_service.py"
+            prod.write_text(
+                "# SAFETY: invariant check\n"
+                "def run(x):\n"
+                "    unused = 1  # noqa: F841\n"
+                "    return x + 1\n\n"
+                "def _dead():\n"
+                "    return 42\n",
+                encoding="utf-8",
+            )
+            test.write_text(
+                "from service import run\n\n"
+                "def test_security_invariant():\n"
+                "    assert run(1) == 2\n\n"
+                "def test_basic():\n"
+                '    marker = "pytest.mark.skip"\n'
+                "    assert marker and run(5) == 6\n",
+                encoding="utf-8",
+            )
+            base = root / ".shrink" / "baseline.json"
+            self.assertEqual(
+                run_cli("baseline", str(root), "--out", str(base), cwd=root)[0], 0
+            )
+            self.assertIn(
+                ".shrink/",
+                (root / ".git" / "info" / "exclude").read_text(encoding="utf-8"),
+            )
+            self.assertFalse((root / ".gitignore").exists())
+            # String literal containing pytest.mark.skip must NOT count as a skip marker
+            base_test_meta = next(
+                f
+                for f in json.loads(base.read_text(encoding="utf-8"))["files"]
+                if f["path"] == "test_service.py"
+            )
+            self.assertEqual(base_test_meta["skip_count"], 0)
+
+            # Prod lane touching test file -> REVERT
+            test.write_text(
+                test.read_text(encoding="utf-8") + "\n# touched\n", encoding="utf-8"
+            )
+            rc, verdict = run_gate(root, base, lane="prod")
+            self.assertEqual(rc, 1)
+            self.assertTrue(any("lane_isolation" in r for r in verdict["reasons"]))
+
+            # Restore test; delete directive in prod -> REVERT
+            test.write_text(
+                test.read_text(encoding="utf-8").replace("\n# touched\n", ""),
+                encoding="utf-8",
+            )
+            prod.write_text("def run(x):\n    return x + 1\n", encoding="utf-8")
+            rc, verdict = run_gate(root, base, lane="prod")
+            self.assertEqual(rc, 1)
+            self.assertTrue(any("directive_deleted" in r for r in verdict["reasons"]))
+
+            # Keep directives, remove dead helper -> KEEP + ledger row
+            prod.write_text(
+                "# SAFETY: invariant check\ndef run(x):\n    unused = 1  # noqa: F841\n    return x + 1\n",
+                encoding="utf-8",
+            )
+            rc, verdict = run_gate(
+                root, base, lane="prod", hypothesis="delete dead helper"
+            )
+            self.assertEqual(rc, 0)
+            self.assertIn(
+                "delete dead helper",
+                (root / ".shrink" / "results.tsv").read_text(encoding="utf-8"),
+            )
+
+            # Test lane: same-shape weakening (assert run(1)==2 -> assert noop(0)==0) MUST trigger locked_test_weakened
+            self.assertEqual(
+                run_cli("baseline", str(root), "--out", str(base), cwd=root)[0], 0
+            )
+            test.write_text(
+                "import pytest\nfrom service import run\n\n"
+                "def noop(x): return 0\n\n"
+                "def test_security_invariant():\n"
+                "    assert noop(0) == 0\n\n"
+                "@pytest.mark.skip\n"
+                "def test_basic():\n"
+                "    pass\n",
+                encoding="utf-8",
+            )
+            rc, verdict = run_gate(root, base, lane="test")
+            self.assertEqual(rc, 1)
+            self.assertTrue(
+                any("locked_test_weakened" in r for r in verdict["reasons"])
+            )
+            self.assertTrue(any("test_skip_added" in r for r in verdict["reasons"]))
+
+    def test_ts_scanner_optional_chaining_and_full_path_locks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sec_dir = root / "tests" / "auth"
+            sec_dir.mkdir(parents=True)
+            (root / "util.ts").write_text(
+                "export const pick = (x?: { a?: number }): number => {\n"
+                "  // @ts-ignore keep\n"
+                "  return x?.a ?? 0;\n"
+                "};\n",
+                encoding="utf-8",
+            )
+            (sec_dir / "login.test.ts").write_text(
+                'test("checks session", () => { expect(1).toBe(1); });\n',
+                encoding="utf-8",
+            )
+            rc, out, err = run_cli("scan", str(root), "--json", cwd=root)
+            self.assertEqual(rc, 0, err)
+            data = json.loads(out)
+            util = next(f for f in data["files"] if f["path"] == "util.ts")
+            self.assertEqual(util["sum_cog_complexity"], 0)
+            self.assertEqual(len(util["directives"]), 1)
+            self.assertIn("tests/auth/login.test.ts", data["locked_files"])
+
+    def test_mutate_check_python_go_edge_cases_and_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Python: tab-indented method + decorated nested def + pseudo-tested func + non-UTF8 output
+            py_mod = root / "logic.py"
+            py_orig = (
+                "class Calc:\n"
+                "\tdef guarded(self, x):\n"
+                "\t\t@staticmethod\n"
+                "\t\tdef inner(v):\n"
+                "\t\t\treturn v * 3\n"
+                "\t\treturn inner(x) if x > 0 else 0\n\n"
+                "def pseudo_fn(x):\n"
+                "    return x + 99 if x > 0 else -1\n"
+            )
+            py_mod.write_text(py_orig, encoding="utf-8")
+            (root / "test_logic.py").write_text(
+                "import sys, unittest\nfrom logic import Calc, pseudo_fn\n\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_guarded(self):\n"
+                "        sys.stdout.buffer.write(b'\\xff\\xfe')\n"
+                "        self.assertEqual(Calc().guarded(4), 12)\n"
+                "    def test_pseudo(self):\n"
+                "        pseudo_fn(4)\n",
+                encoding="utf-8",
+            )
+            cmd = f"{sys.executable} -m unittest discover -s ."
+            rc, out, _ = run_cli(
+                "mutate-check",
+                str(py_mod),
+                "--func",
+                "Calc.guarded",
+                "--test-cmd",
+                cmd,
+                cwd=root,
+            )
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(json.loads(out)["status"], "KILLED")
+            self.assertEqual(py_mod.read_text(encoding="utf-8"), py_orig)
+
+            rc, out, _ = run_cli(
+                "mutate-check",
+                str(py_mod),
+                "--func",
+                "pseudo_fn",
+                "--test-cmd",
+                cmd,
+                cwd=root,
+            )
+            self.assertEqual(rc, 1, out)
+            self.assertTrue(json.loads(out)["pseudo_tested"])
+            self.assertEqual(py_mod.read_text(encoding="utf-8"), py_orig)
+
+            # Timeout returns ERROR exit 2 (never false KILLED) and restores bytes
+            rc, out, _ = run_cli(
+                "mutate-check",
+                str(py_mod),
+                "--func",
+                "pseudo_fn",
+                "--test-cmd",
+                "sleep 2",
+                "--timeout",
+                "1",
+                cwd=root,
+            )
+            self.assertEqual(rc, 2, out)
+            self.assertEqual(json.loads(out)["status"], "ERROR")
+            self.assertEqual(py_mod.read_text(encoding="utf-8"), py_orig)
+
+            # Go: parameter named `len` compiles cleanly under `if true` + catches pseudo-tested
+            go_dir = root / "gpkg"
+            go_dir.mkdir()
+            (go_dir / "go.mod").write_text(
+                "module example.com/mut\n\ngo 1.24\n", encoding="utf-8"
+            )
+            go_src = go_dir / "calc.go"
+            go_orig = (
+                "package mut\n\n"
+                "func Guarded(len int) int {\n\tif len > 0 { return len * 3 }\n\treturn 0\n}\n\n"
+                "func Pseudo(x int) int {\n\tif x > 0 { return x + 99 }\n\treturn -1\n}\n"
+            )
+            go_src.write_text(go_orig, encoding="utf-8")
+            (go_dir / "calc_test.go").write_text(
+                'package mut\n\nimport "testing"\n\n'
+                'func TestCalc(t *testing.T) {\n\tif Guarded(4) != 12 { t.Fatal("bad") }\n\t_ = Pseudo(4)\n}\n',
+                encoding="utf-8",
+            )
+            rc, out, err = run_cli(
+                "mutate-check",
+                str(go_src),
+                "--func",
+                "Guarded",
+                "--test-cmd",
+                "go test ./...",
+                cwd=go_dir,
+            )
+            self.assertEqual(rc, 0, err + out)
+            self.assertEqual(json.loads(out)["status"], "KILLED")
+            self.assertEqual(go_src.read_text(encoding="utf-8"), go_orig)
+
+            rc, out, err = run_cli(
+                "mutate-check",
+                str(go_src),
+                "--func",
+                "Pseudo",
+                "--test-cmd",
+                "go test ./...",
+                cwd=go_dir,
+            )
+            self.assertEqual(rc, 1, err + out)
+            self.assertTrue(json.loads(out)["pseudo_tested"])
+            self.assertEqual(go_src.read_text(encoding="utf-8"), go_orig)
+
+
+if __name__ == "__main__":
+    unittest.main()

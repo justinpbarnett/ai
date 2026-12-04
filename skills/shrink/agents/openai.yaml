@@ -1,0 +1,5 @@
+interface:
+  display_name: "Shrink"
+  short_description: "Iteratively shrink code bloat, complexity, and redundant tests"
+policy:
+  allow_implicit_invocation: false

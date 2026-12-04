@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""Zero-dependency deterministic engine for the /shrink skill."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import shutil
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+sys.dont_write_bytecode = True
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from mutate_check import run_mutate_check  # noqa: E402
+from py_scan import scan_python  # noqa: E402
+from scan_common import run_cmd  # noqa: E402
+from shrink_gate import (  # noqa: E402
+    attach_file_fingerprints,
+    canonical_format_files,
+    changed_files,
+    ensure_git_exclude,
+    evaluate_gate,
+    git_head,
+)
+from ts_scan import enrich_optional_tools, scan_ts_js  # noqa: E402
+
+KIND_WEIGHT = {
+    "dead_helper": 3.0,
+    "dead_code_rta": 3.0,
+    "unused_file": 3.0,
+    "duplicate_block": 2.4,
+    "shallow_wrapper": 2.2,
+    "single_caller_helper": 2.0,
+    "god_function": 1.6,
+    "god_file": 1.5,
+    "narrating_comments": 0.8,
+    "weak_assertion_test": 2.2,
+    "mock_heavy_test": 2.1,
+    "trivial_target_test": 2.0,
+    "private_whitebox_test": 1.8,
+    "sibling_clone_test": 1.7,
+}
+
+
+def _empty_scan() -> dict[str, Any]:
+    return {
+        "files": [],
+        "candidates": [],
+        "locked_tests": [],
+        "locked_files": [],
+        "locked_fingerprints": {},
+    }
+
+
+def _emit(payload: dict[str, Any], *, pretty: bool = True, code: int = 0) -> int:
+    print(json.dumps(payload, indent=2 if pretty else None))
+    return code
+
+
+def get_go_scan_bin() -> list[str] | None:
+    """Build and cache scripts/go_scan.go in /tmp keyed by sha256 (<30ms repeat calls)."""
+    src = SCRIPT_DIR / "go_scan.go"
+    if not src.exists() or not shutil.which("go"):
+        return None
+    digest = hashlib.sha256(src.read_bytes()).hexdigest()[:16]
+    bin_path = Path(tempfile.gettempdir()) / f"shrink-go-scan-{digest}"
+    if bin_path.exists():
+        return [str(bin_path)]
+    tmp_out = bin_path.with_suffix(f".tmp-{digest}-{os.getpid()}")
+    proc = run_cmd(["go", "build", "-o", str(tmp_out), str(src)])
+    if proc.returncode == 0 and tmp_out.exists():
+        tmp_out.replace(bin_path)
+        return [str(bin_path)]
+    tmp_out.unlink(missing_ok=True)
+    return ["go", "run", str(src)]
+
+
+def scan_go(target: Path) -> dict[str, Any]:
+    cmd = get_go_scan_bin()
+    if not cmd:
+        return _empty_scan()
+    proc = run_cmd([*cmd, str(target)])
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return _empty_scan()
+    try:
+        data = json.loads(proc.stdout)
+        return {k: data.get(k) or v for k, v in _empty_scan().items()}
+    except json.JSONDecodeError:
+        return _empty_scan()
+
+
+def compute_gini(values: list[int]) -> float:
+    non_neg = sorted(v for v in values if v >= 0)
+    n, total = len(non_neg), sum(non_neg)
+    return (
+        0.0
+        if n <= 1 or total == 0
+        else round(
+            sum((2 * (i + 1) - n - 1) * v for i, v in enumerate(non_neg)) / (n * total),
+            4,
+        )
+    )
+
+
+def compute_p95(values: list[int]) -> int:
+    s = sorted(values)
+    return s[min(len(s) - 1, max(0, math.ceil(0.95 * len(s)) - 1))] if s else 0
+
+
+def run_scan(target: Path, *, deep: bool = False, top: int = 25) -> dict[str, Any]:
+    target = target.resolve()
+    parts = [scan_go(target), scan_python(target), scan_ts_js(target)]
+    files = sorted(
+        (f for part in parts for f in part["files"]), key=lambda f: f["path"]
+    )
+    attach_file_fingerprints(target, files)
+
+    candidates = [c for part in parts for c in part["candidates"]]
+    unavailable_deep: list[str] = []
+    if deep:
+        extra, unavailable_deep = enrich_optional_tools(
+            target, has_go=bool(parts[0]["files"]), has_ts=bool(parts[2]["files"])
+        )
+        candidates.extend(extra)
+    for c in candidates:
+        c["score"] = round(c.get("est_savings", 1) * KIND_WEIGHT.get(c["kind"], 1.0), 2)
+    candidates.sort(key=lambda c: (-c["score"], c["file"], c["line"]))
+
+    locked_tests = sorted({t for part in parts for t in part["locked_tests"]})
+    locked_files = sorted({f for part in parts for f in part["locked_files"]})
+    locked_fp = {
+        k: v for part in parts for k, v in part.get("locked_fingerprints", {}).items()
+    }
+    prod = [f for f in files if not f["is_test"]]
+    test = [f for f in files if f["is_test"]]
+    total_sloc = sum(f["code_sloc"] for f in files)
+    total_ast = sum(f["ast_nodes"] for f in files)
+    slocs = [f["code_sloc"] for f in prod] or [f["code_sloc"] for f in files]
+
+    snap: dict[str, Any] = {
+        "target": str(target),
+        "git_head": git_head(target if target.is_dir() else target.parent),
+        "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "metrics": {
+            "file_count": len(files),
+            "prod_file_count": len(prod),
+            "test_file_count": len(test),
+            "total_code_sloc": total_sloc,
+            "total_ast_nodes": total_ast,
+            "prod_code_sloc": sum(f["code_sloc"] for f in prod),
+            "prod_ast_nodes": sum(f["ast_nodes"] for f in prod),
+            "test_code_sloc": sum(f["code_sloc"] for f in test),
+            "test_ast_nodes": sum(f["ast_nodes"] for f in test),
+            "comment_lines": sum(f["comment_lines"] for f in files),
+            "blank_lines": sum(f["blank_lines"] for f in files),
+            "max_file_sloc": max(slocs, default=0),
+            "p95_file_sloc": compute_p95(slocs),
+            "files_over_400": sum(1 for v in slocs if v > 400),
+            "gini_file_sloc": compute_gini(slocs),
+            "sum_cog_complexity": sum(f["sum_cog_complexity"] for f in files),
+            "max_func_cog": max((f["max_func_cog"] for f in files), default=0),
+            "max_nesting": max((f["max_nesting"] for f in files), default=0),
+            "avg_ast_nodes_per_line": round(total_ast / total_sloc, 3)
+            if total_sloc > 0
+            else 0.0,
+            "candidate_count": len(candidates),
+            "locked_test_count": len(locked_tests),
+        },
+        "files": files,
+        "candidates": candidates[:top] if top > 0 else candidates,
+        "locked_tests": locked_tests,
+        "locked_files": locked_files,
+        "locked_fingerprints": locked_fp,
+    }
+    if deep:
+        snap["unavailable_deep_tools"] = unavailable_deep
+    return snap
+
+
+def _cmd_scan(args: argparse.Namespace) -> int:
+    snap = run_scan(Path(args.target), deep=args.deep, top=args.top)
+    if args.json:
+        return _emit(snap)
+    m = snap["metrics"]
+    print(
+        f"Files: {m['file_count']} (prod={m['prod_file_count']}, test={m['test_file_count']}) | "
+        f"SLOC: {m['total_code_sloc']} (prod={m['prod_code_sloc']}, test={m['test_code_sloc']}) | "
+        f"AST: {m['total_ast_nodes']} | Comments: {m['comment_lines']}"
+    )
+    print(
+        f"Balance: max={m['max_file_sloc']} p95={m['p95_file_sloc']} >400={m['files_over_400']} "
+        f"gini={m['gini_file_sloc']} | Cog: sum={m['sum_cog_complexity']} max={m['max_func_cog']} "
+        f"nest={m['max_nesting']} density={m['avg_ast_nodes_per_line']} | Locked tests: {m['locked_test_count']}"
+    )
+    if snap.get("unavailable_deep_tools"):
+        print(f"Deep tools unavailable: {', '.join(snap['unavailable_deep_tools'])}")
+    if snap["candidates"]:
+        print("\nTop candidates:")
+        for c in snap["candidates"]:
+            print(
+                f"  [{c['lane']}:{c['action']}] {c['file']}:{c['line']} {c['symbol']} ({c['kind']}, ~{c['est_savings']}L) — {c['detail']}"
+            )
+    return 0
+
+
+def _cmd_auto_fix(args: argparse.Namespace) -> int:
+    target = Path(args.target).resolve()
+    root = target if target.is_dir() else target.parent
+    snap = run_scan(target, top=0)
+    langs = {f["lang"] for f in snap["files"]}
+    locked_rel = set(snap["locked_files"]) | {
+        item.split(":", 1)[0] for item in snap["locked_tests"]
+    }
+    backups = {
+        root / r: (root / r).read_bytes()
+        for r in sorted(locked_rel)
+        if (root / r).is_file()
+    }
+
+    def unlocked(lang: str) -> list[str]:
+        return [
+            str(root / f["path"])
+            for f in snap["files"]
+            if f["lang"] == lang and f["path"] not in locked_rel
+        ]
+
+    steps: list[dict[str, Any]] = []
+
+    def run_step(label: str, cmd: list[str]) -> None:
+        if args.dry_run:
+            steps.append({"step": label, "cmd": cmd, "status": "dry_run"})
+            return
+        proc = run_cmd(cmd, cwd=root, timeout=180)
+        steps.append(
+            {
+                "step": label,
+                "cmd": cmd,
+                "exit_code": proc.returncode,
+                "stderr": proc.stderr.strip()[-200:] if proc.returncode else "",
+            }
+        )
+
+    try:
+        if "go" in langs and shutil.which("go"):
+            run_step(
+                "go fix", ["go", "fix", "./..." if target.is_dir() else str(target)]
+            )
+        if unlocked("go") and shutil.which("gofmt"):
+            run_step("gofmt -s", ["gofmt", "-s", "-w", *unlocked("go")])
+        if unlocked("python") and shutil.which("ruff"):
+            run_step(
+                "ruff check --fix",
+                [
+                    "ruff",
+                    "check",
+                    "--no-cache",
+                    "--select",
+                    "F401,F841,SIM,UP,PIE,RET,FURB,ERA",
+                    "--fix",
+                    *unlocked("python"),
+                ],
+            )
+            run_step(
+                "ruff format", ["ruff", "format", "--no-cache", *unlocked("python")]
+            )
+    finally:
+        if not args.dry_run:
+            for p, orig in backups.items():
+                if p.exists() and p.read_bytes() != orig:
+                    p.write_bytes(orig)
+
+    result = {
+        "target": str(target),
+        "langs": sorted(langs),
+        "skipped_locked_files": sorted(locked_rel),
+        "steps": steps,
+    }
+    if args.json:
+        return _emit(result)
+    for s in steps:
+        print(f"{s['step']}: {s.get('status') or 'exit ' + str(s.get('exit_code'))}")
+    return 0
+
+
+def _cmd_baseline(args: argparse.Namespace) -> int:
+    snap = run_scan(Path(args.target).resolve(), top=0)
+    out = Path(args.out) if Path(args.out).is_absolute() else Path.cwd() / args.out
+    out.parent.mkdir(parents=True, exist_ok=True)
+    ensure_git_exclude(out.parent, ".shrink/")
+    out.write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
+    return _emit({"baseline": str(out), "metrics": snap["metrics"]})
+
+
+def _cmd_gate(args: argparse.Namespace) -> int:
+    target = Path(args.target).resolve()
+    root = target if target.is_dir() else target.parent
+    cwd = Path.cwd()
+    baseline_path = Path(args.baseline)
+    if not baseline_path.exists():
+        return _emit(
+            {"verdict": "REVERT", "reasons": [f"baseline not found: {baseline_path}"]},
+            pretty=False,
+            code=2,
+        )
+    baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+
+    if not args.skip_format:
+        c_map = {f["path"]: f for f in run_scan(target, top=0)["files"]}
+        mod, add, _ = changed_files({f["path"]: f for f in baseline["files"]}, c_map)
+        in_lane = [
+            c_map[p]
+            for p in mod + add
+            if bool(c_map[p].get("is_test")) == (args.lane == "test")
+        ]
+        if in_lane:
+            canonical_format_files(root, in_lane)
+
+    ledger = Path(args.ledger) if Path(args.ledger).is_absolute() else cwd / args.ledger
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ensure_git_exclude(ledger.parent, ".shrink/")
+    verdict = evaluate_gate(
+        lane=args.lane,
+        baseline=baseline,
+        current=run_scan(target, top=0),
+        test_cmd=args.test_cmd,
+        cwd=cwd,
+        allow_comment_only=args.allow_comment_only,
+        hypothesis=args.hypothesis,
+        ledger_path=ledger,
+    )
+    return _emit(verdict, code=0 if verdict["verdict"] == "KEEP" else 1)
+
+
+def _cmd_mutate_check(args: argparse.Namespace) -> int:
+    fpath = Path(args.file).resolve()
+    payload, code = run_mutate_check(
+        fpath,
+        args.func,
+        args.test_cmd,
+        timeout=args.timeout,
+        go_cmd=get_go_scan_bin() if fpath.suffix == ".go" else None,
+    )
+    return _emit(payload, pretty=args.json, code=code)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="shrink_engine.py", description="Deterministic engine for /shrink"
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def add_sub(
+        name: str, desc: str, fn: Any, pos: str = "target", has_json: bool = False
+    ) -> argparse.ArgumentParser:
+        sp = sub.add_parser(name, help=desc)
+        sp.add_argument(pos)
+        if has_json:
+            sp.add_argument("--json", action="store_true")
+        sp.set_defaults(fn=fn)
+        return sp
+
+    sp = add_sub(
+        "scan", "Scan target and rank shrink candidates", _cmd_scan, has_json=True
+    )
+    sp.add_argument("--top", type=int, default=25)
+    sp.add_argument("--deep", action="store_true")
+
+    sp = add_sub(
+        "auto-fix",
+        "Run Lane 0 deterministic modernizers/formatters",
+        _cmd_auto_fix,
+        has_json=True,
+    )
+    sp.add_argument("--dry-run", action="store_true")
+
+    sp = add_sub(
+        "baseline", "Snapshot baseline metrics and exclude .shrink/", _cmd_baseline
+    )
+    sp.add_argument("--out", default=".shrink/baseline.json")
+
+    sp = add_sub("gate", "Evaluate keep/revert gates and run --test-cmd", _cmd_gate)
+    sp.add_argument("--lane", choices=["prod", "test"], required=True)
+    sp.add_argument("--baseline", required=True)
+    sp.add_argument("--test-cmd", required=True)
+    sp.add_argument("--allow-comment-only", action="store_true")
+    sp.add_argument("--hypothesis", default="")
+    sp.add_argument("--ledger", default=".shrink/results.tsv")
+    sp.add_argument("--skip-format", action="store_true")
+
+    sp = add_sub(
+        "mutate-check",
+        "Descartes extreme mutation check",
+        _cmd_mutate_check,
+        pos="file",
+        has_json=True,
+    )
+    sp.add_argument("--func", required=True)
+    sp.add_argument("--test-cmd", required=True)
+    sp.add_argument("--timeout", type=int, default=120)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return int(args.fn(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,6 +1,6 @@
 {
-  "defaultProvider": "openai",
-  "defaultModel": "gpt-6.2-astra",
+  "defaultProvider": "omarchy",
+  "defaultModel": "qwen4-35b-a3b",
   "defaultThinkingLevel": "xhigh",
   "doubleEscapeAction": "tree",
   "lastChangelogVersion": "1.7.0",

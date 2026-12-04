@@ -502,6 +502,138 @@ class TestShrinkEngine(unittest.TestCase):
             self.assertTrue(json.loads(out)["pseudo_tested"])
             self.assertEqual(go_src.read_text(encoding="utf-8"), go_orig)
 
+    def test_lock_mode_minimal_and_package_shards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            big = root / "pkg" / "big"
+            small = root / "pkg" / "small"
+            big.mkdir(parents=True)
+            small.mkdir(parents=True)
+
+            (big / "engine.py").write_text(
+                "\n".join(f"def fn_{i}(x):\n    return x + {i}" for i in range(6))
+                + "\n",
+                encoding="utf-8",
+            )
+            (small / "tiny.py").write_text(
+                "def tiny(x):\n    return x\n", encoding="utf-8"
+            )
+            py_test = big / "test_engine.py"
+            py_test.write_text(
+                "def test_security_helper():\n"
+                "    assert 1 + 1 == 2\n\n"
+                "# shrink:lock\n"
+                "def test_pinned():\n"
+                "    assert 2 + 2 == 4\n\n"
+                "def test_cve_2026_0001():\n"
+                "    assert True\n",
+                encoding="utf-8",
+            )
+            (small / "engine_test.go").write_text(
+                'package small\n\nimport "testing"\n\n'
+                "func TestSecurityHelper(t *testing.T) {\n"
+                '\tif 1 != 1 { t.Fatal("x") }\n'
+                "}\n\n"
+                "// shrink:lock\n"
+                "func TestPinned(t *testing.T) {\n"
+                '\tif 2 != 2 { t.Fatal("y") }\n'
+                "}\n\n"
+                "func FuzzParse(f *testing.F) {\n"
+                "\tf.Fuzz(func(t *testing.T, s string) { _ = s })\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (small / "ui.test.ts").write_text(
+                'test("security helper", () => { expect(1).toBe(1); });\n'
+                "// shrink:lock\n"
+                'test("pinned ts", () => { expect(2).toBe(2); });\n',
+                encoding="utf-8",
+            )
+
+            rc, out, err = run_cli("scan", str(root), "--json", cwd=root)
+            self.assertEqual(rc, 0, err)
+            std = json.loads(out)
+            self.assertEqual(std["lock_mode"], "standard")
+            std_locked = {t.split(":", 1)[-1] for t in std["locked_tests"]}
+            self.assertEqual(
+                std_locked,
+                {
+                    "test_security_helper",
+                    "test_pinned",
+                    "test_cve_2026_0001",
+                    "TestSecurityHelper",
+                    "TestPinned",
+                    "FuzzParse",
+                    "security helper",
+                    "pinned ts",
+                },
+            )
+            # Package shard summary is sorted by total SLOC descending
+            pkgs = std["packages"]
+            self.assertGreaterEqual(len(pkgs), 2)
+            self.assertEqual(pkgs[0]["package"], "pkg/big")
+            self.assertEqual(pkgs[1]["package"], "pkg/small")
+            self.assertGreater(pkgs[0]["prod_code_sloc"], pkgs[1]["prod_code_sloc"])
+
+            rc, out, err = run_cli(
+                "scan", str(root), "--lock-mode", "minimal", "--json", cwd=root
+            )
+            self.assertEqual(rc, 0, err)
+            minimal = json.loads(out)
+            self.assertEqual(minimal["lock_mode"], "minimal")
+            min_locked = {t.split(":", 1)[-1] for t in minimal["locked_tests"]}
+            self.assertEqual(
+                min_locked,
+                {
+                    "test_pinned",
+                    "test_cve_2026_0001",
+                    "TestPinned",
+                    "FuzzParse",
+                    "pinned ts",
+                },
+            )
+
+            # Baseline persists lock_mode=minimal and gate inherits it automatically
+            baseline = root / "baseline.json"
+            rc, _, err = run_cli(
+                "baseline",
+                str(root),
+                "--lock-mode",
+                "minimal",
+                "--out",
+                str(baseline),
+                cwd=root,
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(
+                json.loads(baseline.read_text(encoding="utf-8"))["lock_mode"],
+                "minimal",
+            )
+
+            # Deleting unlocked test_security_helper passes gate in inherited minimal mode
+            py_test.write_text(
+                "# shrink:lock\n"
+                "def test_pinned():\n"
+                "    assert 2 + 2 == 4\n\n"
+                "def test_cve_2026_0001():\n"
+                "    assert True\n",
+                encoding="utf-8",
+            )
+            rc, report = run_gate(root, baseline, lane="test")
+            self.assertEqual(rc, 0, report)
+
+            # Deleting shrink:lock pinned test still fails LOCKED test check
+            py_test.write_text(
+                "def test_cve_2026_0001():\n    assert True\n",
+                encoding="utf-8",
+            )
+            rc, report = run_gate(root, baseline, lane="test")
+            self.assertEqual(rc, 1, report)
+            self.assertTrue(
+                any("locked_test_deleted" in r for r in report["reasons"]),
+                report["reasons"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

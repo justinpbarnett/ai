@@ -53,7 +53,7 @@ Shrink commits stay strictly behavior-preserving so structural diffs remain audi
 
 Long sessions with large ledgers bias models toward timid micro-edits or style oscillation.
 
-- **Stop triggers:** 2 consecutive passes with zero kept commits or `< 2%` AST-node reduction, empty candidate queue, or `--max-iters` reached.
+- **Stop triggers:** 2 consecutive passes with zero kept commits OR `< 2%` AST-node reduction **on the focused package** (never measure a 2% threshold against an entire `>10k`-SLOC repo — shard package-by-package via `scan`'s `packages` output), empty candidate queue, or `--max-iters` reached.
 - **Context reset (every ~10 iterations on large targets):** launch a fresh sub-session given only:
   1. Current clean `git HEAD` and target scope.
   2. Fresh `shrink_engine.py scan <target> --top 25` output.
@@ -62,14 +62,14 @@ Long sessions with large ledgers bias models toward timid micro-edits or style o
 ## CLI Reference (`scripts/shrink_engine.py`)
 
 ```bash
-# 1. Baseline snapshot (adds .shrink/ to target repo's .git/info/exclude)
-shrink_engine.py baseline <target> [--out .shrink/baseline.json]
+# 1. Baseline snapshot (adds .shrink/ to target repo's .git/info/exclude; persists lock_mode for gate)
+shrink_engine.py baseline <target> [--out .shrink/baseline.json] [--lock-mode standard|minimal]
 
-# 2. Scan metrics, ranked candidates, LOCKED tests (--deep reports unavailable_deep_tools)
-shrink_engine.py scan <target> [--json] [--top N] [--deep]
+# 2. Scan metrics, package shards, ranked candidates, LOCKED tests (--deep reports unavailable_deep_tools)
+shrink_engine.py scan <target> [--json] [--top N] [--deep] [--lock-mode standard|minimal]
 
 # 3. Lane 0 deterministic modernizers & formatting (skips LOCKED tests, ruff --no-cache)
-shrink_engine.py auto-fix <target> [--dry-run] [--json]
+shrink_engine.py auto-fix <target> [--dry-run] [--json] [--lock-mode standard|minimal]
 
 # 4. Deterministic keep/revert gate (exit 0=KEEP, 1=REVERT)
 shrink_engine.py gate <target> --lane prod|test --baseline <json> \

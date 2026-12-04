@@ -12,11 +12,11 @@ from typing import Any
 
 from scan_common import (
     LOCKED_BODY_RE,
-    LOCKED_RE,
     SKIP_DIRS,
     cand,
     disjoint_prod_clones,
     file_entry,
+    locked_regex,
 )
 
 DIRECTIVE_RE = re.compile(
@@ -364,24 +364,34 @@ def _analyze_py_test(
     locked_files: list[str],
     locked_fp: dict[str, str],
     candidates: list[dict[str, Any]],
+    lock_mode: str = "standard",
 ) -> None:
-    file_locked = bool(LOCKED_RE.search(rel))
+    lock_re = locked_regex(lock_mode)
+    file_locked = bool(lock_re.search(rel))
     if file_locked:
         locked_files.append(rel)
     test_sigs: list[tuple[str, int, int, set[str]]] = []
     locked_in_file = 0
 
+    cmt_by_line = dict(comments)
     for fn, qual in _iter_top_functions(tree):
         if not fn.name.startswith("test_"):
             continue
         end_ln = fn.end_lineno or fn.lineno
         decs = " ".join(ast.unparse(d) for d in fn.decorator_list)
-        fn_cmts = "\n".join(txt for ln, txt in comments if fn.lineno <= ln <= end_ln)
+        lead_start = min([fn.lineno, *(d.lineno for d in fn.decorator_list)])
+        lead_cmts: list[str] = []
+        ln_cur = lead_start - 1
+        while ln_cur in cmt_by_line and src_lines[ln_cur - 1].lstrip().startswith("#"):
+            lead_cmts.append(cmt_by_line[ln_cur])
+            ln_cur -= 1
+        body_cmts = [txt for ln, txt in comments if lead_start <= ln <= end_ln]
+        fn_cmts = "\n".join([*reversed(lead_cmts), *body_cmts])
         meta_blob = f"{qual}\n{ast.get_docstring(fn) or ''}\n{decs}\n{fn_cmts}"
         body_blob = "\n".join(src_lines[fn.lineno - 1 : end_ln])
         if (
             file_locked
-            or LOCKED_RE.search(meta_blob)
+            or lock_re.search(meta_blob)
             or LOCKED_BODY_RE.search(body_blob)
             or re.search(r"\bgiven\b", decs)
         ):
@@ -498,7 +508,7 @@ def _collect_func_metrics(
     return func_count, max_fsloc, sum_cog, max_cog, max_nest
 
 
-def scan_python(target: Path) -> dict[str, Any]:
+def scan_python(target: Path, *, lock_mode: str = "standard") -> dict[str, Any]:
     root, paths = _iter_py_files(target)
     files_out: list[dict[str, Any]] = []
     candidates: list[dict[str, Any]] = []
@@ -638,6 +648,7 @@ def scan_python(target: Path) -> dict[str, Any]:
                 locked_files,
                 locked_fp,
                 candidates,
+                lock_mode,
             )
 
     candidates.extend(disjoint_prod_clones(clones))

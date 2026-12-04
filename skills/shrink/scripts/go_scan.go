@@ -83,14 +83,15 @@ type parsedFile struct {
 }
 
 var (
-	skipDirs     = map[string]bool{".git": true, "vendor": true, "node_modules": true, ".shrink": true, "testdata": true}
-	directiveRe  = regexp.MustCompile(`(?i)^\s*(//|/\*)\s*(go:|raven-lint:|nolint|lint:|SPDX-|Copyright\b|License\b|Code generated\b|SAFETY:|INVARIANT:)`)
-	keepCmtRe    = regexp.MustCompile(`(?i)(go:|raven-lint:|nolint|lint:|SPDX-|Copyright\b|License\b|Code generated\b|SAFETY:|INVARIANT:|NOTE:|TODO:|FIXME:|HACK:|BUG:|CVE-\d+|GHSA-|https?://)`)
-	lockedRe     = regexp.MustCompile(`(?i)(fuzz|invariant|security|\bauth\b|\bauthz\b|\bauthn\b|\brbac\b|\bacl\b|\bcsrf\b|\bxss\b|\bsqli\b|\bssrf\b|injection|crypto|\bcve-\d+|\bghsa-|bypass|tamper|exploit|bounty|regression|symlink|overflow|migration|contract|concurrent|concurrency|\brace\b|hardening|sanitiz|rapid\.Check|testing/quick|fc\.assert)`)
-	lockedBodyRe = regexp.MustCompile(`(?i)\b(rapid\.Check|quick\.Check|testing/quick|fc\.assert)\b`)
-	assertRe     = regexp.MustCompile(`^(Error|Errorf|Fatal|Fatalf|Fail|FailNow|Equal|NotEqual|True|False|Nil|NotNil|Contains|Len|Empty|NotEmpty|Panics|NotPanics|ErrorIs|ErrorAs|ErrorContains|DeepEqual|Diff|Compare)$`)
-	weakErrRe    = regexp.MustCompile(`^(NoError|RequireNoError)$`)
-	mockRe       = regexp.MustCompile(`^(EXPECT|AssertExpectations|AssertCalled|AssertNumberOfCalls|On|Times|AnyTimes|MinTimes|MaxTimes)$`)
+	skipDirs        = map[string]bool{".git": true, "vendor": true, "node_modules": true, ".shrink": true, "testdata": true}
+	directiveRe     = regexp.MustCompile(`(?i)^\s*(//|/\*)\s*(go:|raven-lint:|nolint|lint:|SPDX-|Copyright\b|License\b|Code generated\b|SAFETY:|INVARIANT:)`)
+	keepCmtRe       = regexp.MustCompile(`(?i)(go:|raven-lint:|nolint|lint:|SPDX-|Copyright\b|License\b|Code generated\b|SAFETY:|INVARIANT:|NOTE:|TODO:|FIXME:|HACK:|BUG:|CVE-\d+|GHSA-|https?://)`)
+	lockedRe        = regexp.MustCompile(`(?i)(fuzz|invariant|shrink:lock|security|\bauth\b|\bauthz\b|\bauthn\b|\brbac\b|\bacl\b|\bcsrf\b|\bxss\b|\bsqli\b|\bssrf\b|injection|crypto|cve[-_]?\d{4}|ghsa[-_][a-z0-9]{4}|bypass|tamper|exploit|bounty|regression|symlink|overflow|migration|contract|concurrent|concurrency|\brace\b|hardening|sanitiz|rapid\.Check|testing/quick|fc\.assert)`)
+	lockedMinimalRe = regexp.MustCompile(`(?i)(fuzz|invariant|shrink:lock|cve[-_]?\d{4}|ghsa[-_][a-z0-9]{4}|rapid\.Check|testing/quick|fc\.assert)`)
+	lockedBodyRe    = regexp.MustCompile(`(?i)\b(rapid\.Check|quick\.Check|testing/quick|fc\.assert)\b`)
+	assertRe        = regexp.MustCompile(`^(Error|Errorf|Fatal|Fatalf|Fail|FailNow|Equal|NotEqual|True|False|Nil|NotNil|Contains|Len|Empty|NotEmpty|Panics|NotPanics|ErrorIs|ErrorAs|ErrorContains|DeepEqual|Diff|Compare)$`)
+	weakErrRe       = regexp.MustCompile(`^(NoError|RequireNoError)$`)
+	mockRe          = regexp.MustCompile(`^(EXPECT|AssertExpectations|AssertCalled|AssertNumberOfCalls|On|Times|AnyTimes|MinTimes|MaxTimes)$`)
 )
 
 func newCand(kind, lane, action, file string, start, end int, sym string, savings int, detail string) Candidate {
@@ -100,16 +101,17 @@ func newCand(kind, lane, action, file string, start, end int, sym string, saving
 func main() {
 	mutateFile := flag.String("mutate-loc", "", "locate Go function for mutation")
 	funcName := flag.String("func", "", "function name (Func or Type.Method)")
+	lockMode := flag.String("lock-mode", "standard", "LOCKED test matching mode (standard|minimal)")
 	flag.Parse()
 	if *mutateFile != "" {
 		_ = json.NewEncoder(os.Stdout).Encode(findMutateLoc(*mutateFile, *funcName))
 		return
 	}
 	if flag.NArg() < 1 {
-		fmt.Fprintln(os.Stderr, "usage: go_scan <target>")
+		fmt.Fprintln(os.Stderr, "usage: go_scan [-lock-mode standard|minimal] <target>")
 		os.Exit(2)
 	}
-	out, err := scanTarget(flag.Arg(0))
+	out, err := scanTarget(flag.Arg(0), *lockMode)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -148,7 +150,7 @@ func collectGoFiles(target string) (string, []string, error) {
 	return target, paths, err
 }
 
-func scanTarget(target string) (ScanOutput, error) {
+func scanTarget(target, lockMode string) (ScanOutput, error) {
 	root, paths, err := collectGoFiles(target)
 	if err != nil {
 		return ScanOutput{}, err
@@ -204,11 +206,15 @@ func scanTarget(target string) (ScanOutput, error) {
 		collectCloneWindows(fset, af, rel, isTest, cloneMap)
 	}
 
+	activeLockedRe := lockedRe
+	if lockMode == "minimal" {
+		activeLockedRe = lockedMinimalRe
+	}
 	for _, pf := range parsed {
 		if !pf.isTest {
 			emitHelperCandidates(pf, pkgRefs[pf.dir], &out.Candidates)
 		} else {
-			analyzeTestFile(pf, pkgTrivial[pf.dir], &out)
+			analyzeTestFile(pf, pkgTrivial[pf.dir], activeLockedRe, &out)
 		}
 	}
 	emitDuplicateCandidates(cloneMap, &out.Candidates)
@@ -701,8 +707,8 @@ func scoreGoTestBody(body *ast.BlockStmt, trivial map[string]bool) (strong, weak
 	return
 }
 
-func analyzeTestFile(pf parsedFile, trivial map[string]bool, out *ScanOutput) {
-	fileLocked := lockedRe.MatchString(pf.rel)
+func analyzeTestFile(pf parsedFile, trivial map[string]bool, lockRe *regexp.Regexp, out *ScanOutput) {
+	fileLocked := lockRe.MatchString(pf.rel)
 	if fileLocked {
 		out.LockedFiles = append(out.LockedFiles, pf.rel)
 	}
@@ -741,7 +747,7 @@ func analyzeTestFile(pf parsedFile, trivial map[string]bool, out *ScanOutput) {
 				fnComments.WriteByte('\n')
 			}
 		}
-		if isFuzz || fileLocked || lockedRe.MatchString(name) || lockedRe.MatchString(doc) || lockedRe.MatchString(fnComments.String()) || lockedBodyRe.MatchString(fnSrc) {
+		if isFuzz || fileLocked || lockRe.MatchString(name) || lockRe.MatchString(doc) || lockRe.MatchString(fnComments.String()) || lockedBodyRe.MatchString(fnSrc) {
 			key := pf.rel + ":" + name
 			out.LockedTests = append(out.LockedTests, key)
 			out.LockedFingerprints[key] = canonicalNodeHash(pf.fset, fd.Body)

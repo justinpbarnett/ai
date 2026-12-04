@@ -14,7 +14,7 @@ Drive every scan, gate, and mutation check with `python3 <skill-dir>/scripts/shr
 1. **Resolve target** from arguments (explicit path, `./<name>`, `../<name>`, `~/dev/<name>`, or `cwd`); track repo root and optional focus path.
 2. **Isolate branch safely**: inspect `git status` and current branch. If clean on `main`/`master`, create `shrink/<YYYYMMDD-HHMM>`. If on a feature branch or dirty, stay put and preserve existing changes.
 3. **Discover verification commands** from repo docs, manifests, `Makefile`, and CI workflows (tests, race, lint, typecheck, invariant checks). Run them once to confirm a green baseline and record any pre-existing failures.
-4. **Snapshot baseline & hotspots**: record baseline commit SHA, run `shrink_engine.py baseline <target>`, copy `.shrink/baseline.json` to `.shrink/initial.json`, and run `shrink_engine.py scan <target> --top 25` (add `--deep` for optional external dead-code/clone tools).
+4. **Snapshot baseline & hotspots**: record baseline commit SHA, run `shrink_engine.py scan <target> --top 25` (add `--deep` for external dead-code/clone tools). If `total_code_sloc > 10,000`, **shard package-by-package** from `scan`'s `packages` list (one focused package per loop or disjoint `/swarm` workers) instead of one repo-wide pass. On security/auth/compliance codebases where standard keyword locking locks >40% of tests, pass `--lock-mode minimal` (persisted in `baseline.json` for `gate`). Then run `shrink_engine.py baseline <target> [--lock-mode minimal]` and copy `.shrink/baseline.json` to `.shrink/initial.json`.
 5. If `audit only` was passed, stop here and report the baseline metrics and ranked candidates.
 
 **Done when:** target scope, branch safety, green `--test-cmd`, baseline SHA, `.shrink/initial.json`, `.shrink/baseline.json`, and the ranked candidate queue are recorded.
@@ -59,6 +59,6 @@ Skip if `prod only` was passed. Read [TEST-PRUNING.md](TEST-PRUNING.md) before e
 
 1. Run a fresh-context audit (fresh subagent when available) over `git diff <baseline-sha>..HEAD` checking for silent behavior changes, dropped error/security guards, code-golf density, or god-file collapse. Fix or revert any defect and re-run the full local verification gate until green.
 2. Keep all commits local on the working branch; leave pushing, merging to `main`, and PRs to the user.
-3. Report: **Metrics table** (`.shrink/initial.json` vs final `scan`: `prod_code_sloc`, `prod_ast_nodes`, `test_code_sloc`, `test_ast_nodes`, `sum_cog_complexity`, `max_func_cog`, `max_file_sloc`, `comment_lines`, `locked_test_count`), **kept commits**, **test-pruning ledger**, and `.shrink/bugs.md` findings.
+3. Report: **Metrics table** (`.shrink/initial.json` vs final `scan`: `prod_code_sloc`, `prod_ast_nodes`, `test_code_sloc`, `test_ast_nodes`, `sum_cog_complexity`, `max_func_cog`, `max_file_sloc`, `comment_lines`, `locked_test_count`), **kept commits**, **test-pruning ledger**, `.shrink/bugs.md` findings, and **Macro Feature-Cut Proposals (audit-only)** for any high-LOC/low-leverage subsystems or hand-rolled components where major reduction requires a human-approved feature cut or tool delegation.
 
 **Done when:** fresh contrastive diff audit is clean, the full repo verification gate passes green, working tree is clean, and the final report is delivered.

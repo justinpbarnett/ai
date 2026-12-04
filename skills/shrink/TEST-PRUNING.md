@@ -12,6 +12,7 @@ The scanner matches against **full relative paths**, test names, and test bodies
 - **Fuzz & property-based tests:** `*_fuzz_test.go`, Go `Fuzz*` (`*testing.F`), `testdata/fuzz/`, `@given` (Hypothesis), `fc.assert` (fast-check), `rapid.Check`, `testing/quick`.
 - **Security, hardening & CVE regressions:** full paths, test names, or inline comments matching `security|auth|authz|authn|rbac|acl|csrf|xss|sqli|ssrf|injection|crypto|cve|ghsa|bypass|tamper|exploit|bounty|regression|hardening|sanitiz` or citing `CVE-` / `GHSA-` / issue IDs.
 - **Contracts, migrations & concurrency:** wire/OpenAPI/proto compatibility tests, DB migration tests, and `concurrent|concurrency|race` stress tests.
+- **Explicit opt-in & security-repo calibration (`--lock-mode minimal`):** Any test annotated with `// shrink:lock` or `# shrink:lock` is always `LOCKED`. On security/auth/compliance repos where domain words (`auth`, `sanitiz`, `scope`, `bounty`, etc.) falsely lock >40% of normal unit tests, pass `--lock-mode minimal` at `baseline`/`scan` so only fuzz, invariant, property-based, `CVE-`/`GHSA-`, and `shrink:lock` tests stay locked while non-trivial domain tests remain guarded by the 3-question gate + `mutate-check`.
 
 ## 2. Deterministic Candidate Flags (`shrink_engine.py scan`)
 

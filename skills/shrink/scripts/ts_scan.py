@@ -9,7 +9,14 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from scan_common import LOCKED_BODY_RE, LOCKED_RE, SKIP_DIRS, cand, file_entry, run_cmd
+from scan_common import (
+    LOCKED_BODY_RE,
+    SKIP_DIRS,
+    cand,
+    file_entry,
+    locked_regex,
+    run_cmd,
+)
 
 TS_EXTS = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
 DIRECTIVE_RE = re.compile(
@@ -95,8 +102,10 @@ def _scan_ts_locked_tests(
     locked_tests: list[str],
     locked_files: list[str],
     locked_fp: dict[str, str],
+    lock_mode: str = "standard",
 ) -> None:
-    file_locked = bool(LOCKED_RE.search(rel))
+    lock_re = locked_regex(lock_mode)
+    file_locked = bool(lock_re.search(rel))
     if file_locked:
         locked_files.append(rel)
     lines = src.splitlines()
@@ -114,11 +123,18 @@ def _scan_ts_locked_tests(
             if started and depth <= 0:
                 break
         block = "\n".join(body_lines)
-        cmts = "\n".join(re.findall(r"//.*|/\*[\s\S]*?\*/", block))
+        lead_cmts: list[str] = []
+        j = idx - 1
+        while j >= 0 and lines[j].lstrip().startswith("//"):
+            lead_cmts.append(lines[j])
+            j -= 1
+        cmts = "\n".join(
+            [*reversed(lead_cmts), *re.findall(r"//.*|/\*[\s\S]*?\*/", block)]
+        )
         if (
             file_locked
-            or LOCKED_RE.search(tname)
-            or LOCKED_RE.search(cmts)
+            or lock_re.search(tname)
+            or lock_re.search(cmts)
             or LOCKED_BODY_RE.search(block)
         ):
             key = f"{rel}:{tname}"
@@ -180,7 +196,7 @@ def _scan_ts_funcs(
     return func_count, max_fsloc, sum_cog, max_cog, max_nest
 
 
-def scan_ts_js(target: Path) -> dict[str, Any]:
+def scan_ts_js(target: Path, *, lock_mode: str = "standard") -> dict[str, Any]:
     if target.is_file():
         root, paths = target.parent, [target] if target.suffix in TS_EXTS else []
     else:
@@ -204,7 +220,9 @@ def scan_ts_js(target: Path) -> dict[str, Any]:
         rel = p.relative_to(root).as_posix()
         is_test = is_ts_test_path(rel)
         if is_test:
-            _scan_ts_locked_tests(src, rel, locked_tests, locked_files, locked_fp)
+            _scan_ts_locked_tests(
+                src, rel, locked_tests, locked_files, locked_fp, lock_mode
+            )
         code_sloc, cmt_lines, blank_lines, directives, cleaned = (
             _strip_comments_and_classify(src)
         )

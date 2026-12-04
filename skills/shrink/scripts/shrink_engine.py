@@ -84,11 +84,11 @@ def get_go_scan_bin() -> list[str] | None:
     return ["go", "run", str(src)]
 
 
-def scan_go(target: Path) -> dict[str, Any]:
+def scan_go(target: Path, *, lock_mode: str = "standard") -> dict[str, Any]:
     cmd = get_go_scan_bin()
     if not cmd:
         return _empty_scan()
-    proc = run_cmd([*cmd, str(target)])
+    proc = run_cmd([*cmd, "-lock-mode", lock_mode, str(target)])
     if proc.returncode != 0 or not proc.stdout.strip():
         return _empty_scan()
     try:
@@ -96,6 +96,34 @@ def scan_go(target: Path) -> dict[str, Any]:
         return {k: data.get(k) or v for k, v in _empty_scan().items()}
     except json.JSONDecodeError:
         return _empty_scan()
+
+
+def compute_packages(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    groups: dict[str, dict[str, Any]] = {}
+    for f in files:
+        parts = Path(f["path"]).parts
+        pkg = (
+            "/".join(parts[:2])
+            if len(parts) > 2
+            else (parts[0] if len(parts) == 2 else ".")
+        )
+        g = groups.setdefault(
+            pkg,
+            {
+                "package": pkg,
+                "files": 0,
+                "prod_code_sloc": 0,
+                "test_code_sloc": 0,
+                "sum_cog_complexity": 0,
+            },
+        )
+        g["files"] += 1
+        g["test_code_sloc" if f["is_test"] else "prod_code_sloc"] += f["code_sloc"]
+        g["sum_cog_complexity"] += f["sum_cog_complexity"]
+    return sorted(
+        groups.values(),
+        key=lambda g: (-(g["prod_code_sloc"] + g["test_code_sloc"]), g["package"]),
+    )
 
 
 def compute_gini(values: list[int]) -> float:
@@ -116,9 +144,15 @@ def compute_p95(values: list[int]) -> int:
     return s[min(len(s) - 1, max(0, math.ceil(0.95 * len(s)) - 1))] if s else 0
 
 
-def run_scan(target: Path, *, deep: bool = False, top: int = 25) -> dict[str, Any]:
+def run_scan(
+    target: Path, *, deep: bool = False, top: int = 25, lock_mode: str = "standard"
+) -> dict[str, Any]:
     target = target.resolve()
-    parts = [scan_go(target), scan_python(target), scan_ts_js(target)]
+    parts = [
+        scan_go(target, lock_mode=lock_mode),
+        scan_python(target, lock_mode=lock_mode),
+        scan_ts_js(target, lock_mode=lock_mode),
+    ]
     files = sorted(
         (f for part in parts for f in part["files"]), key=lambda f: f["path"]
     )
@@ -148,6 +182,7 @@ def run_scan(target: Path, *, deep: bool = False, top: int = 25) -> dict[str, An
 
     snap: dict[str, Any] = {
         "target": str(target),
+        "lock_mode": lock_mode,
         "git_head": git_head(target if target.is_dir() else target.parent),
         "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "metrics": {
@@ -176,6 +211,7 @@ def run_scan(target: Path, *, deep: bool = False, top: int = 25) -> dict[str, An
             "locked_test_count": len(locked_tests),
         },
         "files": files,
+        "packages": compute_packages(files),
         "candidates": candidates[:top] if top > 0 else candidates,
         "locked_tests": locked_tests,
         "locked_files": locked_files,
@@ -187,7 +223,9 @@ def run_scan(target: Path, *, deep: bool = False, top: int = 25) -> dict[str, An
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
-    snap = run_scan(Path(args.target), deep=args.deep, top=args.top)
+    snap = run_scan(
+        Path(args.target), deep=args.deep, top=args.top, lock_mode=args.lock_mode
+    )
     if args.json:
         return _emit(snap)
     m = snap["metrics"]
@@ -199,10 +237,18 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     print(
         f"Balance: max={m['max_file_sloc']} p95={m['p95_file_sloc']} >400={m['files_over_400']} "
         f"gini={m['gini_file_sloc']} | Cog: sum={m['sum_cog_complexity']} max={m['max_func_cog']} "
-        f"nest={m['max_nesting']} density={m['avg_ast_nodes_per_line']} | Locked tests: {m['locked_test_count']}"
+        f"nest={m['max_nesting']} density={m['avg_ast_nodes_per_line']} | "
+        f"Locked tests ({snap['lock_mode']}): {m['locked_test_count']}"
     )
     if snap.get("unavailable_deep_tools"):
         print(f"Deep tools unavailable: {', '.join(snap['unavailable_deep_tools'])}")
+    if m["total_code_sloc"] > 10_000 and len(snap["packages"]) > 1:
+        print("\nLarge target (>10k SLOC) — shard package-by-package (top packages):")
+        for g in snap["packages"][:8]:
+            print(
+                f"  {g['package']} — prod={g['prod_code_sloc']} test={g['test_code_sloc']} "
+                f"files={g['files']} cog={g['sum_cog_complexity']}"
+            )
     if snap["candidates"]:
         print("\nTop candidates:")
         for c in snap["candidates"]:
@@ -215,7 +261,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 def _cmd_auto_fix(args: argparse.Namespace) -> int:
     target = Path(args.target).resolve()
     root = target if target.is_dir() else target.parent
-    snap = run_scan(target, top=0)
+    snap = run_scan(target, top=0, lock_mode=args.lock_mode)
     langs = {f["lang"] for f in snap["files"]}
     locked_rel = set(snap["locked_files"]) | {
         item.split(":", 1)[0] for item in snap["locked_tests"]
@@ -292,12 +338,18 @@ def _cmd_auto_fix(args: argparse.Namespace) -> int:
 
 
 def _cmd_baseline(args: argparse.Namespace) -> int:
-    snap = run_scan(Path(args.target).resolve(), top=0)
+    snap = run_scan(Path(args.target).resolve(), top=0, lock_mode=args.lock_mode)
     out = Path(args.out) if Path(args.out).is_absolute() else Path.cwd() / args.out
     out.parent.mkdir(parents=True, exist_ok=True)
     ensure_git_exclude(out.parent, ".shrink/")
     out.write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
-    return _emit({"baseline": str(out), "metrics": snap["metrics"]})
+    return _emit(
+        {
+            "baseline": str(out),
+            "lock_mode": snap["lock_mode"],
+            "metrics": snap["metrics"],
+        }
+    )
 
 
 def _cmd_gate(args: argparse.Namespace) -> int:
@@ -312,9 +364,12 @@ def _cmd_gate(args: argparse.Namespace) -> int:
             code=2,
         )
     baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+    lock_mode = baseline.get("lock_mode", "standard")
 
     if not args.skip_format:
-        c_map = {f["path"]: f for f in run_scan(target, top=0)["files"]}
+        c_map = {
+            f["path"]: f for f in run_scan(target, top=0, lock_mode=lock_mode)["files"]
+        }
         mod, add, _ = changed_files({f["path"]: f for f in baseline["files"]}, c_map)
         in_lane = [
             c_map[p]
@@ -330,7 +385,7 @@ def _cmd_gate(args: argparse.Namespace) -> int:
     verdict = evaluate_gate(
         lane=args.lane,
         baseline=baseline,
-        current=run_scan(target, top=0),
+        current=run_scan(target, top=0, lock_mode=lock_mode),
         test_cmd=args.test_cmd,
         cwd=cwd,
         allow_comment_only=args.allow_comment_only,
@@ -373,6 +428,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp.add_argument("--top", type=int, default=25)
     sp.add_argument("--deep", action="store_true")
+    sp.add_argument("--lock-mode", choices=["standard", "minimal"], default="standard")
 
     sp = add_sub(
         "auto-fix",
@@ -381,11 +437,13 @@ def build_parser() -> argparse.ArgumentParser:
         has_json=True,
     )
     sp.add_argument("--dry-run", action="store_true")
+    sp.add_argument("--lock-mode", choices=["standard", "minimal"], default="standard")
 
     sp = add_sub(
         "baseline", "Snapshot baseline metrics and exclude .shrink/", _cmd_baseline
     )
     sp.add_argument("--out", default=".shrink/baseline.json")
+    sp.add_argument("--lock-mode", choices=["standard", "minimal"], default="standard")
 
     sp = add_sub("gate", "Evaluate keep/revert gates and run --test-cmd", _cmd_gate)
     sp.add_argument("--lane", choices=["prod", "test"], required=True)

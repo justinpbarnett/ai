@@ -1,4 +1,4 @@
-"""Zero-dependency Descartes extreme mutation check for Python and Go."""
+"""Zero-dependency Descartes extreme mutation check for Python, Go, C#, TS/JS, and PHP."""
 
 from __future__ import annotations
 
@@ -15,7 +15,9 @@ from py_scan import _iter_top_functions
 from scan_common import run_cmd
 
 BUILD_ERR_RE = re.compile(
-    r"(\[build failed\]|\[setup failed\]|\bSyntaxError:|\bIndentationError:|cannot find package|imported and not used|undefined:)"
+    r"(\[build failed\]|\[setup failed\]|\bSyntaxError:|\bIndentationError:|"
+    r"cannot find package|imported and not used|undefined:|"
+    r"\berror CS\d+\b|\berror TS\d+\b|\berror\[E\d+\]|\bParse error:)"
 )
 
 
@@ -59,15 +61,97 @@ def mutate_python_source(src: str, func_name: str) -> tuple[str | None, str | No
     return mutated, None
 
 
+def _mutate_brace_source(
+    src: str, func_name: str, suffix: str
+) -> tuple[str | None, str | None]:
+    """Short-circuit target C#, TS/JS/Vue, or PHP function body after its opening `{`."""
+    short = func_name.split(".")[-1]
+    esc = re.escape(short)
+    if suffix == ".cs":
+        sig_re = re.compile(
+            rf"^\s*(?:(?:public|private|protected|internal|static|virtual|override|abstract|sealed|async|partial|extern|unsafe|new|readonly)\s+)*"
+            rf"([\w<>,\[\]\?\.\s]+?)\s+{esc}\s*(?:<[^>]+>)?\s*\("
+        )
+    elif suffix == ".php":
+        sig_re = re.compile(
+            rf"^\s*(?:(?:public|private|protected|static|final|abstract)\s+)*function\s+&?{esc}\s*\("
+        )
+    else:
+        sig_re = re.compile(
+            rf"(?:\b(?:export\s+)?(?:async\s+)?function\s+{esc}\s*(?:<[^>]+>)?\s*\("
+            rf"|\b(?:export\s+)?(?:const|let|var)\s+{esc}\s*=\s*(?:async\s*)?\([^)]*\)\s*(?::[^={{]+)?=>"
+            rf"|^\s*(?:public|private|protected|static|async|override|readonly|\s)*{esc}\s*(?:<[^>]+>)?\s*\()"
+        )
+
+    lines = src.splitlines(keepends=True)
+    for idx, line in enumerate(lines):
+        m = sig_re.search(line)
+        if not m:
+            continue
+        # Find opening brace on this line or within the next 4 lines (Allman / multi-line sig)
+        brace_idx = None
+        for k in range(idx, min(idx + 5, len(lines))):
+            if ";" in lines[k] and "{" not in lines[k]:
+                break
+            if "{" in lines[k]:
+                brace_idx = k
+                break
+        if brace_idx is None:
+            continue
+        sig_text = "".join(lines[idx : brace_idx + 1])
+        if suffix == ".cs":
+            ret_type = (m.group(1) or "").strip()
+            is_void = ret_type == "void" or (
+                "async " in line and ret_type in {"Task", "ValueTask"}
+            )
+            stub = (
+                "if (true) { return; }" if is_void else "if (true) { return default!; }"
+            )
+        elif suffix == ".php":
+            is_void = bool(re.search(r":\s*void\b", sig_text))
+            stub = "if (true) { return; }" if is_void else "if (true) { return null; }"
+        else:
+            is_ts = suffix in {".ts", ".tsx", ".vue", ".svelte"}
+            is_void = bool(re.search(r"\)\s*:\s*(?:void|Promise<void>)\b", sig_text))
+            if is_void:
+                stub = "if (true) { return; }"
+            elif is_ts:
+                stub = "if (true) { return undefined as any; }"
+            else:
+                stub = "if (true) { return undefined; }"
+
+        bline = lines[brace_idx]
+        pos = bline.find("{") + 1
+        lines[brace_idx] = bline[:pos] + f"\n    {stub}\n" + bline[pos:]
+        return "".join(lines), None
+    return None, f"function not found: {func_name}"
+
+
 def _build_mutated_source(
     fpath: Path, orig_bytes: bytes, func_name: str, go_cmd: list[str] | None
 ) -> tuple[str | None, str | None]:
-    if fpath.suffix == ".py":
+    suf = fpath.suffix.lower()
+    if suf == ".py":
         return mutate_python_source(
             orig_bytes.decode("utf-8", errors="replace"), func_name
         )
-    if fpath.suffix != ".go":
-        return None, f"unsupported language for mutate-check: {fpath.suffix}"
+    if suf in {
+        ".cs",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".vue",
+        ".svelte",
+        ".php",
+    }:
+        return _mutate_brace_source(
+            orig_bytes.decode("utf-8", errors="replace"), func_name, suf
+        )
+    if suf != ".go":
+        return None, f"unsupported language for mutate-check: {suf}"
     if not go_cmd:
         return None, "go toolchain not available"
     proc = run_cmd([*go_cmd, "-mutate-loc", str(fpath), "-func", func_name], timeout=30)

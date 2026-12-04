@@ -15,7 +15,9 @@ from typing import Any
 from scan_common import run_cmd
 
 SKIP_PATTERNS = re.compile(
-    r"\b(?:[tbf]\.Skip(?:f|Now)?|pytest\.mark\.(?:skip|skipif|xfail)|unittest\.skip(?:If|Unless)?|skipTest|(?:it|test|describe)\.skip)\b"
+    r"(?:\b(?:[tbf]\.Skip(?:f|Now)?|pytest\.mark\.(?:skip|skipif|xfail)|unittest\.skip(?:If|Unless)?|skipTest|"
+    r"(?:it|test|describe)\.skip|test\.fixme|xit|Assert\.Inconclusive|markTestSkipped|markTestIncomplete)\b|"
+    r"\[(?:Fact|Theory|TestMethod)\s*\([^)]*\bSkip\s*=|\[Ignore\b|#\[ignore\b)"
 )
 LEDGER_HEADER = "timestamp\tcommit\tlane\tverdict\tdelta_sloc\tdelta_ast\tdelta_comments\tdelta_cog\thypothesis\treasons\n"
 
@@ -104,25 +106,80 @@ def attach_file_fingerprints(target: Path, files: list[dict[str, Any]]) -> None:
         entry["skip_count"] = count_skips(fpath) if entry.get("is_test") else 0
 
 
+def _has_config(root: Path, names: tuple[str, ...]) -> bool:
+    for d in (root, *root.parents):
+        if any((d / n).exists() for n in names):
+            return True
+        if (d / ".git").exists():
+            break
+    return False
+
+
+def _has_dotnet_project(root: Path) -> bool:
+    for d in (root, *root.parents):
+        if any(d.glob("*.sln")) or any(d.glob("*.csproj")):
+            return True
+        if (d / ".git").exists():
+            break
+    return False
+
+
 def canonical_format_files(root: Path, files: list[dict[str, Any]]) -> list[str]:
     """Format strictly the provided file entries (in-lane touched files only)."""
     ran: list[str] = []
-    go_paths = [
-        str(root / f["path"])
-        for f in files
-        if f.get("lang") == "go" and (root / f["path"]).exists()
-    ]
-    py_paths = [
-        str(root / f["path"])
-        for f in files
-        if f.get("lang") == "python" and (root / f["path"]).exists()
-    ]
+
+    def paths_for(*langs: str) -> list[str]:
+        return [
+            str(root / f["path"])
+            for f in files
+            if f.get("lang") in langs and (root / f["path"]).exists()
+        ]
+
+    go_paths = paths_for("go")
+    py_paths = paths_for("python")
+    rs_paths = paths_for("rust")
+    sh_paths = paths_for("shell")
+    web_paths = paths_for("ts", "js", "vue", "svelte")
+    cs_paths = paths_for("csharp")
+
     if go_paths and shutil.which("gofmt"):
         run_cmd(["gofmt", "-w", *go_paths])
         ran.append("gofmt -w")
     if py_paths and shutil.which("ruff"):
         run_cmd(["ruff", "format", "--no-cache", *py_paths])
         ran.append("ruff format --no-cache")
+    if rs_paths and shutil.which("rustfmt"):
+        run_cmd(["rustfmt", *rs_paths])
+        ran.append("rustfmt")
+    if sh_paths and shutil.which("shfmt"):
+        run_cmd(["shfmt", "-w", *sh_paths])
+        ran.append("shfmt -w")
+    if (
+        web_paths
+        and shutil.which("prettier")
+        and _has_config(
+            root,
+            (
+                ".prettierrc",
+                ".prettierrc.json",
+                ".prettierrc.js",
+                ".prettierrc.cjs",
+                ".prettierrc.yml",
+                "prettier.config.js",
+                "prettier.config.mjs",
+            ),
+        )
+    ):
+        run_cmd(["prettier", "--write", *web_paths], cwd=root)
+        ran.append("prettier --write")
+    if cs_paths and shutil.which("dotnet") and _has_dotnet_project(root):
+        rels = [
+            f["path"]
+            for f in files
+            if f.get("lang") == "csharp" and (root / f["path"]).exists()
+        ]
+        run_cmd(["dotnet", "format", "whitespace", "--include", *rels], cwd=root)
+        ran.append("dotnet format whitespace")
     return ran
 
 

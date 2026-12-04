@@ -21,6 +21,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from mutate_check import run_mutate_check  # noqa: E402
+from poly_scan import enrich_optional_tools, scan_polyglot  # noqa: E402
 from py_scan import scan_python  # noqa: E402
 from scan_common import run_cmd  # noqa: E402
 from shrink_gate import (  # noqa: E402
@@ -33,7 +34,6 @@ from shrink_gate import (  # noqa: E402
     format_report_md,
     git_head,
 )
-from ts_scan import enrich_optional_tools, scan_ts_js  # noqa: E402
 
 KIND_WEIGHT = {
     "dead_helper": 3.0,
@@ -155,7 +155,7 @@ def run_scan(
     parts = [
         scan_go(target, lock_mode=lock_mode),
         scan_python(target, lock_mode=lock_mode),
-        scan_ts_js(target, lock_mode=lock_mode),
+        scan_polyglot(target, lock_mode=lock_mode),
     ]
     files = sorted(
         (f for part in parts for f in part["files"]), key=lambda f: f["path"]
@@ -166,7 +166,11 @@ def run_scan(
     unavailable_deep: list[str] = []
     if deep:
         extra, unavailable_deep = enrich_optional_tools(
-            target, has_go=bool(parts[0]["files"]), has_ts=bool(parts[2]["files"])
+            target,
+            has_go=bool(parts[0]["files"]),
+            has_ts=any(
+                f["lang"] in {"ts", "js", "vue", "svelte"} for f in parts[2]["files"]
+            ),
         )
         candidates.extend(extra)
     for c in candidates:
@@ -357,6 +361,21 @@ def _cmd_auto_fix(args: argparse.Namespace) -> int:
             )
             run_step(
                 "ruff format", ["ruff", "format", "--no-cache", *unlocked("python")]
+            )
+        if unlocked("rust") and shutil.which("rustfmt"):
+            run_step("rustfmt", ["rustfmt", *unlocked("rust")])
+        if (
+            unlocked("csharp")
+            and shutil.which("dotnet")
+            and (any(root.glob("*.sln")) or any(root.glob("*.csproj")))
+        ):
+            rels = [
+                f["path"]
+                for f in snap["files"]
+                if f["lang"] == "csharp" and f["path"] not in locked_rel
+            ]
+            run_step(
+                "dotnet format", ["dotnet", "format", "whitespace", "--include", *rels]
             )
     finally:
         if not args.dry_run:

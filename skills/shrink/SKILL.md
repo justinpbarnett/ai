@@ -7,7 +7,7 @@ disable-model-invocation: true
 
 # Shrink
 
-Drive every scan, gate, and mutation check with `python3 <skill-dir>/scripts/shrink_engine.py` (invoked from this skill's directory). Design for **deep modules**: shrink the **interface**, apply the **deletion test**, keep **locality** tight, and require two **adapters** to earn a **seam**. Keep every shrink commit strictly behavior-preserving.
+Drive every scan, gate, and mutation check with `python3 <skill-dir>/scripts/shrink_engine.py` (invoked from this skill's directory; language-agnostic with first-class support for Go, Python, C#/.NET, Vue/Svelte, TS/JS/TSX, PHP, Rust, C/C++, and Shell). Design for **deep modules**: shrink the **interface**, apply the **deletion test**, keep **locality** tight, and require two **adapters** to earn a **seam**. Keep every shrink commit strictly behavior-preserving.
 
 ## Step 0 — Target, Branch & Baseline
 

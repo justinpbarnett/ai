@@ -20,21 +20,31 @@ SKIP_DIRS = {
     "dist",
     "build",
     ".next",
+    ".nuxt",
+    ".output",
+    ".svelte-kit",
     "coverage",
+    "bin",
+    "obj",
+    "target",
+    "packages",
+    "vendor",
+    "testdata",
 }
 
 LOCKED_RE = re.compile(
     r"(fuzz|invariant|shrink:lock|security|\bauth\b|\bauthz\b|\bauthn\b|\brbac\b|\bacl\b|\bcsrf\b|\bxss\b|\bsqli\b|\bssrf\b|injection|crypto|"
     r"cve[-_]?\d{4}|ghsa[-_][a-z0-9]{4}|bypass|tamper|exploit|bounty|regression|symlink|overflow|migration|contract|"
-    r"hypothesis|concurrent|concurrency|\brace\b|hardening|sanitiz|rapid\.Check|testing/quick|fc\.assert)",
+    r"hypothesis|concurrent|concurrency|\brace\b|hardening|sanitiz|rapid\.Check|testing/quick|fc\.assert|FsCheck|Prop\.ForAll|proptest!|quickcheck!)",
     re.IGNORECASE,
 )
 LOCKED_MINIMAL_RE = re.compile(
-    r"(fuzz|invariant|shrink:lock|cve[-_]?\d{4}|ghsa[-_][a-z0-9]{4}|hypothesis|rapid\.Check|testing/quick|fc\.assert)",
+    r"(fuzz|invariant|shrink:lock|cve[-_]?\d{4}|ghsa[-_][a-z0-9]{4}|hypothesis|rapid\.Check|testing/quick|fc\.assert|FsCheck|Prop\.ForAll|proptest!|quickcheck!)",
     re.IGNORECASE,
 )
 LOCKED_BODY_RE = re.compile(
-    r"\b(?:rapid\.Check|quick\.Check|testing/quick|fc\.assert)\b", re.IGNORECASE
+    r"\b(?:rapid\.Check|quick\.Check|testing/quick|fc\.assert|Prop\.ForAll|FsCheck|proptest!|quickcheck!)\b",
+    re.IGNORECASE,
 )
 
 

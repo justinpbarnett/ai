@@ -1051,6 +1051,50 @@ class TestShrinkEngine(unittest.TestCase):
             self.assertTrue(test_only)
             self.assertTrue(all(c["lane"] == "test" for c in test_only))
 
+    def test_audit_prose_tiers_and_findings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Bloated AGENTS.md + duplicate CLAUDE.md + unenforced imperative rules
+            (root / "AGENTS.md").write_text(
+                "# Agents\n"
+                "- Never import legacy_db directly.\n"
+                "- Always sort keys before writing.\n"
+                "- Must not shell out with raw strings.\n"
+                "- Always run ruff lint before push.\n"
+                + "\n".join(f"filler line {i}" for i in range(130))
+                + "\n",
+                encoding="utf-8",
+            )
+            (root / "CLAUDE.md").write_text(
+                "# Claude\n" + "\n".join(f"rule {i}" for i in range(25)) + "\n",
+                encoding="utf-8",
+            )
+            (root / "tmp").mkdir()
+            (root / "tmp" / "overhaul-prompt.md").write_text(
+                "# Old prompt\n", encoding="utf-8"
+            )
+            skill_dir = root / ".pi" / "skills" / "huge"
+            skill_dir.mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text("x" * 45_000, encoding="utf-8")
+
+            rc, out, err = run_cli("audit-prose", str(root), "--json", cwd=root)
+            self.assertEqual(rc, 0, err)
+            rep = json.loads(out)
+            self.assertEqual(rep["tiers"]["always_loaded"]["files"], 2)
+            self.assertEqual(rep["tiers"]["on_demand"]["files"], 1)
+            self.assertEqual(rep["tiers"]["throwaway"]["files"], 1)
+            kinds = {f["kind"] for f in rep["findings"]}
+            self.assertTrue(
+                {
+                    "always_loaded_bloat",
+                    "duplicate_root_instructions",
+                    "enforceable_prose_rules",
+                    "stale_throwaway_prompt",
+                    "large_on_demand_pack",
+                }.issubset(kinds),
+                kinds,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

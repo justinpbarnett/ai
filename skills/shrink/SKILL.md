@@ -15,7 +15,7 @@ Drive every scan, gate, and mutation check with `python3 <skill-dir>/scripts/shr
 2. **Isolate branch safely**: inspect `git status` and current branch. If clean on `main`/`master`, create `shrink/<YYYYMMDD-HHMM>`. If on a feature branch or dirty, stay put and preserve existing changes.
 3. **Discover verification commands** from repo docs, manifests, `Makefile`, and CI workflows (tests, race, lint, typecheck, invariant checks). Run them once to confirm a green baseline and record any pre-existing failures.
 4. **Snapshot baseline & hotspots**: record baseline commit SHA, run `shrink_engine.py scan <target> --top 25` (add `--deep` for external dead-code/clone tools). If `total_code_sloc > 10,000`, **shard package-by-package** from `scan`'s `packages` list (one focused package per loop or disjoint `/swarm` workers) instead of one repo-wide pass. On security/auth/compliance codebases where standard keyword locking locks >40% of tests, pass `--lock-mode minimal` (persisted in `baseline.json` for `gate`). Then run `shrink_engine.py baseline <target> [--lock-mode minimal]` and copy `.shrink/baseline.json` to `.shrink/initial.json`.
-5. If `audit only` was passed, stop here and report the baseline metrics and ranked candidates.
+5. If `audit only` was passed, stop here and report the baseline metrics and ranked candidates. Optionally run `shrink_engine.py audit-prose <target>` to spot bloated always-loaded `AGENTS.md`/`CLAUDE.md` prose or enforceable rules that belong in lints/tests instead of markdown.
 
 **Done when:** target scope, branch safety, green `--test-cmd`, baseline SHA, `.shrink/initial.json`, `.shrink/baseline.json`, and the ranked candidate queue are recorded.
 

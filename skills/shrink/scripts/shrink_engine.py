@@ -22,6 +22,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from mutate_check import run_mutate_check  # noqa: E402
 from poly_scan import enrich_optional_tools, scan_polyglot  # noqa: E402
+from prose_audit import format_prose_audit, run_prose_audit  # noqa: E402
 from py_scan import scan_python  # noqa: E402
 from scan_common import run_cmd  # noqa: E402
 from shrink_gate import (  # noqa: E402
@@ -609,6 +610,14 @@ def _cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_audit_prose(args: argparse.Namespace) -> int:
+    rep = run_prose_audit(Path(args.target))
+    if args.json:
+        return _emit(rep)
+    print(format_prose_audit(rep))
+    return 0
+
+
 def _cmd_mutate_check(args: argparse.Namespace) -> int:
     fpath = Path(args.file).resolve()
     payload, code = run_mutate_check(
@@ -679,6 +688,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp.add_argument("--baseline", required=True)
     sp.add_argument("--ledger", default=".shrink/results.tsv")
+
+    add_sub(
+        "audit-prose",
+        "Audit always-loaded vs on-demand agent prose (AGENTS.md, skills, rules)",
+        _cmd_audit_prose,
+        has_json=True,
+    )
 
     sp = add_sub(
         "mutate-check",

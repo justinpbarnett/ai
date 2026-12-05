@@ -48,6 +48,7 @@ Drop candidates in these categories unless the program brief explicitly includes
 | **Patchstack / Wordfence** | WordPress / PHP ecosystem plugins | Both are **official CNAs** (paid bounty + automatic CVE). Payouts scale strongly with active install count (`>=50k–100k+`) and unauthenticated vs. subscriber/contributor privilege level. |
 | **Google VRP / OSS VRP** | Google products & OSS supply chain | Verify current product-bug vs. supply-chain eligibility (`bughunters.google.com`) before auditing; supply-chain / CI compromises require realistic takeover proof. |
 | **Vendor VDP (e.g., Rock Talos, GHSA)** | Coordinated disclosure & named CVEs | Usually unpaid; value is coordinated hardening + named CVEs. Always respect vendor patch and grace windows before publishing any advisory. |
+| **Huntr (Retired OSS Bounties)** | **Do NOT target for OSS code bounties** | Permanently shut down traditional OSS bug bounty payouts on June 30 / July 31, 2026 (pivoted to "Huntr 2.0" gamified AI challenge arena). |
 
 ## 5. Coordinated CVE Workflow (Non-CNA Vendors)
 

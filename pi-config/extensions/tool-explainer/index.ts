@@ -7,9 +7,9 @@ import { InlineToolOutput, shownNatively } from "./inline.js";
 import { TranscriptPresentation } from "./presentation.js";
 import { textExcerpt } from "./screening.js";
 import { DEFAULT_COUNT, MAX_COUNT, config, defaults, parseCount } from "./settings.js";
-import { THINKING_ENTRY, ThinkingSummaries, thoughtTail, type SavedThought } from "./thinking.js";
+import { THINKING_ENTRY, ThinkingBlocks, thoughtTail, type SavedThought } from "./thinking.js";
 import { collectExplanation, confirmPreview, explanationText, preview, showView } from "./view.js";
-import { hostedWriterBlocked, writeSummary, writeThinkingSummary, writesThinking, writingRequest, type Writer } from "./writer.js";
+import { hostedWriterBlocked, writeSummary, writingRequest, type Writer } from "./writer.js";
 
 const COUNT_FLAG = "explain-tools-count";
 const NO_AUTO_FLAG = "explain-tools-no-auto";
@@ -100,11 +100,9 @@ class ToolExplainer {
 
 	private readonly presentation = new TranscriptPresentation();
 	private readonly inline = new InlineToolOutput(() => this.attached?.ui.getToolsExpanded());
-	private readonly thinking = new ThinkingSummaries({
-		enabled: () => this.attached !== undefined && this.autoEnabled(this.attached),
+	private readonly thinking = new ThinkingBlocks({
+		enabled: () => this.attached !== undefined,
 		expanded: () => this.presentation.thinkingExpanded ?? this.attached?.ui.getToolsExpanded() ?? false,
-		refresh: () => this.refreshThinking(),
-		write: (text, signal) => writesThinking(this.settings.writer) ? writeThinkingSummary(this.settings.writer.model, text, signal) : undefined,
 		save: (record) => this.persist(record),
 	});
 
@@ -119,7 +117,7 @@ class ToolExplainer {
 
 	private registerPresentation() {
 		this.pi.registerFlag(COUNT_FLAG, { type: "string", description: `Tool calls per manual explanation (1–${MAX_COUNT})` });
-		this.pi.registerFlag(NO_AUTO_FLAG, { type: "boolean", description: "Start with automatic tool and thinking summaries off" });
+		this.pi.registerFlag(NO_AUTO_FLAG, { type: "boolean", description: "Start with automatic tool summaries off" });
 		this.pi.registerToolRenderer((name, next) => this.renderInline ? this.inline.wrap(name, next()) : next());
 		this.pi.registerMarkdownTransformer((markdown, context) => {
 			if (context.messageType === "assistant-thinking") return this.thinking.transform(markdown, context);
@@ -155,14 +153,14 @@ class ToolExplainer {
 		} catch {
 			if (this.active.persistenceWarningShown) return;
 			this.active.persistenceWarningShown = true;
-			this.attached?.ui.notify("Could not save thinking summaries. New summaries may not survive a reload.", "warning");
+			this.attached?.ui.notify("Could not save thinking metrics. Duration and token counts may not survive a reload.", "warning");
 		}
 	}
 
 	private restore(ctx: ExtensionContext) {
-		if (ctx.mode !== "tui" || !ctx.isProjectTrusted()) return;
+		if (ctx.mode !== "tui") return;
 		this.thinking.restore(ctx.sessionManager.getBranch());
-		this.inline.rebuild(this.autoEnabled(ctx) ? shownMessages(ctx) : [], ctx.cwd);
+		if (ctx.isProjectTrusted()) this.inline.rebuild(this.autoEnabled(ctx) ? shownMessages(ctx) : [], ctx.cwd);
 		setTimeout(() => this.refreshThinking(), 0);
 	}
 
@@ -203,7 +201,7 @@ class ToolExplainer {
 			this.renderInline = ctx.mode === "tui";
 			if (!this.renderInline) return;
 			this.attached = ctx;
-			this.detachPresentation = this.presentation.attach(() => this.autoEnabled(ctx), () => ctx.ui.getToolsExpanded());
+			this.detachPresentation = this.presentation.attach(() => this.attached !== undefined, () => ctx.ui.getToolsExpanded());
 			const loaded = config();
 			this.settings = loaded;
 			this.auto = loaded.auto && !this.pi.getFlag(NO_AUTO_FLAG);
@@ -229,22 +227,24 @@ class ToolExplainer {
 
 	private registerTurnEvents() {
 		this.pi.on("message_start", (event, ctx) => {
+			if (ctx.mode === "tui" && event.message.role === "assistant") this.thinking.observeStart();
 			if (!this.autoEnabled(ctx)) return;
 			if (event.message.role === "user") this.active.request = textExcerpt(event.message.content);
 			this.inline.observe(event.message, ctx.cwd);
 		});
 		this.pi.on("message_update", (event, ctx) => {
-			if (!this.autoEnabled(ctx) || event.message.role !== "assistant") return;
+			if (event.message.role !== "assistant") return;
+			if (ctx.mode === "tui") this.thinking.observeUpdate(event.message, event.assistantMessageEvent);
+			if (!this.autoEnabled(ctx)) return;
 			this.active.assistant = event.message;
 			this.inline.observe(event.message, ctx.cwd);
-			this.thinking.observe(event.message, false);
 		});
 		this.pi.on("message_end", (event, ctx) => {
+			if (ctx.mode === "tui" && event.message.role === "assistant") this.thinking.observeEnd(event.message);
 			if (!this.autoEnabled(ctx)) return;
 			this.inline.observe(event.message, ctx.cwd);
 			if (event.message.role !== "assistant") return;
 			this.active.assistant = event.message;
-			this.thinking.observe(event.message, true);
 		});
 		this.pi.on("tool_execution_start", (event, ctx) => {
 			if (!this.autoEnabled(ctx) || event.parentToolCallId) return;
@@ -290,7 +290,7 @@ class ToolExplainer {
 			case "status": {
 				const { writer } = this.settings;
 				const route = writerStatus(writer, ctx.isProjectTrusted());
-				ctx.ui.notify(`Automatic summaries: ${this.autoEnabled(ctx) ? "on" : "off"} · manual count: ${this.count() ?? "invalid"} · writer: ${route}${writesThinking(writer) ? "" : " · thinking: headers only"}`);
+				ctx.ui.notify(`Automatic summaries: ${this.autoEnabled(ctx) ? "on" : "off"} · manual count: ${this.count() ?? "invalid"} · writer: ${route}`);
 				return;
 			}
 			case "on":

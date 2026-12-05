@@ -132,13 +132,11 @@ The uninstaller removes the managed directory symlink, not copies made with `--m
 
 ## Tool explanations
 
-Pi shows agent work the way Claude Code does.
-Each thinking run collapses to one line that starts with `∴`, written by the local Ollama writer, such as `∴ Found that inline.ts hides every tool row except the newest and decided to read index.ts next.`
-The summary is as long as the reasoning needs, from one sentence to a few wrapped lines.
-While the summary is being written, the line reads `∴ Thinking…`.
-A thought that fits on one short line shows as written, without markdown emphasis, with no model call.
-Some models, such as OpenAI's GPT models, return only bold step titles as reasoning. Pi shows a run of titles as one plain line, such as `∴ Checking repository status, testing abort behavior`, with no model call.
-If the writer fails or is not Ollama, Pi shows the last bold header in the reasoning, or `∴ Thought`.
+Pi shows agent work in compact, clickable groups.
+Each thinking run defaults to a collapsed disclosure line such as `▸ Thought for 6s, 381 tokens`, with no model calls or generated summaries.
+While the model is actively thinking, the line shows live progress such as `▸ Thinking… 3s, 142 tokens`.
+Click the line to expand it to `▾ Thought for 6s, 381 tokens` followed by the actual thoughts, and click again to collapse it.
+Token counts use the provider's reported reasoning tokens when available and otherwise estimate from the thinking text.
 
 The lines Claude Code shows between tool groups are mostly the model's own short notes, such as `● Found the bug in inline.ts; testing the fix next.`, written because its system prompt asks for them.
 While summaries are on, Pi adds the same request to its prompt guidelines: one sentence before the first tool call, then one or two sentences when the model finds something, changes direction, or starts a new step.
@@ -154,23 +152,22 @@ Thinking runs, assistant notes, and user messages separate collapsed groups.
 File edits and writes always show as Pi draws them, with their diffs, and are never summarized or counted.
 They also separate collapsed groups so each `Called N tools` line stays in order around them.
 
-Click a tool group or thinking summary to open it, then click anywhere in its contents to collapse it again.
+Click a tool group or thinking block to open it, then click anywhere in its contents to collapse it again.
 Clicking toggles on mouse release, so dragging across the output still selects text for copying.
 Clicking requires Pi's fullscreen TUI, which this config enables.
-Press `Ctrl+O` to switch all tool groups and thinking summaries between compact and full views, including in regular mode.
-Thinking summaries need `"hideThinkingBlock": false`, which this repo's `settings.json` sets.
-`Ctrl+T` hides thinking entirely and writes that choice back to `settings.json`; press it again to bring the summaries back.
-Pi saves thinking summaries with the active session branch, so they survive `/reload` and resume without rerunning the writer.
+Press `Ctrl+O` to switch all tool groups and thinking blocks between compact and full views, including in regular mode.
+Collapsible thinking blocks need `"hideThinkingBlock": false`, which this repo's `settings.json` sets.
+`Ctrl+T` hides thinking natively and writes that choice back to `settings.json`; press it again to bring the collapsible blocks back.
+Pi saves thinking duration and token counts with the active session branch, so they survive `/reload` and resume.
 Call summaries are live only: after a reload, past calls show as `Called N tools`.
 The saved records are display metadata, not model context.
 Use `/explain-tools recent` to review the last 12 call summaries and which writer made each one.
 Subagent calls and Pi's native inline image rendering are left alone.
 
-Automatic summaries run only in trusted TUI sessions and do not block the agent's tool loop.
-On loopback only, the default Ollama writer receives the assistant's reasoning for thinking summaries, clipped to 6,000 characters.
-For call summaries it receives selected tool arguments, a short excerpt of the user request and of the assistant's visible note, and the end of its reasoning.
+Automatic call summaries run only in trusted TUI sessions and do not block the agent's tool loop.
+On loopback only, the default Ollama writer receives selected tool arguments, a short excerpt of the user request and of the assistant's visible note, and the end of its reasoning for call summaries.
 Pi excludes tool output and obvious secrets and protected paths from call requests, but its filters do not guarantee redaction.
-The optional hosted writer receives fixed operation hints for call summaries only and never writes thinking summaries, so no reasoning, raw commands, filenames, prompts, notes, or tool output are sent automatically.
+The optional hosted writer receives fixed operation hints for call summaries only, so no reasoning, raw commands, filenames, prompts, notes, or tool output are sent automatically.
 If the writer fails or returns an unusable summary, Pi tries once more with a narrower ask, without blocking the agent.
 `--offline` disables hosted writing, not local Ollama writing, and recent history records `writer disabled offline` for skipped hosted summaries.
 A manual `/explain-tools` still sends after you approve its preview, because `--offline` stops only automatic network activity.
@@ -196,7 +193,7 @@ For persistent defaults, keep `tool-explainer.json` in the global Pi agent direc
 ```
 
 Set `writer` to `ollama`, `openrouter`, or `off`.
-`off` keeps the collapsed views but makes no automatic model calls: thinking shows its header or `∴ Thought`, and calls show what ran.
+`off` keeps the collapsed views and collapsible thinking blocks but makes no automatic model calls: calls show what ran.
 For `ollama`, start Ollama on `127.0.0.1:11434` and run `ollama pull qwen3.5:2b`, or set `ollamaModel` to another installed local model tag.
 For `openrouter`, `openrouterModel` must be a chat model available in Pi's OpenRouter catalog.
 Neither model ID needs to be specified if you want the defaults above.

@@ -1,26 +1,31 @@
 import { createHash } from "node:crypto";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, AssistantMessageEvent } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { plain, safeLabel, usableSummary } from "./screening.js";
+import { plain, safeLabel } from "./screening.js";
 
-export const THINKING_ENTRY = "tool-explainer.thinking.v1";
-const MAX_QUEUE = 12;
-const SHORT_THOUGHT_CHARS = 240;
-const MARK = "∴";
+export const THINKING_ENTRY = "tool-explainer.thinking.v2";
+const COLLAPSED_MARK = "▸";
+const EXPANDED_MARK = "▾";
+const MAX_THOUGHT_TAIL = 600;
 
-export type ThinkingRun = { text: string; complete: boolean };
-export type SavedThought = { key: string; summary: string };
+export type ThinkingRun = { startIndex: number; text: string; complete: boolean };
+export type ThoughtMetrics = { durationMs?: number; tokens: number };
+export type SavedThought = { key: string; durationMs?: number; tokens: number };
 type Branch = ReturnType<ExtensionContext["sessionManager"]["getBranch"]>;
 
 export type ThinkingHost = {
 	enabled(): boolean;
 	expanded(): boolean;
-	refresh(): void;
-	write(text: string, signal: AbortSignal): Promise<string> | undefined;
 	save(record: SavedThought): void;
+	now?(): number;
 };
 
-const MAX_THOUGHT_TAIL = 600;
+type LiveState = {
+	startedAt: Map<number, number>;
+	durations: Map<number, number>;
+	activeSpan?: number;
+	activeText?: string;
+};
 
 export function thoughtTail(message: AssistantMessage | undefined): string | undefined {
 	const run = message && thinkingRuns(message).at(-1)?.text;
@@ -34,6 +39,7 @@ export function thinkingRuns(message: AssistantMessage): ThinkingRun[] {
 	const { content } = message;
 	for (let i = 0; i < content.length; i++) {
 		if (content[i]!.type !== "thinking") continue;
+		const startIndex = i;
 		const parts: string[] = [];
 		for (; i < content.length; i++) {
 			const block = content[i]!;
@@ -41,144 +47,203 @@ export function thinkingRuns(message: AssistantMessage): ThinkingRun[] {
 			const text = block.thinking.trim();
 			if (text) parts.push(text);
 		}
-		if (parts.length) runs.push({ text: parts.join("\n\n"), complete: i < content.length });
+		const complete = i < content.length;
+		i--;
+		if (parts.length) runs.push({ startIndex, text: parts.join("\n\n"), complete });
 	}
 	return runs;
+}
+
+function thinkingSpanStart(content: AssistantMessage["content"], index: number): number {
+	let start = Math.min(index, content.length - 1);
+	while (start > 0 && content[start - 1]?.type === "thinking") start--;
+	return Math.max(0, start);
 }
 
 function keyOf(text: string): string {
 	return createHash("sha1").update(text).digest("hex");
 }
 
-const TITLE = /^\*\*([^*\n]{2,120})\*\*$/u;
-
-function withoutEmphasis(text: string): string {
-	return text.replace(/\*\*([^*\n]+)\*\*/gu, "$1").replace(/__([^_\n]+)__/gu, "$1");
+export function estimateThoughtTokens(text: string): number {
+	return Math.max(1, Math.ceil(text.length / 4));
 }
 
-function asContinuation(title: string): string {
-	return /^\p{Lu}\p{Ll}/u.test(title) ? `${title.charAt(0).toLowerCase()}${title.slice(1)}` : title;
+export function allocateReasoningTokens(runs: readonly ThinkingRun[], reasoningTokens: number | undefined): number[] {
+	const total = typeof reasoningTokens === "number" && Number.isFinite(reasoningTokens) ? Math.round(reasoningTokens) : 0;
+	if (total <= 0 || total < runs.length) return runs.map((run) => estimateThoughtTokens(run.text));
+	if (runs.length === 1) return [total];
+	const lengths = runs.map((run) => Math.max(1, run.text.length));
+	const sum = lengths.reduce((acc, value) => acc + value, 0);
+	const exact = lengths.map((length) => (length / sum) * total);
+	const allocated = exact.map((value) => Math.max(1, Math.floor(value)));
+	let diff = total - allocated.reduce((acc, value) => acc + value, 0);
+	const order = exact.map((value, index) => ({ index, remainder: value - Math.floor(value) }));
+	if (diff > 0) {
+		order.sort((a, b) => b.remainder - a.remainder);
+		for (let i = 0; i < diff; i++) allocated[order[i % order.length]!.index]! += 1;
+	} else if (diff < 0) {
+		order.sort((a, b) => a.remainder - b.remainder);
+		for (const item of order) {
+			if (diff === 0) break;
+			if (allocated[item.index]! > 1) {
+				allocated[item.index]! -= 1;
+				diff += 1;
+			}
+		}
+	}
+	return allocated;
 }
 
-function titlesOnly(text: string): string | undefined {
-	const paragraphs = plain(text).split(/\n\s*\n/u).map((part) => part.trim()).filter(Boolean);
-	const titles = paragraphs.map((part) => TITLE.exec(part)?.[1]?.trim());
-	if (!titles.length || titles.some((title) => !title)) return;
-	const [first, ...rest] = titles as string[];
-	return [first, ...rest.map(asContinuation)].join(", ");
+export function formatDuration(ms: number): string {
+	const clamped = Math.max(0, ms);
+	if (clamped < 1000) return "<1s";
+	const totalSeconds = Math.round(clamped / 1000);
+	if (totalSeconds < 60) return `${totalSeconds}s`;
+	const minutes = Math.floor(totalSeconds / 60);
+	const seconds = totalSeconds % 60;
+	return seconds ? `${minutes}m ${seconds}s` : `${minutes}m`;
 }
 
-function shortThought(text: string): string | undefined {
-	const titles = titlesOnly(text);
-	if (titles) return titles;
-	const line = withoutEmphasis(plain(text)).replace(/\s+/gu, " ").trim();
-	if (line.length <= SHORT_THOUGHT_CHARS && !text.includes("\n\n")) return line;
+export function formatTokens(tokens: number): string {
+	const count = Math.max(1, Math.round(tokens));
+	return `${count.toLocaleString("en-US")} ${count === 1 ? "token" : "tokens"}`;
 }
 
-function lastHeader(text: string): string | undefined {
-	const headers = [...text.matchAll(/^\*\*([^*\n]{3,120})\*\*\s*$/gmu)].map(([, header]) => header!.trim());
-	const header = headers.at(-1);
-	return header && safeLabel(header) ? header : undefined;
-}
-
-function escapeMarkdown(text: string): string {
-	return text.replace(/[\\`*_{}[\]<>#|~]/g, (char) => `\\${char}`);
+export function formatThoughtHeader(
+	expanded: boolean,
+	state: { streaming: boolean; durationMs?: number; tokens: number },
+): string {
+	const mark = expanded ? EXPANDED_MARK : COLLAPSED_MARK;
+	const tokens = formatTokens(state.tokens);
+	if (state.streaming) {
+		return state.durationMs !== undefined
+			? `${mark} Thinking… ${formatDuration(state.durationMs)}, ${tokens}`
+			: `${mark} Thinking… ${tokens}`;
+	}
+	return state.durationMs !== undefined
+		? `${mark} Thought for ${formatDuration(state.durationMs)}, ${tokens}`
+		: `${mark} Thought, ${tokens}`;
 }
 
 function readThought(data: unknown): SavedThought | undefined {
 	if (!data || typeof data !== "object") return;
-	const { key, summary } = data as Partial<SavedThought>;
-	if (typeof key !== "string" || !/^[0-9a-f]{40}$/.test(key) || typeof summary !== "string") return;
-	const usable = usableSummary(summary);
-	if (usable === summary) return { key, summary };
+	const { key, durationMs, tokens } = data as Partial<SavedThought>;
+	if (typeof key !== "string" || !/^[0-9a-f]{40}$/.test(key)) return;
+	if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens <= 0) return;
+	if (durationMs !== undefined && (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0)) return;
+	return durationMs !== undefined ? { key, durationMs, tokens } : { key, tokens };
 }
 
-export class ThinkingSummaries {
-	private readonly summaries = new Map<string, string>();
-	private readonly unavailable = new Set<string>();
-	private readonly pending = new Set<string>();
-	private readonly settled = new Set<string>();
-	private queue: { key: string; text: string }[] = [];
-	private controller = new AbortController();
-	private running = false;
+export class ThinkingBlocks {
+	private readonly metrics = new Map<string, ThoughtMetrics>();
+	private live?: LiveState;
 
 	constructor(private readonly host: ThinkingHost) {}
 
+	private now(): number {
+		return this.host.now ? this.host.now() : Date.now();
+	}
+
 	reset() {
-		this.controller.abort();
-		this.controller = new AbortController();
-		this.queue = [];
-		this.pending.clear();
-		this.unavailable.clear();
-		this.settled.clear();
-		this.running = false;
+		this.live = undefined;
 	}
 
 	restore(branch: Branch) {
 		for (const entry of branch) {
 			if (entry.type !== "custom" || entry.customType !== THINKING_ENTRY) continue;
 			const record = readThought(entry.data);
-			if (record) this.summaries.set(record.key, record.summary);
+			if (record) this.metrics.set(record.key, { durationMs: record.durationMs, tokens: record.tokens });
 		}
 	}
 
-	observe(message: AssistantMessage, ended: boolean) {
-		for (const run of thinkingRuns(message)) {
-			if (!run.complete && !ended) continue;
-			const key = keyOf(run.text);
-			if (shortThought(run.text)) {
-				this.settled.add(key);
-				continue;
+	observeStart() {
+		this.live = { startedAt: new Map(), durations: new Map() };
+	}
+
+	observeUpdate(message: AssistantMessage, event: AssistantMessageEvent) {
+		const live: LiveState = this.live ??= { startedAt: new Map(), durations: new Map() };
+		switch (event.type) {
+			case "thinking_start":
+			case "thinking_delta": {
+				const span = thinkingSpanStart(message.content, event.contentIndex);
+				if (!live.startedAt.has(span)) live.startedAt.set(span, this.now());
+				live.durations.delete(span);
+				live.activeSpan = span;
+				live.activeText = thinkingRuns(message).find((run) => run.startIndex === span)?.text;
+				return;
 			}
-			if (this.summaries.has(key) || this.pending.has(key) || this.unavailable.has(key)) continue;
-			if (this.queue.length >= MAX_QUEUE) {
-				this.unavailable.add(key);
-				continue;
+			case "thinking_end": {
+				const span = thinkingSpanStart(message.content, event.contentIndex);
+				this.finalizeSpan(message, live, span);
+				if (live.activeSpan === span) {
+					live.activeSpan = undefined;
+					live.activeText = undefined;
+				}
+				return;
 			}
-			this.pending.add(key);
-			this.queue.push({ key, text: run.text });
+			case "text_start":
+			case "toolcall_start": {
+				if (live.activeSpan !== undefined) {
+					this.finalizeSpan(message, live, live.activeSpan);
+					live.activeSpan = undefined;
+					live.activeText = undefined;
+				}
+				return;
+			}
 		}
-		void this.drain();
+	}
+
+	observeEnd(message: AssistantMessage) {
+		const live = this.live;
+		const runs = thinkingRuns(message);
+		if (runs.length) {
+			const endTime = this.now();
+			const tokensByRun = allocateReasoningTokens(runs, message.usage?.reasoning);
+			runs.forEach((run, index) => {
+				const key = keyOf(run.text);
+				const startedAt = live?.startedAt.get(run.startIndex);
+				const durationMs = live?.durations.get(run.startIndex)
+					?? (startedAt !== undefined ? Math.max(0, endTime - startedAt) : undefined);
+				const tokens = tokensByRun[index]!;
+				this.metrics.set(key, { durationMs, tokens });
+				this.host.save(durationMs !== undefined ? { key, durationMs, tokens } : { key, tokens });
+			});
+		}
+		this.live = undefined;
+	}
+
+	private finalizeSpan(message: AssistantMessage, live: LiveState, span: number) {
+		const startedAt = live.startedAt.get(span);
+		const durationMs = live.durations.get(span)
+			?? (startedAt !== undefined ? Math.max(0, this.now() - startedAt) : undefined);
+		if (durationMs !== undefined) live.durations.set(span, durationMs);
+		const run = thinkingRuns(message).find((item) => item.startIndex === span);
+		if (!run) return;
+		this.metrics.set(keyOf(run.text), { durationMs, tokens: estimateThoughtTokens(run.text) });
 	}
 
 	readonly transform = (markdown: string, { isStreaming }: { isStreaming: boolean }): string => {
-		if (!this.host.enabled() || this.host.expanded()) return markdown;
-		const key = keyOf(markdown);
-		const short = shortThought(markdown);
-		if (short && (this.settled.has(key) || !isStreaming)) return `${MARK} ${escapeMarkdown(short)}`;
-		const summary = this.summaries.get(key);
-		if (summary) return `${MARK} ${escapeMarkdown(summary)}`;
-		if (!this.unavailable.has(key) && (isStreaming || this.pending.has(key))) return `${MARK} Thinking…`;
-		const header = lastHeader(markdown);
-		return `${MARK} ${header ? escapeMarkdown(header) : "Thought"}`;
-	};
-
-	private async drain() {
-		if (this.running) return;
-		this.running = true;
-		const { signal } = this.controller;
-		try {
-			while (!signal.aborted && this.queue.length) {
-				const { key, text } = this.queue.shift()!;
-				const writing = this.host.write(text, signal);
-				let summary: string | undefined;
-				try {
-					summary = writing ? await writing : undefined;
-				} catch {
-					summary = undefined;
-				}
-				if (signal.aborted) break;
-				this.pending.delete(key);
-				if (summary) {
-					this.summaries.set(key, summary);
-					this.host.save({ key, summary });
-				} else {
-					this.unavailable.add(key);
-				}
-				this.host.refresh();
+		if (!this.host.enabled()) return markdown;
+		const expanded = this.host.expanded();
+		const activeSpan = this.live?.activeSpan;
+		const isActivelyStreaming = isStreaming && activeSpan !== undefined && markdown === this.live?.activeText;
+		let header: string;
+		if (isActivelyStreaming) {
+			const startedAt = this.live?.startedAt.get(activeSpan);
+			const durationMs = startedAt !== undefined ? Math.max(0, this.now() - startedAt) : undefined;
+			header = formatThoughtHeader(expanded, { streaming: true, durationMs, tokens: estimateThoughtTokens(markdown) });
+		} else {
+			const recorded = this.metrics.get(keyOf(markdown));
+			if (recorded) {
+				header = formatThoughtHeader(expanded, { streaming: false, durationMs: recorded.durationMs, tokens: recorded.tokens });
+			} else if (isStreaming) {
+				const startedAt = activeSpan !== undefined ? this.live?.startedAt.get(activeSpan) : undefined;
+				const durationMs = startedAt !== undefined ? Math.max(0, this.now() - startedAt) : undefined;
+				header = formatThoughtHeader(expanded, { streaming: true, durationMs, tokens: estimateThoughtTokens(markdown) });
+			} else {
+				header = formatThoughtHeader(expanded, { streaming: false, tokens: estimateThoughtTokens(markdown) });
 			}
-		} finally {
-			if (!signal.aborted) this.running = false;
 		}
-	}
+		return expanded ? `${header}\n\n${markdown}` : header;
+	};
 }

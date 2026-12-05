@@ -86,7 +86,7 @@ export class TranscriptPresentation {
 		this.thinkingOverrides = new WeakMap();
 	}
 
-	attach(thinkingSummarized: () => boolean, toolsExpanded: () => boolean): () => void {
+	attach(collapsibleThinking: () => boolean, toolsExpanded: () => boolean): () => void {
 		let defaultExpanded = toolsExpanded();
 		const currentDefault = () => {
 			const expanded = toolsExpanded();
@@ -96,17 +96,17 @@ export class TranscriptPresentation {
 			}
 			return expanded;
 		};
-		const detach = [this.patchThinkingRegions(thinkingSummarized, currentDefault), patchSummaryComponents(), patchShellComponent()];
+		const detach = [this.patchThinkingRegions(collapsibleThinking, currentDefault), patchSummaryComponents(), patchShellComponent()];
 		return () => { for (const restore of detach) restore(); };
 	}
 
-	private patchThinkingRegions(thinkingSummarized: () => boolean, currentDefault: () => boolean): () => void {
+	private patchThinkingRegions(collapsibleThinking: () => boolean, currentDefault: () => boolean): () => void {
 		const assistant = AssistantMessageComponent.prototype;
 		const update = assistant.updateContent;
 		const presentation = this;
 		assistant.updateContent = function (...args) {
 			update.apply(this, args);
-			if (!thinkingSummarized()) return;
+			if (!collapsibleThinking()) return;
 			const content = field(this, "contentContainer");
 			if (!(content instanceof Container)) return;
 			const nativelyHidden = field(this, "hideThinkingBlock") === true;

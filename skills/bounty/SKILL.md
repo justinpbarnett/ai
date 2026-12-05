@@ -29,7 +29,7 @@ Three hard gates control the pipeline:
 ## Setup
 
 1. Normalize the target to a program identifier and (for source-available targets) `owner/repo` + `https://github.com/<owner>/<repo>`.
-2. Keep all work **private** under `~/dev/bounties/<repo>/` (clone upstream read-only with `git clone --depth 1` or full clone—never fork publicly, never push unpatched findings to GitHub, never open public issues or PRs).
+2. Keep all work **private** under `~/dev/bounties/<repo>/` (clone upstream read-only with `git clone --depth 1` or full clone—never create a public fork, never push unpatched findings to a public repo, never open public issues or PRs; GitHub's GHSA **temporary private fork** is the one safe exception once an advisory exists).
 3. If an explicit local checkout path is passed, verify its remote and compare against the latest upstream default branch before hunting so stale forks never produce already-patched findings.
 4. Check for `raven` (`command -v raven` or `~/dev/raven`) and local Docker (`docker info`) to support glass-box scanning and isolated verification.
 5. Create `~/dev/bounties/<repo>/submissions/<YYYYMMDD>/` for surviving drafts and proof artifacts.
@@ -163,7 +163,9 @@ Wait for explicit human review, edits, and confirmation that submissions were se
 When resumed after triager feedback, vendor questions, or patch release:
 1. **Be the easiest researcher to work with:** Reply promptly, appreciatively, and concisely with direct code/repro evidence. Never nag before the program's published SLA window, never demand higher bounties, and never threaten disclosure.
 2. **Handle disagreements with evidence, once:** If you believe impact was misunderstood, present one calm, factual clarification with concrete proof—then accept the program's final severity or duplicate/informative ruling gracefully to protect long-term **signal** and private-invite eligibility.
-3. **Offer pre-release fix verification:** When the vendor shares a candidate patch or ships a fix, re-run your local repro to confirm **red → green**, check for sibling bypasses (any net-new bypass starts a fresh run), and thank the team once confirmed.
+3. **Offer pre-release fix verification & GHSA temporary private fork PRs:**
+   - When submitting via **GitHub Security Advisories (GHSA)** and a temporary private fork (`<owner>/<repo>-ghsa-xxxx-xxxx-xxxx`) is created, clone it privately into `~/dev/bounties/<repo>-ghsa-<id>/`, verify `isPrivate == true`, branch off the default branch, apply the minimal defensive fix (+ regression test if the repo has a test suite), run the repo's exact CI/linter checks locally, and stop for human approval before pushing the branch and opening the private PR inside the advisory.
+   - When the vendor shares a candidate patch or ships a fix, re-run your local repro to confirm **red → green**, check for sibling bypasses (any net-new bypass starts a fresh run), and thank the team once confirmed.
 4. For accepted bugs on non-CNA vendors, track coordinated CVE reservation/publication via MITRE CNA-LR only after the vendor's patch and agreed grace window (see [PROGRAM-RULES.md](PROGRAM-RULES.md)).
 
 ## Output format

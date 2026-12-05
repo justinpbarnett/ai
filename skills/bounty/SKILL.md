@@ -29,7 +29,7 @@ Three hard gates control the pipeline:
 ## Setup
 
 1. Normalize the target to a program identifier and (for source-available targets) `owner/repo` + `https://github.com/<owner>/<repo>`.
-2. Keep all work **private** under `~/dev/bounties/<repo>/` (clone upstream read-only with `git clone --depth 1` or full clone—never create a public fork, never push unpatched findings to a public repo, never open public issues or PRs; GitHub's GHSA **temporary private fork** is the one safe exception once an advisory exists).
+2. Keep all work **private** under `~/dev/bounties/<repo>/` (clone upstream read-only with `git clone --filter=blob:none` or a full clone so `git blame` commit history is intact for Stage 5 code-age gating; avoid `--depth 1` on mature bounty targets—never create a public fork, never push unpatched findings to a public repo, never open public issues or PRs; GitHub's GHSA **temporary private fork** is the one safe exception once an advisory exists).
 3. If an explicit local checkout path is passed, verify its remote and compare against the latest upstream default branch before hunting so stale forks never produce already-patched findings.
 4. Check for `raven` (`command -v raven` or `~/dev/raven`) and local Docker (`docker info`) to support glass-box scanning and isolated verification.
 5. Create `~/dev/bounties/<repo>/submissions/<YYYYMMDD>/` for surviving drafts and proof artifacts.
@@ -86,14 +86,15 @@ Drop every candidate that fails any question. Assign each survivor a concise `<s
 
 **Done when:** every survivor has passed all six questions, shared root causes are collapsed, and distinct submissions have slugs.
 
-## Stage 5: Upstream cross-check & dedupe
+## Stage 5: Upstream cross-check, code-age & dedupe
 
-Before reproducing, verify each survivor is net-new on latest upstream:
+Before reproducing, verify each survivor is net-new on latest upstream and passes the legacy-dupe gate:
 - Confirm the vulnerable code exists on the **latest upstream default branch / latest release tag** (critical when starting from a fork or pinned version).
+- **Mandatory `git blame` code-age gate (`likely_duplicate_old_code`):** Run `git blame --porcelain -L <line>,<line> -- <file>` on the vulnerable lines and record `code_age_days` (`<= 30d` = `low` dupe risk, `31–60d` = `medium`, `> 60d` or `unknown` = `high`). On mature public cash programs (HackerOne, Bugcrowd, Huntr), **auto-park static-HEAD findings with `code_age_days > 60` (or `unknown`)** in `~/.raven/ledger.db` (`--park-reason likely_duplicate_old_code`) and stop before Stage 6—old unpatched bugs on mega-programs frequently duplicate private or closed-`Informative` reports that never appear in public advisories. Proceed only for net-new watched diffs (`<= 60d`), VDP/defensive targets, niche plugins, or an explicit human override.
 - Search the repo's GitHub Security Advisories, recent commits/PRs, release notes, and public CVE/OSV databases for the affected file/function.
 - Drop anything already patched, publicly disclosed, or under an existing advisory.
 
-**Done when:** every surviving candidate is confirmed present and unpatched on latest upstream HEAD with no prior advisory or CVE.
+**Done when:** every surviving candidate is confirmed present and unpatched on latest upstream HEAD, has a verified `code_age_days` passing the legacy-dupe gate (or explicit human override), and has no prior advisory or CVE.
 
 ## Stage 6: Reproduce locally (`red` — Hard Gate 2)
 

@@ -10,7 +10,12 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-ENGINE = Path(__file__).resolve().parents[1] / "scripts" / "shrink_engine.py"
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+ENGINE = SCRIPTS / "shrink_engine.py"
+
+sys.path.insert(0, str(SCRIPTS))
+
+import poly_scan  # noqa: E402
 
 
 def run_cli(*args: str, cwd: Path) -> tuple[int, str, str]:
@@ -391,6 +396,86 @@ class TestShrinkEngine(unittest.TestCase):
             self.assertEqual(util["sum_cog_complexity"], 0)
             self.assertEqual(len(util["directives"]), 1)
             self.assertIn("tests/auth/login.test.ts", data["locked_files"])
+
+    def test_template_literals_keep_their_expressions_visible(self) -> None:
+        """Names inside `${...}` are real callers, not string content."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "diagram.ts").write_text(
+                "function sanitizeId(value: string): string {\n"
+                "  return value.replace(/x/g, '_');\n"
+                "}\n"
+                "\n"
+                "function untouched(value: string): string {\n"
+                "  return value;\n"
+                "}\n"
+                "\n"
+                "export function render(step: { key: string }): string {\n"
+                "  const id = `step_${sanitizeId(step.key)}`;\n"
+                "  const wide = `outer${\n"
+                "    wrapped(step.key)\n"
+                "  }tail`;\n"
+                "  return `${id}${wide}`;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            rc, out, err = run_cli("scan", str(root), "--json", cwd=root)
+            self.assertEqual(rc, 0, err)
+            data = json.loads(out)
+            flagged = {
+                c["symbol"] for c in data["candidates"] if c["kind"] == "dead_helper"
+            }
+            self.assertEqual(flagged, {"untouched"})
+            cleaned = "\n".join(
+                poly_scan._classify_source(
+                    (root / "diagram.ts").read_text(encoding="utf-8"), "ts"
+                )[5]
+            )
+            self.assertIn("sanitizeId", cleaned)
+            self.assertIn("wrapped", cleaned)
+
+    def test_vue_template_handlers_are_not_dead_helpers(self) -> None:
+        """A component calls its own functions from the markup, not the script."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Card.vue").write_text(
+                "<template>\n"
+                "  <button @click=\"submitFileUpload\">{{ formatDate(stamp) }}</button>\n"
+                "</template>\n"
+                "\n"
+                "<script setup lang=\"ts\">\n"
+                "function formatDate(stamp: Date): string {\n"
+                "  return stamp.toISOString();\n"
+                "}\n"
+                "\n"
+                "function submitFileUpload(): void {\n"
+                "  emit('submit');\n"
+                "}\n"
+                "</script>\n",
+                encoding="utf-8",
+            )
+            rc, out, err = run_cli("scan", str(root), "--json", cwd=root)
+            self.assertEqual(rc, 0, err)
+            data = json.loads(out)
+            flagged = {
+                c["symbol"] for c in data["candidates"] if c["kind"] == "dead_helper"
+            }
+            self.assertEqual(flagged, set())
+
+    def test_template_text_still_masks_and_tracks_across_lines(self) -> None:
+        """A multi-line literal masks its prose and never leaks a comment."""
+        src = (
+            "const a = `first line//\n"
+            "second line with /* not a comment */\n"
+            "${helper()}\n"
+            "`;\n"
+            "const b = 'plain';\n"
+        )
+        _, _, _, _, cleaned, _, _ = poly_scan._classify_source(src, "ts")
+        joined = "\n".join(cleaned)
+        self.assertIn("helper()", joined)
+        self.assertNotIn("second line", joined)
+        self.assertNotIn("plain", joined)
 
     def test_mutate_check_python_go_edge_cases_and_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

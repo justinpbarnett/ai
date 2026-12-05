@@ -247,12 +247,94 @@ def is_poly_test_path(rel: str, lang: str) -> bool:
     )
 
 
+def _mask_quoted_run(raw: str, i: int, n: int, buf: list[str]) -> int:
+    """Mask a quoted run that opens at `i`, and return where scanning resumes."""
+    quote = raw[i]
+    buf.append(" ")
+    i += 1
+    while i < n:
+        ch = raw[i]
+        if ch == "\\" and i + 1 < n:
+            buf.append("  ")
+            i += 2
+            continue
+        buf.append(" ")
+        i += 1
+        if ch == quote:
+            return i
+    return i
+
+
+def _scan_template(
+    raw: str, i: int, n: int, buf: list[str], stack: list[Any], has_cmt: bool
+) -> tuple[int, list[Any], bool]:
+    """Mask template-literal text while keeping its `${...}` expressions as code.
+
+    `stack` records what encloses the cursor: "text" inside a template's own
+    characters, or the brace depth inside a `${...}`. Expressions stay as code
+    because the names they mention are real references, and masking them hides
+    callers from the reference counts that decide what is dead and what is a
+    duplicate. A non-empty stack means the literal or expression runs past this
+    line, so the caller resumes here on the next one.
+    """
+    while i < n and stack:
+        ch = raw[i]
+        nxt = raw[i + 1] if i + 1 < n else ""
+        if stack[-1] == "text":
+            if ch == "\\" and i + 1 < n:
+                buf.append("  ")
+                i += 2
+            elif ch == "`":
+                stack.pop()
+                buf.append(" ")
+                i += 1
+            elif ch == "$" and nxt == "{":
+                stack[-1] = 1
+                buf.append("  ")
+                i += 2
+            else:
+                buf.append(" ")
+                i += 1
+            continue
+
+        depth = stack[-1]
+        if ch == "{":
+            stack[-1] = depth + 1
+        elif ch == "}":
+            if depth == 1:
+                stack.pop()
+            else:
+                stack[-1] = depth - 1
+        elif ch in {"'", '"'}:
+            i = _mask_quoted_run(raw, i, n, buf)
+            continue
+        elif ch == "`":
+            stack.append("text")
+            buf.append(" ")
+            i += 1
+            continue
+        elif ch == "\\" and i + 1 < n:
+            buf.append("  ")
+            i += 2
+            continue
+        elif (ch == "/" and nxt == "/") or (ch == "/" and nxt == "*"):
+            # A comment inside an expression cannot be told apart from the `}`
+            # that follows it, so the rest of the line is masked instead.
+            has_cmt = True
+            buf.extend(" " for _ in range(i, n))
+            return n, stack, has_cmt
+        buf.append(ch)
+        i += 1
+    return i, stack, has_cmt
+
+
 def _strip_c_style(
     src: str, *, allow_hash_cmt: bool = False, verbatim_at: bool = False
 ) -> tuple[int, int, int, list[str], list[str], int]:
     code_lines, directives = [], []
     code_sloc = cmt_lines = blank_lines = narr_cmts = 0
     in_block = False
+    template_stack: list[Any] = []
     for raw in src.splitlines():
         m_dir = DIRECTIVE_RE.search(raw)
         if m_dir:
@@ -260,6 +342,11 @@ def _strip_c_style(
         i, n, buf, has_cmt, in_str, is_verbatim = 0, len(raw), [], False, None, False
         while i < n:
             ch, nxt = raw[i], raw[i + 1] if i + 1 < n else ""
+            if template_stack:
+                i, template_stack, has_cmt = _scan_template(
+                    raw, i, n, buf, template_stack, has_cmt
+                )
+                continue
             if in_block:
                 has_cmt = True
                 if ch == "*" and nxt == "/":
@@ -284,7 +371,11 @@ def _strip_c_style(
             elif verbatim_at and ch == "@" and nxt == '"':
                 in_str, is_verbatim, i = '"', True, i + 2
                 buf.append("0")
-            elif ch in {"'", '"', "`"}:
+            elif ch == "`":
+                buf.append("0")
+                template_stack.append("text")
+                i += 1
+            elif ch in {"'", '"'}:
                 in_str, i = ch, i + 1
                 buf.append("0")
             elif (ch == "/" and nxt == "/") or (
@@ -494,10 +585,20 @@ def _scan_brace_funcs(
 
 
 def _scan_dead_local_helpers(
-    cleaned: list[str], rel: str, lang: str, candidates: list[dict[str, Any]]
+    cleaned: list[str],
+    rel: str,
+    lang: str,
+    candidates: list[dict[str, Any]],
+    reference: str | None = None,
 ) -> None:
-    """Flag unreferenced private methods (C#) or non-exported top-level functions (TS/JS/Vue)."""
-    full = "\n".join(cleaned)
+    """Flag unreferenced private methods (C#) or non-exported top-level functions (TS/JS/Vue).
+
+    `reference` widens where a caller may hide. A Vue or Svelte single-file
+    component calls its script's functions from the markup, which is not script
+    source, so counting references in the script alone reads every template
+    handler as dead.
+    """
+    full = "\n".join(cleaned) if reference is None else reference
     pattern = (
         CS_PRIVATE_METHOD_RE
         if lang == "csharp"
@@ -821,7 +922,13 @@ def scan_polyglot(target: Path, *, lock_mode: str = "standard") -> dict[str, Any
             )
         )
         if not is_test:
-            _scan_dead_local_helpers(script_cleaned, rel, lang, candidates)
+            _scan_dead_local_helpers(
+                script_cleaned,
+                rel,
+                lang,
+                candidates,
+                reference=src if lang in {"vue", "svelte"} else None,
+            )
             if code_sloc > 400:
                 candidates.append(
                     cand(

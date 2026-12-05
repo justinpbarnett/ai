@@ -289,7 +289,7 @@ def _scan_template(
                 buf.append(" ")
                 i += 1
             elif ch == "$" and nxt == "{":
-                stack[-1] = 1
+                stack.append(1)
                 buf.append("  ")
                 i += 2
             else:

@@ -19,6 +19,7 @@
   "quietStartup": true,
   "defaultProjectTrust": "always",
   "tuiMode": "fullscreen",
+  "showHardwareCursor": true,
   "deviceId": "ab071c5a-8a16-4bce-a1de-b58a412b157c",
   "compaction": {
     "modelOverrides": {

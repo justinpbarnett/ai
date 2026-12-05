@@ -1,8 +1,7 @@
 ---
 name: bounty
-description: Vet, locally reproduce, and package one or more responsible bug bounty submissions for an authorized program or open-source target using an 11-stage pipeline.
+description: Vet, locally reproduce, and package responsible bug bounty or vulnerability disclosure submissions (HackerOne, Bugcrowd, Intigriti, Patchstack, Wordfence, GHSA, VDP) using an 11-stage pipeline. Use when auditing a target for bounties, verifying a security finding, drafting or polishing a vulnerability report/advisory, or handling triage follow-up.
 argument-hint: "[program URL, repo URL/path, or owner/repo] [optional focus, --from=<stage>, or --candidate=<slug>]"
-disable-model-invocation: true
 ---
 
 # Bounty
@@ -119,13 +118,13 @@ Take a skeptical second look at each reproduced finding:
 
 ## Stage 8: Platform shape & signal audit (`signal` — Hard Gate 3)
 
-Read [REPORT-FORMAT.md](REPORT-FORMAT.md) before drafting.
+Read [REPORT-FORMAT.md](REPORT-FORMAT.md) and `~/.agents/skills/to-ste/SKILL.md` (`to-ste`, `flavored` mode) before drafting.
 - Review 3–5 recent disclosed advisories or accepted reports for the same program/platform to match expected section order, conciseness, and impact framing.
-- Apply **signal** hygiene: plain, concise technical English, zero AI filler or hype, concrete business impact, exact `file:line` root cause, and a verified defensive fix.
+- Apply **signal** hygiene via `to-ste` (`flavored` mode): crisp active-voice technical English, zero AI filler, zero em-dashes, concrete impact, exact `file:line` root cause, and a verified defensive fix.
 - Run a secret/PII leak check over every draft and proof artifact (strip real tokens, cookies, local usernames, and internal hostnames).
 - Verify any required program disclosures (e.g., AI-tool disclosure if the program brief requires it).
 
-**Done when:** platform template, tone, disclosures, and leak-free evidence rules are locked for every survivor.
+**Done when:** platform template, `to-ste` rules, disclosures, and leak-free evidence rules are locked for every survivor.
 
 ## Stage 9: Draft submission package(s)
 
@@ -142,7 +141,9 @@ Each submission file must follow [REPORT-FORMAT.md](REPORT-FORMAT.md) and includ
 - Concrete defensive remediation: minimal unified patch diff + drop-in regression test snippet (verified green locally when possible)
 - Program-required disclosures (if any) + brief, polite, collaborative closing note
 
-**Done when:** every surviving root cause has a complete, leak-checked standalone submission file and `INDEX.md` summarizes the full batch.
+After drafting each submission file (and any split form-field paste files), run the `to-ste` (`flavored` mode) pass and verify it with `python3 ~/.agents/skills/to-ste/scripts/ste-lint.py <file>`. Fix offenders until `em_dash=0`, banned/marketing/passive/contraction/hedge counts are `0`, instructions are ≤20 words, and descriptive sentences are ≤25 words (leaving fenced code, diffs, and inline identifiers untouched).
+
+**Done when:** every surviving root cause has a complete, leak-checked, `ste-lint.py`-verified submission file and `INDEX.md` summarizes the full batch.
 
 ## Stage 10: Human viability review, pacing & manual submit (Hard Stop)
 
@@ -181,7 +182,7 @@ Stage 4 (skeptic): <count> survived interview (<count> collapsed)
 Stage 5 (dedupe): <count> unpatched on latest upstream
 Stage 6 (repro): <count> verified red (2x clean)
 Stage 7 (calibrated): <severity breakdown>
-Stage 8 (signal): leak-checked, platform-shaped
+Stage 8 (signal): leak-checked, platform-shaped, to-ste linted (<per100w>)
 Stage 9 (drafted): <count> submission files in ~/dev/bounties/<repo>/submissions/<YYYYMMDD>/
 Stage 10: paused for human viability review & manual submit
 

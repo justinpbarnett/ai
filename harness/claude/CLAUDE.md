@@ -6,6 +6,10 @@ When you have a recommendation for reversible work inside the current task, do i
 
 Stop and ask before production deploys, merges to `main`, deleting data, or anything other people will see.
 
+## Pace and bottlenecks
+
+Calibrate timelines and plans to agent-accelerated speed (hours, not human weeks). When a track hits a hard constraint (API budget, external review, human approval, competition freeze), propose how to break the bottleneck or redirect momentum onto an isolated branch or unmetered compute track—preserve the constraint without prescribing idle waiting.
+
 ## CI
 
 Run checks locally first and push only passing work; cloud CI runs are limited.

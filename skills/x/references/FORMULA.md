@@ -20,18 +20,18 @@ Start line 1 about the reader (`you`/`your`), then ground line 2 in your real te
    - Pattern: `If you're [hitting problem], use this [N]-step [table/checklist/setup] to [specific result]:`
    - Example: `If your team is drowning in AI agent PRs, split them into these 2 lanes so bug fixes review in 30 seconds:`
 
-## 2. Four bookmark-worthy formats + Pattern 26 x dot-matrix visuals
+## 2. Four bookmark-worthy formats + visual-first Pattern 26 x ASCII dot system
 
-Package the session's insight into at least one reusable artifact:
+**Visual-first rule:** Convey as much information as possible as a chart, graph, or high-res ASCII dot image instead of text. Package the session's insight into at least one reusable visual artifact:
 
 | Format | Best for | Renderer / Tool |
 | :--- | :--- | :--- |
-| **Comparison scorecard (`16:9`)** | Benchmarks, A/B tradeoffs, before/after configs | `scripts/render_card.py` (`template: "scorecard"`) |
-| **Vertical swipe deck (`1080x1920`)** | 4-8 step playbooks, architecture breakdowns | `scripts/render_card.py` (`template: "deck"`) |
-| **Step-by-step checklist** | Debugging playbooks, setup sequences, guardrails | Plain numbered list (`1.`..`4.`) inside post/thread |
+| **Chart-first graphic (`16:9`)** | A/B deltas, tradeoffs, Pareto frontiers | `scripts/render_card.py` (`template: "charts"` with `delta_chart`, `paired_bars`, or `scatter`) |
+| **Comparison scorecard (`16:9`)** | Multi-row benchmarks + high-res subject art | `scripts/render_card.py` (`template: "scorecard"` + `art_map`/`art_subject`) |
+| **Vertical data deck (`1080x1920`)** | 3-6 slide visual playbooks (charts > bullets) | `scripts/render_card.py` (`template: "deck"` with `delta_chart`/`paired_bars`/`scatter`/`art_map`) |
 | **Short concrete clip** | UI wins, terminal workflows, speed demos | `/demo-video` or clean 20s terminal capture |
 
-Visual signature (**Pattern 26 x RAVEN dot-matrix**): `#0B0C0E` structural ground, `#141517` card plane, `#F2F2F0` bright ink, `#70706E` dim, `#FFD60A` electric yellow act accent (<10% of surface, only on the hero dot-matrix number or winning signal), optional `#DC143C` crimson for regressions, dotted rules, dot-strip progress gauges, subtle halftone lattice accent, and clean `@handle` watermark on every card/slide.
+Visual signature (**Pattern 26 §4.1 x RAVEN dot-matrix**): `#0B0C0E` structural ground, `#141517` dot-grid plane with subtle abstract topographic dot-contour backdrop, `#F2F2F0` bright ink, `#70706E` dim, `#FFD60A` electric yellow act accent (<10% of surface, only on the 5x7 dot-matrix hero number, gains, or Pareto leader), `#DC143C` crimson for regressions/traps, dotted rules, dot-strip gauges, high-res `photo_halftone.py` or 3D procedural dot-art subjects, and clean `@handle` watermark on every card/slide.
 
 Never use cheap bookmark bait (`"100 AI tools you MUST save!"`, `"Bookmark this thread"`). Real utility earns saves.
 

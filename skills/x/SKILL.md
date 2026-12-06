@@ -52,7 +52,7 @@ Write in plain Grade 5-7 builder English (keep real technical nouns intact; ever
    python3 <skill-dir>/scripts/lint_x.py --mode <post|thread|article> [--long] <draft-file>
    ```
    Fix every `FAIL` and resolve `WARN` items until exit `0`. If `~/.agents/skills/humanize/TELLS.md` exists, do one fast voice pass.
-2. When the post includes a benchmark table, architecture split, or `deck`, render a Pattern 26 x high-res ASCII dot-art PNG (16:9 `scorecard` or vertical `1080x1920` `deck`) with `scripts/render_card.py <spec.json> --out <path>`—embedding either a real high-res dot map (`art_map` generated via `ascii-art/scripts/photo_halftone.py` from a stark chiaroscuro subject) or a built-in 3D shaded dot-art subject (`art_subject`: `torus` or `terrain`)—and visually inspect the rendered PNG before delivering.
+2. **Visual-first rule:** Convey as much information as possible as charts, graphs, or images rather than prose. Whenever the session has metrics, deltas, tradeoffs, or steps, render a Pattern 26 x high-res ASCII dot-art PNG via `scripts/render_card.py <spec.json> --out <path>` using `charts` (`delta_chart`, `paired_bars`, or `scatter` Pareto plot), `scorecard`, or vertical `1080x1920` `deck`—combining ambient dot-contour backdrops, 5x7 dot-matrix hero numerals, and either a real high-res dot map (`art_map` via `ascii-art/scripts/photo_halftone.py`) or a built-in 3D shaded dot-art subject (`art_subject`: `torus` or `terrain`). Visually inspect every rendered PNG before delivering.
 
 **Done when:** `lint_x.py` exits `0` with zero `FAIL`s and any rendered PNG is visually verified.
 

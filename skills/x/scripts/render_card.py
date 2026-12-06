@@ -332,6 +332,49 @@ def _resolve_art_svg(spec: dict[str, Any], *, width: int, height: int) -> str:
     return ""
 
 
+def ambient_dot_backdrop_svg(width: int = 1500, height: int = 820) -> str:
+    """Subtle full-bleed abstract dot-contour & stipple background layer behind card content."""
+    pitch = 16
+    cols = width // pitch
+    rows = height // pitch
+    circles: list[str] = []
+    for r in range(rows):
+        ny = r / max(1, rows - 1)
+        cy = (r + 0.5) * pitch
+        for c in range(cols):
+            nx = c / max(1, cols - 1)
+            # Soft multi-frequency topographic contour ribbons + radial fade from corners
+            field = (
+                0.50 * math.sin(nx * 6.4 + ny * 3.8)
+                + 0.32 * math.cos(nx * 11.2 - ny * 7.4)
+                + 0.18 * math.sin((nx - 0.82) ** 2 * 18.0 + (ny - 0.18) ** 2 * 18.0)
+            )
+            # Emphasize gentle contour bands (like thin iso-lines in dots)
+            band = math.exp(-((abs(field) - 0.35) ** 2) / 0.018)
+            corner_boost = max(
+                math.exp(-((nx - 0.92) ** 2 + (ny - 0.14) ** 2) / 0.11),
+                math.exp(-((nx - 0.10) ** 2 + (ny - 0.88) ** 2) / 0.10),
+            )
+            intensity = min(1.0, 0.55 * band + 0.65 * corner_boost)
+            if intensity < 0.22:
+                continue
+            cx = (c + 0.5) * pitch
+            rad = 0.85 + 1.45 * intensity
+            if intensity > 0.88:
+                fill, op = "#FFD60A", "0.22"
+            elif intensity > 0.55:
+                fill, op = "#F2F2F0", f"{0.06 + 0.10 * intensity:.2f}"
+            else:
+                fill, op = "#70706E", f"{0.05 + 0.08 * intensity:.2f}"
+            circles.append(
+                f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{rad:.2f}" fill="{fill}" opacity="{op}"/>'
+            )
+    return (
+        f'<svg class="bg-dots" width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
+        f'preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg">{"".join(circles)}</svg>'
+    )
+
+
 def halftone_wave_svg(width: int = 320, height: int = 120, *, accent: str = "#FFD60A") -> str:
     """Generate a subtle RAVEN-inspired dot-lattice topographic halftone accent."""
     pitch_x = 12
@@ -387,6 +430,29 @@ html, body {
 }
 .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 .dot-svg { display: block; }
+.board-dots {
+  position: relative;
+  overflow: hidden;
+  background-color: var(--plane);
+  background-image: radial-gradient(circle, rgba(242, 242, 240, 0.048) 1px, transparent 1.25px);
+  background-size: 16px 16px;
+}
+.bg-dots {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 0;
+}
+.fg-layer {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
 .rule {
   height: 3px;
   width: 100%;
@@ -592,6 +658,7 @@ def _render_deck_slide_html(
     progress = dot_strip_html(index, total, tone="act")
     hero_svg = dot_text_svg(hero_stat, pitch=14.5, radius=5.2, color="#FFD60A") if hero_stat else ""
     art_svg = _resolve_art_svg(slide, width=880, height=520)
+    bg_svg = ambient_dot_backdrop_svg(980, 1820)
     top_wave = halftone_wave_svg(970, 150) if not art_svg else ""
     wave = halftone_wave_svg(320, 96)
 
@@ -617,6 +684,14 @@ def _render_deck_slide_html(
         bars_html = f'<div class="bars">{"".join(b_rows)}</div>'
 
     callout_html = f'<div class="callout">{callout}</div>' if callout else ""
+    slide_chart_svg = ""
+    if slide.get("delta_chart"):
+        slide_chart_svg = diverging_delta_chart_svg(slide["delta_chart"], width=860, row_height=74)
+    elif slide.get("paired_bars"):
+        slide_chart_svg = paired_dot_bars_svg(slide["paired_bars"], width=860)
+    elif slide.get("scatter"):
+        slide_chart_svg = pareto_scatter_svg(slide["scatter"], width=860, height=520)
+    slide_chart_html = f'<div class="slide-chart">{slide_chart_svg}</div>' if slide_chart_svg else ""
 
     return f"""<!doctype html>
 <html lang="en">
@@ -676,6 +751,10 @@ html, body {{ width: 1080px; height: 1920px; }}
 .bar-val {{ color: var(--act); font-weight: 700; }}
 .bars .dot-strip {{ gap: 10px; }}
 .bars .dot-strip i {{ width: 16px; height: 16px; }}
+.slide-chart {{
+  background: var(--bg); border: 1px solid var(--edge); padding: 28px;
+}}
+.chart-svg {{ display: block; width: 100%; height: auto; }}
 .callout {{
   padding: 28px 34px; background: var(--lift); border-left: 3px solid var(--act);
   font-size: 28px; line-height: 1.4; color: var(--bright);
@@ -688,7 +767,9 @@ html, body {{ width: 1080px; height: 1920px; }}
 </style></head>
 <body>
   <div class="frame">
-    <div class="board">
+    <div class="board board-dots">
+      {bg_svg}
+      <div class="fg-layer" style="justify-content:space-between">
       <div>
         <div class="top-bar">
           <div>
@@ -708,6 +789,7 @@ html, body {{ width: 1080px; height: 1920px; }}
         {f'<div class="hero-wrap">{hero_svg}<div class="hero-label mono">{hero_label}</div></div>' if hero_svg else ""}
         {bullets_html}
         {bars_html}
+        {slide_chart_html}
         {callout_html}
       </div>
 
@@ -718,6 +800,394 @@ html, body {{ width: 1080px; height: 1920px; }}
           <div>{wave}</div>
           <div class="watermark mono" style="font-size:20px">{watermark}</div>
         </div>
+      </div>
+      </div>
+    </div>
+  </div>
+</body></html>"""
+
+
+def diverging_delta_chart_svg(
+    items: list[dict[str, Any]],
+    *,
+    width: int = 860,
+    row_height: int = 62,
+) -> str:
+    """Render a zero-centered diverging dot-matrix delta chart (+ right yellow, - left crimson)."""
+    if not items:
+        return ""
+    label_w = 240
+    val_w = 155
+    plot_x0 = label_w
+    plot_w = max(220, width - label_w - val_w)
+    mid_x = plot_x0 + plot_w / 2.0
+    max_abs = max(max(abs(float(it.get("pct", 0.0))) for it in items), 1.0)
+    top_pad = 28
+    h = top_pad + len(items) * row_height + 16
+    half_dots = 14
+    dot_step = (plot_w / 2.0 - 14) / half_dots
+    r_on = max(2.8, min(4.2, dot_step * 0.36))
+
+    parts: list[str] = [
+        f'<line x1="{mid_x:.1f}" y1="10" x2="{mid_x:.1f}" y2="{h - 8}" '
+        'stroke="#70706E" stroke-width="1.4" stroke-dasharray="2 6"/>',
+        f'<text x="{mid_x:.1f}" y="16" text-anchor="middle" fill="#70706E" '
+        'font-family="JetBrainsMono Nerd Font, JetBrains Mono, monospace" font-size="11" letter-spacing="1.5">0%</text>',
+    ]
+
+    for idx, it in enumerate(items):
+        cy = top_pad + idx * row_height + row_height * 0.5
+        label = _esc(it.get("label", ""))
+        val_txt = _esc(it.get("value", ""))
+        pct = float(it.get("pct", 0.0))
+        good = bool(it.get("good", pct >= 0))
+        color = "#FFD60A" if good else "#DC143C"
+        n_dots = max(1, round((abs(pct) / max_abs) * half_dots)) if pct != 0 else 0
+
+        # Row dotted baseline guide
+        if idx > 0:
+            gy = top_pad + idx * row_height
+            parts.append(
+                f'<line x1="0" y1="{gy:.1f}" x2="{width}" y2="{gy:.1f}" '
+                'stroke="#232428" stroke-width="1" stroke-dasharray="2 6"/>'
+            )
+
+        # Left label
+        parts.append(
+            f'<text x="0" y="{cy + 6:.1f}" fill="#F2F2F0" '
+            'font-family="Inter, -apple-system, sans-serif" font-size="19" font-weight="500">'
+            f"{label}</text>"
+        )
+
+        # Background dim dot tracks on both sides
+        for side in (-1, 1):
+            for step in range(1, half_dots + 1):
+                cx = mid_x + side * step * dot_step
+                is_active = (side > 0 and pct > 0 and step <= n_dots) or (
+                    side < 0 and pct < 0 and step <= n_dots
+                )
+                if is_active:
+                    parts.append(
+                        f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r_on:.2f}" fill="{color}"/>'
+                    )
+                else:
+                    parts.append(
+                        f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="1.4" fill="#2A2B2F"/>'
+                    )
+
+        # Right numeric delta
+        parts.append(
+            f'<text x="{width}" y="{cy + 6:.1f}" text-anchor="end" fill="{color}" '
+            'font-family="JetBrainsMono Nerd Font, JetBrains Mono, monospace" font-size="18" font-weight="700">'
+            f"{val_txt}</text>"
+        )
+
+    return (
+        f'<svg class="chart-svg" width="{width}" height="{h}" viewBox="0 0 {width} {h}" '
+        f'xmlns="http://www.w3.org/2000/svg">{"".join(parts)}</svg>'
+    )
+
+
+def paired_dot_bars_svg(
+    spec: dict[str, Any],
+    *,
+    width: int = 860,
+) -> str:
+    """Render side-by-side paired dot-matrix bar comparisons (Series A vs Series B)."""
+    groups = spec.get("groups", [])
+    if not groups:
+        return ""
+    series_a = _esc(spec.get("series_a", "Baseline"))
+    series_b = _esc(spec.get("series_b", "Candidate"))
+    row_h = 84
+    top_pad = 40
+    label_w = 215
+    val_w = 135
+    bar_x0 = label_w
+    bar_w = max(240, width - label_w - val_w)
+    total_dots = 24
+    dot_step = bar_w / total_dots
+    h = top_pad + len(groups) * row_h + 10
+
+    parts: list[str] = [
+        # Legend
+        '<circle cx="6" cy="14" r="4.5" fill="#FFD60A"/>',
+        f'<text x="18" y="19" fill="#E7E5DF" font-family="JetBrainsMono Nerd Font, JetBrains Mono, monospace" font-size="13">{series_a}</text>',
+        '<circle cx="290" cy="14" r="4.5" fill="#A9A9A5"/>',
+        f'<text x="302" y="19" fill="#A9A9A5" font-family="JetBrainsMono Nerd Font, JetBrains Mono, monospace" font-size="13">{series_b}</text>',
+    ]
+
+    for idx, g in enumerate(groups):
+        y0 = top_pad + idx * row_h
+        if idx > 0:
+            parts.append(
+                f'<line x1="0" y1="{y0:.1f}" x2="{width}" y2="{y0:.1f}" '
+                'stroke="#232428" stroke-width="1" stroke-dasharray="2 6"/>'
+            )
+        label = _esc(g.get("label", ""))
+        a_val = float(g.get("a_val", 0))
+        b_val = float(g.get("b_val", 0))
+        max_v = float(g.get("max", max(a_val, b_val, 1.0)))
+        a_txt = _esc(g.get("a_text", str(a_val)))
+        b_txt = _esc(g.get("b_text", str(b_val)))
+        b_tone = "#DC143C" if g.get("b_alert") else "#A9A9A5"
+
+        parts.append(
+            f'<text x="0" y="{y0 + 48:.1f}" fill="#F2F2F0" '
+            'font-family="Inter, -apple-system, sans-serif" font-size="19" font-weight="500">'
+            f"{label}</text>"
+        )
+
+        for row_idx, (val, txt, col) in enumerate(((a_val, a_txt, "#FFD60A"), (b_val, b_txt, b_tone))):
+            cy = y0 + (28 if row_idx == 0 else 56)
+            filled = max(1, round((val / max(max_v, 1e-6)) * total_dots)) if val > 0 else 0
+            for d in range(total_dots):
+                cx = bar_x0 + (d + 0.5) * dot_step
+                if d < filled:
+                    parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="3.8" fill="{col}"/>')
+                else:
+                    parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="1.4" fill="#2A2B2F"/>')
+            parts.append(
+                f'<text x="{width}" y="{cy + 5:.1f}" text-anchor="end" fill="{col}" '
+                'font-family="JetBrainsMono Nerd Font, JetBrains Mono, monospace" font-size="16" font-weight="700">'
+                f"{txt}</text>"
+            )
+
+    return (
+        f'<svg class="chart-svg" width="{width}" height="{h}" viewBox="0 0 {width} {h}" '
+        f'xmlns="http://www.w3.org/2000/svg">{"".join(parts)}</svg>'
+    )
+
+
+def pareto_scatter_svg(
+    spec: dict[str, Any],
+    *,
+    width: int = 860,
+    height: int = 440,
+) -> str:
+    """Render a 2D dot-lattice scatter / Pareto frontier chart."""
+    points = spec.get("points", [])
+    if not points:
+        return ""
+    pad_l, pad_r, pad_t, pad_b = 76, 48, 34, 62
+    pw = width - pad_l - pad_r
+    ph = height - pad_t - pad_b
+    x_min = float(spec.get("x_min", 0.0))
+    x_max = float(spec.get("x_max", 100.0))
+    y_min = float(spec.get("y_min", 0.0))
+    y_max = float(spec.get("y_max", 100.0))
+    x_label = _esc(spec.get("x_label", "X"))
+    y_label = _esc(spec.get("y_label", "Y"))
+
+    def px(x: float) -> float:
+        return pad_l + ((x - x_min) / max(1e-6, x_max - x_min)) * pw
+
+    def py(y: float) -> float:
+        return pad_t + ph - ((y - y_min) / max(1e-6, y_max - y_min)) * ph
+
+    parts: list[str] = []
+    # Dot-lattice coordinate grid
+    grid_cols, grid_rows = 24, 12
+    for gx in range(grid_cols + 1):
+        cx = pad_l + (gx / grid_cols) * pw
+        for gy in range(grid_rows + 1):
+            cy = pad_t + (gy / grid_rows) * ph
+            parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="1.2" fill="#2A2B2F"/>')
+
+    # Crisp dotted axes
+    parts.append(
+        f'<line x1="{pad_l}" y1="{pad_t + ph}" x2="{pad_l + pw}" y2="{pad_t + ph}" '
+        'stroke="#70706E" stroke-width="1.4" stroke-dasharray="3 5"/>'
+    )
+    parts.append(
+        f'<line x1="{pad_l}" y1="{pad_t}" x2="{pad_l}" y2="{pad_t + ph}" '
+        'stroke="#70706E" stroke-width="1.4" stroke-dasharray="3 5"/>'
+    )
+
+    # Axis ticks (min, mid, max)
+    for frac in (0.0, 0.5, 1.0):
+        xv = x_min + frac * (x_max - x_min)
+        yv = y_min + frac * (y_max - y_min)
+        parts.append(
+            f'<text x="{px(xv):.1f}" y="{pad_t + ph + 24}" text-anchor="middle" fill="#70706E" '
+            f'font-family="JetBrainsMono Nerd Font, JetBrains Mono, monospace" font-size="12">{xv:g}</text>'
+        )
+        parts.append(
+            f'<text x="{pad_l - 14}" y="{py(yv) + 4:.1f}" text-anchor="end" fill="#70706E" '
+            f'font-family="JetBrainsMono Nerd Font, JetBrains Mono, monospace" font-size="12">{yv:g}</text>'
+        )
+
+    # Axis titles
+    parts.append(
+        f'<text x="{pad_l + pw / 2:.1f}" y="{height - 10}" text-anchor="middle" fill="#A9A9A5" '
+        'font-family="JetBrainsMono Nerd Font, JetBrains Mono, monospace" font-size="12" letter-spacing="1.8">'
+        f"{x_label}</text>"
+    )
+    parts.append(
+        f'<text x="18" y="{pad_t + ph / 2:.1f}" text-anchor="middle" fill="#A9A9A5" '
+        f'transform="rotate(-90 18 {pad_t + ph / 2:.1f})" '
+        'font-family="JetBrainsMono Nerd Font, JetBrains Mono, monospace" font-size="12" letter-spacing="1.8">'
+        f"{y_label}</text>"
+    )
+
+    # Optional arrow vector from baseline -> candidate
+    arrow = spec.get("arrow")
+    if isinstance(arrow, dict):
+        x1, y1 = px(float(arrow["x1"])), py(float(arrow["y1"]))
+        x2, y2 = px(float(arrow["x2"])), py(float(arrow["y2"]))
+        parts.append(
+            f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
+            'stroke="#FFD60A" stroke-width="2" stroke-dasharray="4 5" opacity="0.8"/>'
+        )
+
+    # Points
+    for pt in points:
+        cx = px(float(pt["x"]))
+        cy = py(float(pt["y"]))
+        tone = str(pt.get("tone", "bright"))
+        col = {"act": "#FFD60A", "alert": "#DC143C", "dim": "#70706E"}.get(tone, "#F2F2F0")
+        dx = float(pt.get("dx", 14))
+        dy = float(pt.get("dy", -12))
+        anchor = str(pt.get("anchor", "start"))
+        if tone in ("act", "alert"):
+            parts.append(
+                f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="14" fill="none" stroke="{col}" stroke-width="1.5" stroke-dasharray="2 3" opacity="0.85"/>'
+            )
+        parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="6.5" fill="{col}"/>')
+        parts.append(
+            f'<text x="{cx + dx:.1f}" y="{cy + dy:.1f}" text-anchor="{anchor}" fill="{col}" '
+            'font-family="JetBrainsMono Nerd Font, JetBrains Mono, monospace" font-size="15" font-weight="700">'
+            f"{_esc(pt.get('label', ''))}</text>"
+        )
+        sub = pt.get("sub")
+        if sub:
+            parts.append(
+                f'<text x="{cx + dx:.1f}" y="{cy + dy + 18:.1f}" text-anchor="{anchor}" fill="#A9A9A5" '
+                'font-family="JetBrainsMono Nerd Font, JetBrains Mono, monospace" font-size="12">'
+                f"{_esc(sub)}</text>"
+            )
+
+    return (
+        f'<svg class="chart-svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
+        f'xmlns="http://www.w3.org/2000/svg">{"".join(parts)}</svg>'
+    )
+
+
+def _render_charts_html(spec: dict[str, Any]) -> str:
+    """Visual-first 16:9 board: dot-matrix charts + high-res ASCII halftone art + dot hero KPI."""
+    eyebrow = _esc(spec.get("eyebrow", "DATA VISUALIZATION"))
+    title = _esc(spec.get("title", ""))
+    subtitle = _esc(spec.get("subtitle", ""))
+    hero_stat = str(spec.get("hero_stat", ""))
+    hero_label = _esc(spec.get("hero_label", ""))
+    watermark = _esc(spec.get("watermark", "@justinpbarnett"))
+    footer_kicker = _esc(spec.get("footer_kicker", "SIGNAL"))
+    footer_text = _esc(spec.get("footer_text", ""))
+
+    hero_svg = dot_text_svg(hero_stat, pitch=8.5, radius=3.0, color="#FFD60A") if hero_stat else ""
+    art_svg = _resolve_art_svg(spec, width=420, height=440)
+    bg_svg = ambient_dot_backdrop_svg(1500, 820)
+    wave = halftone_wave_svg(240, 66)
+
+    chart_width = 960 if art_svg else 1380
+    chart_svg = ""
+    chart_title = _esc(spec.get("chart_title", ""))
+    if spec.get("delta_chart"):
+        chart_svg = diverging_delta_chart_svg(spec["delta_chart"], width=chart_width, row_height=64)
+    elif spec.get("paired_bars"):
+        chart_svg = paired_dot_bars_svg(spec["paired_bars"], width=chart_width)
+    elif spec.get("scatter"):
+        chart_svg = pareto_scatter_svg(spec["scatter"], width=chart_width, height=450)
+
+    body_inner = (
+        f'<div class="body-split">'
+        f'<div class="chart-pane">{f"<div class=chart-label>{chart_title}</div>" if chart_title else ""}{chart_svg}</div>'
+        f'<div class="art-pane">{art_svg}<div class="art-caption mono">{_esc(spec.get("art_caption", ""))}</div></div>'
+        f"</div>"
+        if art_svg
+        else f'<div class="chart-pane">{f"<div class=chart-label>{chart_title}</div>" if chart_title else ""}{chart_svg}</div>'
+    )
+
+    return f"""<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><style>
+{_BASE_CSS}
+html, body {{ width: 1600px; height: 900px; }}
+.frame {{
+  width: 1600px; height: 900px; padding: 38px 46px; background: var(--bg);
+  display: flex; flex-direction: column;
+}}
+.board {{
+  flex: 1; background: var(--plane); border: 1px solid var(--edge);
+  display: flex; flex-direction: column;
+}}
+.header {{
+  display: flex; justify-content: space-between; align-items: flex-end;
+  padding: 30px 42px 24px 42px;
+}}
+.title {{ font-size: 38px; font-weight: 700; letter-spacing: -0.02em; color: var(--bright); margin: 8px 0 6px; }}
+.subtitle {{ font-size: 18px; color: var(--ink2); }}
+.hero-box {{
+  display: flex; flex-direction: column; align-items: flex-end; gap: 10px;
+  padding-left: 34px; border-left: 1px solid var(--edge);
+}}
+.hero-label {{ font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--dim); }}
+.body-split {{ flex: 1; display: grid; grid-template-columns: 1fr 410px; min-height: 0; }}
+.chart-pane {{
+  flex: 1; padding: 26px 42px; display: flex; flex-direction: column; justify-content: center; gap: 16px;
+}}
+.chart-label {{
+  font-family: var(--mono); font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--dim);
+}}
+.chart-svg {{ display: block; width: 100%; height: auto; }}
+.art-pane {{
+  border-left: 1px dotted var(--edge); background: #0E0F11;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  padding: 20px; gap: 14px;
+}}
+.art-svg {{ display: block; max-width: 100%; height: auto; }}
+.art-caption {{ font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--dim); }}
+.footer {{
+  background: var(--bg); padding: 16px 42px;
+  display: flex; justify-content: space-between; align-items: center; gap: 24px;
+}}
+.footer-left {{ display: flex; align-items: center; gap: 18px; }}
+.kicker {{
+  font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--act);
+  padding-right: 16px; border-right: 1px solid var(--edge); white-space: nowrap;
+}}
+.footer-text {{ font-size: 17px; color: var(--ink); }}
+.footer-right {{ display: flex; align-items: center; gap: 20px; }}
+</style></head>
+<body>
+  <div class="frame">
+    <div class="board board-dots">
+      {bg_svg}
+      <div class="fg-layer">
+      <div class="header">
+        <div>
+          <div class="eyebrow mono">{eyebrow}</div>
+          <div class="title">{title}</div>
+          <div class="subtitle">{subtitle}</div>
+        </div>
+        <div class="hero-box">
+          {hero_svg}
+          <div class="hero-label mono">{hero_label}</div>
+        </div>
+      </div>
+      <div class="rule"></div>
+      {body_inner}
+      <div class="rule"></div>
+      <div class="footer">
+        <div class="footer-left">
+          <span class="kicker mono">{footer_kicker}</span>
+          <span class="footer-text">{footer_text}</span>
+        </div>
+        <div class="footer-right">
+          <div>{wave}</div>
+          <div class="watermark mono">{watermark}</div>
+        </div>
+      </div>
       </div>
     </div>
   </div>
@@ -752,6 +1222,10 @@ def render_from_spec(spec: dict[str, Any], out_path: Path) -> list[Path]:
 
     if template == "scorecard":
         html_doc = _render_scorecard_html(spec)
+        _screenshot_html(chrome, html_doc, out_path, width=1600, height=900)
+        created.append(out_path)
+    elif template == "charts":
+        html_doc = _render_charts_html(spec)
         _screenshot_html(chrome, html_doc, out_path, width=1600, height=900)
         created.append(out_path)
     elif template == "deck":

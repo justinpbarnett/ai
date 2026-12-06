@@ -1,63 +1,62 @@
 # X Build-in-Public Formula Reference
 
-Core thesis (for accounts under 10K followers): **bookmarks > likes** is the strongest signal of lasting value. Replies create momentary buzz; bookmarks prove a stranger felt loss aversion (*"If I scroll past this table/checklist/command, I might never find it again"*).
+Core thesis (for accounts under 10K followers): **bookmarks per 100 likes** is the clearest signal of lasting value. Replies create momentary buzz; bookmarks prove a stranger felt loss aversion (*"If I scroll past this table/checklist/command, I might never find it again"*).
 
-Sell the quarter-inch hole (the reader's outcome), never the quarter-inch drill (your diary).
+Combine **reader outcome first** ("the quarter-inch hole") with **first-hand builder proof second** (*"I just tested this on..."*). Generic advice dies at 800 views; real first-hand numbers earn saves and follows.
 
 ## 1. Three 3-second hook patterns (first 3 lines)
 
-Start by replacing `I` with `you` in the opening 2 beats. Pick one pattern:
+Start line 1 about the reader (`you`/`your`), then ground line 2 in your real test/run:
 
 1. **Challenge a common belief (pattern interrupt)**
-   - Pattern: `Most builders think [common approach] fixes [problem]. Here is why [unexpected approach] actually beats it:`
-   - Example: `Most teams upgrade to a pricier model when their coding agent stalls. Swapping your test loop beats a model swap by 16 points:`
+   - Pattern: `Stop [common habit]. I just tested [thing] on [setup] and [surprising opposite result]. Here's what to check instead:`
+   - Example: `Stop picking your local LLM quant by tok/s and perplexity. I just tested a 3-bit quant on my RTX 3090 that ran 1.35x faster and still finished coding tasks 23% slower.`
 
 2. **Show a surprising concrete number (proof-first)**
-   - Pattern: `[Concrete stat]. [Second stat]. [Sharp takeaway that explains why]:`
-   - Example: `73.3% on SWE-bench Pro. 1 single RTX 3090. $0 in API calls. Here is the exact 4-slot setup:`
+   - Pattern: `[Concrete stat]. [Second stat]. [Sharp takeaway for your setup]:`
+   - Example: `10/12 solved. 1 single RTX 3090. $0 in API calls. Here's the exact 4-slot setup you can copy:`
 
 3. **Offer a clear reader result (direct utility)**
-   - Pattern: `Stop [wasted effort]. Use this [N]-step [table/checklist/setup] to get [specific result] in [timeframe]:`
-   - Example: `Stop letting local LLM batch jobs starve your live traffic. Use this 3-lane admission proxy to hold 0ms p0 wait times:`
+   - Pattern: `If you're [hitting problem], use this [N]-step [table/checklist/setup] to [specific result]:`
+   - Example: `If your team is drowning in AI agent PRs, split them into these 2 lanes so bug fixes review in 30 seconds:`
 
-## 2. Four bookmark-worthy formats
+## 2. Four bookmark-worthy formats + Pattern 26 x dot-matrix visuals
 
 Package the session's insight into at least one reusable artifact:
 
-| Format | Best for | Build-in-public example |
+| Format | Best for | Renderer / Tool |
 | :--- | :--- | :--- |
-| **Comparison table** | Benchmarks, tradeoffs, before/after configs | Model/harness score + latency + cost matrix |
-| **Step-by-step checklist** | Debugging playbooks, setup sequences, guardrails | 5-step checklist to stop agent regressions |
-| **High-contrast visual / diagram** | Architecture, flowcharts, before/after state | Clean 3-box request-flow card or halftone cover |
-| **Short concrete how-to / clip** | UI wins, terminal workflows, speed demos | 20-second terminal or product demo clip |
+| **Comparison scorecard (`16:9`)** | Benchmarks, A/B tradeoffs, before/after configs | `scripts/render_card.py` (`template: "scorecard"`) |
+| **Vertical swipe deck (`1080x1920`)** | 4-8 step playbooks, architecture breakdowns | `scripts/render_card.py` (`template: "deck"`) |
+| **Step-by-step checklist** | Debugging playbooks, setup sequences, guardrails | Plain numbered list (`1.`..`4.`) inside post/thread |
+| **Short concrete clip** | UI wins, terminal workflows, speed demos | `/demo-video` or clean 20s terminal capture |
 
-Never use cheap bookmark bait (`"100 AI tools you MUST save!"`, `"Bookmark this thread"`). Real utility earns saves; bait gets saved and forgotten.
+Visual signature (**Pattern 26 x RAVEN dot-matrix**): `#0B0C0E` structural ground, `#141517` card plane, `#F2F2F0` bright ink, `#70706E` dim, `#FFD60A` electric yellow act accent (<10% of surface, only on the hero dot-matrix number or winning signal), optional `#DC143C` crimson for regressions, dotted rules, dot-strip progress gauges, subtle halftone lattice accent, and clean `@handle` watermark on every card/slide.
 
-## 3. Format sizing
+Never use cheap bookmark bait (`"100 AI tools you MUST save!"`, `"Bookmark this thread"`). Real utility earns saves.
 
-- **`post` (short):** 1 standalone post, strictly `<= 280` chars (aim `160-255` chars). Best paired with a crisp table screenshot, terminal snippet, or diagram card.
-- **`post --long`:** 400-900 chars (X Premium long post). Opening 2 beats must stand on their own above the `"Show more"` fold (`<= 240` chars before the first blank line), followed by a tight numbered checklist or mini table.
-- **`thread`:** 3-7 posts separated by `---`, every post `<= 280` chars:
-  - Post 1: Reader-first hook + concrete promise/proof (no `"1/7"` clutter needed; clear standalone value).
-  - Posts 2-(N-1): One beat or step per post; at least one post delivers the reusable checklist, table, or exact command.
-  - Final post: Crisp takeaway or decision rule (no begging for likes/retweets).
-- **`article`:** 800-1,800 words:
-  - Headline: 4-11 word declarative or practical How/Why statement (never an academic question).
-  - Beat 1 (`<= 20w`) + Beat 2 (`<= 30w`): reader-first hook + tension/stakes.
-  - Body: Grade 5-7 readability (`FK <= 7.8`, `Ease >= 68`), 1-2 sentence visual beats (`>= 40%` 1-sentence beats, `P90 <= 60w`), `##` subheadings every ~180-220 words, plus at least one markdown comparison table or numbered checklist.
-  - Companion teasers: 3 distinct `<= 280`-char posts (`proof_first`, `pattern_interrupt`, `direct_takeaway`).
+## 3. Format sizing & winner-extension loop
 
-## 4. Turning views into followers
+- **`post` (short):** strictly `<= 280` chars (aim `160-255`). Pair with a 16:9 scorecard PNG.
+- **`post --long` / `quote <url>`:** `400-900` chars. Keep the opening hook + key proof cleanly above the `240`-char `"Show more"` fold. Quote-reposting trending launches with your own independent test borrows active distribution without spam.
+- **`thread`:** 3-7 posts separated by `---`, every post `<= 280` chars.
+- **`deck`:** Short punchy intro post (`<= 280` chars) + 4-8 vertical `1080x1920` carousel slides (`SWIPE ->` footer + `@handle` watermark on every slide).
+- **`v2` / self-quote follow-up:** When a post earns strong bookmarks per 100 likes, don't abandon it:
+  1. **Self-quote** it days later with fresh follow-up data (e.g., adding the control run or V2 results).
+  2. **Ship a V2 full edition** turning a breakout insight into a scorecard, vertical deck, or Essai X Article.
+- **`article`:** 800-1,800 words (Grade 5-7, `FK <= 7.8`, `Ease >= 68`, `>= 40%` 1S beats, `P90 <= 60w`, `##` every ~200w, >=1 markdown table/checklist, plus 3 `<= 280`-char companion teasers).
 
-Views without attribution leak followers:
-- On standalone charts, tables, or diagrams, include a clean, subtle handle/brand watermark so screenshots carry your name when reshared.
-- Keep profile photo, banner, bio, pinned post, and recent posts aligned so a stranger knows what you build in 3 seconds.
+## 4. Profile & conversion hygiene (3-second test)
+
+- Keep a **4-line pinned intro post** + real human photo, refreshed at major milestones: *who you are / what you build / concrete proof / who you want to connect with*.
+- Stamp a subtle `@handle` watermark on every standalone card and carousel slide so reshares bring visitors back to your profile.
+- Track results in a lightweight ledger (`date`, `url`, `format`, `views`, `likes`, `bookmarks`, `bm_per_100_likes`, `v2_status`) — double down on formats scoring `>= 50` bookmarks per 100 likes.
 
 ## 5. 30-second pre-post checklist
 
-1. Are the first 3 lines about the reader (`you`/`your`) instead of me?
+1. Does line 1 speak to the reader (`you`/`your`) and line 2 ground it in first-hand proof?
 2. Does the hook challenge a belief, show a surprising number, or promise a specific result?
-3. Is there a concrete table, checklist, command, or visual a stranger would hate to lose?
+3. Is there a concrete table, checklist, command, or Pattern 26 visual card a stranger would hate to lose?
 4. Are all numbers, quotes, and behaviors verified from this session (zero fabrication)?
 5. Is every private repo, client name, local path, IP, secret, and embargo stripped?
 6. Zero emdashes, zero hashtags, zero emojis, zero cheap bookmark bait, zero AI-slop tells?

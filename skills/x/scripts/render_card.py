@@ -147,6 +147,191 @@ def dot_strip_html(filled: int, total: int, *, tone: str = "bright") -> str:
     return f'<span class="dot-strip">{"".join(dots)}</span>'
 
 
+def halftone_from_map(
+    map_path: str | Path,
+    *,
+    target_width: int = 560,
+    target_height: int = 320,
+    accent: str = "#FFD60A",
+    accent_level: int = 9,
+) -> str:
+    """Render a 1-9 continuous halftone .map.txt (from ascii-art/photo_halftone.py) as crisp SVG dots."""
+    lines = [ln.rstrip("\r\n") for ln in Path(map_path).read_text(encoding="utf-8").splitlines()]
+    lines = [ln for ln in lines if ln.strip() != ""]
+    if not lines:
+        return ""
+    rows = len(lines)
+    cols = max(len(ln) for ln in lines)
+    pitch = min(target_width / max(1, cols), target_height / max(1, rows))
+    w = cols * pitch
+    h = rows * pitch
+    max_r = pitch * 0.48
+    circles: list[str] = []
+    for r, ln in enumerate(lines):
+        cy = (r + 0.5) * pitch
+        for c, ch in enumerate(ln):
+            if ch == " " or not ch.isdigit():
+                continue
+            lvl = int(ch)
+            if lvl <= 0:
+                continue
+            cx = (c + 0.5) * pitch
+            frac = lvl / 9.0
+            rad = max(0.55, max_r * (0.22 + 0.78 * (frac**0.82)))
+            if lvl >= accent_level:
+                fill = accent
+                op = "0.96"
+            elif lvl >= 7:
+                fill = "#FFFFFF"
+                op = "0.94"
+            elif lvl >= 4:
+                fill = "#F2F2F0"
+                op = f"{0.45 + 0.45 * frac:.2f}"
+            else:
+                fill = "#70706E"
+                op = f"{0.35 + 0.45 * frac:.2f}"
+            circles.append(
+                f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{rad:.2f}" fill="{fill}" opacity="{op}"/>'
+            )
+    return (
+        f'<svg class="art-svg" width="{w:.0f}" height="{h:.0f}" '
+        f'viewBox="0 0 {w:.1f} {h:.1f}" xmlns="http://www.w3.org/2000/svg">{"".join(circles)}</svg>'
+    )
+
+
+def procedural_dot_art_svg(
+    subject: str = "torus",
+    *,
+    width: int = 560,
+    height: int = 340,
+    pitch: float = 5.5,
+    accent: str = "#FFD60A",
+) -> str:
+    """Render high-res (~6,000 dot) 3D-shaded ASCII halftone subjects in pure stdlib Python."""
+    cols = max(20, int(width / pitch))
+    rows = max(16, int(height / pitch))
+    w = cols * pitch
+    h = rows * pitch
+    max_r = pitch * 0.46
+    circles: list[str] = []
+
+    if subject == "torus":
+        # Lit 3D torus rendered via analytic ray-surface normal approximation on high-res dot lattice.
+        # Light direction from upper-left-front.
+        lx, ly, lz = -0.55, -0.58, 0.60
+        r_major, r_tube = 0.62, 0.28
+        # Build z-buffer of shaded intensities across the dot grid.
+        zbuf: list[list[float]] = [[-1e9] * cols for _ in range(rows)]
+        ibuf: list[list[float]] = [[0.0] * cols for _ in range(rows)]
+        aspect = w / h
+        cos_a, sin_a = math.cos(0.68), math.sin(0.68)
+        cos_b, sin_b = math.cos(0.42), math.sin(0.42)
+        u_steps, v_steps = 220, 120
+        for iu in range(u_steps):
+            u = 2.0 * math.pi * iu / u_steps
+            cu, su = math.cos(u), math.sin(u)
+            for iv in range(v_steps):
+                v = 2.0 * math.pi * iv / v_steps
+                cv, sv = math.cos(v), math.sin(v)
+                x0 = (r_major + r_tube * cv) * cu
+                y0 = (r_major + r_tube * cv) * su
+                z0 = r_tube * sv
+                nx0, ny0, nz0 = cv * cu, cv * su, sv
+                # Rotate X then Y
+                y1 = y0 * cos_a - z0 * sin_a
+                z1 = y0 * sin_a + z0 * cos_a
+                x2 = x0 * cos_b + z1 * sin_b
+                z2 = -x0 * sin_b + z1 * cos_b
+                ny1 = ny0 * cos_a - nz0 * sin_a
+                nz1 = ny0 * sin_a + nz0 * cos_a
+                nx2 = nx0 * cos_b + nz1 * sin_b
+                nz2 = -nx0 * sin_b + nz1 * cos_b
+                persp = 2.6 / (2.9 - z2)
+                sx = (x2 * persp / aspect) * 0.46 + 0.50
+                sy = (y1 * persp) * 0.46 + 0.50
+                ci = int(sx * cols)
+                ri = int(sy * rows)
+                if 0 <= ci < cols and 0 <= ri < rows and z2 > zbuf[ri][ci]:
+                    zbuf[ri][ci] = z2
+                    diff = max(0.0, nx2 * lx + ny1 * ly + nz2 * lz)
+                    spec = max(0.0, diff) ** 5
+                    rim = (1.0 - max(0.0, nz2)) ** 2.2 * 0.35
+                    ibuf[ri][ci] = min(1.0, 0.14 + 0.78 * diff + 0.45 * spec + rim)
+        for r in range(rows):
+            cy = (r + 0.5) * pitch
+            for c in range(cols):
+                val = ibuf[r][c]
+                if val < 0.12:
+                    continue
+                cx = (c + 0.5) * pitch
+                rad = max(0.55, max_r * (0.20 + 0.80 * (val**0.85)))
+                if val > 0.90:
+                    fill, op = accent, "0.96"
+                elif val > 0.68:
+                    fill, op = "#FFFFFF", "0.92"
+                elif val > 0.36:
+                    fill, op = "#F2F2F0", f"{0.45 + 0.45 * val:.2f}"
+                else:
+                    fill, op = "#70706E", f"{0.35 + 0.45 * val:.2f}"
+                circles.append(
+                    f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{rad:.2f}" fill="{fill}" opacity="{op}"/>'
+                )
+    else:
+        # High-res 3D topographic Pareto ridge relief.
+        for r in range(rows):
+            ny = r / max(1, rows - 1)
+            cy = (r + 0.5) * pitch
+            for c in range(cols):
+                nx = c / max(1, cols - 1)
+                ridge = (
+                    0.50 * math.sin(nx * 7.5 + ny * 3.1) * math.cos(ny * 4.8 - nx * 2.2)
+                    + 0.30 * math.sin((nx * nx + ny * ny) * 10.0)
+                    + 0.20 * math.cos(nx * 14.0 - ny * 9.0)
+                )
+                envelope = math.sin(nx * math.pi) ** 0.55 * math.sin(ny * math.pi) ** 0.55
+                val = max(0.0, min(1.0, (0.52 + 0.52 * ridge) * envelope))
+                if val < 0.14:
+                    continue
+                cx = (c + 0.5) * pitch
+                rad = max(0.55, max_r * (0.20 + 0.80 * val))
+                if val > 0.83:
+                    fill, op = accent, "0.96"
+                elif val > 0.58:
+                    fill, op = "#F2F2F0", f"{0.55 + 0.40 * val:.2f}"
+                else:
+                    fill, op = "#70706E", f"{0.35 + 0.45 * val:.2f}"
+                circles.append(
+                    f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{rad:.2f}" fill="{fill}" opacity="{op}"/>'
+                )
+
+    return (
+        f'<svg class="art-svg" width="{w:.0f}" height="{h:.0f}" '
+        f'viewBox="0 0 {w:.1f} {h:.1f}" xmlns="http://www.w3.org/2000/svg">{"".join(circles)}</svg>'
+    )
+
+
+def _resolve_art_svg(spec: dict[str, Any], *, width: int, height: int) -> str:
+    art_map = spec.get("art_map")
+    if art_map and Path(str(art_map)).is_file():
+        return halftone_from_map(
+            str(art_map),
+            target_width=width,
+            target_height=height,
+            accent=str(spec.get("art_accent", "#FFD60A")),
+            accent_level=int(spec.get("art_accent_level", 9)),
+        )
+    art_subject = str(spec.get("art_subject", "")).strip().lower()
+    if art_subject:
+        return procedural_dot_art_svg(
+            art_subject,
+            width=width,
+            height=height,
+            pitch=float(spec.get("art_pitch", 5.5)),
+            accent=str(spec.get("art_accent", "#FFD60A")),
+        )
+    return ""
+
+
 def halftone_wave_svg(width: int = 320, height: int = 120, *, accent: str = "#FFD60A") -> str:
     """Generate a subtle RAVEN-inspired dot-lattice topographic halftone accent."""
     pitch_x = 12
@@ -259,6 +444,7 @@ def _render_scorecard_html(spec: dict[str, Any]) -> str:
     rows = spec.get("rows", [])
 
     hero_svg = dot_text_svg(hero_stat, pitch=8.5, radius=3.0, color="#FFD60A") if hero_stat else ""
+    art_svg = _resolve_art_svg(spec, width=420, height=440)
     wave = halftone_wave_svg(260, 74)
 
     head_cells = "".join(
@@ -308,6 +494,17 @@ html, body {{ width: 1600px; height: 900px; }}
 }}
 .hero-label {{ font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--dim); }}
 .table-wrap {{ flex: 1; padding: 24px 42px 20px 42px; display: flex; flex-direction: column; justify-content: center; }}
+.body-split {{
+  flex: 1; display: grid; grid-template-columns: 1fr 390px; min-height: 0;
+}}
+.art-pane {{
+  border-left: 1px dotted var(--edge);
+  background: #0E0F11;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  padding: 20px; gap: 12px;
+}}
+.art-caption {{ font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--dim); }}
+.art-svg {{ display: block; max-width: 100%; height: auto; }}
 table {{ width: 100%; border-collapse: collapse; }}
 th {{
   text-align: left; font-size: 13px; letter-spacing: 0.12em; text-transform: uppercase;
@@ -352,12 +549,11 @@ tr.row-emph {{ background: rgba(255, 255, 255, 0.018); }}
         </div>
       </div>
       <div class="rule"></div>
-      <div class="table-wrap">
-        <table>
-          <thead><tr>{head_cells}</tr></thead>
-          <tbody>{"".join(body_rows)}</tbody>
-        </table>
-      </div>
+      {
+          f'<div class="body-split"><div class="table-wrap"><table><thead><tr>{head_cells}</tr></thead><tbody>{"".join(body_rows)}</tbody></table></div><div class="art-pane">{art_svg}<div class="art-caption mono">{_esc(spec.get("art_caption", ""))}</div></div></div>'
+          if art_svg
+          else f'<div class="table-wrap"><table><thead><tr>{head_cells}</tr></thead><tbody>{"".join(body_rows)}</tbody></table></div>'
+      }
       <div class="rule"></div>
       <div class="footer">
         <div class="footer-left">
@@ -395,7 +591,8 @@ def _render_deck_slide_html(
     step_badge = dot_text_svg(f"{index:02d}/{total:02d}", pitch=6.0, radius=2.2, color="#FFD60A")
     progress = dot_strip_html(index, total, tone="act")
     hero_svg = dot_text_svg(hero_stat, pitch=14.5, radius=5.2, color="#FFD60A") if hero_stat else ""
-    top_wave = halftone_wave_svg(970, 150)
+    art_svg = _resolve_art_svg(slide, width=880, height=520)
+    top_wave = halftone_wave_svg(970, 150) if not art_svg else ""
     wave = halftone_wave_svg(320, 96)
 
     bullets_html = ""
@@ -446,6 +643,18 @@ html, body {{ width: 1080px; height: 1920px; }}
   opacity: 0.72;
   line-height: 0;
 }}
+.slide-art {{
+  background: #0D0E10;
+  border: 1px solid var(--edge);
+  padding: 28px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+}}
+.art-svg {{ display: block; max-width: 100%; height: auto; }}
+.art-caption {{ font-size: 14px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--dim); }}
 .cover-title {{ font-size: 78px; font-weight: 700; line-height: 1.06; letter-spacing: -0.025em; color: var(--bright); }}
 .step-title {{ font-size: 60px; font-weight: 700; line-height: 1.1; letter-spacing: -0.02em; color: var(--bright); }}
 .subtitle {{ font-size: 34px; line-height: 1.42; color: var(--ink2); }}
@@ -489,10 +698,11 @@ html, body {{ width: 1080px; height: 1920px; }}
           <div>{step_badge}</div>
         </div>
         <div class="rule"></div>
-        <div class="top-wave">{top_wave}</div>
+        {f'<div class="top-wave">{top_wave}</div>' if top_wave else ""}
       </div>
 
       <div class="main">
+        {f'<div class="slide-art">{art_svg}<div class="art-caption mono">{_esc(slide.get("art_caption", ""))}</div></div>' if art_svg else ""}
         <div class="{"cover-title" if kind == "cover" else "step-title"}">{title}</div>
         {f'<div class="subtitle">{subtitle}</div>' if subtitle else ""}
         {f'<div class="hero-wrap">{hero_svg}<div class="hero-label mono">{hero_label}</div></div>' if hero_svg else ""}

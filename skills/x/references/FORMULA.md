@@ -43,7 +43,9 @@ Start about the reader (`you`/`your`) in plain, casual talk, then ground line 2 
 | **Vertical data deck (`1080x1920`)** | 3-6 slide visual playbooks (charts > bullets) | `scripts/render_card.py` (`template: "deck"` with `delta_chart`/`paired_bars`/`scatter`/`art_map`) |
 | **Short concrete clip** | UI wins, terminal workflows, speed demos | `/demo-video` or clean 20s terminal capture |
 
-Visual signature (**Pattern 26 §4.1 x RAVEN dot-matrix**): `#0B0C0E` structural ground, `#141517` dot-grid plane with subtle abstract topographic dot-contour backdrop, `#F2F2F0` bright ink, `#70706E` dim, `#FFD60A` electric yellow act accent (<10% of surface, only on the 5x7 dot-matrix hero number, gains, or Pareto leader), `#DC143C` crimson for regressions/traps, dotted rules, dot-strip gauges, high-res `photo_halftone.py` or 3D procedural dot-art subjects, and clean `@handle` watermark on every card/slide.
+Visual signature (**Pattern 26 §4.1 x RAVEN dot-matrix**): `#0B0C0E` structural ground, `#141517` dot-grid plane with subtle abstract topographic dot-contour backdrop, `#F2F2F0` bright ink, `#70706E` dim, `#FFD60A` electric yellow act accent (<10% of surface, only on the 5x7 dot-matrix hero number, gains, or Pareto leader), `#DC143C` crimson for regressions/traps, dotted rules, dot-strip gauges, **high-res ASCII dot-art subjects (`photo_halftone.py` or procedural dot-art — prefer dot-art over raw photoreal renders)**, and clean `@handle` watermark on every card/slide.
+
+**Phone-first simplicity (`375px` rule):** 99% of X readers view horizontal graphics on a phone screen. Strip corner badges/tooltips and lower-third summary text, keep text inside graphics minimal (or zero when surrounding post/article prose explains the visual), and scale any remaining labels up so every element reads cleanly when downscaled to `375px` wide.
 
 Never use cheap bookmark bait (`"100 AI tools you MUST save!"`, `"Bookmark this thread"`). Real utility earns saves.
 

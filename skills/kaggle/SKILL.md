@@ -18,7 +18,7 @@ Before spawning any competitor, lock five concrete inputs:
 3. **Hard DQ Gates (binary — any failure = `0.0 / DQ`):**
    - Exact shell commands that must exit `0` (build, typecheck, lint, test suite).
    - Zero stubs, TODOs, unrequested destructive diffs, or broken existing tests.
-   - **Visual/Runtime Gate (mandatory for UI, graphics, or CAD/PCB tasks):** Every submission must produce real rendered screenshots covering realistic messy edge-case payloads (long text, markdown, URLs, narrow + wide viewports; plus target display downscale such as `600px` wide for static social cards). Judges inspect every screenshot directly via `read_file`; raw unrendered syntax, clipped/overflowing text, or broken controls is an instant DQ.
+   - **Visual/Runtime Gate (mandatory for UI, graphics, or CAD/PCB tasks):** Every submission must produce real rendered screenshots covering realistic messy edge-case payloads (long text, markdown, URLs, narrow + wide viewports; plus a `375px`-wide phone downscale for static social cards). Judges inspect every screenshot directly via `read_file`; raw unrendered syntax, clipped/overflowing text, tiny cluttered card chrome, or broken controls is an instant DQ.
 4. **Weighted 10-Point Rubric:** Pick a domain preset from [`references/rubrics.md`](references/rubrics.md) (weights summing to `1.0`).
 5. **Target & Bounds:** Passing bar `>= 9.0 / 10.0` with `0 DQs`, `max_rounds = 3` (2 for fast visual/perf runs, higher for overnight runs), `prune_to = 2` after Round 1 when `N >= 3`, and landing policy (default: stage winning branch/PR and ask before merging to `main`).
 

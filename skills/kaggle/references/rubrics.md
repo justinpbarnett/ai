@@ -21,7 +21,7 @@ Any single failure sets the entry's total score to `0.0` (`dq: true`):
 2. Existing or newly required test suite fails or skips assertions.
 3. Leaves `TODO` / `FIXME` / placeholder stubs or reverts unrelated files.
 4. Self-reported passing outputs contradict independent re-execution.
-5. **(UI / Visual / CAD / Graphic tasks)** Missing real rendered screenshots, or rendered screenshots show raw unrendered markdown/syntax, clipped/overflowing text, broken interactive controls, or overlapping geometry. For static graphics/cards destined for feeds (e.g., X/social), also inspect a `600px`-wide downscaled render via `read_file` to catch illegible micro-labels.
+5. **(UI / Visual / CAD / Graphic tasks)** Missing real rendered screenshots, or rendered screenshots show raw unrendered markdown/syntax, clipped/overflowing text, broken interactive controls, or overlapping geometry. For static graphics/cards destined for feeds (e.g., X/social), also inspect a **`375px`-wide phone downscale** via `read_file` — penalize/DQ cluttered corner badges, lower-third caption strips, or tiny prose that fails phone legibility.
 
 ## Blockers vs. Nits (Anti-Drift Rule)
 

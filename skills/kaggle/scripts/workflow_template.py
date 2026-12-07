@@ -271,7 +271,7 @@ for rnd in range(1, MAX_ROUNDS + 1):
         f"- Separate real `blockers` (spec violations, correctness/security bugs, visual breaks) from optional `nits`.\n"
         f"- For Round 2+, check each entry's `prior_blockers` first and list any still-unfixed ones in `unclosed_blockers`.\n"
         f"- Stay tight (<= 20 tool calls): rely on the staged `diff_file`, `dq_log`, and `screenshots` instead of re-running DQ commands.\n"
-        f"- For screenshots, inspect every image with `read_file` (and check readability at target display width, e.g. 600px for cards).\n\n"
+        f"- For screenshots, inspect every image with `read_file` (and check readability at `375px` phone width for static cards — penalize cluttered corner chrome or tiny prose).\n\n"
         f"## Anonymized Entries\n{packet_json}"
     )
 

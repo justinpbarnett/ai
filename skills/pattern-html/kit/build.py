@@ -8,7 +8,8 @@
 
 Placeholders are replaced in place. PATH is relative to the file that holds the placeholder.
 
-    {{kit:style.css}}    a text file from this kit, its own placeholders filled
+    {{kit:style.css}}    a text file from this kit, its own placeholders filled (JS files are escaped like {{js:PATH}})
+    {{kit:dot-motion.js}} deterministic dot-matrix motion primitives custom elements from this kit
     {{css:PATH}}         a stylesheet of your own, its own placeholders filled
     {{js:PATH}}          a script
     {{img:PATH}}         an image, as a data URI for src="..."
@@ -133,7 +134,10 @@ def expand(text, base, src, including=()):
         if kind == "fact":
             return fact(name, src, what)
         if kind == "kit":
-            return expand_file(KIT / name, KIT, f"kit/{name}", src, what, including)
+            path = KIT / name
+            if path.suffix.lower() == ".js":
+                return re.sub(r"</(script)", r"<\\/\1", read(path, src, what), flags=re.I)
+            return expand_file(path, KIT, f"kit/{name}", src, what, including)
         if kind == "draw":
             script, _, arg = name.partition("#")
             return draw(base / script, arg, src)

@@ -43,6 +43,7 @@ Settle three things before writing: the page's **name** (one to three words), it
 - A photograph or a screenshot, with or without pins and notes: [FIGURES.md](FIGURES.md)
 - A drawing of a thing, a section, a diagram of an idea, or a chart: [DIAGRAMS.md](DIAGRAMS.md)
 - Buttons, fields, a live result, or an app that serves its own CSS: [CONTROLS.md](CONTROLS.md)
+- Deterministic dot-matrix motion primitives (`<dot-bar>`, `<dot-confirm>`, `<dot-orb>`, `<dot-reveal>`, `<dot-topo>`): include `<script>{{kit:dot-motion.js}}</script>` (demo and markup in `KIT/dot-motion-demo.tmpl.html`).
 
 A part the specimen lacks is composed from the tokens in a second `<style>` in the template: `--ground`, `--ink`, `--muted`, `--rule`, `--act`, `--ok`, `--caution`, `--fault`, and the two faces `--mark` and `--read`.
 

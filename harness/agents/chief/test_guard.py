@@ -228,6 +228,74 @@ def test_write_file_denies_missing_path() -> None:
     assert res["decision"] == "deny"
 
 
+def test_edit_file_allows_artifact_dir_and_tmp(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    artifacts = tmp_path / "artifacts"
+    for path in (
+        str(artifacts / "flight-board.md"),
+        str(repo / "tmp" / "draft.md"),
+        "tmp/draft.md",
+        "/tmp/chief-draft.md",
+    ):
+        res = guard.evaluate(
+            _payload(
+                "edit_file",
+                {"Path": path, "Target": "old", "Replacement": "new"},
+                workspace_paths=[str(repo)],
+                artifact_dir=str(artifacts),
+                cwd=str(repo),
+            )
+        )
+        assert res == {"decision": "allow"}, f"expected allow for {path}"
+
+
+def test_edit_file_denies_traversal_symlink_and_missing_path(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    tmp_dir = repo / "tmp"
+    src_dir = repo / "src"
+    tmp_dir.mkdir(parents=True)
+    src_dir.mkdir(parents=True)
+    escape = tmp_dir / "link_to_src"
+    escape.symlink_to(src_dir)
+
+    for args in (
+        {"Target": "a", "Replacement": "b"},
+        {"Path": f"{repo}/tmp/../src/evil.py", "Target": "a", "Replacement": "b"},
+        {"Path": "/tmp/../etc/evil.conf", "Target": "a", "Replacement": "b"},
+        {"Path": str(escape / "evil.py"), "Target": "a", "Replacement": "b"},
+    ):
+        res = guard.evaluate(
+            _payload(
+                "edit_file",
+                args,
+                workspace_paths=[str(repo)],
+                artifact_dir=str(tmp_path / "artifacts"),
+                cwd=str(repo),
+            )
+        )
+        assert res["decision"] == "deny", f"expected deny for {args}"
+
+
+def test_worker_agent_does_not_hardcode_model() -> None:
+    """Prevent hardcoded frontmatter `model:` from overriding invoke_subagent Model."""
+    worker_md = (GUARD_DIR.parent / "worker" / "agent.md").read_text(encoding="utf-8")
+    frontmatter = worker_md.split("---", 2)[1]
+    assert not any(
+        line.strip().startswith("model:") for line in frontmatter.splitlines()
+    )
+
+
+def test_agents_dir_has_no_personal_machine_paths() -> None:
+    """Block personal home directory paths from leaking into public agent configs."""
+    agents_root = GUARD_DIR.parent
+    for path in agents_root.rglob("*"):
+        if not path.is_file() or "__pycache__" in path.parts or path.name == "test_guard.py":
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        assert "/Users/" not in text, f"Personal macOS path found in {path}"
+        assert "/home/" not in text, f"Personal Linux path found in {path}"
+
+
 def test_allows_when_transcript_belongs_to_spawned_subagent(tmp_path: Path) -> None:
     transcript = tmp_path / "transcript.jsonl"
     transcript.write_text(

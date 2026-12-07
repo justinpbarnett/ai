@@ -4,9 +4,8 @@
 Reads Antigravity PreToolUse camelCase JSON from stdin and writes a JSON
 decision to stdout:
 - `run_command`: always deny (redirect to `worker` subagent)
-- `edit_file`: always deny (redirect to `worker` subagent)
-- `write_file`: allow only inside `artifactDirectoryPath`, `<workspace>/tmp/`,
-  or `/tmp/`; otherwise deny (redirect to `worker` subagent)
+- `edit_file` / `write_file`: allow only inside `artifactDirectoryPath`,
+  `<workspace>/tmp/`, or `/tmp/`; otherwise deny (redirect to `worker` subagent)
 - all other tools: allow
 """
 
@@ -23,8 +22,8 @@ RUN_COMMAND_DENY_REASON = (
     "Dispatch a `worker` subagent via `invoke_subagent` and return control immediately."
 )
 EDIT_FILE_DENY_REASON = (
-    "Chief mode never edits files inline. "
-    "Dispatch a `worker` subagent via `invoke_subagent` and return control immediately."
+    "Chief mode only edits artifacts, `<workspace>/tmp/`, or `/tmp/`. "
+    "Dispatch a `worker` subagent via `invoke_subagent` for project file edits."
 )
 WRITE_FILE_DENY_REASON = (
     "Chief mode only writes to artifacts, `<workspace>/tmp/`, or `/tmp/`. "
@@ -101,7 +100,7 @@ def _resolve_target_path(raw_path: str, payload: dict[str, Any]) -> Path | None:
     return (_resolve_dir(base) / expanded).resolve(strict=False)
 
 
-def _is_write_allowed(args: dict[str, Any], payload: dict[str, Any]) -> bool:
+def _is_allowed_path(args: dict[str, Any], payload: dict[str, Any]) -> bool:
     raw_path = args.get("Path")
     if raw_path is None:
         raw_path = args.get("path")
@@ -135,11 +134,14 @@ def evaluate(payload: dict[str, Any]) -> dict[str, str]:
         return {"decision": "deny", "reason": RUN_COMMAND_DENY_REASON}
 
     if name == "edit_file":
+        args = tool_call.get("args")
+        if isinstance(args, dict) and _is_allowed_path(args, payload):
+            return {"decision": "allow"}
         return {"decision": "deny", "reason": EDIT_FILE_DENY_REASON}
 
     if name == "write_file":
         args = tool_call.get("args")
-        if isinstance(args, dict) and _is_write_allowed(args, payload):
+        if isinstance(args, dict) and _is_allowed_path(args, payload):
             return {"decision": "allow"}
         return {"decision": "deny", "reason": WRITE_FILE_DENY_REASON}
 

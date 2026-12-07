@@ -33,3 +33,7 @@ Draft Jira comments and replies in chat with the exact wording for me to post my
 ## Rewrites
 
 When asked for a shorter, Slack, or plain-language version, reply with only that text—no preamble or extra versions.
+
+## Copyable drafts
+
+Whenever drafting a prompt, DM, post, comment, or other copyable prose longer than a few lines, write it to a `tmp/` file in the active workspace (or `/tmp/` if outside a workspace) and link the file so I can copy it cleanly.

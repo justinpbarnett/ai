@@ -13,13 +13,23 @@ Zero Python third-party dependencies (stdlib + headless Chrome/Chromium).
 from __future__ import annotations
 
 import argparse
+import base64
+import threading
+import functools
 import html
 import json
 import math
 import os
+import queue
+import re
+import select
 import shutil
+import signal
+import socket
+import struct
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -73,7 +83,30 @@ _FONT_5X7: dict[str, tuple[str, ...]] = {
     " ": ("...", "...", "...", "...", "...", "...", "..."),
 }
 
+_CHROME_COMMON_FLAGS: tuple[str, ...] = (
+    "--headless=new",
+    "--disable-gpu",
+    "--hide-scrollbars",
+    "--force-device-scale-factor=2",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--use-mock-keychain",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--disable-sync",
+    "--metrics-recording-only",
+    "--disable-default-apps",
+    "--disable-component-update",
+    "--disable-crash-reporter",
+    "--disable-breakpad",
+    "--mute-audio",
+)
 
+_DEFAULT_POOL_SIZE = 3
+_WS_URL_RE = re.compile(r"(ws://127\.0\.0\.1:\d+/devtools/browser/\S+)")
+
+
+@functools.lru_cache(maxsize=1)
 def _find_chrome() -> str:
     candidates = [
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -88,6 +121,73 @@ def _find_chrome() -> str:
     raise RuntimeError("No headless Chrome/Chromium binary found.")
 
 
+def _fmt10(val_10: int) -> str:
+    """Format an integer tenths-of-a-pixel coordinate compactly."""
+    if val_10 % 10 == 0:
+        return str(val_10 // 10)
+    if val_10 < 0:
+        q, r = divmod(-val_10, 10)
+        return f"-{q}.{r}"
+    q, r = divmod(val_10, 10)
+    return f"{q}.{r}"
+
+
+def _fmt_num(val: float, digits: int = 3) -> str:
+    """Format a float cleanly without redundant trailing zeros."""
+    s = f"{val:.{digits}f}".rstrip("0").rstrip(".")
+    return "0" if s in ("", "-0") else s
+
+
+def _encode_dot_path_d(coords_10: list[tuple[int, int]]) -> str:
+    """Encode integer-tenths dot centers as zero-length subpaths for round linecaps."""
+    if not coords_10:
+        return ""
+    px, py = coords_10[0]
+    segs: list[str] = [f"M{_fmt10(px)}{'' if py < 0 else ' '}{_fmt10(py)}z"]
+    for x, y in coords_10[1:]:
+        dx = x - px
+        dy = y - py
+        rel = f"m{_fmt10(dx)}{'' if dy < 0 else ' '}{_fmt10(dy)}z"
+        abs_ = f"M{_fmt10(x)}{'' if y < 0 else ' '}{_fmt10(y)}z"
+        segs.append(rel if len(rel) <= len(abs_) else abs_)
+        px, py = x, y
+    return "".join(segs)
+
+
+def _encode_grid_path_d(cells: list[tuple[int, int]]) -> str:
+    """Encode integer (col, row) grid centers as minimal zero-length subpaths."""
+    if not cells:
+        return ""
+    px, py = cells[0]
+    segs: list[str] = [f"M{px} {py}z"]
+    for x, y in cells[1:]:
+        dx = x - px
+        dy = y - py
+        rel = f"m{dx}{'' if dy < 0 else ' '}{dy}z"
+        abs_ = f"M{x} {y}z"
+        segs.append(rel if len(rel) <= len(abs_) else abs_)
+        px, py = x, y
+    return "".join(segs)
+
+
+def _dots_to_paths(
+    buckets: dict[tuple[str, str, str], list[tuple[int, int]]],
+    *,
+    grid_units: bool = False,
+) -> str:
+    """Render grouped (fill, opacity, stroke_width) dot buckets as compact SVG <path> elements."""
+    encoder = _encode_grid_path_d if grid_units else _encode_dot_path_d
+    out: list[str] = []
+    for (fill, op, sw), coords in buckets.items():
+        if not coords:
+            continue
+        d = encoder(coords)
+        op_attr = f' opacity="{op}"' if op else ""
+        out.append(f'<path stroke="{fill}" stroke-width="{sw}"{op_attr} d="{d}"/>')
+    return "".join(out)
+
+
+@functools.lru_cache(maxsize=64)
 def dot_text_svg(
     text: str,
     *,
@@ -110,29 +210,31 @@ def dot_text_svg(
     rows = 7
     width = cols * pitch
     height = rows * pitch
-    circles: list[str] = []
+    on_pts: list[tuple[int, int]] = []
+    dim_pts: list[tuple[int, int]] = []
     x_offset = 0
     for g in glyphs:
         gw = len(g[0])
         for r in range(rows):
             row_str = g[r]
             for c in range(gw):
-                cx = (x_offset + c + 0.5) * pitch
-                cy = (r + 0.5) * pitch
                 if row_str[c] == "#":
-                    circles.append(
-                        f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{radius:.2f}" fill="{color}"/>'
-                    )
+                    on_pts.append((x_offset + c, r))
                 elif show_grid:
-                    circles.append(
-                        f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{radius * 0.42:.2f}" fill="{dim_color}"/>'
-                    )
+                    dim_pts.append((x_offset + c, r))
         x_offset += gw + 1
+
+    buckets: dict[tuple[str, str, str], list[tuple[int, int]]] = {}
+    if dim_pts:
+        buckets[(dim_color, "", _fmt_num((radius * 0.42 * 2.0) / pitch, 4))] = dim_pts
+    if on_pts:
+        buckets[(color, "", _fmt_num((radius * 2.0) / pitch, 4))] = on_pts
 
     return (
         f'<svg class="dot-svg" width="{width:.0f}" height="{height:.0f}" '
-        f'viewBox="0 0 {width:.1f} {height:.1f}" xmlns="http://www.w3.org/2000/svg">'
-        + "".join(circles)
+        f'viewBox="-0.5 -0.5 {cols} {rows}" fill="none" stroke-linecap="round" '
+        f'xmlns="http://www.w3.org/2000/svg">'
+        + _dots_to_paths(buckets, grid_units=True)
         + "</svg>"
     )
 
@@ -166,16 +268,14 @@ def halftone_from_map(
     w = cols * pitch
     h = rows * pitch
     max_r = pitch * 0.48
-    circles: list[str] = []
+    buckets: dict[tuple[str, str, str], list[tuple[int, int]]] = {}
     for r, ln in enumerate(lines):
-        cy = (r + 0.5) * pitch
         for c, ch in enumerate(ln):
             if ch == " " or not ch.isdigit():
                 continue
             lvl = int(ch)
             if lvl <= 0:
                 continue
-            cx = (c + 0.5) * pitch
             frac = lvl / 9.0
             rad = max(0.55, max_r * (0.22 + 0.78 * (frac**0.82)))
             if lvl >= accent_level:
@@ -190,15 +290,16 @@ def halftone_from_map(
             else:
                 fill = "#70706E"
                 op = f"{0.35 + 0.45 * frac:.2f}"
-            circles.append(
-                f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{rad:.2f}" fill="{fill}" opacity="{op}"/>'
-            )
+            key = (fill, op, _fmt_num((rad * 2.0) / pitch, 3))
+            buckets.setdefault(key, []).append((c, r))
     return (
         f'<svg class="art-svg" width="{w:.0f}" height="{h:.0f}" '
-        f'viewBox="0 0 {w:.1f} {h:.1f}" xmlns="http://www.w3.org/2000/svg">{"".join(circles)}</svg>'
+        f'viewBox="-0.5 -0.5 {cols} {rows}" fill="none" stroke-linecap="round" '
+        f'xmlns="http://www.w3.org/2000/svg">{_dots_to_paths(buckets, grid_units=True)}</svg>'
     )
 
 
+@functools.lru_cache(maxsize=64)
 def procedural_dot_art_svg(
     subject: str = "torus",
     *,
@@ -213,7 +314,8 @@ def procedural_dot_art_svg(
     w = cols * pitch
     h = rows * pitch
     max_r = pitch * 0.46
-    circles: list[str] = []
+    inv_pitch = 1.0 / pitch
+    buckets: dict[tuple[str, str, str], list[tuple[int, int]]] = {}
 
     if subject == "torus":
         # Lit 3D torus rendered via analytic ray-surface normal approximation on high-res dot lattice.
@@ -227,44 +329,46 @@ def procedural_dot_art_svg(
         cos_a, sin_a = math.cos(0.68), math.sin(0.68)
         cos_b, sin_b = math.cos(0.42), math.sin(0.42)
         u_steps, v_steps = 220, 120
+        v_vals = [
+            (math.cos(2.0 * math.pi * iv / v_steps), math.sin(2.0 * math.pi * iv / v_steps))
+            for iv in range(v_steps)
+        ]
         for iu in range(u_steps):
             u = 2.0 * math.pi * iu / u_steps
             cu, su = math.cos(u), math.sin(u)
-            for iv in range(v_steps):
-                v = 2.0 * math.pi * iv / v_steps
-                cv, sv = math.cos(v), math.sin(v)
-                x0 = (r_major + r_tube * cv) * cu
-                y0 = (r_major + r_tube * cv) * su
+            for cv, sv in v_vals:
+                r_ring = r_major + r_tube * cv
+                x0 = r_ring * cu
+                y0 = r_ring * su
                 z0 = r_tube * sv
-                nx0, ny0, nz0 = cv * cu, cv * su, sv
                 # Rotate X then Y
                 y1 = y0 * cos_a - z0 * sin_a
                 z1 = y0 * sin_a + z0 * cos_a
                 x2 = x0 * cos_b + z1 * sin_b
                 z2 = -x0 * sin_b + z1 * cos_b
-                ny1 = ny0 * cos_a - nz0 * sin_a
-                nz1 = ny0 * sin_a + nz0 * cos_a
-                nx2 = nx0 * cos_b + nz1 * sin_b
-                nz2 = -nx0 * sin_b + nz1 * cos_b
                 persp = 2.6 / (2.9 - z2)
-                sx = (x2 * persp / aspect) * 0.46 + 0.50
-                sy = (y1 * persp) * 0.46 + 0.50
-                ci = int(sx * cols)
-                ri = int(sy * rows)
+                ci = int(((x2 * persp / aspect) * 0.46 + 0.50) * cols)
+                ri = int(((y1 * persp) * 0.46 + 0.50) * rows)
                 if 0 <= ci < cols and 0 <= ri < rows and z2 > zbuf[ri][ci]:
                     zbuf[ri][ci] = z2
+                    nx0, ny0, nz0 = cv * cu, cv * su, sv
+                    ny1 = ny0 * cos_a - nz0 * sin_a
+                    nz1 = ny0 * sin_a + nz0 * cos_a
+                    nx2 = nx0 * cos_b + nz1 * sin_b
+                    nz2 = -nx0 * sin_b + nz1 * cos_b
                     diff = max(0.0, nx2 * lx + ny1 * ly + nz2 * lz)
-                    spec = max(0.0, diff) ** 5
+                    spec = diff**5
                     rim = (1.0 - max(0.0, nz2)) ** 2.2 * 0.35
                     ibuf[ri][ci] = min(1.0, 0.14 + 0.78 * diff + 0.45 * spec + rim)
         for r in range(rows):
-            cy = (r + 0.5) * pitch
+            row_i = ibuf[r]
             for c in range(cols):
-                val = ibuf[r][c]
+                val = row_i[c]
                 if val < 0.12:
                     continue
-                cx = (c + 0.5) * pitch
                 rad = max(0.55, max_r * (0.20 + 0.80 * (val**0.85)))
+                sw_px = round(rad * 10.0) / 5.0
+                sw = _fmt_num(sw_px * inv_pitch, 3)
                 if val > 0.90:
                     fill, op = accent, "0.96"
                 elif val > 0.68:
@@ -273,40 +377,45 @@ def procedural_dot_art_svg(
                     fill, op = "#F2F2F0", f"{0.45 + 0.45 * val:.2f}"
                 else:
                     fill, op = "#70706E", f"{0.35 + 0.45 * val:.2f}"
-                circles.append(
-                    f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{rad:.2f}" fill="{fill}" opacity="{op}"/>'
-                )
+                buckets.setdefault((fill, op, sw), []).append((c, r))
     else:
         # High-res 3D topographic Pareto ridge relief.
+        col_div = max(1, cols - 1)
+        row_div = max(1, rows - 1)
+        nxs = [c / col_div for c in range(cols)]
+        env_x = [math.sin(nx * math.pi) ** 0.55 for nx in nxs]
         for r in range(rows):
-            ny = r / max(1, rows - 1)
-            cy = (r + 0.5) * pitch
+            ny = r / row_div
+            ey = math.sin(ny * math.pi) ** 0.55
+            ny_31 = ny * 3.1
+            ny_48 = ny * 4.8
+            ny2 = ny * ny
+            ny_9 = ny * 9.0
             for c in range(cols):
-                nx = c / max(1, cols - 1)
+                nx = nxs[c]
                 ridge = (
-                    0.50 * math.sin(nx * 7.5 + ny * 3.1) * math.cos(ny * 4.8 - nx * 2.2)
-                    + 0.30 * math.sin((nx * nx + ny * ny) * 10.0)
-                    + 0.20 * math.cos(nx * 14.0 - ny * 9.0)
+                    0.50 * math.sin(nx * 7.5 + ny_31) * math.cos(ny_48 - nx * 2.2)
+                    + 0.30 * math.sin((nx * nx + ny2) * 10.0)
+                    + 0.20 * math.cos(nx * 14.0 - ny_9)
                 )
-                envelope = math.sin(nx * math.pi) ** 0.55 * math.sin(ny * math.pi) ** 0.55
-                val = max(0.0, min(1.0, (0.52 + 0.52 * ridge) * envelope))
+                val = max(0.0, min(1.0, (0.52 + 0.52 * ridge) * env_x[c] * ey))
                 if val < 0.14:
                     continue
-                cx = (c + 0.5) * pitch
                 rad = max(0.55, max_r * (0.20 + 0.80 * val))
+                sw_px = round(rad * 10.0) / 5.0
+                sw = _fmt_num(sw_px * inv_pitch, 3)
                 if val > 0.83:
                     fill, op = accent, "0.96"
                 elif val > 0.58:
                     fill, op = "#F2F2F0", f"{0.55 + 0.40 * val:.2f}"
                 else:
                     fill, op = "#70706E", f"{0.35 + 0.45 * val:.2f}"
-                circles.append(
-                    f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{rad:.2f}" fill="{fill}" opacity="{op}"/>'
-                )
+                buckets.setdefault((fill, op, sw), []).append((c, r))
 
     return (
         f'<svg class="art-svg" width="{w:.0f}" height="{h:.0f}" '
-        f'viewBox="0 0 {w:.1f} {h:.1f}" xmlns="http://www.w3.org/2000/svg">{"".join(circles)}</svg>'
+        f'viewBox="-0.5 -0.5 {cols} {rows}" fill="none" stroke-linecap="round" '
+        f'xmlns="http://www.w3.org/2000/svg">{_dots_to_paths(buckets, grid_units=True)}</svg>'
     )
 
 
@@ -332,76 +441,98 @@ def _resolve_art_svg(spec: dict[str, Any], *, width: int, height: int) -> str:
     return ""
 
 
+@functools.lru_cache(maxsize=64)
 def ambient_dot_backdrop_svg(width: int = 1500, height: int = 820) -> str:
     """Subtle full-bleed abstract dot-contour & stipple background layer behind card content."""
     pitch = 16
     cols = width // pitch
     rows = height // pitch
-    circles: list[str] = []
+    col_div = max(1, cols - 1)
+    row_div = max(1, rows - 1)
+    nxs = [c / col_div for c in range(cols)]
+    inv_pitch = 1.0 / pitch
+    buckets: dict[tuple[str, str, str], list[tuple[int, int]]] = {}
     for r in range(rows):
-        ny = r / max(1, rows - 1)
-        cy = (r + 0.5) * pitch
+        ny = r / row_div
+        ny_38 = ny * 3.8
+        ny_74 = ny * 7.4
+        ny_18_sq = (ny - 0.18) ** 2 * 18.0
+        ny_14_sq = (ny - 0.14) ** 2
+        ny_88_sq = (ny - 0.88) ** 2
         for c in range(cols):
-            nx = c / max(1, cols - 1)
+            nx = nxs[c]
             # Soft multi-frequency topographic contour ribbons + radial fade from corners
             field = (
-                0.50 * math.sin(nx * 6.4 + ny * 3.8)
-                + 0.32 * math.cos(nx * 11.2 - ny * 7.4)
-                + 0.18 * math.sin((nx - 0.82) ** 2 * 18.0 + (ny - 0.18) ** 2 * 18.0)
+                0.50 * math.sin(nx * 6.4 + ny_38)
+                + 0.32 * math.cos(nx * 11.2 - ny_74)
+                + 0.18 * math.sin((nx - 0.82) ** 2 * 18.0 + ny_18_sq)
             )
             # Emphasize gentle contour bands (like thin iso-lines in dots)
             band = math.exp(-((abs(field) - 0.35) ** 2) / 0.018)
             corner_boost = max(
-                math.exp(-((nx - 0.92) ** 2 + (ny - 0.14) ** 2) / 0.11),
-                math.exp(-((nx - 0.10) ** 2 + (ny - 0.88) ** 2) / 0.10),
+                math.exp(-((nx - 0.92) ** 2 + ny_14_sq) / 0.11),
+                math.exp(-((nx - 0.10) ** 2 + ny_88_sq) / 0.10),
             )
             intensity = min(1.0, 0.55 * band + 0.65 * corner_boost)
             if intensity < 0.22:
                 continue
-            cx = (c + 0.5) * pitch
             rad = 0.85 + 1.45 * intensity
+            sw_px = round(rad * 4.0) / 2.0
+            sw = _fmt_num(sw_px * inv_pitch, 3)
             if intensity > 0.88:
                 fill, op = "#FFD60A", "0.22"
             elif intensity > 0.55:
                 fill, op = "#F2F2F0", f"{0.06 + 0.10 * intensity:.2f}"
             else:
                 fill, op = "#70706E", f"{0.05 + 0.08 * intensity:.2f}"
-            circles.append(
-                f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{rad:.2f}" fill="{fill}" opacity="{op}"/>'
-            )
+            buckets.setdefault((fill, op, sw), []).append((c, r))
+    vb_w = _fmt_num(width * inv_pitch, 4)
+    vb_h = _fmt_num(height * inv_pitch, 4)
     return (
-        f'<svg class="bg-dots" width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
-        f'preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg">{"".join(circles)}</svg>'
+        f'<svg class="bg-dots" width="{width}" height="{height}" viewBox="-0.5 -0.5 {vb_w} {vb_h}" '
+        f'preserveAspectRatio="xMidYMid slice" fill="none" stroke-linecap="round" '
+        f'xmlns="http://www.w3.org/2000/svg">{_dots_to_paths(buckets, grid_units=True)}</svg>'
     )
 
 
+@functools.lru_cache(maxsize=64)
 def halftone_wave_svg(width: int = 320, height: int = 120, *, accent: str = "#FFD60A") -> str:
     """Generate a subtle RAVEN-inspired dot-lattice topographic halftone accent."""
-    pitch_x = 12
-    pitch_y = 12
-    cols = width // pitch_x
-    rows = height // pitch_y
-    circles: list[str] = []
+    pitch = 12
+    cols = width // pitch
+    rows = height // pitch
+    col_div = max(1, cols - 1)
+    row_div = max(1, rows - 1)
+    inv_pitch = 1.0 / pitch
+    k_acc = (accent, "", _fmt_num(5.2 * inv_pitch, 4))
+    k_mid = ("#f2f2f0", "0.62", _fmt_num(4.2 * inv_pitch, 4))
+    k_dim = ("#70706e", "0.55", _fmt_num(2.4 * inv_pitch, 4))
+    buckets: dict[tuple[str, str, str], list[tuple[int, int]]] = {
+        k_acc: [],
+        k_mid: [],
+        k_dim: [],
+    }
     for r in range(rows):
+        ny = r / row_div
+        y_fade = 0.25 + 0.75 * ny
         for c in range(cols):
-            nx = c / max(1, cols - 1)
-            ny = r / max(1, rows - 1)
+            nx = c / col_div
             wave = 0.5 + 0.5 * math.sin(nx * 5.2 + ny * 2.1) * math.cos(ny * 3.4 - nx * 1.6)
-            fade = (1.0 - nx * 0.15) * (0.25 + 0.75 * ny)
-            val = wave * fade
+            val = wave * (1.0 - nx * 0.15) * y_fade
             if val < 0.24:
                 continue
-            cx = (c + 0.5) * pitch_x
-            cy = (r + 0.5) * pitch_y
             if val > 0.82:
-                circles.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="2.6" fill="{accent}"/>')
+                buckets[k_acc].append((c, r))
             elif val > 0.56:
-                circles.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="2.1" fill="#f2f2f0" opacity="0.62"/>')
+                buckets[k_mid].append((c, r))
             else:
-                circles.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="1.2" fill="#70706e" opacity="0.55"/>')
+                buckets[k_dim].append((c, r))
+    vb_w = _fmt_num(width * inv_pitch, 4)
+    vb_h = _fmt_num(height * inv_pitch, 4)
     return (
-        f'<svg width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
-        f'xmlns="http://www.w3.org/2000/svg">{"".join(circles)}</svg>'
+        f'<svg width="{width}" height="{height}" viewBox="-0.5 -0.5 {vb_w} {vb_h}" '
+        f'fill="none" stroke-linecap="round" '
+        f'xmlns="http://www.w3.org/2000/svg">{_dots_to_paths(buckets, grid_units=True)}</svg>'
     )
 
 
@@ -827,6 +958,7 @@ def diverging_delta_chart_svg(
     half_dots = 14
     dot_step = (plot_w / 2.0 - 14) / half_dots
     r_on = max(2.8, min(4.2, dot_step * 0.36))
+    sw_on = _fmt_num(r_on * 2.0, 2)
 
     parts: list[str] = [
         f'<line x1="{mid_x:.1f}" y1="10" x2="{mid_x:.1f}" y2="{h - 8}" '
@@ -834,9 +966,11 @@ def diverging_delta_chart_svg(
         f'<text x="{mid_x:.1f}" y="16" text-anchor="middle" fill="#70706E" '
         'font-family="JetBrainsMono Nerd Font, JetBrains Mono, monospace" font-size="11" letter-spacing="1.5">0%</text>',
     ]
+    dot_buckets: dict[tuple[str, str, str], list[tuple[int, int]]] = {}
 
     for idx, it in enumerate(items):
         cy = top_pad + idx * row_height + row_height * 0.5
+        cy10 = round(cy * 10)
         label = _esc(it.get("label", ""))
         val_txt = _esc(it.get("value", ""))
         pct = float(it.get("pct", 0.0))
@@ -862,18 +996,12 @@ def diverging_delta_chart_svg(
         # Background dim dot tracks on both sides
         for side in (-1, 1):
             for step in range(1, half_dots + 1):
-                cx = mid_x + side * step * dot_step
+                cx10 = round((mid_x + side * step * dot_step) * 10)
                 is_active = (side > 0 and pct > 0 and step <= n_dots) or (
                     side < 0 and pct < 0 and step <= n_dots
                 )
-                if is_active:
-                    parts.append(
-                        f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r_on:.2f}" fill="{color}"/>'
-                    )
-                else:
-                    parts.append(
-                        f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="1.4" fill="#2A2B2F"/>'
-                    )
+                key = (color, "", sw_on) if is_active else ("#2A2B2F", "", "2.8")
+                dot_buckets.setdefault(key, []).append((cx10, cy10))
 
         # Right numeric delta
         parts.append(
@@ -882,6 +1010,7 @@ def diverging_delta_chart_svg(
             f"{val_txt}</text>"
         )
 
+    parts.append(f'<g fill="none" stroke-linecap="round">{_dots_to_paths(dot_buckets)}</g>')
     return (
         f'<svg class="chart-svg" width="{width}" height="{h}" viewBox="0 0 {width} {h}" '
         f'xmlns="http://www.w3.org/2000/svg">{"".join(parts)}</svg>'
@@ -916,6 +1045,8 @@ def paired_dot_bars_svg(
         '<circle cx="290" cy="14" r="4.5" fill="#A9A9A5"/>',
         f'<text x="302" y="19" fill="#A9A9A5" font-family="JetBrainsMono Nerd Font, JetBrains Mono, monospace" font-size="13">{series_b}</text>',
     ]
+    dot_buckets: dict[tuple[str, str, str], list[tuple[int, int]]] = {}
+    cx10s = [round((bar_x0 + (d + 0.5) * dot_step) * 10) for d in range(total_dots)]
 
     for idx, g in enumerate(groups):
         y0 = top_pad + idx * row_h
@@ -940,19 +1071,18 @@ def paired_dot_bars_svg(
 
         for row_idx, (val, txt, col) in enumerate(((a_val, a_txt, "#FFD60A"), (b_val, b_txt, b_tone))):
             cy = y0 + (28 if row_idx == 0 else 56)
+            cy10 = round(cy * 10)
             filled = max(1, round((val / max(max_v, 1e-6)) * total_dots)) if val > 0 else 0
             for d in range(total_dots):
-                cx = bar_x0 + (d + 0.5) * dot_step
-                if d < filled:
-                    parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="3.8" fill="{col}"/>')
-                else:
-                    parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="1.4" fill="#2A2B2F"/>')
+                key = (col, "", "7.6") if d < filled else ("#2A2B2F", "", "2.8")
+                dot_buckets.setdefault(key, []).append((cx10s[d], cy10))
             parts.append(
                 f'<text x="{width}" y="{cy + 5:.1f}" text-anchor="end" fill="{col}" '
                 'font-family="JetBrainsMono Nerd Font, JetBrains Mono, monospace" font-size="16" font-weight="700">'
                 f"{txt}</text>"
             )
 
+    parts.append(f'<g fill="none" stroke-linecap="round">{_dots_to_paths(dot_buckets)}</g>')
     return (
         f'<svg class="chart-svg" width="{width}" height="{h}" viewBox="0 0 {width} {h}" '
         f'xmlns="http://www.w3.org/2000/svg">{"".join(parts)}</svg>'
@@ -985,14 +1115,17 @@ def pareto_scatter_svg(
     def py(y: float) -> float:
         return pad_t + ph - ((y - y_min) / max(1e-6, y_max - y_min)) * ph
 
-    parts: list[str] = []
-    # Dot-lattice coordinate grid
+    # Dot-lattice coordinate grid collapsed into 13 dashed horizontal lines (1 path element)
     grid_cols, grid_rows = 24, 12
-    for gx in range(grid_cols + 1):
-        cx = pad_l + (gx / grid_cols) * pw
-        for gy in range(grid_rows + 1):
-            cy = pad_t + (gy / grid_rows) * ph
-            parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="1.2" fill="#2A2B2F"/>')
+    col_step = pw / grid_cols
+    grid_runs = "".join(
+        f"M{pad_l} {_fmt_num(pad_t + (gy / grid_rows) * ph, 1)}h{_fmt_num(pw + 0.01, 2)}"
+        for gy in range(grid_rows + 1)
+    )
+    parts: list[str] = [
+        f'<path fill="none" stroke="#2A2B2F" stroke-width="2.4" stroke-linecap="round" '
+        f'stroke-dasharray="0 {_fmt_num(col_step, 4)}" d="{grid_runs}"/>'
+    ]
 
     # Crisp dotted axes
     parts.append(
@@ -1194,25 +1327,448 @@ html, body {{ width: 1600px; height: 900px; }}
 </body></html>"""
 
 
+def _terminate_process_group(
+    proc: subprocess.Popen[bytes], *, timeout: float = 2.0, force: bool = False
+) -> None:
+    """Terminate a Chrome subprocess and its entire process group cleanly."""
+    if proc.poll() is None:
+        first_sig = signal.SIGKILL if force else signal.SIGTERM
+        try:
+            if hasattr(os, "killpg"):
+                os.killpg(proc.pid, first_sig)
+            elif force:
+                proc.kill()
+            else:
+                proc.terminate()
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                if hasattr(os, "killpg"):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                pass
+    # Ensure any remaining helper processes in the process group are also terminated.
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def _rmtree_reliable(path: Path) -> None:
+    """Remove a temp directory reliably even if a departing Chrome helper briefly writes to it."""
+    for attempt in range(5):
+        if not path.exists():
+            return
+        try:
+            shutil.rmtree(path)
+            return
+        except OSError:
+            if attempt == 4:
+                shutil.rmtree(path, ignore_errors=True)
+                return
+            time.sleep(0.02)
+
+
+def _http_get_json(host: str, port: int, path: str, *, timeout: float = 5.0) -> Any:
+    """Minimal stdlib HTTP/1.1 GET returning parsed JSON (avoids urllib.request import cost)."""
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        req = f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
+        sock.sendall(req.encode("ascii"))
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        sep = buf.find(b"\r\n\r\n")
+        if sep < 0:
+            raise ConnectionError("Incomplete HTTP response from Chrome DevTools")
+        headers = bytes(buf[:sep]).decode("ascii", errors="ignore")
+        body = bytearray(buf[sep + 4 :])
+        content_len: int | None = None
+        for line in headers.splitlines()[1:]:
+            if line.lower().startswith("content-length:"):
+                content_len = int(line.split(":", 1)[1].strip())
+                break
+        if content_len is not None:
+            while len(body) < content_len:
+                chunk = sock.recv(min(65536, content_len - len(body)))
+                if not chunk:
+                    break
+                body.extend(chunk)
+        else:
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                body.extend(chunk)
+    return json.loads(bytes(body).decode("utf-8"))
+
+
+class _CDPWebSocket:
+    """Minimal RFC 6455 stdlib WebSocket client for localhost Chrome DevTools Protocol."""
+
+    def __init__(self, ws_url: str, *, timeout: float = 30.0) -> None:
+        match = re.match(r"ws://([^:/]+):(\d+)(/.*)", ws_url)
+        if not match:
+            raise ValueError(f"Invalid CDP WebSocket URL: {ws_url}")
+        host, port, path = match.group(1), int(match.group(2)), match.group(3)
+        self._sock = socket.create_connection((host, port), timeout=timeout)
+        self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self._buf = bytearray()
+        self._next_id = 0
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        handshake = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self._sock.sendall(handshake.encode("ascii"))
+        while b"\r\n\r\n" not in self._buf:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                self.close()
+                raise ConnectionError("CDP WebSocket handshake closed unexpectedly")
+            self._buf.extend(chunk)
+        sep = self._buf.index(b"\r\n\r\n") + 4
+        header = bytes(self._buf[:sep]).decode("ascii", errors="ignore")
+        del self._buf[:sep]
+        if " 101 " not in header.splitlines()[0]:
+            self.close()
+            raise ConnectionError(f"CDP WebSocket upgrade failed: {header.splitlines()[0]}")
+
+    def _read_exact(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self._sock.recv(65536)
+            if not chunk:
+                raise EOFError("CDP WebSocket closed")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        mask = os.urandom(4)
+        length = len(payload)
+        header = bytearray([0x80 | opcode])
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        header.extend(mask)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        self._sock.sendall(bytes(header) + masked)
+
+    def send_command(self, method: str, params: dict[str, Any] | None = None) -> int:
+        self._next_id += 1
+        cid = self._next_id
+        msg: dict[str, Any] = {"id": cid, "method": method}
+        if params:
+            msg["params"] = params
+        self._send_frame(0x1, json.dumps(msg, separators=(",", ":")).encode("utf-8"))
+        return cid
+
+    def recv_message(self) -> dict[str, Any]:
+        fragments: list[bytes] = []
+        while True:
+            b0, b1 = self._read_exact(2)
+            fin = (b0 & 0x80) != 0
+            op = b0 & 0x0F
+            masked = (b1 & 0x80) != 0
+            length = b1 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read_exact(8))[0]
+            mask_key = self._read_exact(4) if masked else b""
+            data = self._read_exact(length)
+            if masked:
+                data = bytes(b ^ mask_key[i & 3] for i, b in enumerate(data))
+            if op == 0x9:  # Ping -> Pong
+                self._send_frame(0xA, data)
+                continue
+            if op == 0xA:  # Pong
+                continue
+            if op == 0x8:  # Close
+                raise EOFError("CDP WebSocket closed by browser")
+            if op in (0x1, 0x0):
+                fragments.append(data)
+                if fin:
+                    return json.loads(b"".join(fragments).decode("utf-8"))
+
+    def call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        cid = self.send_command(method, params)
+        while True:
+            msg = self.recv_message()
+            if msg.get("id") == cid:
+                if "error" in msg:
+                    raise RuntimeError(f"CDP {method} failed: {msg['error']}")
+                return msg.get("result", {})
+
+    def wait_navigate_and_load(self, nav_cid: int) -> None:
+        nav_done = False
+        loaded = False
+        while not (nav_done and loaded):
+            msg = self.recv_message()
+            if msg.get("id") == nav_cid:
+                if "error" in msg:
+                    raise RuntimeError(f"CDP Page.navigate failed: {msg['error']}")
+                nav_done = True
+            elif msg.get("method") == "Page.loadEventFired":
+                loaded = True
+
+    def close(self) -> None:
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+
+def _wait_for_devtools_endpoint(proc: subprocess.Popen[bytes], *, timeout: float = 15.0) -> tuple[str, int]:
+    """Read Chrome stderr until DevTools reports its localhost WebSocket port."""
+    assert proc.stderr is not None
+    fd = proc.stderr.fileno()
+    deadline = time.monotonic() + timeout
+    buf = b""
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Timed out waiting for headless Chrome DevTools endpoint")
+        ready, _, _ = select.select([fd], [], [], min(remaining, 0.2))
+        if not ready:
+            if proc.poll() is not None:
+                raise RuntimeError(f"Headless Chrome exited early with code {proc.returncode}")
+            continue
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            raise RuntimeError("Headless Chrome closed stderr before DevTools was ready")
+        buf += chunk
+        match = _WS_URL_RE.search(buf.decode("utf-8", errors="ignore"))
+        if match:
+            url = match.group(1)
+            hp = re.match(r"ws://([^:/]+):(\d+)/", url)
+            assert hp is not None
+            return hp.group(1), int(hp.group(2))
+
+
+def _launch_cdp_chrome(chrome: str, user_data_dir: Path, *, width: int, height: int) -> subprocess.Popen[bytes]:
+    cmd = [
+        chrome,
+        *_CHROME_COMMON_FLAGS,
+        "--remote-debugging-port=0",
+        f"--window-size={width},{height}",
+        f"--user-data-dir={user_data_dir}",
+        "about:blank",
+    ]
+    return subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+
+
+def _get_initial_page_ws(host: str, port: int, *, timeout: float = 5.0) -> str:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            targets = _http_get_json(host, port, "/json/list", timeout=2.0)
+            for target in targets:
+                if target.get("type") == "page" and target.get("webSocketDebuggerUrl"):
+                    return str(target["webSocketDebuggerUrl"])
+        except (OSError, ValueError, KeyError):
+            pass
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Timed out waiting for headless Chrome page target")
+        time.sleep(0.005)
+
+
 def _screenshot_html(chrome: str, html_content: str, out_png: Path, *, width: int, height: int) -> None:
     out_png.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", suffix=".html", delete=False, encoding="utf-8") as tmp:
-        tmp.write(html_content)
-        tmp_path = Path(tmp.name)
+    tmp_root = Path(tempfile.mkdtemp(prefix="render_card_one_"))
     try:
+        tmp_path = tmp_root / "card.html"
+        user_data_dir = tmp_root / "profile"
+        tmp_path.write_text(html_content, encoding="utf-8")
         cmd = [
             chrome,
-            "--headless=new",
-            "--disable-gpu",
-            "--hide-scrollbars",
+            *_CHROME_COMMON_FLAGS,
             f"--window-size={width},{height}",
-            "--force-device-scale-factor=2",
+            f"--user-data-dir={user_data_dir}",
             f"--screenshot={out_png}",
             tmp_path.as_uri(),
         ]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            rc = proc.wait(timeout=60)
+            if rc != 0:
+                raise subprocess.CalledProcessError(rc, cmd)
+        finally:
+            _terminate_process_group(proc)
     finally:
-        tmp_path.unlink(missing_ok=True)
+        _rmtree_reliable(tmp_root)
+
+
+def _render_deck_with_pool(
+    chrome: str,
+    slides: list[dict[str, Any]],
+    out_dir: Path,
+    *,
+    stem: str,
+    deck_eyebrow: str,
+    watermark: str,
+    width: int = 1080,
+    height: int = 1920,
+) -> list[Path]:
+    """Render a multi-slide deck using a concurrent pool of reusable headless Chrome browsers."""
+    total = len(slides)
+    out_paths = [out_dir / f"{stem}-{idx:02d}.png" for idx in range(1, total + 1)]
+    n_workers = min(total, _DEFAULT_POOL_SIZE)
+
+    tmp_root = Path(tempfile.mkdtemp(prefix="render_card_deck_"))
+    try:
+        # Launch Chrome workers first so browser boot overlaps with Python HTML/SVG generation.
+        worker_specs: list[tuple[subprocess.Popen[bytes], Path]] = []
+        for i in range(n_workers):
+            profile_dir = tmp_root / f"profile_{i}"
+            proc = _launch_cdp_chrome(chrome, profile_dir, width=width, height=height)
+            worker_specs.append((proc, profile_dir))
+
+        html_docs: list[str] = []
+        jobs: list[tuple[int, int, str, Path]] = []
+        work_queue: queue.Queue[tuple[int, str, Path]] = queue.Queue()
+        try:
+            for idx, slide in enumerate(slides, start=1):
+                doc = _render_deck_slide_html(
+                    slide,
+                    index=idx,
+                    total=total,
+                    deck_eyebrow=deck_eyebrow,
+                    watermark=watermark,
+                )
+                html_docs.append(doc)
+                html_file = tmp_root / f"slide-{idx:02d}.html"
+                html_file.write_text(doc, encoding="utf-8")
+                jobs.append((len(doc), idx - 1, html_file.as_uri(), out_paths[idx - 1]))
+
+            # Longest-Processing-Time-First (heaviest slides first) eliminates straggler tails.
+            jobs.sort(key=lambda item: -item[0])
+            for _size, idx0, uri, png_path in jobs:
+                work_queue.put((idx0, uri, png_path))
+
+            def run_browser_worker(spec_item: tuple[subprocess.Popen[bytes], Path]) -> None:
+                proc, profile_dir = spec_item
+                ws: _CDPWebSocket | None = None
+                try:
+                    host, port = _wait_for_devtools_endpoint(proc)
+                    page_ws_url = _get_initial_page_ws(host, port)
+                    ws = _CDPWebSocket(page_ws_url)
+                    ws.call("Page.enable")
+                    ws.call(
+                        "Emulation.setDeviceMetricsOverride",
+                        {
+                            "width": width,
+                            "height": height,
+                            "deviceScaleFactor": 2,
+                            "mobile": False,
+                        },
+                    )
+                    shot_params = {"format": "png", "fromSurface": True}
+                    try:
+                        current_job = work_queue.get_nowait()
+                    except queue.Empty:
+                        return
+                    nav_cid = ws.send_command("Page.navigate", {"url": current_job[1]})
+                    while True:
+                        ws.wait_navigate_and_load(nav_cid)
+                        result = ws.call("Page.captureScreenshot", shot_params)
+                        out_png = current_job[2]
+                        # Start navigating to next slide before base64-decoding/writing current PNG.
+                        try:
+                            next_job = work_queue.get_nowait()
+                        except queue.Empty:
+                            next_job = None
+                        if next_job is not None:
+                            nav_cid = ws.send_command("Page.navigate", {"url": next_job[1]})
+                        out_png.write_bytes(base64.b64decode(result["data"]))
+                        if next_job is None:
+                            break
+                        current_job = next_job
+                except Exception:
+                    # Leave unfinished slides for the isolated CLI fallback path.
+                    pass
+                finally:
+                    if ws is not None:
+                        ws.close()
+                    _terminate_process_group(proc, force=True)
+                    if proc.stderr is not None:
+                        proc.stderr.close()
+                    _rmtree_reliable(profile_dir)
+
+            threads = [
+                threading.Thread(target=run_browser_worker, args=(ws_spec,), daemon=True)
+                for ws_spec in worker_specs
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        finally:
+            for proc, _profile_dir in worker_specs:
+                _terminate_process_group(proc, force=True)
+                if proc.stderr is not None:
+                    try:
+                        proc.stderr.close()
+                    except OSError:
+                        pass
+
+        # Fallback to isolated CLI --screenshot for any slide that failed under CDP.
+        missing = [i for i, p in enumerate(out_paths) if not p.is_file() or p.stat().st_size == 0]
+        if missing:
+            fb_errors: list[BaseException] = []
+
+            def fallback_one(i: int) -> None:
+                try:
+                    _screenshot_html(chrome, html_docs[i], out_paths[i], width=width, height=height)
+                except BaseException as exc:
+                    fb_errors.append(exc)
+
+            fb_threads = [
+                threading.Thread(target=fallback_one, args=(i,), daemon=True) for i in missing
+            ]
+            for thread in fb_threads:
+                thread.start()
+            for thread in fb_threads:
+                thread.join()
+            if fb_errors:
+                raise fb_errors[0]
+    finally:
+        _rmtree_reliable(tmp_root)
+
+    return out_paths
 
 
 def render_from_spec(spec: dict[str, Any], out_path: Path) -> list[Path]:
@@ -1237,17 +1793,28 @@ def render_from_spec(spec: dict[str, Any], out_path: Path) -> list[Path]:
         stem = out_path.stem if out_path.suffix else "slide"
         deck_eyebrow = str(spec.get("eyebrow", "PLAYBOOK"))
         watermark = str(spec.get("watermark", "@justinpbarnett"))
-        for idx, slide in enumerate(slides, start=1):
+        if len(slides) == 1:
             html_doc = _render_deck_slide_html(
-                slide,
-                index=idx,
-                total=len(slides),
+                slides[0],
+                index=1,
+                total=1,
                 deck_eyebrow=deck_eyebrow,
                 watermark=watermark,
             )
-            slide_png = out_dir / f"{stem}-{idx:02d}.png"
+            slide_png = out_dir / f"{stem}-01.png"
             _screenshot_html(chrome, html_doc, slide_png, width=1080, height=1920)
             created.append(slide_png)
+        else:
+            created.extend(
+                _render_deck_with_pool(
+                    chrome,
+                    slides,
+                    out_dir,
+                    stem=stem,
+                    deck_eyebrow=deck_eyebrow,
+                    watermark=watermark,
+                )
+            )
     else:
         raise ValueError(f"Unsupported template: {template!r} (use 'scorecard' or 'deck')")
 

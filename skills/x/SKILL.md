@@ -22,7 +22,7 @@ Pull concrete evidence directly from the current session (and `git diff` / `git 
 
 ## 2. Pick format & load the formula
 
-1. Read `~/dev/workshop/context/voice.md` if it exists (author voice, tone, and X formula source of truth).
+1. Read `~/dev/workshop/context/voice.md` if it exists (author voice, tone, and X formula source of truth), plus workspace `context/taste/*` (vision, terminology, stances, living edit memory) when present.
 2. Read `references/FORMULA.md` for casual voice calibration, hook patterns, format sizing, visual card/deck specs, and the pre-post checklist.
 3. Choose the format from arguments or the session's material:
    - **`post`** (`<= 280` chars, or `--long <= 900` chars): one crisp insight + compact checklist/table.

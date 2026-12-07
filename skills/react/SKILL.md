@@ -66,7 +66,7 @@ Fix every `FAIL` (OPSEC leaks, banned terms from workspace `terminology.md`, emd
 
 ## 5. Deliver drafts only (zero auto-post)
 
-Return:
+Execute all helper scripts and linters yourself; never ask the user to run raw commands. Return:
 1. Ready-to-paste draft copy in clean fenced blocks with exact character counts per post/beat (and fold char count for `quote`/`linkedin`).
 2. Rendered visual asset path (if generated).
-3. One-line reminder: after manually editing and posting, run `just taste-learn <draft> <final>` (when supported by the workspace) so Taste memory learns from your real edits.
+3. One-line offer: *"Paste back your final edited post after you publish and I'll fold your edits into Taste memory."*

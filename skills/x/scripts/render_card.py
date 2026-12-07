@@ -14,22 +14,19 @@ from __future__ import annotations
 
 import argparse
 import base64
-import threading
+import contextlib
 import functools
 import html
 import json
 import math
 import os
-import queue
-import re
 import select
 import shutil
 import signal
-import socket
-import struct
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -103,7 +100,7 @@ _CHROME_COMMON_FLAGS: tuple[str, ...] = (
 )
 
 _DEFAULT_POOL_SIZE = 3
-_WS_URL_RE = re.compile(r"(ws://127\.0\.0\.1:\d+/devtools/browser/\S+)")
+_PIPE_TIMEOUT_S = 30.0
 
 
 @functools.lru_cache(maxsize=1)
@@ -121,70 +118,109 @@ def _find_chrome() -> str:
     raise RuntimeError("No headless Chrome/Chromium binary found.")
 
 
-def _fmt10(val_10: int) -> str:
-    """Format an integer tenths-of-a-pixel coordinate compactly."""
-    if val_10 % 10 == 0:
-        return str(val_10 // 10)
-    if val_10 < 0:
-        q, r = divmod(-val_10, 10)
-        return f"-{q}.{r}"
-    q, r = divmod(val_10, 10)
-    return f"{q}.{r}"
-
-
 def _fmt_num(val: float, digits: int = 3) -> str:
-    """Format a float cleanly without redundant trailing zeros."""
+    """Format a float compactly, stripping trailing zeros and redundant leading zero."""
     s = f"{val:.{digits}f}".rstrip("0").rstrip(".")
-    return "0" if s in ("", "-0") else s
+    if s in ("", "-0"):
+        return "0"
+    if s.startswith("0."):
+        return s[1:]
+    if s.startswith("-0."):
+        return "-" + s[2:]
+    return s
 
 
-def _encode_dot_path_d(coords_10: list[tuple[int, int]]) -> str:
-    """Encode integer-tenths dot centers as zero-length subpaths for round linecaps."""
-    if not coords_10:
-        return ""
-    px, py = coords_10[0]
-    segs: list[str] = [f"M{_fmt10(px)}{'' if py < 0 else ' '}{_fmt10(py)}z"]
-    for x, y in coords_10[1:]:
-        dx = x - px
-        dy = y - py
-        rel = f"m{_fmt10(dx)}{'' if dy < 0 else ' '}{_fmt10(dy)}z"
-        abs_ = f"M{_fmt10(x)}{'' if y < 0 else ' '}{_fmt10(y)}z"
-        segs.append(rel if len(rel) <= len(abs_) else abs_)
-        px, py = x, y
-    return "".join(segs)
-
-
-def _encode_grid_path_d(cells: list[tuple[int, int]]) -> str:
-    """Encode integer (col, row) grid centers as minimal zero-length subpaths."""
+def _encode_rle_grid_d(cells: list[tuple[int, int]]) -> str:
+    """Encode sorted (row, col) dot cells as horizontal runs for stroke-dasharray='0 2'."""
     if not cells:
         return ""
-    px, py = cells[0]
-    segs: list[str] = [f"M{px} {py}z"]
-    for x, y in cells[1:]:
-        dx = x - px
-        dy = y - py
-        rel = f"m{dx}{'' if dy < 0 else ' '}{dy}z"
-        abs_ = f"M{x} {y}z"
-        segs.append(rel if len(rel) <= len(abs_) else abs_)
-        px, py = x, y
+    segs: list[str] = []
+    i = 0
+    n = len(cells)
+    cur_x = 0
+    cur_y = 0
+    first = True
+    while i < n:
+        r, c0 = cells[i]
+        c1 = c0
+        i += 1
+        while i < n and cells[i][0] == r and cells[i][1] == c1 + 1:
+            c1 = cells[i][1]
+            i += 1
+        x = c0 * 2
+        y = r * 2
+        # Each dot sits at 2*c; length 2*k-1 lands cleanly in the middle of the gap before 2*(c+k).
+        hl = (c1 - c0) * 2 + 1
+        if first:
+            segs.append(f"M{x} {y}h{hl}")
+            first = False
+        else:
+            dx = x - cur_x
+            dy = y - cur_y
+            rel = f"m{dx}{'' if dy < 0 else ' '}{dy}h{hl}"
+            abs_ = f"M{x} {y}h{hl}"
+            segs.append(rel if len(rel) <= len(abs_) else abs_)
+        cur_x = x + hl
+        cur_y = y
     return "".join(segs)
 
 
-def _dots_to_paths(
+def _pack_dot_grid_svg(
     buckets: dict[tuple[str, str, str], list[tuple[int, int]]],
     *,
-    grid_units: bool = False,
+    width_attr: str,
+    height_attr: str,
+    vb_w: str,
+    vb_h: str,
+    cls: str = "",
+    preserve_aspect: str = "",
 ) -> str:
-    """Render grouped (fill, opacity, stroke_width) dot buckets as compact SVG <path> elements."""
-    encoder = _encode_grid_path_d if grid_units else _encode_dot_path_d
-    out: list[str] = []
-    for (fill, op, sw), coords in buckets.items():
-        if not coords:
-            continue
-        d = encoder(coords)
-        op_attr = f' opacity="{op}"' if op else ""
-        out.append(f'<path stroke="{fill}" stroke-width="{sw}"{op_attr} d="{d}"/>')
-    return "".join(out)
+    """Pack grouped (fill, opacity, stroke_width) grid dot buckets into a compact RLE SVG."""
+    by_fill: dict[str, list[tuple[str, str, list[tuple[int, int]]]]] = {}
+    for (fill, op, sw), cells in buckets.items():
+        if cells:
+            by_fill.setdefault(fill, []).append((op, sw, cells))
+
+    parts: list[str] = []
+    for fill, items in by_fill.items():
+        if len(items) == 1:
+            op, sw, cells = items[0]
+            op_attr = f' opacity="{op}"' if op else ""
+            parts.append(
+                f'<path stroke="{fill}" stroke-width="{sw}"{op_attr} d="{_encode_rle_grid_d(cells)}"/>'
+            )
+        else:
+            inner = [
+                f'<path stroke-width="{sw}"{f" opacity={chr(34)}{op}{chr(34)}" if op else ""} '
+                f'd="{_encode_rle_grid_d(cells)}"/>'
+                for op, sw, cells in items
+            ]
+            parts.append(f'<g stroke="{fill}">{"".join(inner)}</g>')
+
+    cls_attr = f'class="{cls}" ' if cls else ""
+    par_attr = f'preserveAspectRatio="{preserve_aspect}" ' if preserve_aspect else ""
+    return (
+        f'<svg {cls_attr}width="{width_attr}" height="{height_attr}" '
+        f'viewBox="-1 -1 {vb_w} {vb_h}" {par_attr}'
+        f'fill="none" stroke-linecap="round" stroke-dasharray="0 2" '
+        f'xmlns="http://www.w3.org/2000/svg">{"".join(parts)}</svg>'
+    )
+
+
+def _append_dot_run(
+    runs: dict[tuple[str, str], list[str]],
+    key: tuple[str, str],
+    x0: float,
+    y: float,
+    count: int,
+    step: float,
+) -> None:
+    """Append a horizontal dotted-line run for stroke-dasharray='0 step'."""
+    if count <= 0:
+        return
+    # Length ends at half-step past the final dot center for exact, drift-free rendering.
+    length = (count - 1) * step + 0.5 * step
+    runs.setdefault(key, []).append(f"M{_fmt_num(x0, 1)} {_fmt_num(y, 1)}h{_fmt_num(length, 2)}")
 
 
 @functools.lru_cache(maxsize=64)
@@ -212,30 +248,31 @@ def dot_text_svg(
     height = rows * pitch
     on_pts: list[tuple[int, int]] = []
     dim_pts: list[tuple[int, int]] = []
-    x_offset = 0
-    for g in glyphs:
-        gw = len(g[0])
-        for r in range(rows):
+    for r in range(rows):
+        x_offset = 0
+        for g in glyphs:
             row_str = g[r]
+            gw = len(row_str)
             for c in range(gw):
                 if row_str[c] == "#":
-                    on_pts.append((x_offset + c, r))
+                    on_pts.append((r, x_offset + c))
                 elif show_grid:
-                    dim_pts.append((x_offset + c, r))
-        x_offset += gw + 1
+                    dim_pts.append((r, x_offset + c))
+            x_offset += gw + 1
 
     buckets: dict[tuple[str, str, str], list[tuple[int, int]]] = {}
     if dim_pts:
-        buckets[(dim_color, "", _fmt_num((radius * 0.42 * 2.0) / pitch, 4))] = dim_pts
+        buckets[(dim_color, "", _fmt_num((radius * 0.42 * 4.0) / pitch, 3))] = dim_pts
     if on_pts:
-        buckets[(color, "", _fmt_num((radius * 2.0) / pitch, 4))] = on_pts
+        buckets[(color, "", _fmt_num((radius * 4.0) / pitch, 3))] = on_pts
 
-    return (
-        f'<svg class="dot-svg" width="{width:.0f}" height="{height:.0f}" '
-        f'viewBox="-0.5 -0.5 {cols} {rows}" fill="none" stroke-linecap="round" '
-        f'xmlns="http://www.w3.org/2000/svg">'
-        + _dots_to_paths(buckets, grid_units=True)
-        + "</svg>"
+    return _pack_dot_grid_svg(
+        buckets,
+        width_attr=f"{width:.0f}",
+        height_attr=f"{height:.0f}",
+        vb_w=str(cols * 2),
+        vb_h=str(rows * 2),
+        cls="dot-svg",
     )
 
 
@@ -279,23 +316,22 @@ def halftone_from_map(
             frac = lvl / 9.0
             rad = max(0.55, max_r * (0.22 + 0.78 * (frac**0.82)))
             if lvl >= accent_level:
-                fill = accent
-                op = "0.96"
+                fill, op = accent, ".96"
             elif lvl >= 7:
-                fill = "#FFFFFF"
-                op = "0.94"
+                fill, op = "#FFFFFF", ".94"
             elif lvl >= 4:
-                fill = "#F2F2F0"
-                op = f"{0.45 + 0.45 * frac:.2f}"
+                fill, op = "#F2F2F0", _fmt_num(0.45 + 0.45 * frac, 2)
             else:
-                fill = "#70706E"
-                op = f"{0.35 + 0.45 * frac:.2f}"
-            key = (fill, op, _fmt_num((rad * 2.0) / pitch, 3))
-            buckets.setdefault(key, []).append((c, r))
-    return (
-        f'<svg class="art-svg" width="{w:.0f}" height="{h:.0f}" '
-        f'viewBox="-0.5 -0.5 {cols} {rows}" fill="none" stroke-linecap="round" '
-        f'xmlns="http://www.w3.org/2000/svg">{_dots_to_paths(buckets, grid_units=True)}</svg>'
+                fill, op = "#70706E", _fmt_num(0.35 + 0.45 * frac, 2)
+            key = (fill, op, _fmt_num((rad * 4.0) / pitch, 3))
+            buckets.setdefault(key, []).append((r, c))
+    return _pack_dot_grid_svg(
+        buckets,
+        width_attr=f"{w:.0f}",
+        height_attr=f"{h:.0f}",
+        vb_w=str(cols * 2),
+        vb_h=str(rows * 2),
+        cls="art-svg",
     )
 
 
@@ -314,7 +350,8 @@ def procedural_dot_art_svg(
     w = cols * pitch
     h = rows * pitch
     max_r = pitch * 0.46
-    inv_pitch = 1.0 / pitch
+    scale = 4.0 / pitch
+    q_step = 0.07
     buckets: dict[tuple[str, str, str], list[tuple[int, int]]] = {}
 
     if subject == "torus":
@@ -322,7 +359,6 @@ def procedural_dot_art_svg(
         # Light direction from upper-left-front.
         lx, ly, lz = -0.55, -0.58, 0.60
         r_major, r_tube = 0.62, 0.28
-        # Build z-buffer of shaded intensities across the dot grid.
         zbuf: list[list[float]] = [[-1e9] * cols for _ in range(rows)]
         ibuf: list[list[float]] = [[0.0] * cols for _ in range(rows)]
         aspect = w / h
@@ -341,7 +377,6 @@ def procedural_dot_art_svg(
                 x0 = r_ring * cu
                 y0 = r_ring * su
                 z0 = r_tube * sv
-                # Rotate X then Y
                 y1 = y0 * cos_a - z0 * sin_a
                 z1 = y0 * sin_a + z0 * cos_a
                 x2 = x0 * cos_b + z1 * sin_b
@@ -366,18 +401,21 @@ def procedural_dot_art_svg(
                 val = row_i[c]
                 if val < 0.12:
                     continue
-                rad = max(0.55, max_r * (0.20 + 0.80 * (val**0.85)))
-                sw_px = round(rad * 10.0) / 5.0
-                sw = _fmt_num(sw_px * inv_pitch, 3)
                 if val > 0.90:
-                    fill, op = accent, "0.96"
+                    qv = min(1.0, max(0.90, round(val / q_step) * q_step))
+                    fill, op = accent, ".96"
                 elif val > 0.68:
-                    fill, op = "#FFFFFF", "0.92"
+                    qv = min(0.90, max(0.68, round(val / q_step) * q_step))
+                    fill, op = "#FFFFFF", ".92"
                 elif val > 0.36:
-                    fill, op = "#F2F2F0", f"{0.45 + 0.45 * val:.2f}"
+                    qv = min(0.68, max(0.36, round(val / q_step) * q_step))
+                    fill, op = "#F2F2F0", _fmt_num(0.45 + 0.45 * qv, 2)
                 else:
-                    fill, op = "#70706E", f"{0.35 + 0.45 * val:.2f}"
-                buckets.setdefault((fill, op, sw), []).append((c, r))
+                    qv = min(0.36, max(0.12, round(val / q_step) * q_step))
+                    fill, op = "#70706E", _fmt_num(0.35 + 0.45 * qv, 2)
+                rad = max(0.55, max_r * (0.20 + 0.80 * (qv**0.85)))
+                sw = _fmt_num(rad * scale, 3)
+                buckets.setdefault((fill, op, sw), []).append((r, c))
     else:
         # High-res 3D topographic Pareto ridge relief.
         col_div = max(1, cols - 1)
@@ -401,21 +439,26 @@ def procedural_dot_art_svg(
                 val = max(0.0, min(1.0, (0.52 + 0.52 * ridge) * env_x[c] * ey))
                 if val < 0.14:
                     continue
-                rad = max(0.55, max_r * (0.20 + 0.80 * val))
-                sw_px = round(rad * 10.0) / 5.0
-                sw = _fmt_num(sw_px * inv_pitch, 3)
                 if val > 0.83:
-                    fill, op = accent, "0.96"
+                    qv = min(1.0, max(0.83, round(val / q_step) * q_step))
+                    fill, op = accent, ".96"
                 elif val > 0.58:
-                    fill, op = "#F2F2F0", f"{0.55 + 0.40 * val:.2f}"
+                    qv = min(0.83, max(0.58, round(val / q_step) * q_step))
+                    fill, op = "#F2F2F0", _fmt_num(0.55 + 0.40 * qv, 2)
                 else:
-                    fill, op = "#70706E", f"{0.35 + 0.45 * val:.2f}"
-                buckets.setdefault((fill, op, sw), []).append((c, r))
+                    qv = min(0.58, max(0.14, round(val / q_step) * q_step))
+                    fill, op = "#70706E", _fmt_num(0.35 + 0.45 * qv, 2)
+                rad = max(0.55, max_r * (0.20 + 0.80 * qv))
+                sw = _fmt_num(rad * scale, 3)
+                buckets.setdefault((fill, op, sw), []).append((r, c))
 
-    return (
-        f'<svg class="art-svg" width="{w:.0f}" height="{h:.0f}" '
-        f'viewBox="-0.5 -0.5 {cols} {rows}" fill="none" stroke-linecap="round" '
-        f'xmlns="http://www.w3.org/2000/svg">{_dots_to_paths(buckets, grid_units=True)}</svg>'
+    return _pack_dot_grid_svg(
+        buckets,
+        width_attr=f"{w:.0f}",
+        height_attr=f"{h:.0f}",
+        vb_w=str(cols * 2),
+        vb_h=str(rows * 2),
+        cls="art-svg",
     )
 
 
@@ -450,8 +493,15 @@ def ambient_dot_backdrop_svg(width: int = 1500, height: int = 820) -> str:
     col_div = max(1, cols - 1)
     row_div = max(1, rows - 1)
     nxs = [c / col_div for c in range(cols)]
-    inv_pitch = 1.0 / pitch
-    buckets: dict[tuple[str, str, str], list[tuple[int, int]]] = {}
+    scale = 4.0 / pitch
+    k_act = ("#FFD60A", ".22", _fmt_num((0.85 + 1.45 * 0.94) * scale, 3))
+    k_mid = ("#F2F2F0", ".13", _fmt_num((0.85 + 1.45 * 0.71) * scale, 3))
+    k_dim = ("#70706E", ".08", _fmt_num((0.85 + 1.45 * 0.38) * scale, 3))
+    buckets: dict[tuple[str, str, str], list[tuple[int, int]]] = {
+        k_act: [],
+        k_mid: [],
+        k_dim: [],
+    }
     for r in range(rows):
         ny = r / row_div
         ny_38 = ny * 3.8
@@ -461,13 +511,11 @@ def ambient_dot_backdrop_svg(width: int = 1500, height: int = 820) -> str:
         ny_88_sq = (ny - 0.88) ** 2
         for c in range(cols):
             nx = nxs[c]
-            # Soft multi-frequency topographic contour ribbons + radial fade from corners
             field = (
                 0.50 * math.sin(nx * 6.4 + ny_38)
                 + 0.32 * math.cos(nx * 11.2 - ny_74)
                 + 0.18 * math.sin((nx - 0.82) ** 2 * 18.0 + ny_18_sq)
             )
-            # Emphasize gentle contour bands (like thin iso-lines in dots)
             band = math.exp(-((abs(field) - 0.35) ** 2) / 0.018)
             corner_boost = max(
                 math.exp(-((nx - 0.92) ** 2 + ny_14_sq) / 0.11),
@@ -476,22 +524,21 @@ def ambient_dot_backdrop_svg(width: int = 1500, height: int = 820) -> str:
             intensity = min(1.0, 0.55 * band + 0.65 * corner_boost)
             if intensity < 0.22:
                 continue
-            rad = 0.85 + 1.45 * intensity
-            sw_px = round(rad * 4.0) / 2.0
-            sw = _fmt_num(sw_px * inv_pitch, 3)
             if intensity > 0.88:
-                fill, op = "#FFD60A", "0.22"
+                buckets[k_act].append((r, c))
             elif intensity > 0.55:
-                fill, op = "#F2F2F0", f"{0.06 + 0.10 * intensity:.2f}"
+                buckets[k_mid].append((r, c))
             else:
-                fill, op = "#70706E", f"{0.05 + 0.08 * intensity:.2f}"
-            buckets.setdefault((fill, op, sw), []).append((c, r))
-    vb_w = _fmt_num(width * inv_pitch, 4)
-    vb_h = _fmt_num(height * inv_pitch, 4)
-    return (
-        f'<svg class="bg-dots" width="{width}" height="{height}" viewBox="-0.5 -0.5 {vb_w} {vb_h}" '
-        f'preserveAspectRatio="xMidYMid slice" fill="none" stroke-linecap="round" '
-        f'xmlns="http://www.w3.org/2000/svg">{_dots_to_paths(buckets, grid_units=True)}</svg>'
+                buckets[k_dim].append((r, c))
+
+    return _pack_dot_grid_svg(
+        buckets,
+        width_attr=str(width),
+        height_attr=str(height),
+        vb_w=_fmt_num(2.0 * width / pitch, 4),
+        vb_h=_fmt_num(2.0 * height / pitch, 4),
+        cls="bg-dots",
+        preserve_aspect="xMidYMid slice",
     )
 
 
@@ -503,10 +550,10 @@ def halftone_wave_svg(width: int = 320, height: int = 120, *, accent: str = "#FF
     rows = height // pitch
     col_div = max(1, cols - 1)
     row_div = max(1, rows - 1)
-    inv_pitch = 1.0 / pitch
-    k_acc = (accent, "", _fmt_num(5.2 * inv_pitch, 4))
-    k_mid = ("#f2f2f0", "0.62", _fmt_num(4.2 * inv_pitch, 4))
-    k_dim = ("#70706e", "0.55", _fmt_num(2.4 * inv_pitch, 4))
+    scale = 4.0 / pitch
+    k_acc = (accent, "", _fmt_num(2.6 * scale, 3))
+    k_mid = ("#f2f2f0", ".62", _fmt_num(2.1 * scale, 3))
+    k_dim = ("#70706e", ".55", _fmt_num(1.2 * scale, 3))
     buckets: dict[tuple[str, str, str], list[tuple[int, int]]] = {
         k_acc: [],
         k_mid: [],
@@ -522,17 +569,17 @@ def halftone_wave_svg(width: int = 320, height: int = 120, *, accent: str = "#FF
             if val < 0.24:
                 continue
             if val > 0.82:
-                buckets[k_acc].append((c, r))
+                buckets[k_acc].append((r, c))
             elif val > 0.56:
-                buckets[k_mid].append((c, r))
+                buckets[k_mid].append((r, c))
             else:
-                buckets[k_dim].append((c, r))
-    vb_w = _fmt_num(width * inv_pitch, 4)
-    vb_h = _fmt_num(height * inv_pitch, 4)
-    return (
-        f'<svg width="{width}" height="{height}" viewBox="-0.5 -0.5 {vb_w} {vb_h}" '
-        f'fill="none" stroke-linecap="round" '
-        f'xmlns="http://www.w3.org/2000/svg">{_dots_to_paths(buckets, grid_units=True)}</svg>'
+                buckets[k_dim].append((r, c))
+    return _pack_dot_grid_svg(
+        buckets,
+        width_attr=str(width),
+        height_attr=str(height),
+        vb_w=_fmt_num(2.0 * width / pitch, 4),
+        vb_h=_fmt_num(2.0 * height / pitch, 4),
     )
 
 
@@ -966,11 +1013,10 @@ def diverging_delta_chart_svg(
         f'<text x="{mid_x:.1f}" y="16" text-anchor="middle" fill="#70706E" '
         'font-family="JetBrainsMono Nerd Font, JetBrains Mono, monospace" font-size="11" letter-spacing="1.5">0%</text>',
     ]
-    dot_buckets: dict[tuple[str, str, str], list[tuple[int, int]]] = {}
+    runs: dict[tuple[str, str], list[str]] = {}
 
     for idx, it in enumerate(items):
         cy = top_pad + idx * row_height + row_height * 0.5
-        cy10 = round(cy * 10)
         label = _esc(it.get("label", ""))
         val_txt = _esc(it.get("value", ""))
         pct = float(it.get("pct", 0.0))
@@ -978,7 +1024,6 @@ def diverging_delta_chart_svg(
         color = "#FFD60A" if good else "#DC143C"
         n_dots = max(1, round((abs(pct) / max_abs) * half_dots)) if pct != 0 else 0
 
-        # Row dotted baseline guide
         if idx > 0:
             gy = top_pad + idx * row_height
             parts.append(
@@ -986,31 +1031,37 @@ def diverging_delta_chart_svg(
                 'stroke="#232428" stroke-width="1" stroke-dasharray="2 6"/>'
             )
 
-        # Left label
         parts.append(
             f'<text x="0" y="{cy + 6:.1f}" fill="#F2F2F0" '
             'font-family="Inter, -apple-system, sans-serif" font-size="19" font-weight="500">'
             f"{label}</text>"
         )
 
-        # Background dim dot tracks on both sides
-        for side in (-1, 1):
-            for step in range(1, half_dots + 1):
-                cx10 = round((mid_x + side * step * dot_step) * 10)
-                is_active = (side > 0 and pct > 0 and step <= n_dots) or (
-                    side < 0 and pct < 0 and step <= n_dots
-                )
-                key = (color, "", sw_on) if is_active else ("#2A2B2F", "", "2.8")
-                dot_buckets.setdefault(key, []).append((cx10, cy10))
+        # Left side runs (steps -half_dots .. -1 left-to-right)
+        left_on = n_dots if pct < 0 else 0
+        left_dim = half_dots - left_on
+        _append_dot_run(runs, ("#2A2B2F", "2.8"), mid_x - half_dots * dot_step, cy, left_dim, dot_step)
+        _append_dot_run(runs, (color, sw_on), mid_x - left_on * dot_step, cy, left_on, dot_step)
 
-        # Right numeric delta
+        # Right side runs (steps 1 .. half_dots left-to-right)
+        right_on = n_dots if pct > 0 else 0
+        right_dim = half_dots - right_on
+        _append_dot_run(runs, (color, sw_on), mid_x + dot_step, cy, right_on, dot_step)
+        _append_dot_run(runs, ("#2A2B2F", "2.8"), mid_x + (right_on + 1) * dot_step, cy, right_dim, dot_step)
+
         parts.append(
             f'<text x="{width}" y="{cy + 6:.1f}" text-anchor="end" fill="{color}" '
             'font-family="JetBrainsMono Nerd Font, JetBrains Mono, monospace" font-size="18" font-weight="700">'
             f"{val_txt}</text>"
         )
 
-    parts.append(f'<g fill="none" stroke-linecap="round">{_dots_to_paths(dot_buckets)}</g>')
+    dot_paths = "".join(
+        f'<path stroke="{col}" stroke-width="{sw}" d="{"".join(segs)}"/>'
+        for (col, sw), segs in runs.items()
+    )
+    parts.append(
+        f'<g fill="none" stroke-linecap="round" stroke-dasharray="0 {_fmt_num(dot_step, 4)}">{dot_paths}</g>'
+    )
     return (
         f'<svg class="chart-svg" width="{width}" height="{h}" viewBox="0 0 {width} {h}" '
         f'xmlns="http://www.w3.org/2000/svg">{"".join(parts)}</svg>'
@@ -1039,14 +1090,13 @@ def paired_dot_bars_svg(
     h = top_pad + len(groups) * row_h + 10
 
     parts: list[str] = [
-        # Legend
         '<circle cx="6" cy="14" r="4.5" fill="#FFD60A"/>',
         f'<text x="18" y="19" fill="#E7E5DF" font-family="JetBrainsMono Nerd Font, JetBrains Mono, monospace" font-size="13">{series_a}</text>',
         '<circle cx="290" cy="14" r="4.5" fill="#A9A9A5"/>',
         f'<text x="302" y="19" fill="#A9A9A5" font-family="JetBrainsMono Nerd Font, JetBrains Mono, monospace" font-size="13">{series_b}</text>',
     ]
-    dot_buckets: dict[tuple[str, str, str], list[tuple[int, int]]] = {}
-    cx10s = [round((bar_x0 + (d + 0.5) * dot_step) * 10) for d in range(total_dots)]
+    runs: dict[tuple[str, str], list[str]] = {}
+    first_cx = bar_x0 + 0.5 * dot_step
 
     for idx, g in enumerate(groups):
         y0 = top_pad + idx * row_h
@@ -1071,18 +1121,22 @@ def paired_dot_bars_svg(
 
         for row_idx, (val, txt, col) in enumerate(((a_val, a_txt, "#FFD60A"), (b_val, b_txt, b_tone))):
             cy = y0 + (28 if row_idx == 0 else 56)
-            cy10 = round(cy * 10)
-            filled = max(1, round((val / max(max_v, 1e-6)) * total_dots)) if val > 0 else 0
-            for d in range(total_dots):
-                key = (col, "", "7.6") if d < filled else ("#2A2B2F", "", "2.8")
-                dot_buckets.setdefault(key, []).append((cx10s[d], cy10))
+            filled = min(total_dots, max(1, round((val / max(max_v, 1e-6)) * total_dots))) if val > 0 else 0
+            _append_dot_run(runs, (col, "7.6"), first_cx, cy, filled, dot_step)
+            _append_dot_run(runs, ("#2A2B2F", "2.8"), first_cx + filled * dot_step, cy, total_dots - filled, dot_step)
             parts.append(
                 f'<text x="{width}" y="{cy + 5:.1f}" text-anchor="end" fill="{col}" '
                 'font-family="JetBrainsMono Nerd Font, JetBrains Mono, monospace" font-size="16" font-weight="700">'
                 f"{txt}</text>"
             )
 
-    parts.append(f'<g fill="none" stroke-linecap="round">{_dots_to_paths(dot_buckets)}</g>')
+    dot_paths = "".join(
+        f'<path stroke="{col}" stroke-width="{sw}" d="{"".join(segs)}"/>'
+        for (col, sw), segs in runs.items()
+    )
+    parts.append(
+        f'<g fill="none" stroke-linecap="round" stroke-dasharray="0 {_fmt_num(dot_step, 4)}">{dot_paths}</g>'
+    )
     return (
         f'<svg class="chart-svg" width="{width}" height="{h}" viewBox="0 0 {width} {h}" '
         f'xmlns="http://www.w3.org/2000/svg">{"".join(parts)}</svg>'
@@ -1118,8 +1172,9 @@ def pareto_scatter_svg(
     # Dot-lattice coordinate grid collapsed into 13 dashed horizontal lines (1 path element)
     grid_cols, grid_rows = 24, 12
     col_step = pw / grid_cols
+    grid_len = _fmt_num(pw + 0.5 * col_step, 2)
     grid_runs = "".join(
-        f"M{pad_l} {_fmt_num(pad_t + (gy / grid_rows) * ph, 1)}h{_fmt_num(pw + 0.01, 2)}"
+        f"M{pad_l} {_fmt_num(pad_t + (gy / grid_rows) * ph, 1)}h{grid_len}"
         for gy in range(grid_rows + 1)
     )
     parts: list[str] = [
@@ -1127,7 +1182,6 @@ def pareto_scatter_svg(
         f'stroke-dasharray="0 {_fmt_num(col_step, 4)}" d="{grid_runs}"/>'
     ]
 
-    # Crisp dotted axes
     parts.append(
         f'<line x1="{pad_l}" y1="{pad_t + ph}" x2="{pad_l + pw}" y2="{pad_t + ph}" '
         'stroke="#70706E" stroke-width="1.4" stroke-dasharray="3 5"/>'
@@ -1137,7 +1191,6 @@ def pareto_scatter_svg(
         'stroke="#70706E" stroke-width="1.4" stroke-dasharray="3 5"/>'
     )
 
-    # Axis ticks (min, mid, max)
     for frac in (0.0, 0.5, 1.0):
         xv = x_min + frac * (x_max - x_min)
         yv = y_min + frac * (y_max - y_min)
@@ -1150,7 +1203,6 @@ def pareto_scatter_svg(
             f'font-family="JetBrainsMono Nerd Font, JetBrains Mono, monospace" font-size="12">{yv:g}</text>'
         )
 
-    # Axis titles
     parts.append(
         f'<text x="{pad_l + pw / 2:.1f}" y="{height - 10}" text-anchor="middle" fill="#A9A9A5" '
         'font-family="JetBrainsMono Nerd Font, JetBrains Mono, monospace" font-size="12" letter-spacing="1.8">'
@@ -1163,7 +1215,6 @@ def pareto_scatter_svg(
         f"{y_label}</text>"
     )
 
-    # Optional arrow vector from baseline -> candidate
     arrow = spec.get("arrow")
     if isinstance(arrow, dict):
         x1, y1 = px(float(arrow["x1"])), py(float(arrow["y1"]))
@@ -1173,7 +1224,6 @@ def pareto_scatter_svg(
             'stroke="#FFD60A" stroke-width="2" stroke-dasharray="4 5" opacity="0.8"/>'
         )
 
-    # Points
     for pt in points:
         cx = px(float(pt["x"]))
         cy = py(float(pt["y"]))
@@ -1333,35 +1383,26 @@ def _terminate_process_group(
     """Terminate a Chrome subprocess and its entire process group cleanly."""
     if proc.poll() is None:
         first_sig = signal.SIGKILL if force else signal.SIGTERM
-        try:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
             if hasattr(os, "killpg"):
                 os.killpg(proc.pid, first_sig)
             elif force:
                 proc.kill()
             else:
                 proc.terminate()
-        except (ProcessLookupError, PermissionError):
-            pass
         try:
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            try:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
                 if hasattr(os, "killpg"):
                     os.killpg(proc.pid, signal.SIGKILL)
                 else:
                     proc.kill()
-            except (ProcessLookupError, PermissionError):
-                pass
-            try:
+            with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                pass
-    # Ensure any remaining helper processes in the process group are also terminated.
     if hasattr(os, "killpg"):
-        try:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
 
 
 def _rmtree_reliable(path: Path) -> None:
@@ -1379,226 +1420,111 @@ def _rmtree_reliable(path: Path) -> None:
             time.sleep(0.02)
 
 
-def _http_get_json(host: str, port: int, path: str, *, timeout: float = 5.0) -> Any:
-    """Minimal stdlib HTTP/1.1 GET returning parsed JSON (avoids urllib.request import cost)."""
-    with socket.create_connection((host, port), timeout=timeout) as sock:
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        req = f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
-        sock.sendall(req.encode("ascii"))
-        buf = bytearray()
-        while b"\r\n\r\n" not in buf:
-            chunk = sock.recv(4096)
-            if not chunk:
-                break
-            buf.extend(chunk)
-        sep = buf.find(b"\r\n\r\n")
-        if sep < 0:
-            raise ConnectionError("Incomplete HTTP response from Chrome DevTools")
-        headers = bytes(buf[:sep]).decode("ascii", errors="ignore")
-        body = bytearray(buf[sep + 4 :])
-        content_len: int | None = None
-        for line in headers.splitlines()[1:]:
-            if line.lower().startswith("content-length:"):
-                content_len = int(line.split(":", 1)[1].strip())
-                break
-        if content_len is not None:
-            while len(body) < content_len:
-                chunk = sock.recv(min(65536, content_len - len(body)))
-                if not chunk:
-                    break
-                body.extend(chunk)
-        else:
-            while True:
-                chunk = sock.recv(65536)
-                if not chunk:
-                    break
-                body.extend(chunk)
-    return json.loads(bytes(body).decode("utf-8"))
+class _ChromePipeWorker:
+    """Single headless Chrome process driven via --remote-debugging-pipe (FD 3/4)."""
 
+    def __init__(self, chrome: str, profile_dir: Path, *, width: int, height: int) -> None:
+        self.to_r, self.to_w = os.pipe()
+        self.from_r, self.from_w = os.pipe()
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.buf = bytearray()
+        self.next_id = 0
+        self.state = "init"
+        self.session_id = ""
+        self.frame_id = ""
+        self.cur_idx = -1
+        self.wait_id = 0
+        to_r, from_w = self.to_r, self.from_w
 
-class _CDPWebSocket:
-    """Minimal RFC 6455 stdlib WebSocket client for localhost Chrome DevTools Protocol."""
+        def _preexec_setup() -> None:
+            os.setsid()
+            r_fd, w_fd = to_r, from_w
+            if w_fd == 3:
+                w_fd = os.dup(w_fd)
+            if r_fd != 3:
+                os.dup2(r_fd, 3)
+            if w_fd != 4:
+                os.dup2(w_fd, 4)
+            os.set_inheritable(3, True)
+            os.set_inheritable(4, True)
 
-    def __init__(self, ws_url: str, *, timeout: float = 30.0) -> None:
-        match = re.match(r"ws://([^:/]+):(\d+)(/.*)", ws_url)
-        if not match:
-            raise ValueError(f"Invalid CDP WebSocket URL: {ws_url}")
-        host, port, path = match.group(1), int(match.group(2)), match.group(3)
-        self._sock = socket.create_connection((host, port), timeout=timeout)
-        self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self._buf = bytearray()
-        self._next_id = 0
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        handshake = (
-            f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host}:{port}\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        self._sock.sendall(handshake.encode("ascii"))
-        while b"\r\n\r\n" not in self._buf:
-            chunk = self._sock.recv(4096)
-            if not chunk:
-                self.close()
-                raise ConnectionError("CDP WebSocket handshake closed unexpectedly")
-            self._buf.extend(chunk)
-        sep = self._buf.index(b"\r\n\r\n") + 4
-        header = bytes(self._buf[:sep]).decode("ascii", errors="ignore")
-        del self._buf[:sep]
-        if " 101 " not in header.splitlines()[0]:
+        cmd = [
+            chrome,
+            *_CHROME_COMMON_FLAGS,
+            "--remote-debugging-pipe",
+            f"--window-size={width},{height}",
+            f"--user-data-dir={profile_dir}",
+            "about:blank",
+        ]
+        try:
+            self.proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=False,
+                preexec_fn=_preexec_setup,
+            )
+        except Exception:
             self.close()
-            raise ConnectionError(f"CDP WebSocket upgrade failed: {header.splitlines()[0]}")
+            raise
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(self.to_r)
+            with contextlib.suppress(OSError):
+                os.close(self.from_w)
 
-    def _read_exact(self, n: int) -> bytes:
-        while len(self._buf) < n:
-            chunk = self._sock.recv(65536)
-            if not chunk:
-                raise EOFError("CDP WebSocket closed")
-            self._buf.extend(chunk)
-        out = bytes(self._buf[:n])
-        del self._buf[:n]
-        return out
-
-    def _send_frame(self, opcode: int, payload: bytes) -> None:
-        mask = os.urandom(4)
-        length = len(payload)
-        header = bytearray([0x80 | opcode])
-        if length < 126:
-            header.append(0x80 | length)
-        elif length < 65536:
-            header.append(0x80 | 126)
-            header.extend(struct.pack("!H", length))
-        else:
-            header.append(0x80 | 127)
-            header.extend(struct.pack("!Q", length))
-        header.extend(mask)
-        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-        self._sock.sendall(bytes(header) + masked)
-
-    def send_command(self, method: str, params: dict[str, Any] | None = None) -> int:
-        self._next_id += 1
-        cid = self._next_id
+    def send(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        session_id: str | None = None,
+    ) -> int:
+        self.next_id += 1
+        cid = self.next_id
         msg: dict[str, Any] = {"id": cid, "method": method}
         if params:
             msg["params"] = params
-        self._send_frame(0x1, json.dumps(msg, separators=(",", ":")).encode("utf-8"))
+        if session_id:
+            msg["sessionId"] = session_id
+        data = json.dumps(msg, separators=(",", ":")).encode("utf-8") + b"\x00"
+        mv = memoryview(data)
+        sent = 0
+        while sent < len(data):
+            sent += os.write(self.to_w, mv[sent:])
         return cid
 
-    def recv_message(self) -> dict[str, Any]:
-        fragments: list[bytes] = []
+    def read_messages(self) -> list[dict[str, Any]]:
+        chunk = os.read(self.from_r, 524288)
+        if not chunk:
+            raise EOFError("Headless Chrome CDP pipe closed unexpectedly")
+        self.buf.extend(chunk)
+        msgs: list[dict[str, Any]] = []
         while True:
-            b0, b1 = self._read_exact(2)
-            fin = (b0 & 0x80) != 0
-            op = b0 & 0x0F
-            masked = (b1 & 0x80) != 0
-            length = b1 & 0x7F
-            if length == 126:
-                length = struct.unpack("!H", self._read_exact(2))[0]
-            elif length == 127:
-                length = struct.unpack("!Q", self._read_exact(8))[0]
-            mask_key = self._read_exact(4) if masked else b""
-            data = self._read_exact(length)
-            if masked:
-                data = bytes(b ^ mask_key[i & 3] for i, b in enumerate(data))
-            if op == 0x9:  # Ping -> Pong
-                self._send_frame(0xA, data)
-                continue
-            if op == 0xA:  # Pong
-                continue
-            if op == 0x8:  # Close
-                raise EOFError("CDP WebSocket closed by browser")
-            if op in (0x1, 0x0):
-                fragments.append(data)
-                if fin:
-                    return json.loads(b"".join(fragments).decode("utf-8"))
+            nul = self.buf.find(b"\x00")
+            if nul < 0:
+                break
+            raw = bytes(self.buf[:nul])
+            del self.buf[: nul + 1]
+            msgs.append(json.loads(raw.decode("utf-8")))
+        return msgs
 
-    def call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        cid = self.send_command(method, params)
-        while True:
-            msg = self.recv_message()
-            if msg.get("id") == cid:
-                if "error" in msg:
-                    raise RuntimeError(f"CDP {method} failed: {msg['error']}")
-                return msg.get("result", {})
-
-    def wait_navigate_and_load(self, nav_cid: int) -> None:
-        nav_done = False
-        loaded = False
-        while not (nav_done and loaded):
-            msg = self.recv_message()
-            if msg.get("id") == nav_cid:
-                if "error" in msg:
-                    raise RuntimeError(f"CDP Page.navigate failed: {msg['error']}")
-                nav_done = True
-            elif msg.get("method") == "Page.loadEventFired":
-                loaded = True
+    def signal_stop(self) -> None:
+        with contextlib.suppress(OSError):
+            os.close(self.to_w)
+        with contextlib.suppress(OSError):
+            os.close(self.from_r)
+        if self.proc is not None and self.proc.poll() is None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                if hasattr(os, "killpg"):
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                else:
+                    self.proc.kill()
 
     def close(self) -> None:
-        try:
-            self._sock.close()
-        except OSError:
-            pass
-
-
-def _wait_for_devtools_endpoint(proc: subprocess.Popen[bytes], *, timeout: float = 15.0) -> tuple[str, int]:
-    """Read Chrome stderr until DevTools reports its localhost WebSocket port."""
-    assert proc.stderr is not None
-    fd = proc.stderr.fileno()
-    deadline = time.monotonic() + timeout
-    buf = b""
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("Timed out waiting for headless Chrome DevTools endpoint")
-        ready, _, _ = select.select([fd], [], [], min(remaining, 0.2))
-        if not ready:
-            if proc.poll() is not None:
-                raise RuntimeError(f"Headless Chrome exited early with code {proc.returncode}")
-            continue
-        chunk = os.read(fd, 4096)
-        if not chunk:
-            raise RuntimeError("Headless Chrome closed stderr before DevTools was ready")
-        buf += chunk
-        match = _WS_URL_RE.search(buf.decode("utf-8", errors="ignore"))
-        if match:
-            url = match.group(1)
-            hp = re.match(r"ws://([^:/]+):(\d+)/", url)
-            assert hp is not None
-            return hp.group(1), int(hp.group(2))
-
-
-def _launch_cdp_chrome(chrome: str, user_data_dir: Path, *, width: int, height: int) -> subprocess.Popen[bytes]:
-    cmd = [
-        chrome,
-        *_CHROME_COMMON_FLAGS,
-        "--remote-debugging-port=0",
-        f"--window-size={width},{height}",
-        f"--user-data-dir={user_data_dir}",
-        "about:blank",
-    ]
-    return subprocess.Popen(
-        cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
-
-
-def _get_initial_page_ws(host: str, port: int, *, timeout: float = 5.0) -> str:
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            targets = _http_get_json(host, port, "/json/list", timeout=2.0)
-            for target in targets:
-                if target.get("type") == "page" and target.get("webSocketDebuggerUrl"):
-                    return str(target["webSocketDebuggerUrl"])
-        except (OSError, ValueError, KeyError):
-            pass
-        if time.monotonic() >= deadline:
-            raise TimeoutError("Timed out waiting for headless Chrome page target")
-        time.sleep(0.005)
+        self.signal_stop()
+        if self.proc is not None:
+            _terminate_process_group(self.proc, force=True)
 
 
 def _screenshot_html(chrome: str, html_content: str, out_png: Path, *, width: int, height: int) -> None:
@@ -1632,159 +1558,183 @@ def _screenshot_html(chrome: str, html_content: str, out_png: Path, *, width: in
         _rmtree_reliable(tmp_root)
 
 
-def _render_deck_with_pool(
+def _render_batch_via_pipe(
     chrome: str,
-    slides: list[dict[str, Any]],
-    out_dir: Path,
+    build_docs: Callable[[], list[str]],
+    out_paths: list[Path],
     *,
-    stem: str,
-    deck_eyebrow: str,
-    watermark: str,
-    width: int = 1080,
-    height: int = 1920,
-) -> list[Path]:
-    """Render a multi-slide deck using a concurrent pool of reusable headless Chrome browsers."""
-    total = len(slides)
-    out_paths = [out_dir / f"{stem}-{idx:02d}.png" for idx in range(1, total + 1)]
-    n_workers = min(total, _DEFAULT_POOL_SIZE)
+    width: int,
+    height: int,
+    pool_size: int = _DEFAULT_POOL_SIZE,
+) -> None:
+    """Render 1 or more HTML documents using a single-threaded select() pool of pipe Chrome workers."""
+    total = len(out_paths)
+    if total == 0:
+        return
+    for p in out_paths:
+        p.parent.mkdir(parents=True, exist_ok=True)
 
-    tmp_root = Path(tempfile.mkdtemp(prefix="render_card_deck_"))
+    n_workers = min(total, max(1, pool_size))
+    tmp_root = Path(tempfile.mkdtemp(prefix="render_card_pipe_"))
+    workers: list[_ChromePipeWorker] = []
+    docs: list[str] = []
+    completed: set[int] = set()
+    pipe_error: Exception | None = None
+
     try:
-        # Launch Chrome workers first so browser boot overlaps with Python HTML/SVG generation.
-        worker_specs: list[tuple[subprocess.Popen[bytes], Path]] = []
-        for i in range(n_workers):
-            profile_dir = tmp_root / f"profile_{i}"
-            proc = _launch_cdp_chrome(chrome, profile_dir, width=width, height=height)
-            worker_specs.append((proc, profile_dir))
-
-        html_docs: list[str] = []
-        jobs: list[tuple[int, int, str, Path]] = []
-        work_queue: queue.Queue[tuple[int, str, Path]] = queue.Queue()
         try:
-            for idx, slide in enumerate(slides, start=1):
-                doc = _render_deck_slide_html(
-                    slide,
-                    index=idx,
-                    total=total,
-                    deck_eyebrow=deck_eyebrow,
-                    watermark=watermark,
+            # Launch browsers inside try...finally BEFORE building HTML so startup overlaps Python CPU.
+            for i in range(n_workers):
+                worker = _ChromePipeWorker(chrome, tmp_root / f"profile_{i}", width=width, height=height)
+                workers.append(worker)
+                worker.wait_id = worker.send("Target.getTargets")
+                worker.state = "get_targets"
+
+            docs = build_docs()
+            if len(docs) != total:
+                raise ValueError(f"Expected {total} HTML docs, got {len(docs)}")
+
+            # Longest-Processing-Time-First ordering prevents heavy slides from creating a tail.
+            jobs: list[tuple[int, int, str]] = sorted(
+                ((len(doc), idx, doc) for idx, doc in enumerate(docs)),
+                key=lambda item: -item[0],
+            )
+            fd_map = {w.from_r: w for w in workers}
+            deadline = time.monotonic() + _PIPE_TIMEOUT_S
+
+            def dispatch(w: _ChromePipeWorker) -> None:
+                if not jobs:
+                    w.state = "done"
+                    return
+                _, idx, doc = jobs.pop(0)
+                w.cur_idx = idx
+                w.wait_id = w.send(
+                    "Page.setDocumentContent",
+                    {"frameId": w.frame_id, "html": doc},
+                    w.session_id,
                 )
-                html_docs.append(doc)
-                html_file = tmp_root / f"slide-{idx:02d}.html"
-                html_file.write_text(doc, encoding="utf-8")
-                jobs.append((len(doc), idx - 1, html_file.as_uri(), out_paths[idx - 1]))
+                w.state = "setting"
 
-            # Longest-Processing-Time-First (heaviest slides first) eliminates straggler tails.
-            jobs.sort(key=lambda item: -item[0])
-            for _size, idx0, uri, png_path in jobs:
-                work_queue.put((idx0, uri, png_path))
-
-            def run_browser_worker(spec_item: tuple[subprocess.Popen[bytes], Path]) -> None:
-                proc, profile_dir = spec_item
-                ws: _CDPWebSocket | None = None
-                try:
-                    host, port = _wait_for_devtools_endpoint(proc)
-                    page_ws_url = _get_initial_page_ws(host, port)
-                    ws = _CDPWebSocket(page_ws_url)
-                    ws.call("Page.enable")
-                    ws.call(
-                        "Emulation.setDeviceMetricsOverride",
-                        {
-                            "width": width,
-                            "height": height,
-                            "deviceScaleFactor": 2,
-                            "mobile": False,
-                        },
-                    )
-                    shot_params = {"format": "png", "fromSurface": True}
-                    try:
-                        current_job = work_queue.get_nowait()
-                    except queue.Empty:
-                        return
-                    nav_cid = ws.send_command("Page.navigate", {"url": current_job[1]})
-                    while True:
-                        ws.wait_navigate_and_load(nav_cid)
-                        result = ws.call("Page.captureScreenshot", shot_params)
-                        out_png = current_job[2]
-                        # Start navigating to next slide before base64-decoding/writing current PNG.
-                        try:
-                            next_job = work_queue.get_nowait()
-                        except queue.Empty:
-                            next_job = None
-                        if next_job is not None:
-                            nav_cid = ws.send_command("Page.navigate", {"url": next_job[1]})
-                        out_png.write_bytes(base64.b64decode(result["data"]))
-                        if next_job is None:
-                            break
-                        current_job = next_job
-                except Exception:
-                    # Leave unfinished slides for the isolated CLI fallback path.
-                    pass
-                finally:
-                    if ws is not None:
-                        ws.close()
-                    _terminate_process_group(proc, force=True)
-                    if proc.stderr is not None:
-                        proc.stderr.close()
-                    _rmtree_reliable(profile_dir)
-
-            threads = [
-                threading.Thread(target=run_browser_worker, args=(ws_spec,), daemon=True)
-                for ws_spec in worker_specs
-            ]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join()
+            while len(completed) < total:
+                active_fds = [w.from_r for w in workers if w.state != "done"]
+                if not active_fds:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out rendering via headless Chrome pipe")
+                ready, _, _ = select.select(active_fds, [], [], remaining)
+                for fd in ready:
+                    w = fd_map[fd]
+                    for msg in w.read_messages():
+                        if msg.get("id") != w.wait_id:
+                            continue
+                        if "error" in msg:
+                            raise RuntimeError(f"CDP command failed: {msg['error']}")
+                        res = msg.get("result", {})
+                        if w.state == "get_targets":
+                            pages = [t for t in res.get("targetInfos", []) if t.get("type") == "page"]
+                            if pages:
+                                w.frame_id = pages[0]["targetId"]
+                                w.wait_id = w.send(
+                                    "Target.attachToTarget",
+                                    {"targetId": w.frame_id, "flatten": True},
+                                )
+                                w.state = "attaching"
+                            else:
+                                w.wait_id = w.send("Target.createTarget", {"url": "about:blank"})
+                                w.state = "creating"
+                        elif w.state == "creating":
+                            w.frame_id = res["targetId"]
+                            w.wait_id = w.send(
+                                "Target.attachToTarget",
+                                {"targetId": w.frame_id, "flatten": True},
+                            )
+                            w.state = "attaching"
+                        elif w.state == "attaching":
+                            w.session_id = res["sessionId"]
+                            w.send(
+                                "Emulation.setDeviceMetricsOverride",
+                                {
+                                    "width": width,
+                                    "height": height,
+                                    "deviceScaleFactor": 2,
+                                    "mobile": False,
+                                },
+                                w.session_id,
+                            )
+                            dispatch(w)
+                        elif w.state == "setting":
+                            w.wait_id = w.send(
+                                "Page.captureScreenshot",
+                                {"format": "png", "fromSurface": True},
+                                w.session_id,
+                            )
+                            w.state = "capturing"
+                        elif w.state == "capturing":
+                            idx = w.cur_idx
+                            b64_png = res["data"]
+                            # Pipeline next slide before base64-decoding and writing current PNG.
+                            dispatch(w)
+                            out_paths[idx].write_bytes(base64.b64decode(b64_png))
+                            completed.add(idx)
+        except Exception as exc:
+            pipe_error = exc
         finally:
-            for proc, _profile_dir in worker_specs:
-                _terminate_process_group(proc, force=True)
-                if proc.stderr is not None:
-                    try:
-                        proc.stderr.close()
-                    except OSError:
-                        pass
-
-        # Fallback to isolated CLI --screenshot for any slide that failed under CDP.
-        missing = [i for i, p in enumerate(out_paths) if not p.is_file() or p.stat().st_size == 0]
-        if missing:
-            fb_errors: list[BaseException] = []
-
-            def fallback_one(i: int) -> None:
-                try:
-                    _screenshot_html(chrome, html_docs[i], out_paths[i], width=width, height=height)
-                except BaseException as exc:
-                    fb_errors.append(exc)
-
-            fb_threads = [
-                threading.Thread(target=fallback_one, args=(i,), daemon=True) for i in missing
-            ]
-            for thread in fb_threads:
-                thread.start()
-            for thread in fb_threads:
-                thread.join()
-            if fb_errors:
-                raise fb_errors[0]
+            for w in workers:
+                w.signal_stop()
+            for w in workers:
+                w.close()
     finally:
         _rmtree_reliable(tmp_root)
 
-    return out_paths
+    # Track completion strictly from this run (never trust pre-existing files on disk).
+    missing = [i for i in range(total) if i not in completed]
+    if missing:
+        if not docs:
+            docs = build_docs()
+        if len(docs) != total:
+            raise pipe_error or RuntimeError(f"Expected {total} HTML docs for fallback, got {len(docs)}")
+
+        def _fallback_one(idx: int) -> None:
+            _screenshot_html(chrome, docs[idx], out_paths[idx], width=width, height=height)
+
+        max_fb = min(len(missing), _DEFAULT_POOL_SIZE)
+        if max_fb == 1:
+            _fallback_one(missing[0])
+        else:
+            import concurrent.futures
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_fb) as executor:
+                list(executor.map(_fallback_one, missing))
 
 
 def render_from_spec(spec: dict[str, Any], out_path: Path) -> list[Path]:
     chrome = _find_chrome()
     template = str(spec.get("template", "scorecard")).strip().lower()
-    created: list[Path] = []
 
     if template == "scorecard":
-        html_doc = _render_scorecard_html(spec)
-        _screenshot_html(chrome, html_doc, out_path, width=1600, height=900)
-        created.append(out_path)
-    elif template == "charts":
-        html_doc = _render_charts_html(spec)
-        _screenshot_html(chrome, html_doc, out_path, width=1600, height=900)
-        created.append(out_path)
-    elif template == "deck":
+        _render_batch_via_pipe(
+            chrome,
+            lambda: [_render_scorecard_html(spec)],
+            [out_path],
+            width=1600,
+            height=900,
+            pool_size=1,
+        )
+        return [out_path]
+
+    if template == "charts":
+        _render_batch_via_pipe(
+            chrome,
+            lambda: [_render_charts_html(spec)],
+            [out_path],
+            width=1600,
+            height=900,
+            pool_size=1,
+        )
+        return [out_path]
+
+    if template == "deck":
         slides = spec.get("slides", [])
         if not slides:
             raise ValueError("deck template requires a non-empty 'slides' list")
@@ -1793,32 +1743,32 @@ def render_from_spec(spec: dict[str, Any], out_path: Path) -> list[Path]:
         stem = out_path.stem if out_path.suffix else "slide"
         deck_eyebrow = str(spec.get("eyebrow", "PLAYBOOK"))
         watermark = str(spec.get("watermark", "@justinpbarnett"))
-        if len(slides) == 1:
-            html_doc = _render_deck_slide_html(
-                slides[0],
-                index=1,
-                total=1,
-                deck_eyebrow=deck_eyebrow,
-                watermark=watermark,
-            )
-            slide_png = out_dir / f"{stem}-01.png"
-            _screenshot_html(chrome, html_doc, slide_png, width=1080, height=1920)
-            created.append(slide_png)
-        else:
-            created.extend(
-                _render_deck_with_pool(
-                    chrome,
-                    slides,
-                    out_dir,
-                    stem=stem,
+        total = len(slides)
+        out_paths = [out_dir / f"{stem}-{idx:02d}.png" for idx in range(1, total + 1)]
+
+        def _build_slide_docs() -> list[str]:
+            return [
+                _render_deck_slide_html(
+                    slide,
+                    index=idx,
+                    total=total,
                     deck_eyebrow=deck_eyebrow,
                     watermark=watermark,
                 )
-            )
-    else:
-        raise ValueError(f"Unsupported template: {template!r} (use 'scorecard' or 'deck')")
+                for idx, slide in enumerate(slides, start=1)
+            ]
 
-    return created
+        _render_batch_via_pipe(
+            chrome,
+            _build_slide_docs,
+            out_paths,
+            width=1080,
+            height=1920,
+            pool_size=_DEFAULT_POOL_SIZE,
+        )
+        return out_paths
+
+    raise ValueError(f"Unsupported template: {template!r} (use 'scorecard' or 'deck')")
 
 
 def main(argv: list[str] | None = None) -> int:

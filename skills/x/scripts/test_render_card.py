@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Parity, compaction, and benchmark tests for scripts/render_card.py."""
+"""Parity, compaction, cleanup, and benchmark tests for scripts/render_card.py."""
 
 from __future__ import annotations
 
 import ast
 import json
+import os
 import re
 import statistics
 import struct
@@ -38,7 +39,7 @@ SCORECARD_SPEC: dict[str, Any] = {
             "strip": {"filled": 9, "total": 10, "tone": "act"},
         },
         {
-            "cells": ["SVG Payload", "3,142 KB", "273 KB", "-91.3%"],
+            "cells": ["SVG Payload", "3,142 KB", "105 KB", "-96.7%"],
             "highlight": "act",
             "strip": {"filled": 10, "total": 10, "tone": "bright"},
         },
@@ -95,7 +96,7 @@ DECK_6SLIDE_SPEC: dict[str, Any] = {
             "delta_chart": [
                 {"label": "Chrome cold boot", "value": "-72%", "pct": 72, "good": True},
                 {"label": "SVG DOM nodes", "value": "-99%", "pct": 99, "good": True},
-                {"label": "SVG payload", "value": "-91%", "pct": 91, "good": True},
+                {"label": "SVG payload", "value": "-97%", "pct": 97, "good": True},
                 {"label": "HTML parse ms", "value": "-61%", "pct": 61, "good": True},
                 {"label": "Memory peak", "value": "+18%", "pct": -18, "good": False},
                 {"label": "CLI overhead", "value": "-5%", "pct": 5, "good": True},
@@ -121,18 +122,18 @@ DECK_6SLIDE_SPEC: dict[str, Any] = {
                     {
                         "label": "SVG payload",
                         "a_val": 3142,
-                        "b_val": 273,
+                        "b_val": 105,
                         "max": 3200,
                         "a_text": "3.14MB",
-                        "b_text": "273KB",
+                        "b_text": "105KB",
                     },
                     {
                         "label": "DOM nodes",
                         "a_val": 45272,
-                        "b_val": 270,
+                        "b_val": 162,
                         "max": 46000,
                         "a_text": "45.3k",
-                        "b_text": "270",
+                        "b_text": "162",
                         "b_alert": False,
                     },
                 ],
@@ -149,13 +150,13 @@ DECK_6SLIDE_SPEC: dict[str, Any] = {
                 "y_max": 100,
                 "x_label": "PAYLOAD COMPACTION (%)",
                 "y_label": "SPEEDUP SCORE",
-                "arrow": {"x1": 12, "y1": 18, "x2": 91, "y2": 85},
+                "arrow": {"x1": 12, "y1": 18, "x2": 97, "y2": 88},
                 "points": [
                     {"x": 12, "y": 18, "label": "Baseline", "sub": "serial CLI", "tone": "dim"},
-                    {"x": 91, "y": 85, "label": "Pool+Path", "sub": "3-browser CDP", "tone": "act"},
+                    {"x": 97, "y": 88, "label": "Pipe+RLE", "sub": "FD 3/4 pool", "tone": "act"},
                 ],
             },
-            "callout": "Combining geometry compaction with a reusable browser pool wins both axes.",
+            "callout": "Combining RLE path compaction with pipe browser reuse wins both axes.",
         },
         {
             "kind": "step",
@@ -166,7 +167,7 @@ DECK_6SLIDE_SPEC: dict[str, Any] = {
             "art_caption": "PROCEDURAL TERRAIN RELIEF (PITCH 5.5)",
             "bullets": [
                 "Dense halftone meshes inflate raw SVG element counts dramatically.",
-                "Grouping dots into compact grid-unit path strings slashes DOM nodes.",
+                "Horizontal run-length path encoding slashes DOM nodes and bytes.",
                 "Visual output stays indistinguishable at 2x retina resolution.",
             ],
         },
@@ -210,6 +211,21 @@ def _run_cli(spec: dict[str, Any], out_path: Path, work_dir: Path, name: str) ->
     return elapsed, paths
 
 
+def _temp_render_card_dirs() -> set[Path]:
+    tmp_root = Path(tempfile.gettempdir())
+    return set(tmp_root.glob("render_card_*"))
+
+
+def _pgid_alive(pid: int) -> bool:
+    if not hasattr(os, "killpg"):
+        return False
+    try:
+        os.killpg(pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
 def test_stdlib_only_imports() -> None:
     tree = ast.parse(RENDER_CARD_PATH.read_text(encoding="utf-8"), filename=str(RENDER_CARD_PATH))
     allowed = set(sys.stdlib_module_names) | {"__future__"}
@@ -227,16 +243,19 @@ def test_stdlib_only_imports() -> None:
     assert non_stdlib == [], f"Non-stdlib imports found: {non_stdlib}"
 
 
-def test_svg_compaction_memoization_and_helpers() -> None:
-    render_card.ambient_dot_backdrop_svg.cache_clear()
-    render_card.halftone_wave_svg.cache_clear()
-    render_card.procedural_dot_art_svg.cache_clear()
-    render_card.dot_text_svg.cache_clear()
-
+def test_svg_compaction_determinism_and_helpers() -> None:
     assert render_card.dot_text_svg("   ") == ""
     assert render_card.diverging_delta_chart_svg([]) == ""
     assert render_card.paired_dot_bars_svg({}) == ""
     assert render_card.pareto_scatter_svg({}) == ""
+
+    # Deterministic repeated calls return identical SVG fragments.
+    bg_a = render_card.ambient_dot_backdrop_svg(980, 1820)
+    bg_b = render_card.ambient_dot_backdrop_svg(980, 1820)
+    assert bg_a == bg_b and 'stroke-dasharray="0 2"' in bg_a
+    wave_a = render_card.halftone_wave_svg(320, 96)
+    wave_b = render_card.halftone_wave_svg(320, 96)
+    assert wave_a == wave_b and "<path " in wave_a
 
     svg_re = re.compile(r"<svg\b[^>]*>.*?</svg>", re.DOTALL)
     elem_re = re.compile(r"<(?:circle|path|rect|line|ellipse|polygon|polyline|use|text)\b")
@@ -255,10 +274,8 @@ def test_svg_compaction_memoization_and_helpers() -> None:
         total_svg_bytes += sum(len(s.encode("utf-8")) for s in svgs)
         total_elements += sum(len(elem_re.findall(s)) for s in svgs)
 
-    assert total_svg_bytes < 500_000, f"Expected compact deck SVG (<500KB), got {total_svg_bytes} bytes"
-    assert total_elements < 1_000, f"Expected compact SVG elements (<1000), got {total_elements}"
-    assert render_card.ambient_dot_backdrop_svg.cache_info().hits == len(slides) - 1
-    assert render_card.halftone_wave_svg.cache_info().hits >= len(slides) - 1
+    assert total_svg_bytes < 160_000, f"Expected compact deck SVG (<160KB), got {total_svg_bytes} bytes"
+    assert total_elements < 250, f"Expected compact SVG elements (<250), got {total_elements}"
 
     with tempfile.TemporaryDirectory(prefix="test_map_") as td:
         map_file = Path(td) / "sample.map.txt"
@@ -267,22 +284,67 @@ def test_svg_compaction_memoization_and_helpers() -> None:
         assert art.startswith("<svg ") and "<path " in art and art.endswith("</svg>")
 
 
-def test_validation_errors() -> None:
+def test_error_cleanup_stale_overwrite_and_invalid_template() -> None:
+    before_dirs = _temp_render_card_dirs()
+
     with tempfile.TemporaryDirectory(prefix="test_err_") as td:
-        out = Path(td) / "out.png"
+        work_dir = Path(td)
+        # 1. Invalid template and empty slides raise cleanly without spawning Chrome or temp dirs.
         try:
-            render_card.render_from_spec({"template": "unknown"}, out)
+            render_card.render_from_spec({"template": "unknown"}, work_dir / "out.png")
             raise AssertionError("Expected ValueError for unsupported template")
         except ValueError:
             pass
         try:
-            render_card.render_from_spec({"template": "deck", "slides": []}, Path(td) / "deck")
+            render_card.render_from_spec({"template": "deck", "slides": []}, work_dir / "deck")
             raise AssertionError("Expected ValueError for empty slides")
         except ValueError:
             pass
+        assert _temp_render_card_dirs() == before_dirs
+
+        # 2. Mid-render CDP pipe failure:
+        #    - Must clean up all spawned Chrome process groups & temp dirs.
+        #    - Must NOT silently return pre-existing stale PNGs on disk.
+        stale_dir = work_dir / "stale_deck"
+        stale_dir.mkdir(parents=True, exist_ok=True)
+        stale_marker = b"STALE_NON_PNG_PAYLOAD"
+        for i in (1, 2):
+            (stale_dir / f"slide-{i:02d}.png").write_bytes(stale_marker)
+
+        spawned_pids: list[int] = []
+        orig_init = render_card._ChromePipeWorker.__init__
+        orig_read = render_card._ChromePipeWorker.read_messages
+
+        def tracked_init(self: Any, *args: Any, **kwargs: Any) -> None:
+            orig_init(self, *args, **kwargs)
+            if self.proc is not None:
+                spawned_pids.append(self.proc.pid)
+
+        def failing_read(self: Any) -> list[dict[str, Any]]:
+            raise EOFError("Simulated mid-render CDP pipe failure")
+
+        two_slide_spec = {**DECK_6SLIDE_SPEC, "slides": DECK_6SLIDE_SPEC["slides"][:2]}
+        render_card._ChromePipeWorker.__init__ = tracked_init  # type: ignore[method-assign]
+        render_card._ChromePipeWorker.read_messages = failing_read  # type: ignore[method-assign]
+        try:
+            outputs = render_card.render_from_spec(two_slide_spec, stale_dir)
+        finally:
+            render_card._ChromePipeWorker.__init__ = orig_init  # type: ignore[method-assign]
+            render_card._ChromePipeWorker.read_messages = orig_read  # type: ignore[method-assign]
+
+        assert len(outputs) == 2
+        assert spawned_pids, "Expected pipe Chrome workers to be launched before simulated failure"
+        for pid in spawned_pids:
+            assert not _pgid_alive(pid), f"Leaked Chrome process group after error: pgid={pid}"
+        for p in outputs:
+            assert p.read_bytes() != stale_marker, f"Stale file was not overwritten on fallback: {p}"
+            assert _png_dimensions(p) == (2160, 3840)
+
+    assert _temp_render_card_dirs() == before_dirs, "Leaked render_card_* temp dir after error/fallback"
 
 
 def test_all_templates_cli_dimensions_and_prefix() -> None:
+    before_dirs = _temp_render_card_dirs()
     with tempfile.TemporaryDirectory(prefix="test_render_card_cli_") as td:
         work_dir = Path(td)
 
@@ -314,14 +376,14 @@ def test_all_templates_cli_dimensions_and_prefix() -> None:
         assert single_paths == [single_dir / "slide-01.png"]
         assert _png_dimensions(single_paths[0]) == (2160, 3840)
 
+    assert _temp_render_card_dirs() == before_dirs, "Leaked render_card_* temp dir after CLI renders"
+
 
 def test_deck_benchmark_median_timing() -> None:
     with tempfile.TemporaryDirectory(prefix="test_render_card_bench_") as td:
         work_dir = Path(td)
-        # Warmup run
         _run_cli(DECK_6SLIDE_SPEC, work_dir / "warmup", work_dir, "deck_warmup")
 
-        # 3 timed runs
         timings: list[float] = []
         for run_idx in range(3):
             out_dir = work_dir / f"run_{run_idx}"

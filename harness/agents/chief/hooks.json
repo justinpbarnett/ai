@@ -1,0 +1,16 @@
+{
+  "chief-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./guard.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

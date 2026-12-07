@@ -1,26 +1,53 @@
 ---
 name: demo-video
-description: Make a deterministic 3D product demo or feature announcement video (MP4) from a web app, native UI, Rock Helix tool, or Jira ticket. Use when asked to create a launch clip, promo animation, or feature walkthrough video.
+description: Make a deterministic 3D product demo or feature announcement video (MP4/HEVC/ProRes) from a live URL, screenshot, web app, native UI, or Jira ticket. Use when asked to create a launch clip, macro reveal, promo animation, or feature walkthrough video.
 ---
 
 # Demo Video
 
-Turn a real app or shipped feature into a crisp, deterministic 1080p 3D product video using the virtual-clock pipeline: **HTML/CSS twin → per-frame 2D capture → Three.js 3D slab + optical Depth-of-Field studio → H.264 MP4**.
+Turn a live URL, screenshot, or shipped feature into a deterministic 3D product video with optical Depth-of-Field, optional RGB subpixel macro shaders, EBU R128 48 kHz audio, and an inspectable Sound Sheet PNG.
 
-Runtime tools live beside this skill under `runtime/` (`render.py`, `studio.html`, `validate_scene.py`). For `scene.json` schema, camera math, and pacing defaults, read [`references/choreography.md`](references/choreography.md).
+Runtime tools live beside this skill under `runtime/` (`render.py`, `studio.html`, `validate_scene.py`, `sound_sheet.py`). For `scene.json` schema, camera math, Dolly presets, and audio cues, read [`references/choreography.md`](references/choreography.md).
 
-## 1. Ground in real source & protect privacy
+## Choose the right workflow
+
+| Goal | Workflow | Backend |
+| --- | --- | --- |
+| **60-second launch reel** from a live URL or screenshot (macro reveal, orbit, hero tilt, 4K 60fps HDR) | `--url <url>` or `--image <path>` fast path | Auto-selects native **`dolly`** if installed (`~/.local/bin/dolly`), else **`three`** |
+| **Interactive feature walkthrough** (animated cursors, clicks, DOM state changes, multi-chapter callouts) | Deterministic `app.html` (`window.setTime(t)`) + `scene.json` | **`three`** (Three.js 3D DoF + `sound_sheet.py`) |
+| **Interactive co-direction** in a native 3D cinema studio (agent + human live editing) | `dolly open <dir>` + `dolly mcp <dir> --attach` | **`dolly`** |
+
+## Fast Path: 60-second `--url` or `--image` reel
+
+Skip authoring `app.html` completely when turning a live app URL or high-res screenshot into a 3D launch clip:
+
+```bash
+# Preview keyframes + 2x2 shader passes + Sound Sheet PNG first (~3s)
+uv run --with playwright python <skill-dir>/runtime/render.py \
+  --dir build/demos/<slug> --url https://your-app.example.com \
+  --preset macro_reveal --scored --preview --debug-passes
+
+# Full 4K 60fps scored render (uses Dolly if installed; falls back to Three.js)
+uv run --with playwright python <skill-dir>/runtime/render.py \
+  --dir build/demos/<slug> --image path/to/screenshot.png \
+  --4k --fps 60 --scored
+```
+
+Pass `--backend dolly` (native Zig/SDL3 4K 60fps HDR, `--codec h264|hevc10|prores4444`) or `--backend three` explicitly if you want to override auto-detection.
+
+## Full Walkthrough Pipeline (`app.html` + `scene.json`)
+
+### 1. Ground in real source & protect privacy
 
 1. Inspect the actual target before writing markup:
    - **Web app / repo:** read the real components, CSS tokens, and typography directly.
-   - **Jira ticket(s):** fetch every referenced ticket (and image attachments) first using the `ticket` skill.
-   - **Rock RMS / Helix tool:** inspect live Helix endpoint templates read-only via the `rock` skill (`helix endpoint <id> --code`).
-2. Populate the twin exclusively with **synthetic placeholder data** (invented names, initials avatars, generic metrics). Keep live employee rosters, customer PII, real emails, and Rock `GetImage.ashx` photo URLs out of every file.
+   - **Issue / ticket:** fetch every referenced ticket (and image attachments) first.
+2. Populate the twin exclusively with **synthetic placeholder data** (invented names, initials avatars, generic metrics). Keep live employee rosters, customer PII, real emails, and internal photo URLs out of every file.
 3. Serve licensed fonts and brand marks read-only via `--asset-root` / `scene.json` `asset_roots` instead of copying binaries into the demo folder.
 
 **Done when:** real styles/layout tokens are confirmed, every screen record is synthetic, and read-only asset mounts are identified.
 
-## 2. Storyboard deliberate chapters
+### 2. Storyboard deliberate chapters
 
 Plan one distinct feature or state change per chapter before coding:
 - **Beat rhythm:** show initial state → deliberate cursor travel → click/trigger → clear visual change → **2.0–4.0s calm hold** so an unfamiliar viewer can read the result.
@@ -28,9 +55,9 @@ Plan one distinct feature or state change per chapter before coding:
 - **Cinema dolly framing:** move the 3D camera slowly (`<= 7.5 u/s`), settle before clicks, and keep surrounding UI context legible instead of rapid close-up whip-pans.
 - **Output directory:** write generated project files (`app.html`, `scene.json`, `frames2d/`, `<name>.mp4`) into a dedicated demo folder (e.g. `build/demos/<slug>/`) and keep large media/frames out of git unless the user asks to commit them.
 
-**Done when:** chapters, timestamps, duration, and studio theme (`dark` or `light`) are locked.
+**Done when:** chapters, timestamps, duration, studio theme (`dark` or `light`), surface (`none` | `lcd` | `oled`), and audio cues are locked.
 
-## 3. Build the deterministic HTML/CSS twin (`app.html`)
+### 3. Build the deterministic HTML/CSS twin (`app.html`)
 
 Author `app.html` at exact `1920×1080` matching the real product's design tokens and typography:
 - Expose a pure `window.setTime(t)` function (`t` in seconds, `0` to `duration`) that computes every DOM state, row transition, shimmer sweep, counter roll, and cursor coordinate deterministically.
@@ -40,7 +67,7 @@ Author `app.html` at exact `1920×1080` matching the real product's design token
 
 **Done when:** `app.html` renders every chapter cleanly via `window.setTime(t)` with zero wall-clock timers.
 
-## 4. Configure `scene.json` & pass pre-flight validation
+### 4. Configure `scene.json` & pass pre-flight validation
 
 Write `scene.json` using [`references/choreography.md`](references/choreography.md), then run the pre-flight validator:
 
@@ -48,35 +75,36 @@ Write `scene.json` using [`references/choreography.md`](references/choreography.
 python3 <skill-dir>/runtime/validate_scene.py <project-dir>
 ```
 
-Fix every reported pacing, framing, cursor, or privacy issue until validation exits `0`.
+Fix every reported pacing, framing, surface, audio-cue, cursor, or privacy issue until validation exits `0`.
 
 **Done when:** `validate_scene.py` passes with zero errors.
 
-## 5. Visually verify chapter previews first
+### 5. Visually verify chapter previews, shader passes & Sound Sheet
 
-Render one keyframe per chapter (~3 seconds on Metal WebGL):
+Render chapter keyframes (plus optional `--debug-passes` 2×2 Scene/Depth/CoC/Final grid and `--scored` Sound Sheet PNG):
 
 ```bash
-uv run --with playwright python <skill-dir>/runtime/render.py --dir <project-dir> --preview
+uv run --with playwright python <skill-dir>/runtime/render.py --dir <project-dir> --preview --scored
 ```
 
-Open and visually inspect **every** preview PNG in `<project-dir>/frames3d/` using `read_file`. Check:
+Open and visually inspect **every** preview PNG in `<project-dir>/frames3d/` (and `<project-dir>/sound-sheet.png` when scored) using `read_file`. Check:
 - Full bezel/KPIs framed with clean margins on opening and closing shots (zero edge clipping).
 - Cursor visible and accurately positioned on its target; lower-third text unobstructed.
-- Active feature legible in razor-sharp focus with tasteful shallow DoF on background edges.
+- Active feature legible in razor-sharp focus with tasteful shallow DoF on background edges (use `--debug-passes` if focus plane looks off).
+- Sound Sheet onset markers align cleanly with chapter transitions and camera whooshes with no clipping.
 
-Iterate on `app.html` or `scene.json` and re-run `--preview` until every chapter frame is clean.
+Iterate on `app.html` or `scene.json` and re-run `--preview` until every check passes.
 
-**Done when:** every preview frame passes visual inspection with zero clipping, blur-on-subject, or cursor errors.
+**Done when:** every preview frame and Sound Sheet passes visual inspection.
 
-## 6. Render MP4 & verify final output
+### 6. Render final video & verify output
 
-Run the full render (captures `frames2d/`, projects through Three.js 3D optical DoF, encodes H.264 `yuv420p` `+faststart` MP4, and cleans `frames3d/` while keeping `frames2d/` for interactive `--serve` tweaking):
+Run the full render (supports `--4k`, `--fps 60`, `--scored`, `--codec h264|hevc10|prores4444` on Dolly):
 
 ```bash
-uv run --with playwright python <skill-dir>/runtime/render.py --dir <project-dir>
+uv run --with playwright python <skill-dir>/runtime/render.py --dir <project-dir> --scored
 ```
 
-Verify the final MP4 with `ffprobe` (exact 1920×1080, 30 fps, expected duration) and report the clickable `file://` path plus the `--serve` command if the user wants to scrub or tweak Aperture/Tilt live.
+Verify the final video with `ffprobe` (exact resolution, fps, duration, and audio stream when scored) and report the clickable `file://` path plus the `--serve` command (or `dolly mcp <dir> --attach` for Dolly projects) if the user wants live studio tweaking.
 
-**Done when:** MP4 exists, `ffprobe` confirms dimensions/duration/codec, and the user has direct links to the video and studio files.
+**Done when:** video exists, `ffprobe` confirms streams/dimensions/duration, and the user has direct links to the video and studio files.

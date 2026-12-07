@@ -127,10 +127,12 @@
 
     const params = new URLSearchParams(location.search);
     const isRenderMode = params.get('render') === '1';
+    const renderModeView = params.get('mode') || 'film'; // 'film' | 'passes'
     if (isRenderMode) document.body.classList.add('render-mode');
 
     const sceneCfg = await (await fetch('/scene.json')).json();
     const THEME = sceneCfg.theme === 'dark' ? 'dark' : 'light';
+    const SURFACE = (sceneCfg.surface || 'none').toLowerCase(); // 'none' | 'lcd' | 'oled'
     const DURATION = Number(sceneCfg.duration || 10.0);
     const FPS = Number(sceneCfg.fps || 30);
     const TOTAL_FRAMES = Math.round(DURATION * FPS);
@@ -141,8 +143,8 @@
     const CHAPTERS = sceneCfg.chapters || [];
     const TINTS = sceneCfg.tints || [];
 
-    const WIDTH = isRenderMode ? 1920 : window.innerWidth;
-    const HEIGHT = isRenderMode ? 1080 : window.innerHeight;
+    const WIDTH = isRenderMode ? Number(params.get('width') || sceneCfg.width || 1920) : window.innerWidth;
+    const HEIGHT = isRenderMode ? Number(params.get('height') || sceneCfg.height || 1080) : window.innerHeight;
 
     // Lower-third setup
     const ltEl = document.getElementById('lowerThird');
@@ -281,13 +283,15 @@
     scene.add(rimLight);
     scene.add(new THREE.AmbientLight(0xffffff, THEME === 'dark' ? 0.35 : 0.85));
 
-    // Projected 2D UI Plane
+    // Projected 2D UI Plane (with optional anti-shimmer RGB LCD/OLED subpixels on macro close-ups)
     const screenMat = new THREE.ShaderMaterial({
       uniforms: {
         uMap: { value: null },
         uSheenPos: { value: 0.35 },
         uBorderGlow: { value: new THREE.Color(THEME === 'dark' ? 0x00ceff : 0x94a3b8) },
         uIsDark: { value: THEME === 'dark' ? 1.0 : 0.0 },
+        uSubpixelMode: { value: SURFACE === 'oled' ? 2.0 : SURFACE === 'lcd' ? 1.0 : 0.0 },
+        uMacroBlend: { value: 0.0 },
       },
       vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
       fragmentShader: `
@@ -295,15 +299,32 @@
         uniform float uSheenPos;
         uniform vec3 uBorderGlow;
         uniform float uIsDark;
+        uniform float uSubpixelMode;
+        uniform float uMacroBlend;
         varying vec2 vUv;
         void main() {
           vec4 tex = texture2D(uMap, vUv);
           vec3 baseCol = uIsDark > 0.5 ? pow(max(tex.rgb, vec3(0.0)), vec3(1.14)) * 1.04 : tex.rgb;
+          if (uSubpixelMode > 0.5 && uMacroBlend > 0.01) {
+            vec2 px = vUv * vec2(1920.0, 1080.0);
+            vec2 cell = fract(px);
+            vec3 stripe = vec3(
+              smoothstep(0.0, 0.08, cell.x) * (1.0 - smoothstep(0.28, 0.36, cell.x)),
+              smoothstep(0.32, 0.40, cell.x) * (1.0 - smoothstep(0.62, 0.70, cell.x)),
+              smoothstep(0.65, 0.73, cell.x) * (1.0 - smoothstep(0.92, 1.00, cell.x))
+            );
+            float rowMask = uSubpixelMode > 1.5
+              ? smoothstep(0.08, 0.18, cell.y) * (1.0 - smoothstep(0.82, 0.92, cell.y))
+              : smoothstep(0.04, 0.10, cell.y) * (1.0 - smoothstep(0.90, 0.96, cell.y));
+            vec3 subCol = baseCol * (0.45 + 0.95 * stripe * rowMask);
+            baseCol = mix(baseCol, subCol, uMacroBlend * 0.65);
+          }
           float diag = vUv.x * 0.70 + vUv.y * 0.45;
-          float sheen = exp(-pow((diag - uSheenPos) * 5.6, 2.0)) * (uIsDark > 0.5 ? 0.028 : 0.032);
+          float sheen = exp(-pow((diag - uSheenPos) * 5.6, 2.0)) * (uIsDark > 0.5 ? 0.032 : 0.036);
+          float macroGlint = exp(-pow((diag - (uSheenPos + 0.14)) * 12.0, 2.0)) * 0.045 * uMacroBlend;
           vec2 edge = min(vUv, 1.0 - vUv);
           float rim = 1.0 - smoothstep(0.0, 0.004, min(edge.x, edge.y));
-          vec3 col = baseCol + vec3(0.92, 0.96, 1.0) * sheen;
+          vec3 col = baseCol + vec3(0.92, 0.96, 1.0) * (sheen + macroGlint);
           col = uIsDark > 0.5
             ? col + uBorderGlow * rim * 0.38
             : mix(col, vec3(0.58, 0.63, 0.70), rim * 0.45);
@@ -328,6 +349,7 @@
         uTime: { value: 0.0 },
         uVigAmt: { value: THEME === 'dark' ? 0.32 : 0.14 },
         uGrainAmt: { value: THEME === 'dark' ? 0.0075 : 0.0055 },
+        uPassesView: { value: renderModeView === 'passes' ? 1.0 : 0.0 },
       },
       vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
       fragmentShader: `
@@ -342,6 +364,7 @@
         uniform float uTime;
         uniform float uVigAmt;
         uniform float uGrainAmt;
+        uniform float uPassesView;
         varying vec2 vUv;
 
         float getLinearDepth(vec2 uv) {
@@ -358,8 +381,8 @@
           return fract((p3.x + p3.y) * p3.z);
         }
 
-        void main() {
-          float centerDepth = getLinearDepth(vUv);
+        vec3 shadeFinal(vec2 uv) {
+          float centerDepth = getLinearDepth(uv);
           float coc = abs(centerDepth - uFocusDist) / max(uFocusDist, 1.0);
           float blurAmt = smoothstep(0.032, 0.42, coc) * 13.5 * uAperture;
 
@@ -368,26 +391,49 @@
           float totalW = 0.0;
 
           if (blurAmt < 0.25) {
-            acc = texture2D(tDiffuse, vUv).rgb;
+            acc = texture2D(tDiffuse, uv).rgb;
             totalW = 1.0;
           } else {
             for (int i = 0; i < SAMPLES; i++) {
               float fi = float(i);
               float r = sqrt((fi + 0.5) / float(SAMPLES)) * blurAmt;
               float theta = fi * GOLDEN_ANGLE;
-              vec2 sampleUv = clamp(vUv + vec2(cos(theta), sin(theta)) * r * texel, vec2(0.001), vec2(0.999));
+              vec2 sampleUv = clamp(uv + vec2(cos(theta), sin(theta)) * r * texel, vec2(0.001), vec2(0.999));
               acc += texture2D(tDiffuse, sampleUv).rgb;
               totalW += 1.0;
             }
           }
 
           vec3 col = acc / totalW;
-          vec2 fromCenter = vUv - 0.5;
+          vec2 fromCenter = uv - 0.5;
           float radial = dot(fromCenter, fromCenter);
           col *= 1.0 - smoothstep(0.26, 0.94, radial * 1.12) * uVigAmt;
-          col += (hash12(vUv * uResolution + fract(uTime) * 100.0) - 0.5) * uGrainAmt;
-          col = pow(max(col, vec3(0.0)), vec3(1.0 / 2.2));
-          gl_FragColor = vec4(col, 1.0);
+          col += (hash12(uv * uResolution + fract(uTime) * 100.0) - 0.5) * uGrainAmt;
+          return pow(max(col, vec3(0.0)), vec3(1.0 / 2.2));
+        }
+
+        void main() {
+          if (uPassesView > 0.5) {
+            // 2x2 shader passes grid: TL=Scene, TR=Depth, BL=CoC Blur Mask, BR=Final
+            vec2 q = fract(vUv * 2.0);
+            bool top = vUv.y >= 0.5;
+            bool left = vUv.x < 0.5;
+            if (top && left) {
+              vec3 raw = pow(max(texture2D(tDiffuse, q).rgb, vec3(0.0)), vec3(1.0 / 2.2));
+              gl_FragColor = vec4(raw, 1.0);
+            } else if (top && !left) {
+              float d = clamp((getLinearDepth(q) - 4.0) / 22.0, 0.0, 1.0);
+              gl_FragColor = vec4(vec3(1.0 - d), 1.0);
+            } else if (!top && left) {
+              float coc = abs(getLinearDepth(q) - uFocusDist) / max(uFocusDist, 1.0);
+              float b = smoothstep(0.032, 0.42, coc);
+              gl_FragColor = vec4(mix(vec3(0.05, 0.85, 0.45), vec3(0.95, 0.20, 0.30), b), 1.0);
+            } else {
+              gl_FragColor = vec4(shadeFinal(q), 1.0);
+            }
+            return;
+          }
+          gl_FragColor = vec4(shadeFinal(vUv), 1.0);
         }
       `,
     });
@@ -435,10 +481,12 @@
       camera.lookAt(target);
       camera.updateMatrixWorld();
 
-      postMat.uniforms.uFocusDist.value = camera.position.distanceTo(target);
+      const focusDist = camera.position.distanceTo(target);
+      postMat.uniforms.uFocusDist.value = focusDist;
       postMat.uniforms.uAperture.value = ap * userApertureScale;
       postMat.uniforms.uTime.value = t;
       screenMat.uniforms.uSheenPos.value = 0.18 + (t / DURATION) * 0.78;
+      screenMat.uniforms.uMacroBlend.value = 1.0 - smoothstep(5.5, 11.5, focusDist);
 
       // Interpolate backdrop tints if provided
       if (TINTS.length > 0) {
@@ -473,6 +521,7 @@
 
     const texLoader = new THREE.TextureLoader();
     let currentTex = null;
+    let currentUrl = null;
 
     function loadFrameTexture(url) {
       return new Promise((resolve, reject) => {
@@ -501,10 +550,13 @@
     }
 
     window.renderFrame = async function renderFrame(t, imgUrl) {
-      const tex = await loadFrameTexture(imgUrl);
-      if (currentTex) currentTex.dispose();
-      currentTex = tex;
-      screenMat.uniforms.uMap.value = tex;
+      if (imgUrl !== currentUrl || !currentTex) {
+        const tex = await loadFrameTexture(imgUrl);
+        if (currentTex) currentTex.dispose();
+        currentTex = tex;
+        currentUrl = imgUrl;
+        screenMat.uniforms.uMap.value = tex;
+      }
       applyCameraAndState(t);
       drawFrame();
       return true;
@@ -520,6 +572,7 @@
       let playing = false;
       let frameIdx = 0;
       let lastWall = performance.now();
+      const staticSource = sceneCfg.source_image ? `/${sceneCfg.source_image.replace(/^\/+/, '')}` : null;
 
       async function showFrame(idx) {
         frameIdx = ((idx % TOTAL_FRAMES) + TOTAL_FRAMES) % TOTAL_FRAMES;
@@ -527,7 +580,8 @@
         scrub.value = String(frameIdx);
         timecode.textContent = `${t.toFixed(2)}s`;
         const pad = String(frameIdx).padStart(4, '0');
-        try { await window.renderFrame(t, `/frames2d/frame_${pad}.png`); } catch {}
+        const url = staticSource || `/frames2d/frame_${pad}.png`;
+        try { await window.renderFrame(t, url); } catch {}
       }
       scrub.addEventListener('input', () => { playing = false; playBtn.textContent = 'Play'; showFrame(Number(scrub.value)); });
       dofSlider.addEventListener('input', () => { userApertureScale = Number(dofSlider.value); applyCameraAndState(frameIdx / FPS); drawFrame(); });

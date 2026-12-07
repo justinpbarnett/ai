@@ -1,19 +1,20 @@
-# Choreography & `scene.json` Reference
+# Choreography, Dolly & `scene.json` Reference
 
-Consult when authoring `scene.json` and camera/cursor timing for `runtime/studio.html` and `runtime/render.py`.
+Consult when authoring `scene.json`, audio cues, Dolly stages, or camera/cursor timing for `runtime/studio.html` and `runtime/render.py`.
 
-## `scene.json` schema
+## `scene.json` schema (`three` backend)
 
 ```json
 {
   "theme": "light",
+  "surface": "oled",
   "duration": 24.0,
   "fps": 30,
   "fov": 34,
   "output": "feature-announcement.mp4",
   "asset_roots": [
-    "/fonts=~/dev/passion/factory/web/public/fonts",
-    "/pcc-icon.png=~/dev/passion/factory/web/public/pcc-icon.png"
+    "/fonts=~/dev/myapp/web/public/fonts",
+    "/logo.png=~/dev/myapp/web/public/logo.png"
   ],
   "tints": [
     { "t": 0.0,  "color": "#dbeafe" },
@@ -22,21 +23,43 @@ Consult when authoring `scene.json` and camera/cursor timing for `runtime/studio
     { "t": 17.5, "color": "#dcfce7" }
   ],
   "chapters": [
-    { "end": 4.6,  "color": "#38bdf8", "tag": "PTP-19687", "text": "Cohesive Layout & Collapsing Filters" },
-    { "end": 9.6,  "color": "#f59e0b", "tag": "PTP-20317", "text": "Staff Anniversaries · Current-Month Highlighting" }
+    { "end": 4.6,  "color": "#38bdf8", "tag": "APP-101", "text": "Cohesive Layout & Collapsing Filters" },
+    { "end": 9.6,  "color": "#f59e0b", "tag": "APP-104", "text": "Team Milestones · Current-Month Highlighting" }
   ],
   "keyframes": [
     { "t": 0.0,  "cam": [-2.4, 0.90, 16.4], "look": [0.0, 0.0, 0.0],  "aperture": 0.35 },
     { "t": 5.8,  "cam": [ 2.6, 0.25, 11.4], "look": [1.6, -0.55, 0.0], "aperture": 0.78 },
     { "t": 24.0, "cam": [ 1.6, 0.80, 16.4], "look": [0.0, 0.0, 0.0],  "aperture": 0.34 }
-  ]
+  ],
+  "audio": {
+    "bed_gain": 0.012,
+    "target_lufs": -16.0,
+    "cues": [
+      { "t": 0.2, "kind": "whoosh", "duration": 0.6 },
+      { "t": 4.6, "kind": "chime" },
+      { "t": 6.1, "kind": "click" }
+    ]
+  }
 }
 ```
 
 - `theme`: `"dark"` (obsidian studio, glowing rim bezel, OLED black curve) or `"light"` (alabaster gallery cyclorama, brushed silver bezel, floating drop shadow).
+- `surface`: `"none"` (default smooth plane), `"lcd"`, or `"oled"` (anti-shimmer RGB subpixel mask + glass sheen that smoothly blends in on macro close-ups where focus distance `< 11.5`).
+- `source_image` / `source_url`: optional fast-path fields that let `render.py` skip `app.html` and project a single screenshot or live URL capture across all frames.
+- `allow_macro_endpoints`: set `true` only for macro reels that intentionally open or close tighter than `cam.z = 14.5`.
 - `asset_roots`: optional read-only static mounts `prefix=path` (avoids duplicating licensed fonts/logos).
 - `chapters`: optional screen-space lower-third callouts with progress dots; omit for pure uncaptioned promo clips.
 - `preview_times`: optional array of timestamps (seconds) overriding automatic per-chapter `--preview` sampling.
+- `audio`: optional 48 kHz procedural sound bed + cue markers (`click`, `chime`, `whoosh`), leveled to EBU R128 (`target_lufs`, default `-16.0`) and rendered visually to `sound-sheet.png` via `runtime/sound_sheet.py`. When `--scored` is passed without explicit `cues`, chimes auto-seed on chapter boundaries and whooshes auto-seed on camera moves `>= 3.0` world units.
+
+## Dolly backend (`--backend dolly` / auto on `--url` & `--image`)
+
+When the native `dolly` binary (`0xBreadguy/dolly`, installed at `~/.local/bin/dolly`) is available:
+- **Presets (`--preset`):** `macro_reveal`, `cinematic_orbit`, `focus_rack`, `hero_tilt`.
+- **Codecs (`--codec`):** `h264`, `hevc10` (10-bit HDR), `prores4444`.
+- **Optical passes (`--debug-passes`):** maps to `dolly render --mode passes` (or `studio.html?mode=passes` on Three.js) showing a 2×2 Scene / Depth / CoC Blur Mask / Final breakdown.
+- **Audio & cue audit (`--scored`):** invokes `dolly bounce --sound-sheet sound-sheet.png` and `dolly render --verify-cues`.
+- **MCP co-director:** run `dolly open <dir>` and attach an agent with `dolly mcp <dir> --attach` for live camera/lighting/lens direction.
 
 ## 1920×1080 → Three.js world coordinates
 
@@ -54,7 +77,7 @@ worldY = (0.5 - py / 1080) * 9.0     // top  = +4.5, center = 0.0, bottom = -4.5
 | Full slab hero | `16.0–16.8` | `1.6–2.8` | `0.34–0.50` | Opening establish, closing settle, full-page layout changes |
 | Calm wide-medium | `12.5–14.2` | `1.5–2.6` | `0.45–0.55` | Watching a toolbar toggle affect a far-side table column |
 | Focused detail | `10.5–11.8` | `1.0–2.4` | `0.70–0.85` | Highlighting a specific row group while keeping context readable |
-| Hero macro | `5.0–6.5` | `1.5–2.8` | `1.20–1.50` | Short 6–10s hype clips tracking a single animated strip/widget |
+| Hero macro | `5.0–6.5` | `1.5–2.8` | `1.20–1.50` | Short 6–10s hype clips tracking a single animated strip/widget (`allow_macro_endpoints: true`) |
 
 ## Pacing & cursor discipline
 

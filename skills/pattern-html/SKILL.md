@@ -19,6 +19,7 @@ Other skills can still supply its content and structure.
 A look Justin specifies takes precedence.
 
 - **Interactive web apps, local consoles, and UI prototypes** use Justin's simplified Kyber-aligned software standard (`~/dev/design/SOFTWARE.md` — calm first load, generous whitespace, progressive disclosure), not dense Pattern 26 wireframe dashboards, unless Justin explicitly requests Pattern 26.
+- **Static reference boards, benchmark scorecards, and social data graphics** follow Pattern 26 §4.1 (`~/dev/design/STANDARD.md`): visual-first charts (diverging dot deltas, paired dot bars, 2D dot-lattice Pareto scatters), 5x7 dot-matrix hero numerals, dotted rules, subtle ambient dot-contour backdrops, and high-res ASCII halftone subjects (automated in `~/dev/ai/skills/x/scripts/render_card.py`).
 - **Employer or client work** uses the organization's brand, even when Justin is the first reader.
 - **Existing sites and apps, and routine edits to HTML-generating code** keep their current style.
 - **HTML email** uses its own styling by default.

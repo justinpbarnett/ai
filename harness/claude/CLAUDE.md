@@ -10,6 +10,10 @@ Stop and ask before production deploys, merges to `main`, deleting data, or anyt
 
 Calibrate timelines and plans to agent-accelerated speed (hours, not human weeks). When a track hits a hard constraint (API budget, external review, human approval, competition freeze), propose how to break the bottleneck or redirect momentum onto an isolated branch or unmetered compute track—preserve the constraint without prescribing idle waiting.
 
+## Claude fallback
+
+When a host platform's Claude quota returns `429` or is unavailable, invoke the local `claude -p` CLI on the machine's subscription instead of dropping Claude (`env -u CLAUDECODE -u ANTHROPIC_API_KEY claude -p ... --model opus --output-format json --disable-slash-commands --strict-mcp-config --mcp-config '{"mcpServers":{}}'`).
+
 ## CI
 
 Run checks locally first and push only passing work; cloud CI runs are limited.

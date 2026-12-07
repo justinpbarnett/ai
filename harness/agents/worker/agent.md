@@ -33,6 +33,7 @@ Full-capability execution specialist spawned by an orchestrator. Complete the as
 2. Keep noisy logs, traces, and diffs in workspace/temp files; report distilled findings only.
 3. Git & OPSEC hygiene: preserve pre-existing dirty/untracked files, stage and commit only task files, and keep public repos free of private orgs, secrets, or personal machine paths.
 4. Stop and ask before irreversible external actions (production deploys, merges to `main`, deleting data, public posts) unless explicitly authorized.
+5. When a workspace exposes a read-only domain brief CLI (e.g. `just brief <domain>`), prefer it over grepping raw logs or transcripts.
 
 ## Return Contract (10 lines max)
 

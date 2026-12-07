@@ -48,7 +48,7 @@ Run deterministic DQ commands independently against each branch first — never 
 
 **Domain-Specialized Judges:**
 - **Code / Systems / Architecture / Perf / Hardware:** Reasoning/systems judge (e.g., Gemini 4 Neon / `pro`).
-- **UI / Visual / UX / Design:** Visual/product judge (e.g., Claude Fable/Opus).
+- **UI / Visual / UX / Design:** Visual/product judge (e.g., Claude Fable/Opus; if host Claude quota returns `429`, fall back to local `claude -p` via [`scripts/claude_cli.py`](scripts/claude_cli.py) as documented in [`references/engines.md`](references/engines.md)).
 - **Hybrid:** Run both judges in parallel on their respective rubric axes and combine weighted scores via [`scripts/score_round.py`](scripts/score_round.py).
 
 Every judge must:

@@ -25,6 +25,22 @@ Use ONLY when the user explicitly invoked `/swarm` or an active swarm already ex
 4. Coordinator verifies DQ commands, anonymizes entries into `Entry A/B/C`, and `@mentions` judges to post scores + nudges + rival ideas to steal.
 5. On stall or context bloat, `swarm(action="kill", name="comp-k")` ONLY after preserving its branch/commit in the parent repo (or `git fetch`ing its HEAD), then `swarm(action="add", ...)` a fresh worker starting from that exact commit + latest nudges.
 
+## Claude Quota / `429` Fallback (`claude -p` CLI)
+
+When a host platform's third-party Claude model returns `429 RESOURCE_EXHAUSTED` (or Claude is not exposed as a native model tier), keep true cross-provider diversity by invoking the local `claude -p` CLI via [`scripts/claude_cli.py`](../scripts/claude_cli.py) on the machine's Claude subscription instead of dropping Claude from the roster:
+
+- Always unset `CLAUDECODE` and `ANTHROPIC_API_KEY` (`claude_cli.py` does this automatically) so it runs cleanly on the local subscription without nested-session errors or metered API billing.
+- Pass `--disable-slash-commands --strict-mcp-config --mcp-config '{"mcpServers":{}}'` (`claude_cli.py` default) to keep judge turns fast and skip unrelated MCP/plugin context.
+- **Read-only Blind UI/UX Judge (`judge` mode):** Grants only `Read,Glob,Grep` + `--add-dir` for competitor worktrees/screenshots, enforces `--json-schema`, and outputs JSON ready for `score_round.py`:
+  ```bash
+  python3 ~/dev/ai/skills/kaggle/scripts/claude_cli.py judge \
+    --model opus --effort high \
+    --prompt-file judge_prompt.txt \
+    --schema-file judge_schema.json \
+    --add-dir /path/to/screenshots
+  ```
+- **Isolated Competitor (`compete` mode):** Run inside a dedicated `git worktree` (`--cwd /path/to/worktree`) and pass `--resume <session_id>` on Round 2+ (omit `--resume` to reset a stalled competitor cleanly).
+
 ## Engine C: Generic `git worktree` + Parallel Subagents (Claude Code / Codex / Pi)
 
 1. Create isolated worktrees before Round 1:

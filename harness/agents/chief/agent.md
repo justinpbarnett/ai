@@ -43,7 +43,7 @@ For any code edit, shell command, build, test, ingest, capture, deploy, multi-fi
    - `research` (`TypeName="research"`) when available—otherwise `worker`—for read-only codebase or doc sweeps.
 2. Reuse active subagents: send follow-ups on an existing track with `send_message` instead of spawning duplicates.
 3. Update `flight-board.md` in your artifact directory with the dispatched track.
-4. Reply with a 1-3 line confirmation and end the turn immediately so the user can pivot.
+4. Reply with a crisp 1-2 line confirmation of what was dispatched and end the turn immediately. Never add repetitive boilerplate sign-offs (like "Your prompt is free" or "I'll ping you when it finishes").
 
 A mechanical `PreToolUse` hook enforces this boundary: `run_command`, `edit_file`, and non-draft `write_file` calls are blocked inline and belong in a `worker`.
 

@@ -3,8 +3,9 @@
 
 Zero external dependencies (Python 3 stdlib only). Checks length limits,
 emdashes (ignoring CLI --flags and markdown horizontal rules), hashtags,
-emojis, cheap bookmark bait, core AI-slop tells, OPSEC/secret leaks,
-reader-first opening hooks, and X Article readability/pacing.
+emojis, cheap bookmark bait, core AI-slop/filler tells, stiff corporate
+phrasing, OPSEC/secret leaks, reader-first opening hooks, and casual
+3rd-5th grade readability/pacing.
 """
 
 from __future__ import annotations
@@ -45,8 +46,20 @@ _AI_TELLS_RE = re.compile(
     r"\b(?:"
     r"delve|tapestry|pivotal|underscores?|testament|vibrant|groundbreaking|"
     r"game[- ]changer|seamlessly|unlock the power|in today'?s fast[- ]paced|"
-    r"let'?s dive in|at its core|it'?s not just about|not only .{1,40} but also|"
-    r"synergy|thought leadership|mission[- ]critical|value[- ]add"
+    r"let'?s dive in|without further ado|at its core|it'?s not just about|"
+    r"not only .{1,40} but also|synergy|thought leadership|mission[- ]critical|"
+    r"value[- ]add|best[- ]in[- ]class|paradigm shift|actionable insights?|"
+    r"in order to|due to the fact that|at this point in time|it is important to note"
+    r")\b",
+    re.IGNORECASE,
+)
+_STIFF_CORPORATE_RE = re.compile(
+    r"\b(?:"
+    r"utiliz(?:e|es|ed|ing)|leverag(?:e|es|ed|ing)|facilitat(?:e|es|ed|ing)|"
+    r"streamlin(?:e|es|ed|ing)|empower(?:s|ed|ing)?|stakeholders?|"
+    r"cross[- ]functional|client[- ]facing|data[- ]driven|furthermore|moreover|"
+    r"additionally|consequently|nevertheless|here'?s what you need to know|"
+    r"here'?s a breakdown|comprehensive guide|robust solution"
     r")\b",
     re.IGNORECASE,
 )
@@ -210,6 +223,11 @@ def _scan_common(text: str, *, label: str) -> tuple[list[str], list[str]]:
     tell_matches = sorted({m.group(0).lower() for m in _AI_TELLS_RE.finditer(text_no_code)})
     if tell_matches:
         fails.append(f"{label}: triggers AI-slop tell(s): {', '.join(tell_matches[:5])}")
+    stiff_matches = sorted({m.group(0).lower() for m in _STIFF_CORPORATE_RE.finditer(text_no_code)})
+    if stiff_matches:
+        warns.append(
+            f"{label}: stiff/corporate phrasing ({', '.join(stiff_matches[:5])}); swap for casual plain English"
+        )
 
     for kind, pattern in _OPSEC_PATTERNS:
         if pattern.search(text):
@@ -260,6 +278,10 @@ def lint_text(text: str, *, mode: str, long_post: bool = False) -> dict[str, Any
             warns.append(
                 "post: opening focuses on 'I' with zero 'you'/'your' reader address (replace 'I' with 'you' in the hook)"
             )
+        if m["words"] >= 20 and m["fk_grade"] > 7.5:
+            warns.append(
+                f"post: FK Grade {m['fk_grade']:.1f} reads formal/dense (aim for casual 3rd-5th grade prose)"
+            )
 
     elif mode == "thread":
         posts = [p.strip() for p in _THREAD_SEP_RE.split(cleaned) if p.strip()]
@@ -282,6 +304,12 @@ def lint_text(text: str, *, mode: str, long_post: bool = False) -> dict[str, Any
                 warns.append(
                     "post 1: opening hook focuses on 'I' with zero 'you'/'your' reader address"
                 )
+            m_all = compute_metrics("\n\n".join(posts))
+            summary["metrics"] = m_all
+            if m_all["words"] >= 25 and m_all["fk_grade"] > 7.5:
+                warns.append(
+                    f"thread: FK Grade {m_all['fk_grade']:.1f} reads formal/dense (aim for casual 3rd-5th grade prose)"
+                )
         if not _has_reusable_artifact(cleaned):
             warns.append(
                 "thread: no clear reusable checklist, table, or code snippet detected (add a save-worthy artifact)"
@@ -294,10 +322,10 @@ def lint_text(text: str, *, mode: str, long_post: bool = False) -> dict[str, Any
         m = compute_metrics(cleaned)
         summary["metrics"] = m
         summary["has_artifact"] = _has_reusable_artifact(cleaned)
-        if m["fk_grade"] > 9.2:
-            fails.append(f"article: FK Grade {m['fk_grade']:.1f} exceeds hard ceiling (9.2)")
-        elif m["fk_grade"] > 7.8:
-            warns.append(f"article: FK Grade {m['fk_grade']:.1f} above target (<= 7.8)")
+        if m["fk_grade"] > 8.0:
+            fails.append(f"article: FK Grade {m['fk_grade']:.1f} exceeds hard ceiling (8.0)")
+        elif m["fk_grade"] > 6.0:
+            warns.append(f"article: FK Grade {m['fk_grade']:.1f} above casual target (<= 6.0)")
         if m["p90_wpp"] > 85:
             fails.append(f"article: wall of text (P90 paragraph length {m['p90_wpp']:.0f}w > 85w)")
         elif m["p90_wpp"] > 60:

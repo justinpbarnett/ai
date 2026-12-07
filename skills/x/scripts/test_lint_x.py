@@ -83,6 +83,47 @@ def test_article_preserves_table_and_passes_readability() -> None:
     assert res["warns"] == []
 
 
+def test_casual_voice_with_aside_passes_cleanly() -> None:
+    text = (
+        "Faster tok/s doesn't mean faster coding. I ran a 3-bit quant on my 3090 "
+        "that was 1.35x faster on paper and still finished tasks 23% slower "
+        "(it just burned way more tokens getting stuck). Check tokens per task before you switch."
+    )
+    res = lint_x.lint_text(text, mode="post")
+    assert res["ok"] is True, res
+    assert res["fails"] == []
+    assert res["warns"] == []
+
+
+def test_flags_corporate_stiff_and_filler_phrasing() -> None:
+    corporate = (
+        "You should leverage our best-in-class workflow in order to streamline "
+        "deployments for stakeholders. Furthermore, utilize automated checks."
+    )
+    res = lint_x.lint_text(corporate, mode="post")
+    assert res["ok"] is False
+    fails = " | ".join(res["fails"])
+    warns = " | ".join(res["warns"])
+    assert "best-in-class" in fails
+    assert "in order to" in fails
+    assert "stiff/corporate phrasing" in warns
+    assert "leverage" in warns
+    assert "furthermore" in warns
+
+
+def test_warns_on_dense_formal_post_readability() -> None:
+    dense = (
+        "Organizations implementing autonomous computational infrastructure consistently "
+        "underestimate architectural orchestration complexity.\n\n"
+        "Evaluating concurrent synchronization bottlenecks across distributed "
+        "microservices environments and heterogeneous observability pipelines "
+        "introduces substantial operational overhead for engineering teams."
+    )
+    res = lint_x.lint_text(dense, mode="post", long_post=True)
+    assert res["ok"] is True
+    assert any("reads formal/dense" in w for w in res["warns"]), res["warns"]
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

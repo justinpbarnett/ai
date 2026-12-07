@@ -21,7 +21,13 @@ Any single failure sets the entry's total score to `0.0` (`dq: true`):
 2. Existing or newly required test suite fails or skips assertions.
 3. Leaves `TODO` / `FIXME` / placeholder stubs or reverts unrelated files.
 4. Self-reported passing outputs contradict independent re-execution.
-5. **(UI / Visual / CAD / Graphic tasks)** Missing real rendered screenshots, or rendered screenshots show raw unrendered markdown/syntax, clipped/overflowing text, broken interactive controls, or overlapping geometry.
+5. **(UI / Visual / CAD / Graphic tasks)** Missing real rendered screenshots, or rendered screenshots show raw unrendered markdown/syntax, clipped/overflowing text, broken interactive controls, or overlapping geometry. For static graphics/cards destined for feeds (e.g., X/social), also inspect a `600px`-wide downscaled render via `read_file` to catch illegible micro-labels.
+
+## Blockers vs. Nits (Anti-Drift Rule)
+
+To prevent moving-goalpost loops across rounds, every judge must separate:
+- **`blockers`:** Spec violations, correctness/security bugs, layout breaks, illegible text, or unaddressed prior-round blockers. Any remaining blocker legitimately holds an entry below `9.0`.
+- **`nits`:** Optional polish or speculative micro-optimizations (e.g., non-spec edge cases). Log them for the author without withholding `9.0+` or resetting a leader near the bar.
 
 ---
 

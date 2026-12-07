@@ -8,22 +8,22 @@ Best when running inside a standard Antigravity session without `/swarm`. Python
 
 - **Isolation:** Each competitor is an `agent(..., workspace="share")` (persistent conversation across rounds via `await competitor(prompt, schema)`).
 - **Deterministic DQ:** The workflow script runs verification commands directly (via `subprocess.run` on the competitor's worktree or via `call_tool`), eliminating honor-system test claims.
-- **Programmatic Blindness:** Python strips competitor identities, shuffles order with a fresh per-round seed, assigns `Entry A`, `Entry B`, ..., and unmasks only after `score_round.py` ranks the round.
-- **Context-Bloat Reset:** When `score_round.py` flags `stalled: true` (`score_delta <= 0.1`), execute `del competitors[cid]` and instantiate a fresh `agent(..., workspace="share")` pointing at the existing branch/HEAD with only the brief and latest judge nudges.
+- **Programmatic Blindness & Staging:** Python strips competitor identities and `worktree_path`, copies diffs and screenshots to anonymized `round-N/blind/entry_a.*` files, shuffles with a fresh per-round seed, and unmasks only after `score_round.py` ranks the round.
+- **Fast Hybrid Judging Inside `run_workflow`:** Set `use_claude_ui_judge: true` in `workflow_template.py` to run Gemini (`agent(..., model="pro")`) for code/systems axes and local Claude Opus (`claude_cli.py judge`) for UI/UX axes concurrently in Python — achieving full Neon + Opus dual judging without `/swarm` board ping-pong overhead.
+- **Pruning & Context-Bloat Reset:** Set `prune_to: 2` to drop trailing #3/#4 entries after Round 1. When `score_round.py` flags `stalled: true`, execute `del competitors[cid]` and spawn a fresh `agent(..., workspace="share")` running `git checkout -B ... <commit_sha>` with only the brief and latest nudges.
 - **Starting Point:** Copy and adapt [`scripts/workflow_template.py`](../scripts/workflow_template.py) to the scratch directory and invoke `run_workflow(ScriptPath=..., Args=...)`.
 
 ## Engine B: `/swarm` (Cross-Provider Heterogeneous Models)
 
-Use ONLY when the user explicitly invoked `/swarm` or an active swarm already exists. Unlocks true multi-provider model diversity (e.g., Gemini 4 Neon + Claude Fable/Opus):
+Use ONLY when the user explicitly invoked `/swarm` or an active swarm already exists (ideal when you want distinct competitor model families as well as dual judges):
 
 1. Check available models with `swarm(action="models", all=true)`.
-2. Spawn `N = 2–4` competitors with `workspace: "share"` (and distinct models or architectural briefs), neutral roster names (`comp-1`, `comp-2`, `comp-3`). Instruct each competitor not to merge to `main` and to post only commit SHA, DQ command outputs, and screenshot paths when ready.
-3. Spawn blind judge(s) with `workspace: "inherit"`:
+2. Spawn `N = 2–3` competitors with `workspace: "share"` (and distinct models or architectural briefs), neutral roster names (`comp-1`, `comp-2`, `comp-3`). Instruct each competitor not to mention its model/roster name in code/comments, not to merge to `main`, and to post only commit SHA, DQ command outputs, and screenshot paths when ready.
+3. Spawn `@verifier` (`workspace: "inherit"`) plus blind judge(s):
    - Code/systems judge pinned to strongest reasoning/systems model (e.g., Gemini 4 Neon).
-   - UI/UX judge pinned to strongest visual/design model (e.g., Claude Fable / Opus).
-   - For hybrid tasks, spawn both in parallel and merge their axis scores with `scripts/score_round.py`.
-4. Coordinator verifies DQ commands, anonymizes entries into `Entry A/B/C`, and `@mentions` judges to post scores + nudges + rival ideas to steal.
-5. On stall or context bloat, `swarm(action="kill", name="comp-k")` ONLY after preserving its branch/commit in the parent repo (or `git fetch`ing its HEAD), then `swarm(action="add", ...)` a fresh worker starting from that exact commit + latest nudges.
+   - UI/UX judge pinned to Claude Opus (or via `scripts/claude_cli.py judge` if host Claude quota returns `429`).
+4. **Minimize board hops (avoid coordinator ping-pong):** Have `@verifier` independently run DQ checks, stage anonymized `round-N/blind/entry_*` files, directly `@mention` both judges, run `score_round.py score` once both post `[done]`, and post the blind leaderboard + nudges directly to advancing competitors (prune to top-2 after Round 1 when `N >= 3`).
+5. On `stalled: true`, preserve the competitor's commit in the parent repo (`git branch`), then `swarm(action="kill")` and `swarm(action="add")` a fresh worker starting from that commit + latest nudges.
 
 ## Claude Quota / `429` Fallback (`claude -p` CLI)
 

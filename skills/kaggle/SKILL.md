@@ -14,13 +14,13 @@ Skip this skill for single-file edits, trivial bug fixes, or tasks with one dete
 Before spawning any competitor, lock five concrete inputs:
 
 1. **Problem Brief:** Exact goal, in-scope files/repos/targets, constraints, and observable acceptance criteria.
-2. **Competitor Roster (`N = 2–4`):** Isolated git worktrees/branches (`workspace: "share"` or `git worktree add`). Give each competitor a distinct architectural seed or model family when diversity helps; keep parent working tree clean.
+2. **Competitor Roster (`N = 2–4`):** Isolated git worktrees/branches (`workspace: "share"` or `git worktree add`). Give each competitor a distinct architectural seed or model family; forbid competitors from writing their ID or model name into code/comments.
 3. **Hard DQ Gates (binary — any failure = `0.0 / DQ`):**
    - Exact shell commands that must exit `0` (build, typecheck, lint, test suite).
    - Zero stubs, TODOs, unrequested destructive diffs, or broken existing tests.
-   - **Visual/Runtime Gate (mandatory for UI, graphics, or CAD/PCB tasks):** Every submission must produce real rendered screenshots covering realistic messy edge-case payloads (long text, markdown, URLs, narrow + wide viewports). Judges inspect every screenshot directly via `read_file`; raw unrendered syntax, clipped/overflowing text, or broken controls is an instant DQ.
+   - **Visual/Runtime Gate (mandatory for UI, graphics, or CAD/PCB tasks):** Every submission must produce real rendered screenshots covering realistic messy edge-case payloads (long text, markdown, URLs, narrow + wide viewports; plus target display downscale such as `600px` wide for static social cards). Judges inspect every screenshot directly via `read_file`; raw unrendered syntax, clipped/overflowing text, or broken controls is an instant DQ.
 4. **Weighted 10-Point Rubric:** Pick a domain preset from [`references/rubrics.md`](references/rubrics.md) (weights summing to `1.0`).
-5. **Target & Bounds:** Passing bar `>= 9.0 / 10.0` with `0 DQs`, `max_rounds = 4` (raise for overnight runs), and landing policy (default: stage winning branch/PR and ask before merging to `main`).
+5. **Target & Bounds:** Passing bar `>= 9.0 / 10.0` with `0 DQs`, `max_rounds = 3` (2 for fast visual/perf runs, higher for overnight runs), `prune_to = 2` after Round 1 when `N >= 3`, and landing policy (default: stage winning branch/PR and ask before merging to `main`).
 
 Completion criterion: Brief, DQ commands, rubric weights, and roster are written down before any competitor starts.
 
@@ -28,8 +28,8 @@ Completion criterion: Brief, DQ commands, rubric weights, and roster are written
 
 Read [`references/engines.md`](references/engines.md) for the active environment:
 
-- **`run_workflow` (default in Antigravity):** Use [`scripts/workflow_template.py`](scripts/workflow_template.py) to run competitors in parallel `workspace: "share"` worktrees, execute deterministic DQ gates in Python, shuffle blind labels (`Entry A`, `Entry B`, ...), and drive the round loop programmatically.
-- **`/swarm` (when an active swarm exists or cross-provider models are requested):** Pin heterogeneous competitors and domain-specialized judges on the shared board (e.g., Gemini 4 Neon for code/systems/hardware, Claude Fable/Opus for UI/UX).
+- **`run_workflow` (default in Antigravity):** Use [`scripts/workflow_template.py`](scripts/workflow_template.py) to run competitors in parallel `workspace: "share"` worktrees, execute independent DQ checks in Python, stage blind artifact copies (`round-N/blind/entry_a.*`), run single or parallel Gemini + Claude Opus (`claude_cli.py`) blind judges, and prune to top-2 after Round 1.
+- **`/swarm` (when an active swarm exists or cross-provider competitor models are requested):** Pin heterogeneous competitors and domain-specialized judges on the shared board with direct verifier→judge handoffs.
 - **Generic fallback (`git worktree` + parallel subagents):** Create isolated worktrees and score rounds with `python3 scripts/score_round.py`.
 
 ## 3. Round 1 — Blind Parallel Exploration
@@ -44,35 +44,37 @@ Completion criterion: Every competitor has committed its round-1 snapshot on its
 
 ## 4. Blind Judging & Cross-Pollination Nudges
 
-Run deterministic DQ commands independently against each branch first — never trust self-reported test passes. Strip competitor identities and shuffle order (`Entry A`, `Entry B`, ...) before invoking judges.
+Run deterministic DQ commands independently against each branch first — never trust self-reported test passes. Strip competitor identities and `worktree_path`, shuffle order (`Entry A`, `Entry B`, ...), and **stage blind artifact copies** (`entry_a.diff`, `entry_a_shot_1.png`) so paths can never leak competitor IDs.
 
 **Domain-Specialized Judges:**
 - **Code / Systems / Architecture / Perf / Hardware:** Reasoning/systems judge (e.g., Gemini 4 Neon / `pro`).
-- **UI / Visual / UX / Design:** Visual/product judge (e.g., Claude Fable/Opus; if host Claude quota returns `429`, fall back to local `claude -p` via [`scripts/claude_cli.py`](scripts/claude_cli.py) as documented in [`references/engines.md`](references/engines.md)).
+- **UI / Visual / UX / Design:** Visual/product judge (e.g., Claude Opus; if host Claude quota returns `429` or in `run_workflow`, invoke local `claude -p` via [`scripts/claude_cli.py`](scripts/claude_cli.py)).
 - **Hybrid:** Run both judges in parallel on their respective rubric axes and combine weighted scores via [`scripts/score_round.py`](scripts/score_round.py).
 
-Every judge must:
-1. Verify every DQ gate (inspect diffs, verify test outputs, and open every screenshot with `read_file`).
-2. Score every rubric axis `0–10` with concrete evidence (`file:line`, command metrics, screenshot observations). Enforce zero grade inflation: `9.0+` means shippable with zero known defects.
-3. Produce **direct nudges**: ranked leaderboard, exact defects holding `#1` below `9.0`, and **specific ideas from rival entries to steal immediately**.
+**Anti-Drift & Tight Judging Rules:**
+1. Verify every DQ gate (inspect staged diffs, DQ logs, and open every screenshot via `read_file`). Stay tight (**target `<= 20` tool calls**); rely on independent Python DQ/benchmark outputs instead of duplicating full benchmark runs.
+2. Score every rubric axis `0–10` with concrete evidence (`file:line`, measurements, screenshot observations). Enforce zero grade inflation: `9.0+` means shippable with **zero remaining blockers**.
+3. **Separate `blockers` from `nits`:** Only real `blockers` (spec violations, correctness/security bugs, visual breaks) hold a submission below `9.0`; optional stylistic `nits` do not trigger moving-goalpost loops. On Round 2+, pass each entry's anonymized `prior_blockers` and require judges to verify closure (`unclosed_blockers`).
+4. Produce **direct nudges**: ranked leaderboard, exact `blockers` holding `#1` below `9.0`, and **specific ideas from rival entries to steal immediately**.
 
-Compute final weighted totals, DQ zeroing, rankings, and stall flags deterministically via `scripts/score_round.py` — never rely on judge arithmetic.
+Compute final weighted totals, DQ zeroing, rankings, and stall flags deterministically via `scripts/score_round.py`.
 
 ## 5. Round 2..K — Judge-Nudged Hillclimb
 
-While `top_score < 9.0` (or `0` DQ-clean entries) and `round < max_rounds`:
+Most quality gain lands in the R1→R2 cross-pollination jump. While `top_score < 9.0` (or `0` DQ-clean entries) and `round < max_rounds`:
 
-1. **Iterate directly on code** (no separate synthesis document). Feed surviving competitors (or top-2) the anonymized leaderboard, their exact defects, and concrete cross-pollination ideas from rival entries.
-2. **Stall / Context-Bloat Reset:** When a competitor stalls (`score_delta <= 0.1` across rounds or loops on the same defect), drop its conversation and spawn a fresh agent pointed at the exact same branch/HEAD with only the brief, current `git diff --stat`, and latest judge nudges.
-3. Re-run deterministic DQ checks and blind judging.
+1. **Prune trailing entries (`prune_to = 2`):** When `N >= 3`, advance the top 2 entries to Round 2+ so lockstep parallel turns do not stall on a distant #3/#4.
+2. **Iterate directly on code** (no separate synthesis document). Feed advancing competitors the anonymized leaderboard, their `blockers`, optional `nits`, and concrete rival ideas to steal.
+3. **Stall / Context-Bloat Reset:** Only reset a competitor when `score_round.py` flags `stalled: true` (stagnated below `8.6` or `>= 2` `unclosed_blockers` — never reset a leader near `9.0` over tiny cross-judge noise). Drop its conversation and spawn a fresh agent at `git checkout -B ... <commit_sha>` with only the brief and latest nudges.
+4. Re-run deterministic DQ checks and blind judging.
 
-Completion criterion: At least one DQ-clean implementation hits `>= 9.0 / 10.0`, or `max_rounds` is reached and the best verified candidate is escalated with remaining defects.
+Completion criterion: At least one DQ-clean implementation hits `>= 9.0 / 10.0`, or `max_rounds` is reached and the best verified candidate is escalated with remaining blockers.
 
 ## 6. Land Winner & Report
 
-Once a verified submission reaches `>= 9.0 / 10.0` with `0 DQs`:
+Once a verified submission reaches `>= 9.0 / 10.0` with `0 DQs` (or `max_rounds` finishes):
 
 1. Re-run the full local verification suite on the winning commit.
-2. Preserve the winning branch/commit cleanly (cherry-pick or branch onto target). Stop and ask before merging to `main` or deploying unless the user explicitly authorized direct merge.
+2. Preserve the winning branch/commit cleanly. Stop and ask before merging to `main` or deploying unless the user explicitly authorized direct merge.
 3. Remove losing temporary worktrees/branches.
-4. Report the **unmasked leaderboard**, round-by-round score progression (e.g., `R1: 7.6 -> R2: 9.2`), winning branch/SHA, what rival ideas were adopted, and key metrics or screenshot paths.
+4. Report the **unmasked leaderboard**, round-by-round score progression (`R1: 8.04 -> R2: 9.13`), winning branch/SHA, rival ideas adopted, remaining nits/blockers (if escalated), and key metrics or screenshot paths.

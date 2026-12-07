@@ -71,7 +71,7 @@ def resolve_weights(preset: str | None, custom_weights: dict[str, float] | None)
 
 
 def blind_entries(submissions: list[dict[str, Any]], seed: int | None = None) -> dict[str, Any]:
-    """Shuffle submissions and strip identifying metadata for blind judging."""
+    """Shuffle submissions and strip identifying metadata/paths for blind judging."""
     if not submissions:
         raise ValueError("submissions must be non-empty.")
     if len(submissions) > 26:
@@ -84,7 +84,15 @@ def blind_entries(submissions: list[dict[str, Any]], seed: int | None = None) ->
     blind_packet: list[dict[str, Any]] = []
     key_map: dict[str, str] = {}
 
-    stripped_keys = {"competitor_id", "model", "branch", "worktree", "author", "agent"}
+    stripped_keys = {
+        "competitor_id",
+        "model",
+        "branch",
+        "worktree",
+        "worktree_path",
+        "author",
+        "agent",
+    }
 
     for pos, idx in enumerate(indices):
         raw = submissions[idx]
@@ -102,7 +110,8 @@ def score_round(payload: dict[str, Any]) -> dict[str, Any]:
     """Compute weighted totals, enforce hard DQ gates, rank entries, and detect stalls."""
     weights = resolve_weights(payload.get("preset"), payload.get("weights"))
     passing_score = float(payload.get("passing_score", 9.0))
-    stall_delta = float(payload.get("stall_delta", 0.1))
+    stall_delta = float(payload.get("stall_delta", 0.05))
+    stall_ceiling = float(payload.get("stall_ceiling", 8.6))
     round_num = int(payload.get("round", 1))
     entries = payload.get("entries", [])
     if not entries:
@@ -121,8 +130,11 @@ def score_round(payload: dict[str, Any]) -> dict[str, Any]:
 
         judge_scores = entry.get("judge_scores") or []
         axis_buckets: dict[str, list[float]] = {axis: [] for axis in weights}
+        blockers: list[str] = []
+        nits: list[str] = []
         defects: list[str] = []
         steal_ideas: list[str] = []
+        unclosed_blockers: list[str] = []
 
         for js in judge_scores:
             if js.get("dq_failed"):
@@ -135,8 +147,15 @@ def score_round(payload: dict[str, Any]) -> dict[str, Any]:
                 if not (0.0 <= score_f <= 10.0):
                     raise ValueError(f"Score for '{axis}' on {blind_id} out of range [0, 10]: {score_f}")
                 axis_buckets[axis].append(score_f)
-            defects.extend(js.get("defects") or [])
+            js_blockers = list(js.get("blockers") or [])
+            js_nits = list(js.get("nits") or [])
+            js_defects = list(js.get("defects") or [])
+            blockers.extend(js_blockers)
+            nits.extend(js_nits)
+            # Keep unified `defects` populated for backwards compatibility with callers/viewers.
+            defects.extend(js_defects if js_defects else [*js_blockers, *js_nits])
             steal_ideas.extend(js.get("steal_ideas") or [])
+            unclosed_blockers.extend(js.get("unclosed_blockers") or [])
 
         merged_axes: dict[str, float] = {}
         if dq:
@@ -155,7 +174,12 @@ def score_round(payload: dict[str, Any]) -> dict[str, Any]:
             total = round(total_raw, 2)
 
         delta = round(total - prev_val, 2) if prev_val is not None else None
-        stalled = bool(prev_val is not None and total < passing_score and (delta is not None and delta <= stall_delta))
+        # Avoid false-positive resets on small cross-judge noise near the passing bar (e.g., 8.93 -> 8.91).
+        low_score_stagnation = (
+            prev_val is not None and total < stall_ceiling and delta is not None and delta <= stall_delta
+        )
+        repeated_blockers = len(unclosed_blockers) >= 2 and total < passing_score
+        stalled = bool((not dq) and total < passing_score and (low_score_stagnation or repeated_blockers))
 
         scored.append(
             {
@@ -169,6 +193,9 @@ def score_round(payload: dict[str, Any]) -> dict[str, Any]:
                 "score_delta": delta,
                 "stalled": stalled,
                 "passed_bar": (not dq) and total >= passing_score,
+                "blockers": blockers,
+                "nits": nits,
+                "unclosed_blockers": unclosed_blockers,
                 "defects": defects,
                 "steal_ideas": steal_ideas,
             }

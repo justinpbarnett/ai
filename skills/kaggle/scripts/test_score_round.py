@@ -12,11 +12,29 @@ def test_builtin_rubrics_sum_to_one() -> None:
         assert abs(sum(validated.values()) - 1.0) < 1e-6, name
 
 
-def test_blind_entries_strips_identities_and_maps_deterministically() -> None:
+def test_blind_entries_strips_identities_and_worktree_paths() -> None:
     subs = [
-        {"competitor_id": "comp-1", "model": "neon", "branch": "b1", "summary": "approach 1"},
-        {"competitor_id": "comp-2", "model": "fable", "branch": "b2", "summary": "approach 2"},
-        {"competitor_id": "comp-3", "model": "pro", "branch": "b3", "summary": "approach 3"},
+        {
+            "competitor_id": "comp-1",
+            "model": "neon",
+            "branch": "b1",
+            "worktree_path": "/tmp/swarm-comp-1",
+            "summary": "approach 1",
+        },
+        {
+            "competitor_id": "comp-2",
+            "model": "fable",
+            "branch": "b2",
+            "worktree_path": "/tmp/swarm-comp-2",
+            "summary": "approach 2",
+        },
+        {
+            "competitor_id": "comp-3",
+            "model": "pro",
+            "branch": "b3",
+            "worktree_path": "/tmp/swarm-comp-3",
+            "summary": "approach 3",
+        },
     ]
     res = blind_entries(subs, seed=42)
     assert set(res["key_map"].keys()) == {"Entry A", "Entry B", "Entry C"}
@@ -25,6 +43,7 @@ def test_blind_entries_strips_identities_and_maps_deterministically() -> None:
         assert "competitor_id" not in item
         assert "model" not in item
         assert "branch" not in item
+        assert "worktree_path" not in item
         assert "summary" in item
 
 
@@ -125,6 +144,63 @@ def test_hybrid_parallel_judges_combine_disjoint_axes_and_detect_winner() -> Non
     assert res["leaderboard"][1]["stalled"] is True
     assert "comp-2" not in res["blind_markdown"]
     assert "comp-2" in res["unmasked_markdown"]
+
+
+def test_stall_detection_ignores_high_score_judge_noise_but_catches_unclosed_blockers() -> None:
+    # Regression guard for Exp 1: 8.93 -> 8.91 (-0.02) near the 9.0 bar must NOT false-trigger stall reset.
+    noise_res = score_round(
+        {
+            "preset": "cli",
+            "round": 2,
+            "entries": [
+                {
+                    "blind_id": "Entry A",
+                    "competitor_id": "comp-2",
+                    "dq_passed": True,
+                    "previous_score": 8.93,
+                    "judge_scores": [
+                        {
+                            "judge": "neon",
+                            "axes": {"accuracy": 8.9, "ergonomics": 9.0, "tests": 8.9, "footprint": 8.8},
+                            "blockers": [],
+                            "nits": ["minor polish"],
+                            "unclosed_blockers": [],
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+    row = noise_res["leaderboard"][0]
+    assert row["total_score"] == 8.91
+    assert row["stalled"] is False
+    assert row["nits"] == ["minor polish"]
+    assert row["defects"] == ["minor polish"]
+
+    # Repeated unclosed blockers >= 2 MUST still flag stall even above 8.6.
+    blocker_res = score_round(
+        {
+            "preset": "cli",
+            "round": 2,
+            "entries": [
+                {
+                    "blind_id": "Entry A",
+                    "competitor_id": "comp-2",
+                    "dq_passed": True,
+                    "previous_score": 8.80,
+                    "judge_scores": [
+                        {
+                            "judge": "neon",
+                            "axes": {"accuracy": 8.8, "ergonomics": 8.8, "tests": 8.8, "footprint": 8.8},
+                            "blockers": ["bug 1", "bug 2"],
+                            "unclosed_blockers": ["bug 1", "bug 2"],
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+    assert blocker_res["leaderboard"][0]["stalled"] is True
 
 
 def test_rejects_out_of_range_or_missing_axes() -> None:

@@ -77,4 +77,4 @@ Once a verified submission reaches `>= 9.0 / 10.0` with `0 DQs` (or `max_rounds`
 1. Re-run the full local verification suite on the winning commit.
 2. Preserve the winning branch/commit cleanly. Stop and ask before merging to `main` or deploying unless the user explicitly authorized direct merge.
 3. Remove losing temporary worktrees/branches.
-4. Report the **unmasked leaderboard**, round-by-round score progression (`R1: 8.04 -> R2: 9.13`), winning branch/SHA, rival ideas adopted, remaining nits/blockers (if escalated), and key metrics or screenshot paths.
+4. Report the **unmasked leaderboard**, round-by-round score progression (`R1: 8.04 -> R2: 9.13`), winning branch/SHA, rival ideas adopted, remaining nits/blockers (if escalated), and key metrics or screenshot paths. Load the saved round JSON into [`assets/viewer.html`](assets/viewer.html) for interactive visual inspection of score trajectories, axis breakdowns, and defect diffs.

@@ -1,0 +1,5545 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#0B0C0E" />
+  <title>Kaggle Competition Trace &amp; Leaderboard Viewer</title>
+  <style>
+    :root {
+      --bg-canvas: #0B0C0E;
+      --bg-well: #0E1013;
+      --bg-card: #141517;
+      --bg-elev: #1B1D21;
+      --bg-hover: #21242B;
+      --border: #25282E;
+      --border-strong: #353942;
+      --grid-line: #1C1F24;
+
+      --ink: #ECEEF2;
+      --ink-secondary: #A0A8B5;
+      --ink-muted: #6F7785;
+
+      --gold: #FFD60A;
+      --gold-soft: rgba(255, 214, 10, 0.11);
+      --gold-border: rgba(255, 214, 10, 0.48);
+
+      --crimson: #DC143C;
+      --crimson-ink: #FF6B86;
+      --crimson-soft: rgba(220, 20, 60, 0.13);
+      --crimson-border: rgba(220, 20, 60, 0.55);
+
+      --amber: #F59E0B;
+      --amber-ink: #FBBF24;
+      --amber-soft: rgba(245, 158, 11, 0.12);
+      --amber-border: rgba(245, 158, 11, 0.45);
+
+      --emerald: #34D399;
+      --emerald-soft: rgba(52, 211, 153, 0.08);
+      --emerald-border: rgba(52, 211, 153, 0.32);
+
+      --sky: #60A5FA;
+      --sky-soft: rgba(96, 165, 250, 0.11);
+      --sky-border: rgba(96, 165, 250, 0.38);
+
+      --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+      --mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+      --radius: 2px;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    [hidden] {
+      display: none !important;
+    }
+
+    html {
+      color-scheme: dark;
+      background: var(--bg-canvas);
+      scrollbar-color: var(--border-strong) var(--bg-canvas);
+      -webkit-text-size-adjust: 100%;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg-canvas);
+      color: var(--ink);
+      font: 13.5px/1.5 var(--sans);
+      -webkit-font-smoothing: antialiased;
+      overflow-x: clip;
+    }
+
+    h1, h2, h3, h4, p, ul, ol, pre {
+      margin: 0;
+      padding: 0;
+    }
+
+    button, input, select, textarea {
+      font: inherit;
+      color: inherit;
+    }
+
+    button {
+      -webkit-appearance: none;
+      appearance: none;
+      background: none;
+      border: 0;
+      cursor: pointer;
+    }
+
+    :focus-visible {
+      outline: 1.5px solid var(--gold);
+      outline-offset: 2px;
+    }
+
+    ::selection {
+      background: rgba(255, 214, 10, 0.26);
+      color: #FFFFFF;
+    }
+
+    .mono {
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    /* Two-Zone Sticky Header */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: rgba(11, 12, 14, 0.95);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-primary {
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: 9px 28px;
+      min-height: 50px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .topbar-navWrap {
+      border-top: 1px solid var(--grid-line);
+      background: rgba(14, 16, 19, 0.92);
+    }
+
+    .topbar-navstrip {
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: 7px 28px;
+      min-height: 44px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      flex-wrap: wrap;
+    }
+
+    .brand-mark {
+      width: 22px;
+      height: 22px;
+      flex: none;
+      display: grid;
+      place-items: center;
+      border: 1px solid var(--gold-border);
+      background: var(--gold-soft);
+      border-radius: var(--radius);
+    }
+
+    .wordmark {
+      font: 700 12.5px/1 var(--mono);
+      letter-spacing: 0.18em;
+      color: var(--ink);
+      text-transform: uppercase;
+      white-space: nowrap;
+    }
+
+    .brand-sep {
+      width: 1px;
+      height: 14px;
+      background: var(--border-strong);
+      flex: none;
+    }
+
+    .source-badges {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex-wrap: wrap;
+    }
+
+    .dataset-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 4px 9px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      font: 500 11px/1.25 var(--mono);
+      color: var(--ink-secondary);
+      max-width: min(520px, 68vw);
+      min-width: 0;
+    }
+
+    .dataset-pill-text {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+
+    .preset-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 8px;
+      background: var(--bg-well);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius);
+      font: 600 11px/1.2 var(--mono);
+      letter-spacing: 0.05em;
+      color: var(--ink);
+      white-space: nowrap;
+      flex: none;
+    }
+
+    .led {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--emerald);
+      flex: none;
+    }
+
+    .led.gold {
+      background: var(--gold);
+    }
+
+    .led.crimson {
+      background: var(--crimson);
+    }
+
+    .data-actions {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+
+    .nav-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+      flex-wrap: wrap;
+    }
+
+    .nav-context {
+      font: 500 11px/1.2 var(--mono);
+      font-variant-numeric: tabular-nums;
+      color: var(--ink-muted);
+      white-space: nowrap;
+    }
+
+    /* Segmented Controls */
+    .seg-group {
+      display: inline-flex;
+      align-items: center;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 2px;
+      gap: 2px;
+      max-width: 100%;
+      overflow-x: auto;
+    }
+
+    .seg-btn {
+      font: 600 11px/1 var(--mono);
+      font-variant-numeric: tabular-nums;
+      letter-spacing: 0.05em;
+      padding: 6px 10px;
+      color: var(--ink-secondary);
+      border-radius: 1px;
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .seg-btn:hover {
+      color: var(--ink);
+      background: var(--bg-elev);
+    }
+
+    .seg-btn[data-active="true"] {
+      color: #0B0C0E;
+      background: var(--gold);
+      font-weight: 700;
+    }
+
+    .seg-star {
+      font-size: 10px;
+      line-height: 1;
+    }
+
+    /* Atomic Blind / Unmask Unified Switch */
+    .mode-switch {
+      display: inline-flex;
+      align-items: center;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius);
+      padding: 2px;
+      font: 600 11px/1 var(--mono);
+      letter-spacing: 0.07em;
+      text-transform: uppercase;
+      white-space: nowrap;
+    }
+
+    .mode-switch:hover {
+      border-color: var(--gold-border);
+    }
+
+    .mode-seg {
+      padding: 6px 10px;
+      border-radius: 1px;
+      color: var(--ink-secondary);
+    }
+
+    .mode-switch[aria-pressed="false"] .mode-seg-blind {
+      background: var(--bg-elev);
+      color: var(--ink);
+      box-shadow: inset 0 0 0 1px var(--border-strong);
+    }
+
+    .mode-switch[aria-pressed="true"] {
+      border-color: var(--gold-border);
+    }
+
+    .mode-switch[aria-pressed="true"] .mode-seg-unmask {
+      background: var(--gold);
+      color: #0B0C0E;
+      font-weight: 700;
+    }
+
+    /* Standard Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 6px 11px;
+      font: 600 11px/1 var(--mono);
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--ink-secondary);
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .btn:hover {
+      background: var(--bg-elev);
+      color: var(--ink);
+      border-color: var(--border-strong);
+    }
+
+    .btn.primary {
+      color: var(--gold);
+      background: var(--gold-soft);
+      border-color: var(--gold-border);
+    }
+
+    .btn.primary:hover {
+      background: rgba(255, 214, 10, 0.18);
+      border-color: var(--gold);
+    }
+
+    .btn.quiet {
+      background: transparent;
+      border-color: var(--border);
+      color: var(--ink-muted);
+    }
+
+    .btn.quiet:hover {
+      color: var(--ink);
+      background: var(--bg-elev);
+    }
+
+    /* Main Workspace Container */
+    main {
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: 20px 28px 56px;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 18px;
+      min-width: 0;
+    }
+
+    /* Non-crashing Error Alert Banner */
+    .error-banner {
+      background: rgba(220, 20, 60, 0.1);
+      border: 1px solid var(--crimson);
+      border-left: 3px solid var(--crimson);
+      border-radius: var(--radius);
+      padding: 12px 16px;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 14px;
+      min-width: 0;
+    }
+
+    .error-banner-body {
+      min-width: 0;
+      display: grid;
+      gap: 4px;
+    }
+
+    .error-banner-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font: 700 11.5px/1.3 var(--mono);
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--crimson-ink);
+    }
+
+    .error-banner-msg {
+      font: 12.5px/1.45 var(--mono);
+      color: var(--ink);
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+
+    .error-snippet {
+      margin-top: 4px;
+      padding: 8px 10px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--crimson-border);
+      border-radius: var(--radius);
+      font: 11.5px/1.4 var(--mono);
+      color: var(--ink-secondary);
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+
+    /* Summary Telemetry Strip */
+    .meta-strip {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      min-width: 0;
+    }
+
+    .meta-cell {
+      padding: 11px 15px;
+      border-right: 1px solid var(--grid-line);
+      min-width: 0;
+      display: grid;
+      gap: 4px;
+      align-content: start;
+    }
+
+    .meta-cell:last-child {
+      border-right: 0;
+    }
+
+    .meta-label {
+      font: 600 10.5px/1.2 var(--mono);
+      letter-spacing: 0.09em;
+      text-transform: uppercase;
+      color: var(--ink-muted);
+    }
+
+    .meta-val {
+      font: 600 13.5px/1.25 var(--mono);
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+
+    .meta-val.gold {
+      color: var(--gold);
+    }
+
+    .meta-sub {
+      font: 11px/1.3 var(--mono);
+      color: var(--ink-secondary);
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+
+    /* Primary 2-Column Top Grid: Fixed-Density Leaderboard + Progression Chart (align-items: start -> zero row height jump!) */
+    .top-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr);
+      gap: 18px;
+      align-items: start;
+      min-width: 0;
+    }
+
+    /* Panels */
+    .panel {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.02);
+      min-width: 0;
+    }
+
+    .panel-head {
+      padding: 11px 18px;
+      min-height: 44px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+
+    .panel-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+
+    .panel-title {
+      font: 600 11.5px/1.3 var(--mono);
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--ink);
+    }
+
+    .panel-subtitle {
+      font: 500 11px/1.3 var(--mono);
+      color: var(--ink-muted);
+    }
+
+    .panel-tools {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+
+    .panel-body {
+      padding: 15px 18px;
+      min-width: 0;
+    }
+
+    /* Badges */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 7px;
+      border-radius: var(--radius);
+      font: 700 10.5px/1.1 var(--mono);
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      white-space: nowrap;
+      border: 1px solid transparent;
+    }
+
+    .badge-winner {
+      background: var(--gold);
+      color: #0B0C0E;
+      border-color: var(--gold);
+    }
+
+    .badge-pass {
+      background: var(--gold-soft);
+      color: var(--gold);
+      border-color: var(--gold-border);
+    }
+
+    .badge-stall {
+      background: var(--amber-soft);
+      color: var(--amber-ink);
+      border-color: var(--amber-border);
+    }
+
+    .badge-iterate {
+      background: rgba(160, 168, 181, 0.08);
+      color: var(--ink-secondary);
+      border-color: var(--border-strong);
+    }
+
+    /* Crimson #DC143C DQ Badge & Drawer Trigger */
+    .dq-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3.5px 8px;
+      border-radius: var(--radius);
+      background: #DC143C;
+      color: #FFFFFF;
+      border: 1px solid #FF4D6D;
+      font: 700 10.5px/1.1 var(--mono);
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+
+    .dq-badge:hover {
+      filter: brightness(1.12);
+    }
+
+    .dq-badge[aria-expanded="true"] {
+      box-shadow: 0 0 0 2px rgba(220, 20, 60, 0.35);
+    }
+
+    /* Crisp Fixed-Density Leaderboard Column Header & Rows (Zero Height Jump on Drawer Expand) */
+    .lb-col-head {
+      padding: 7px 16px 7px 18px;
+      background: var(--bg-well);
+      border-bottom: 1px solid var(--border);
+      display: grid;
+      grid-template-columns: 32px minmax(0, 1.25fr) auto 108px;
+      gap: 10px;
+      align-items: center;
+      font: 600 10px/1.2 var(--mono);
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--ink-muted);
+      min-width: 0;
+    }
+
+    .lb-col-head > span:nth-child(3),
+    .lb-col-head > span:nth-child(4) {
+      text-align: right;
+    }
+
+    .lb-list {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      min-width: 0;
+    }
+
+    .lb-item {
+      border-bottom: 1px solid var(--grid-line);
+      min-width: 0;
+    }
+
+    .lb-item:last-child {
+      border-bottom: 0;
+    }
+
+    .lb-row {
+      padding: 11px 16px;
+      min-height: 56px;
+      display: grid;
+      grid-template-columns: 32px minmax(0, 1.25fr) auto 108px;
+      gap: 10px;
+      align-items: center;
+      min-width: 0;
+      cursor: pointer;
+      border-left: 2.5px solid transparent;
+    }
+
+    .lb-row:hover {
+      background: var(--bg-elev);
+    }
+
+    .lb-item[data-selected="true"] > .lb-row {
+      background: rgba(255, 255, 255, 0.025);
+      border-left-color: var(--gold);
+    }
+
+    .lb-item[data-winner="true"] > .lb-row {
+      background: linear-gradient(90deg, rgba(255, 214, 10, 0.065) 0%, rgba(20, 21, 23, 0) 75%);
+      border-left-color: var(--gold);
+    }
+
+    .lb-item[data-dq="true"] > .lb-row {
+      border-left-color: var(--crimson);
+    }
+
+    .lb-rank {
+      width: 26px;
+      height: 26px;
+      display: grid;
+      place-items: center;
+      font: 700 11.5px/1 var(--mono);
+      font-variant-numeric: tabular-nums;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius);
+      color: var(--ink-secondary);
+      background: var(--bg-well);
+    }
+
+    .lb-item[data-winner="true"] .lb-rank {
+      background: var(--gold);
+      color: #0B0C0E;
+      border-color: var(--gold);
+    }
+
+    .lb-item[data-dq="true"] .lb-rank {
+      background: var(--crimson-soft);
+      color: var(--crimson-ink);
+      border-color: var(--crimson-border);
+    }
+
+    .lb-main {
+      min-width: 0;
+      display: grid;
+      gap: 5px;
+    }
+
+    .lb-ident-line {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+
+    .lb-swatch {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      flex: none;
+    }
+
+    .lb-swatch.dq-diamond {
+      border-radius: 1px;
+      transform: rotate(45deg);
+    }
+
+    .lb-swatch.stall-ring {
+      background: transparent !important;
+      border: 2px solid currentColor;
+      width: 9px;
+      height: 9px;
+    }
+
+    .lb-name {
+      font: 600 13px/1.25 var(--mono);
+      color: var(--ink);
+      overflow-wrap: anywhere;
+      word-break: break-word;
+      min-width: 0;
+    }
+
+    .lb-bar-track {
+      position: relative;
+      height: 5px;
+      background: var(--bg-well);
+      border: 1px solid var(--grid-line);
+      border-radius: 1px;
+      overflow: hidden;
+    }
+
+    .lb-bar-fill {
+      height: 100%;
+      border-radius: 1px;
+    }
+
+    .lb-bar-threshold {
+      position: absolute;
+      top: -1px;
+      bottom: -1px;
+      width: 1.5px;
+      background: var(--gold);
+      opacity: 0.85;
+      pointer-events: none;
+    }
+
+    .lb-status-col {
+      display: flex;
+      justify-content: flex-end;
+      align-items: center;
+    }
+
+    .lb-metrics {
+      text-align: right;
+      display: grid;
+      gap: 2px;
+      justify-items: end;
+      flex: none;
+    }
+
+    .lb-score {
+      font: 700 15px/1.1 var(--mono);
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+    }
+
+    .lb-item[data-winner="true"] .lb-score {
+      color: var(--gold);
+    }
+
+    .lb-item[data-dq="true"] .lb-score {
+      color: var(--crimson-ink);
+    }
+
+    .lb-delta {
+      font: 500 10.5px/1.2 var(--mono);
+      font-variant-numeric: tabular-nums;
+      color: var(--ink-muted);
+      white-space: nowrap;
+    }
+
+    .lb-delta.pos {
+      color: var(--emerald);
+    }
+
+    .lb-delta.neg {
+      color: var(--crimson-ink);
+    }
+
+    .lb-delta.stall {
+      color: var(--amber-ink);
+    }
+
+    .lb-foot {
+      padding: 8px 16px;
+      border-top: 1px solid var(--border);
+      background: var(--bg-well);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      font: 500 11px/1.3 var(--mono);
+      color: var(--ink-muted);
+      min-width: 0;
+    }
+
+    /* Expandable DQ Reason Drawer */
+    .dq-drawer {
+      margin: 0 16px 12px 16px;
+      padding: 11px 13px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--crimson-border);
+      border-left: 3px solid var(--crimson);
+      border-radius: var(--radius);
+      display: grid;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .dq-drawer-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      font: 700 11px/1.3 var(--mono);
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--crimson-ink);
+      min-width: 0;
+    }
+
+    .dq-reason-list {
+      list-style: none;
+      display: grid;
+      gap: 7px;
+      min-width: 0;
+    }
+
+    .dq-reason-item {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: 8px;
+      padding: 8px 10px;
+      background: rgba(220, 20, 60, 0.06);
+      border: 1px solid rgba(220, 20, 60, 0.24);
+      border-radius: var(--radius);
+      font: 12px/1.5 var(--mono);
+      color: var(--ink);
+      min-width: 0;
+    }
+
+    .dq-reason-idx {
+      color: var(--crimson-ink);
+      font-weight: 700;
+      user-select: none;
+    }
+
+    .dq-reason-text {
+      min-width: 0;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+
+    /* ResizeObserver 1:1 Pixel SVG Score Progression Chart */
+    .chart-stage {
+      position: relative;
+      background: var(--bg-well);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 8px;
+      min-width: 0;
+      overflow: hidden;
+    }
+
+    .chart-svg {
+      display: block;
+      width: 100%;
+      height: auto;
+      user-select: none;
+    }
+
+    .chart-round-hit {
+      cursor: pointer;
+    }
+
+    .chart-round-hit:hover rect.round-hover-band {
+      opacity: 1;
+    }
+
+    .chart-point-group {
+      cursor: pointer;
+    }
+
+    .chart-tooltip {
+      position: absolute;
+      z-index: 15;
+      pointer-events: none;
+      width: min(248px, calc(100% - 16px));
+      padding: 9px 11px;
+      background: rgba(11, 12, 14, 0.96);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65);
+      display: grid;
+      gap: 4px;
+      font-size: 11.5px;
+    }
+
+    .chart-legend {
+      margin-top: 10px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      justify-content: space-between;
+      min-width: 0;
+    }
+
+    .legend-series {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .legend-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 8px;
+      background: var(--bg-well);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      font: 500 11px/1.2 var(--mono);
+      font-variant-numeric: tabular-nums;
+      color: var(--ink-secondary);
+      max-width: 100%;
+      min-width: 0;
+    }
+
+    .legend-pill:hover {
+      border-color: var(--border-strong);
+      color: var(--ink);
+    }
+
+    .legend-pill[data-selected="true"] {
+      border-color: var(--gold-border);
+      color: var(--ink);
+      background: var(--bg-elev);
+    }
+
+    .legend-pill[data-dq="true"][data-selected="true"] {
+      border-color: var(--crimson-border);
+    }
+
+    .legend-pill-label {
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+
+    .legend-markers {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      font: 500 11px/1.2 var(--mono);
+      color: var(--ink-muted);
+    }
+
+    /* Integrated Proportional Rubric Weight Chips (Aligned + Labeled, Zero Unlabeled Grey Strip) */
+    .weight-strip-box {
+      margin-bottom: 14px;
+      min-width: 0;
+    }
+
+    .weight-prop-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .weight-prop-chip {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 10px 8px;
+      background: var(--bg-well);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      font: 500 11px/1.25 var(--mono);
+      font-variant-numeric: tabular-nums;
+      min-width: 128px;
+      overflow: hidden;
+    }
+
+    .weight-prop-name {
+      color: var(--ink);
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+
+    .weight-prop-pct {
+      color: var(--gold);
+      font-weight: 700;
+      white-space: nowrap;
+    }
+
+    .weight-prop-bar {
+      position: absolute;
+      left: 0;
+      bottom: 0;
+      height: 2.5px;
+      background: rgba(255, 214, 10, 0.55);
+    }
+
+    .axis-cards-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 13px;
+      min-width: 0;
+    }
+
+    .axis-cards-grid[data-cols="2"] {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .axis-card {
+      background: var(--bg-well);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 11px 13px;
+      display: grid;
+      gap: 7px;
+      min-width: 0;
+    }
+
+    .axis-card-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--grid-line);
+      min-width: 0;
+    }
+
+    .axis-name {
+      font: 600 12px/1.3 var(--mono);
+      color: var(--ink);
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+
+    .axis-weight-tag {
+      font: 600 11px/1.2 var(--mono);
+      font-variant-numeric: tabular-nums;
+      color: var(--gold);
+      white-space: nowrap;
+    }
+
+    .axis-col-subhead {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font: 600 9.5px/1.1 var(--mono);
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--ink-muted);
+      padding: 0 2px;
+    }
+
+    .axis-rows {
+      display: grid;
+      gap: 5px;
+      min-width: 0;
+    }
+
+    /* Compact Cross-Highlightable Axis Entry Row */
+    .axis-entry-row {
+      display: grid;
+      grid-template-columns: minmax(76px, 1fr) minmax(52px, 1.05fr) auto;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 6px;
+      margin: 0 -6px;
+      border-radius: var(--radius);
+      border-left: 2px solid transparent;
+      cursor: pointer;
+      min-width: 0;
+    }
+
+    .axis-entry-row:hover {
+      background: var(--bg-elev);
+    }
+
+    .axis-entry-row[data-selected="true"] {
+      background: rgba(255, 214, 10, 0.06);
+      border-left-color: var(--gold);
+    }
+
+    .axis-entry-row[data-dq="true"][data-selected="true"] {
+      background: rgba(220, 20, 60, 0.08);
+      border-left-color: var(--crimson);
+    }
+
+    .axis-entry-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font: 500 11.5px/1.25 var(--mono);
+      color: var(--ink);
+      min-width: 0;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+
+    .axis-bar-track {
+      position: relative;
+      height: 6px;
+      background: #090A0C;
+      border: 1px solid var(--grid-line);
+      border-radius: 1px;
+      overflow: hidden;
+      min-width: 0;
+    }
+
+    .axis-bar-fill {
+      height: 100%;
+      border-radius: 1px;
+    }
+
+    .axis-entry-nums {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 4px;
+      font: 11px/1.2 var(--mono);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      justify-self: end;
+    }
+
+    .axis-raw {
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .axis-dot-sep {
+      color: var(--ink-muted);
+    }
+
+    .axis-contrib {
+      color: var(--ink-secondary);
+    }
+
+    .axis-contrib.dq-zero {
+      color: var(--crimson-ink);
+    }
+
+    /* Compare Entry Switcher Strip */
+    .compare-picker {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 8px;
+      min-width: 0;
+    }
+
+    /* Matrix Table Alternate View */
+    .matrix-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--bg-well);
+      min-width: 0;
+    }
+
+    .matrix-table {
+      width: 100%;
+      border-collapse: collapse;
+      font: 12px/1.4 var(--mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .matrix-table th,
+    .matrix-table td {
+      padding: 9px 11px;
+      border-bottom: 1px solid var(--grid-line);
+      text-align: right;
+    }
+
+    .matrix-table th:first-child,
+    .matrix-table td:first-child {
+      text-align: left;
+    }
+
+    .matrix-table th {
+      font-size: 11px;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--ink-muted);
+      background: var(--bg-card);
+    }
+
+    .matrix-row-sel {
+      background: rgba(255, 214, 10, 0.05);
+    }
+
+    /* Judge Defects & Stolen-Ideas Round-over-Round Diff Panel (Masonry 2-Col Stacks -> Zero Dead Space) */
+    .diff-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
+      min-width: 0;
+    }
+
+    .filter-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .filter-pill {
+      padding: 5px 10px;
+      background: var(--bg-well);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      font: 600 11px/1.2 var(--mono);
+      color: var(--ink-secondary);
+      max-width: 100%;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+
+    .filter-pill:hover {
+      color: var(--ink);
+      border-color: var(--border-strong);
+    }
+
+    .filter-pill[data-active="true"] {
+      color: var(--gold);
+      border-color: var(--gold-border);
+      background: var(--gold-soft);
+    }
+
+    .diff-summary-quiet {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      font: 500 11px/1.2 var(--mono);
+      font-variant-numeric: tabular-nums;
+      color: var(--ink-muted);
+    }
+
+    .diff-masonry {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+      align-items: start;
+      min-width: 0;
+    }
+
+    .diff-masonry[data-single="true"] {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .diff-col {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 14px;
+      align-content: start;
+      min-width: 0;
+    }
+
+    .diff-card {
+      background: var(--bg-well);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      display: grid;
+      align-content: start;
+      min-width: 0;
+    }
+
+    .diff-card[data-selected="true"] {
+      border-color: var(--border-strong);
+    }
+
+    .diff-card[data-winner="true"] {
+      border-color: rgba(255, 214, 10, 0.35);
+    }
+
+    .diff-card[data-dq="true"] {
+      border-color: rgba(220, 20, 60, 0.42);
+    }
+
+    .diff-card-head {
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--grid-line);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+
+    .diff-card[data-collapsed="true"] .diff-card-head {
+      border-bottom: 0;
+      cursor: pointer;
+    }
+
+    .diff-card[data-collapsed="true"] .diff-card-head:hover {
+      background: var(--bg-elev);
+    }
+
+    .diff-card-ident {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+
+    .diff-card-title {
+      font: 600 13px/1.3 var(--mono);
+      color: var(--ink);
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+
+    .diff-card-score {
+      font: 600 11.5px/1.2 var(--mono);
+      font-variant-numeric: tabular-nums;
+      color: var(--ink-secondary);
+      white-space: nowrap;
+    }
+
+    .diff-card-body {
+      padding: 12px 14px;
+      display: grid;
+      gap: 11px;
+      min-width: 0;
+    }
+
+    .diff-sect {
+      display: grid;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .diff-sect-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      font: 600 10.5px/1.2 var(--mono);
+      letter-spacing: 0.09em;
+      text-transform: uppercase;
+      color: var(--ink-muted);
+    }
+
+    .diff-list {
+      list-style: none;
+      display: grid;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .diff-item {
+      padding: 8px 10px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-left: 2.5px solid var(--border-strong);
+      border-radius: var(--radius);
+      min-width: 0;
+    }
+
+    .diff-item.status-new {
+      border-left-color: var(--crimson);
+      background: rgba(220, 20, 60, 0.045);
+    }
+
+    .diff-item.status-persisting,
+    .diff-item.status-pending {
+      border-left-color: var(--amber);
+      background: rgba(245, 158, 11, 0.05);
+    }
+
+    .diff-item.status-rival {
+      border-left-color: var(--sky);
+    }
+
+    .diff-item.status-resolved,
+    .diff-item.status-adopted {
+      border-left-color: #36414C;
+      background: rgba(14, 16, 19, 0.65);
+      border-color: #1E2228;
+    }
+
+    /* Single Crisp Inline Status Pill (Zero Multi-Tier Badge Clutter) */
+    .diff-inline-pill {
+      display: inline-block;
+      vertical-align: baseline;
+      margin-right: 7px;
+      font: 700 9.5px/1 var(--mono);
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      padding: 2px 5.5px;
+      border-radius: 1px;
+      border: 1px solid transparent;
+    }
+
+    .diff-inline-pill.new {
+      color: var(--crimson-ink);
+      background: var(--crimson-soft);
+      border-color: var(--crimson-border);
+    }
+
+    .diff-inline-pill.persisting,
+    .diff-inline-pill.pending {
+      color: var(--amber-ink);
+      background: var(--amber-soft);
+      border-color: var(--amber-border);
+    }
+
+    .diff-inline-pill.initial {
+      color: var(--ink-secondary);
+      background: rgba(160, 168, 181, 0.1);
+      border-color: var(--border-strong);
+    }
+
+    .diff-inline-pill.resolved,
+    .diff-inline-pill.adopted {
+      color: var(--ink-muted);
+      background: rgba(111, 119, 133, 0.08);
+      border-color: #2A2E36;
+      font-weight: 600;
+    }
+
+    .diff-text {
+      font: 12.5px/1.48 var(--sans);
+      color: var(--ink);
+      min-width: 0;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+
+    .diff-item.status-resolved .diff-text-body {
+      color: var(--ink-muted);
+      text-decoration: line-through;
+      text-decoration-color: rgba(111, 119, 133, 0.55);
+    }
+
+    .diff-item.status-adopted .diff-text-body {
+      color: var(--ink-secondary);
+    }
+
+    .history-toggle-btn {
+      width: 100%;
+      text-align: left;
+      padding: 6px 9px;
+      background: rgba(255, 255, 255, 0.015);
+      border: 1px dashed var(--border-strong);
+      border-radius: var(--radius);
+      font: 500 11px/1.3 var(--mono);
+      color: var(--ink-secondary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .history-toggle-btn:hover {
+      color: var(--ink);
+      background: var(--bg-elev);
+    }
+
+    .empty-note {
+      padding: 8px 10px;
+      background: var(--emerald-soft);
+      border: 1px solid var(--emerald-border);
+      border-radius: var(--radius);
+      font: 500 11.5px/1.4 var(--mono);
+      color: var(--emerald);
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+
+    .empty-note.neutral {
+      background: var(--bg-card);
+      border-color: var(--border);
+      color: var(--ink-muted);
+    }
+
+    /* Markdown Export Drawer */
+    .md-pre {
+      padding: 14px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      font: 11.5px/1.55 var(--mono);
+      color: var(--ink-secondary);
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+      max-height: 320px;
+      overflow-y: auto;
+    }
+
+    /* Paste / Drop JSON Modal Dialog */
+    .backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 60;
+      background: rgba(5, 6, 8, 0.82);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+
+    .modal {
+      width: min(680px, 100%);
+      max-height: calc(100vh - 32px);
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-card);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72);
+      min-width: 0;
+    }
+
+    .modal-body {
+      padding: 16px 18px;
+      overflow-y: auto;
+      display: grid;
+      gap: 13px;
+      min-width: 0;
+    }
+
+    .dropzone-box {
+      border: 1px dashed var(--border-strong);
+      border-radius: var(--radius);
+      background: var(--bg-well);
+      padding: 13px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .dropzone-box[data-dragover="true"] {
+      border-color: var(--gold);
+      background: var(--gold-soft);
+    }
+
+    .paste-textarea {
+      width: 100%;
+      min-height: 180px;
+      max-height: 320px;
+      resize: vertical;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius);
+      padding: 10px 12px;
+      font: 12px/1.5 var(--mono);
+      color: var(--ink);
+    }
+
+    .paste-textarea:focus {
+      border-color: var(--gold);
+      outline: none;
+    }
+
+    .modal-foot {
+      padding: 11px 18px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    /* Full-Window Drag-and-Drop Veil */
+    .drop-veil {
+      position: fixed;
+      inset: 0;
+      z-index: 80;
+      background: rgba(11, 12, 14, 0.88);
+      border: 2px dashed var(--gold);
+      margin: 12px;
+      border-radius: 4px;
+      display: grid;
+      place-items: center;
+      pointer-events: none;
+    }
+
+    .drop-veil-card {
+      padding: 24px 32px;
+      background: var(--bg-card);
+      border: 1px solid var(--gold-border);
+      border-radius: var(--radius);
+      text-align: center;
+      display: grid;
+      gap: 8px;
+    }
+
+    /* Responsive Breakpoints (1080px Tablet & 390x844 Mobile) */
+    @media (max-width: 1080px) {
+      .top-grid {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      .meta-strip {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+      .meta-cell {
+        border-bottom: 1px solid var(--grid-line);
+      }
+      .diff-masonry {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      .axis-cards-grid,
+      .axis-cards-grid[data-cols="2"] {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 640px) {
+      .topbar {
+        position: static;
+      }
+      .topbar-primary {
+        padding: 8px 14px;
+        gap: 8px;
+      }
+      .topbar-navstrip {
+        padding: 6px 14px;
+        gap: 8px;
+      }
+      .brand-sep,
+      .nav-context,
+      .lb-col-head {
+        display: none;
+      }
+      /* Full-width readable filename pill on mobile (zero ellipsis truncation) */
+      .brand {
+        width: 100%;
+      }
+      .source-badges {
+        width: 100%;
+      }
+      .dataset-pill {
+        max-width: 100%;
+      }
+      .dataset-pill-text {
+        white-space: normal;
+        overflow: visible;
+        text-overflow: clip;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+      }
+      .data-actions {
+        width: 100%;
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 6px;
+      }
+      .data-actions .btn {
+        width: 100%;
+        padding: 6px 6px;
+        font-size: 10.5px;
+      }
+      .seg-btn {
+        padding: 6px 8px;
+        font-size: 11px;
+      }
+      .mode-seg {
+        padding: 6px 8px;
+        font-size: 10.5px;
+      }
+      main {
+        padding: 13px 14px 44px;
+        gap: 14px;
+      }
+      .meta-strip {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .meta-cell {
+        padding: 10px 12px;
+      }
+      .meta-cell:nth-child(2n) {
+        border-right: 0;
+      }
+      .meta-cell:last-child {
+        grid-column: 1 / -1;
+        border-right: 0;
+        border-bottom: 0;
+      }
+      .panel-head {
+        padding: 10px 13px;
+      }
+      .panel-body {
+        padding: 12px 13px;
+      }
+      .lb-row {
+        padding: 10px 13px;
+        grid-template-columns: 28px minmax(0, 1fr);
+        gap: 8px;
+      }
+      .lb-status-col {
+        grid-column: 2;
+        justify-content: flex-start;
+      }
+      .lb-metrics {
+        grid-column: 2;
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        width: 100%;
+        text-align: left;
+      }
+      .lb-foot {
+        padding: 8px 13px;
+      }
+      .dq-drawer {
+        margin: 0 12px 11px 12px;
+        padding: 10px 11px;
+      }
+      .weight-prop-chip {
+        min-width: calc(50% - 4px);
+      }
+      .axis-cards-grid,
+      .axis-cards-grid[data-cols="2"] {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 9px;
+      }
+      .axis-card {
+        padding: 9px 11px;
+      }
+      .axis-entry-row {
+        grid-template-columns: minmax(134px, 1.35fr) minmax(42px, 0.7fr) auto;
+        gap: 6px;
+        padding: 3px 4px;
+      }
+      .diff-card-head,
+      .diff-card-body {
+        padding: 10px 12px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-primary">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+            <path d="M2 12.5L6 7.5L9.2 10L14 3.5" stroke="#FFD60A" stroke-width="1.6" stroke-linecap="square" />
+            <circle cx="14" cy="3.5" r="1.6" fill="#FFD60A" />
+          </svg>
+        </span>
+        <span class="wordmark">KAGGLE TRACE</span>
+        <span class="brand-sep" aria-hidden="true"></span>
+        <div class="source-badges">
+          <span class="dataset-pill" id="dataset-pill" title="Active competition trace source">
+            <i class="led gold" id="dataset-led" aria-hidden="true"></i>
+            <span class="dataset-pill-text" id="dataset-label">Built-in Sample</span>
+          </span>
+          <span class="preset-pill" id="dataset-preset-pill">HYBRID · 3 ROUNDS</span>
+        </div>
+      </div>
+
+      <div class="data-actions">
+        <label for="json-file-input" class="btn" title="Open a score_round.py .json file (or drag &amp; drop anywhere)">
+          Load .json
+          <input type="file" id="json-file-input" class="sr-only" accept=".json,application/json" />
+        </label>
+
+        <button type="button" id="open-paste-btn" class="btn primary" title="Paste JSON trace with inline validation (shortcut: p)">
+          Paste JSON
+        </button>
+
+        <button type="button" id="reset-sample-btn" class="btn quiet" title="Restore built-in 3-round hybrid sample trace">
+          Reset Sample
+        </button>
+      </div>
+    </div>
+
+    <div class="topbar-navWrap">
+      <div class="topbar-navstrip">
+        <div class="nav-left">
+          <div class="seg-group" id="round-selector" role="group" aria-label="Select round"></div>
+          <span class="nav-context" id="nav-context-text"></span>
+        </div>
+
+        <button
+          type="button"
+          id="unmask-toggle"
+          class="mode-switch"
+          aria-pressed="false"
+          title="Atomically switch all labels between blind_id and competitor_id (shortcut: u)"
+        >
+          <span class="mode-seg mode-seg-blind">Blind</span>
+          <span class="mode-seg mode-seg-unmask">Unmask</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="app-main">
+    <div id="global-error-slot" hidden></div>
+
+    <section class="meta-strip" id="meta-strip" aria-label="Competition summary metrics"></section>
+
+    <div class="top-grid">
+      <!-- Left Focal Panel: Fixed-Density Ranked Round Leaderboard + Expandable DQ Drawer -->
+      <section class="panel" aria-labelledby="lb-heading">
+        <div class="panel-head">
+          <div class="panel-title-wrap">
+            <h1 class="panel-title" id="lb-heading">Round Leaderboard</h1>
+            <span class="panel-subtitle mono" id="lb-subtitle"></span>
+          </div>
+          <div class="panel-tools" id="lb-tools"></div>
+        </div>
+        <div class="lb-col-head" aria-hidden="true">
+          <span>#</span>
+          <span>Entry &amp; Bar Progress</span>
+          <span>Status</span>
+          <span>Score / Δ</span>
+        </div>
+        <div class="lb-list" id="lb-list" role="list"></div>
+        <div class="lb-foot" id="lb-foot"></div>
+      </section>
+
+      <!-- Right Panel: ResizeObserver 1:1 SVG Score Progression Chart -->
+      <section class="panel" aria-labelledby="chart-heading">
+        <div class="panel-head">
+          <div class="panel-title-wrap">
+            <h2 class="panel-title" id="chart-heading">Score Progression</h2>
+            <span class="panel-subtitle mono" id="chart-subtitle">Click round or marker</span>
+          </div>
+          <div class="panel-tools" id="chart-tools"></div>
+        </div>
+        <div class="panel-body">
+          <div class="chart-stage" id="chart-stage">
+            <div class="chart-tooltip" id="chart-tooltip" hidden></div>
+          </div>
+          <div class="chart-legend" id="chart-legend"></div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Weighted Axis Breakdown -->
+    <section class="panel" aria-labelledby="axes-heading">
+      <div class="panel-head">
+        <div class="panel-title-wrap">
+          <h2 class="panel-title" id="axes-heading">Weighted Axis Breakdown</h2>
+          <span class="panel-subtitle mono" id="axes-subtitle"></span>
+        </div>
+        <div class="panel-tools">
+          <div class="seg-group" role="group" aria-label="Axis display layout">
+            <button type="button" class="seg-btn" id="axis-view-cards" data-active="true">Axis Cards</button>
+            <button type="button" class="seg-btn" id="axis-view-compare" data-active="false">Compare</button>
+            <button type="button" class="seg-btn" id="axis-view-matrix" data-active="false">Matrix</button>
+          </div>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div class="weight-strip-box" id="weight-strip"></div>
+        <div id="axes-content"></div>
+      </div>
+    </section>
+
+    <!-- Judge Defects & Stolen-Ideas Round-over-Round Diff Panel -->
+    <section class="panel" aria-labelledby="diff-heading">
+      <div class="panel-head">
+        <div class="panel-title-wrap">
+          <h2 class="panel-title" id="diff-heading">Judge Defects &amp; Stolen-Ideas Diff</h2>
+          <span class="panel-subtitle mono" id="diff-subtitle"></span>
+        </div>
+        <div class="panel-tools" id="diff-summary-slot"></div>
+      </div>
+      <div class="panel-body">
+        <div class="diff-toolbar" id="diff-toolbar"></div>
+        <div class="diff-masonry" id="diff-cards"></div>
+      </div>
+    </section>
+
+    <!-- Calm Progressive-Disclosure Markdown Report Drawer -->
+    <section class="panel" aria-labelledby="md-heading">
+      <div class="panel-head">
+        <div class="panel-title-wrap">
+          <h2 class="panel-title" id="md-heading">Formatted Leaderboard Markdown</h2>
+          <span class="panel-subtitle mono" id="md-subtitle">score_round.py output</span>
+        </div>
+        <div class="panel-tools">
+          <button type="button" class="btn" id="copy-md-btn">Copy Markdown</button>
+          <button type="button" class="btn quiet" id="toggle-md-btn" aria-expanded="false">Show Markdown</button>
+        </div>
+      </div>
+      <div class="panel-body" id="md-drawer" hidden>
+        <pre class="md-pre" id="md-pre"></pre>
+      </div>
+    </section>
+  </main>
+
+  <!-- Progressive-Disclosure Paste / Drop JSON Modal -->
+  <div class="backdrop" id="paste-backdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="paste-modal-title">
+      <div class="panel-head">
+        <div class="panel-title-wrap">
+          <h2 class="panel-title" id="paste-modal-title">Load or Paste Competition JSON</h2>
+          <span class="panel-subtitle mono">Single round, multi-round array, or { rounds }</span>
+        </div>
+        <button type="button" class="btn quiet" id="close-paste-btn">Close</button>
+      </div>
+      <div class="modal-body">
+        <div class="dropzone-box" id="modal-dropzone">
+          <span class="mono" style="font-size:11.5px;color:var(--ink-secondary)">Drop any <code class="mono">.json</code> trace file anywhere, or browse locally:</span>
+          <label for="modal-file-input" class="btn">
+            Choose .json
+            <input type="file" id="modal-file-input" class="sr-only" accept=".json,application/json" />
+          </label>
+        </div>
+        <div>
+          <label for="paste-textarea" class="meta-label" style="display:block;margin-bottom:6px">Raw JSON Payload</label>
+          <textarea
+            id="paste-textarea"
+            class="paste-textarea"
+            spellcheck="false"
+            placeholder='{"round": 1, "passing_score": 9.0, "weights": {...}, "leaderboard": [...]}'
+          ></textarea>
+        </div>
+        <div id="paste-error-slot" hidden></div>
+      </div>
+      <div class="modal-foot">
+        <span class="mono" style="font-size:11px;color:var(--ink-muted)" id="paste-status-hint">Ctrl/Cmd + Enter to validate &amp; load</span>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button type="button" class="btn quiet" id="fill-sample-paste-btn">Insert Sample JSON</button>
+          <button type="button" class="btn" id="cancel-paste-btn">Cancel</button>
+          <button type="button" class="btn primary" id="apply-paste-btn">Validate &amp; Load</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Full-Viewport Drag & Drop Veil -->
+  <div class="drop-veil" id="drop-veil" hidden>
+    <div class="drop-veil-card">
+      <div class="wordmark" style="color:var(--gold)">Drop Trace JSON</div>
+      <div class="mono" style="font-size:12px;color:var(--ink-secondary)">Release to validate and inspect score_round.py output</div>
+    </div>
+  </div>
+
+  <script>
+  (function () {
+    'use strict';
+
+    const BUILTIN_SAMPLE_TRACE = [
+  {
+    "round": 1,
+    "passing_score": 9.0,
+    "weights": {
+      "correctness": 0.25,
+      "architecture": 0.15,
+      "verification": 0.1,
+      "visual_craft": 0.2,
+      "responsive": 0.15,
+      "interaction": 0.15
+    },
+    "winner_reached": false,
+    "winner": null,
+    "leaderboard": [
+      {
+        "blind_id": "Entry D",
+        "competitor_id": "kestrel-viz",
+        "dq": false,
+        "dq_reasons": [],
+        "axes": {
+          "correctness": 8.0,
+          "architecture": 8.0,
+          "verification": 7.6,
+          "visual_craft": 8.5,
+          "responsive": 8.1,
+          "interaction": 7.9
+        },
+        "total_score": 8.06,
+        "previous_score": null,
+        "score_delta": null,
+        "stalled": false,
+        "passed_bar": false,
+        "defects": [
+          "Single-round JSON payloads ({ round: 1, leaderboard: [...] }) divide by (rounds.length - 1) === 0 in buildChartCoordinates(), producing NaN cx attributes hidden only by fallback.",
+          "Round-over-round diff panel omits resolved defects from the prior round and only lists active round strings without classification badges."
+        ],
+        "steal_ideas": [
+          "Adopt deterministic schema normalizer from rival systems leader that unwraps { rounds: [...] } envelopes and missing optional arrays cleanly."
+        ],
+        "rank": 1
+      },
+      {
+        "blind_id": "Entry A",
+        "competitor_id": "meridian-ui",
+        "dq": false,
+        "dq_reasons": [],
+        "axes": {
+          "correctness": 8.2,
+          "architecture": 8.4,
+          "verification": 7.8,
+          "visual_craft": 7.8,
+          "responsive": 7.2,
+          "interaction": 7.6
+        },
+        "total_score": 7.87,
+        "previous_score": null,
+        "score_delta": null,
+        "stalled": false,
+        "passed_bar": false,
+        "defects": [
+          "SVG progression tooltip clips past right viewport boundary at 390x844 when hovering final round marker (file:///workspace/staged-slot-1/src/trace-chart.js#L214-L239: computed left=342px + width=188px > 390px).",
+          "Axis breakdown bars lack explicit weighted point contribution labels alongside raw 0-10 judge scores, forcing manual arithmetic against rubric weights.",
+          "Long unbroken defect URLs inside diff cards trigger 18px horizontal overflow inside .diff-grid without min-width:0 on parent flex column (https://artifacts.internal.bench.dev/runs/kaggle-r1/staged-slot-1/responsive-audit-report-390x844-overflow-trace.json)."
+        ],
+        "steal_ideas": [
+          "Adopt proportional rubric weight strip header from rival top-visual submission so axis weights (0.25 / 0.20 / 0.15) read visually before scanning rows.",
+          "Steal keyboard-accessible round scrubber and Escape-to-dismiss paste modal focus restoration from rival interactive build."
+        ],
+        "rank": 2
+      },
+      {
+        "blind_id": "Entry C",
+        "competitor_id": "ironclad-dom",
+        "dq": false,
+        "dq_reasons": [],
+        "axes": {
+          "correctness": 7.6,
+          "architecture": 7.4,
+          "verification": 7.0,
+          "visual_craft": 7.3,
+          "responsive": 7.5,
+          "interaction": 7.4
+        },
+        "total_score": 7.41,
+        "previous_score": null,
+        "score_delta": null,
+        "stalled": false,
+        "passed_bar": false,
+        "defects": [
+          "Blind / Unmask toggle updates leaderboard rows and chart legend, but leaves cached blind_id labels stale inside open DQ reason drawer and diff header until round re-selection.",
+          "Malformed JSON paste clears existing valid trace state instead of preserving active workspace and displaying inline line/column parse feedback.",
+          "Dense 4-column table in /opt/worktrees/staged-slot-3/tmp/kaggle-viewer/index.html:512 compresses axis labels to 7px illegible micro-text at 390x844."
+        ],
+        "steal_ideas": [
+          "Adopt atomic single-source state re-render from rival architecture leader so Blind / Unmask updates every mounted surface in one synchronous pass.",
+          "Steal card-stacked mobile axis comparison layout from rival UI contender for narrow 390px viewports."
+        ],
+        "rank": 3
+      },
+      {
+        "blind_id": "Entry B",
+        "competitor_id": "flux-canvas",
+        "dq": false,
+        "dq_reasons": [],
+        "axes": {
+          "correctness": 7.0,
+          "architecture": 6.8,
+          "verification": 6.5,
+          "visual_craft": 7.4,
+          "responsive": 6.8,
+          "interaction": 7.0
+        },
+        "total_score": 6.97,
+        "previous_score": null,
+        "score_delta": null,
+        "stalled": false,
+        "passed_bar": false,
+        "defects": [
+          "Canvas progression chart fails to redraw on window resize between 1440x900 and 390x844, stretching bitmap typography horizontally.",
+          "DQ reason preview truncates with text-overflow:ellipsis and provides no expandable drawer to read full gate output."
+        ],
+        "steal_ideas": [
+          "Replace fixed-pixel bitmap canvas with ResizeObserver 1:1 SVG + clamped HTML overlay tooltip from rival chart implementation."
+        ],
+        "rank": 4
+      }
+    ],
+    "blind_markdown": "### Round 1 Leaderboard (bar: >= 9.0/10, 0 DQs)\n\n| Rank | Entry | Total | Status | correctness | architecture | verification | visual_craft | responsive | interaction |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| 1 | Entry D | 8.06 | ITERATE | 8.0 | 8.0 | 7.6 | 8.5 | 8.1 | 7.9 |\n| 2 | Entry A | 7.87 | ITERATE | 8.2 | 8.4 | 7.8 | 7.8 | 7.2 | 7.6 |\n| 3 | Entry C | 7.41 | ITERATE | 7.6 | 7.4 | 7.0 | 7.3 | 7.5 | 7.4 |\n| 4 | Entry B | 6.97 | ITERATE | 7.0 | 6.8 | 6.5 | 7.4 | 6.8 | 7.0 |",
+    "unmasked_markdown": "### Round 1 Leaderboard (bar: >= 9.0/10, 0 DQs)\n\n| Rank | Competitor | Total | Status | correctness | architecture | verification | visual_craft | responsive | interaction |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| 1 | kestrel-viz (Entry D) | 8.06 | ITERATE | 8.0 | 8.0 | 7.6 | 8.5 | 8.1 | 7.9 |\n| 2 | meridian-ui (Entry A) | 7.87 | ITERATE | 8.2 | 8.4 | 7.8 | 7.8 | 7.2 | 7.6 |\n| 3 | ironclad-dom (Entry C) | 7.41 | ITERATE | 7.6 | 7.4 | 7.0 | 7.3 | 7.5 | 7.4 |\n| 4 | flux-canvas (Entry B) | 6.97 | ITERATE | 7.0 | 6.8 | 6.5 | 7.4 | 6.8 | 7.0 |"
+  },
+  {
+    "round": 2,
+    "passing_score": 9.0,
+    "weights": {
+      "correctness": 0.25,
+      "architecture": 0.15,
+      "verification": 0.1,
+      "visual_craft": 0.2,
+      "responsive": 0.15,
+      "interaction": 0.15
+    },
+    "winner_reached": false,
+    "winner": null,
+    "leaderboard": [
+      {
+        "blind_id": "Entry A",
+        "competitor_id": "meridian-ui",
+        "dq": false,
+        "dq_reasons": [],
+        "axes": {
+          "correctness": 9.0,
+          "architecture": 8.9,
+          "verification": 8.6,
+          "visual_craft": 8.7,
+          "responsive": 8.5,
+          "interaction": 8.5
+        },
+        "total_score": 8.74,
+        "previous_score": 7.87,
+        "score_delta": 0.87,
+        "stalled": false,
+        "passed_bar": false,
+        "defects": [
+          "Stall markers and DQ markers on progression chart share circular geometry; differentiate stall reset states with distinct amber diamond iconography and ARIA descriptions.",
+          "Diff panel matches persisting defects only on exact string equality, missing minor whitespace variations across rounds in judge summaries."
+        ],
+        "steal_ideas": [
+          "Adopt side-by-side resolved vs persisting defect filter tabs from rival diff layout to accelerate round-over-round triage."
+        ],
+        "rank": 1
+      },
+      {
+        "blind_id": "Entry B",
+        "competitor_id": "kestrel-viz",
+        "dq": false,
+        "dq_reasons": [],
+        "axes": {
+          "correctness": 8.6,
+          "architecture": 8.4,
+          "verification": 8.2,
+          "visual_craft": 8.8,
+          "responsive": 8.5,
+          "interaction": 8.5
+        },
+        "total_score": 8.54,
+        "previous_score": 8.06,
+        "score_delta": 0.48,
+        "stalled": false,
+        "passed_bar": false,
+        "defects": [
+          "Custom rubric weights with 7+ axes wrap awkwardly inside fixed-height panel header at 390x844.",
+          "Drag-and-drop listener attached only to inner dropzone card rather than full document window."
+        ],
+        "steal_ideas": [
+          "Adopt full-viewport drag-over veil and inline JSON syntax line/column error locator from rival #1 submission."
+        ],
+        "rank": 2
+      },
+      {
+        "blind_id": "Entry C",
+        "competitor_id": "ironclad-dom",
+        "dq": false,
+        "dq_reasons": [],
+        "axes": {
+          "correctness": 7.7,
+          "architecture": 7.4,
+          "verification": 7.1,
+          "visual_craft": 7.4,
+          "responsive": 7.5,
+          "interaction": 7.4
+        },
+        "total_score": 7.46,
+        "previous_score": 7.41,
+        "score_delta": 0.05,
+        "stalled": true,
+        "passed_bar": false,
+        "defects": [
+          "Blind / Unmask toggle updates leaderboard rows and chart legend, but leaves cached blind_id labels stale inside open DQ reason drawer and diff header until round re-selection.",
+          "Dense 4-column table in /opt/worktrees/staged-slot-3/tmp/kaggle-viewer/index.html:512 compresses axis labels to 7px illegible micro-text at 390x844.",
+          "Keyboard Tab order skips expandable DQ reason button because clickable <span class=\"dq-tag\"> lacks button semantics and tabindex."
+        ],
+        "steal_ideas": [
+          "Adopt atomic single-source state re-render from rival architecture leader so Blind / Unmask updates every mounted surface in one synchronous pass.",
+          "Replace non-interactive span triggers with native <button type=\"button\" aria-expanded=\"...\"> controls."
+        ],
+        "rank": 3
+      },
+      {
+        "blind_id": "Entry D",
+        "competitor_id": "flux-canvas",
+        "dq": true,
+        "dq_reasons": [
+          "Hard gate failed (exit 1): static offline check detected external font dependency (https://fonts.cdn.example.invalid/css2?family=JetBrains+Mono:wght@400;600&display=swap) in /Users/runner/.worktrees/kaggle-round-2/staged-slot-4/tmp/kaggle-viewer/index.html:14.",
+          "Runtime gate failed at 390x844: document.documentElement.scrollWidth (564px) exceeded window.innerWidth + 2 (392px) when rendering unbroken trace artifact URI https://storage.internal.kaggle-harness.invalid/v1/artifacts/round-2/slot-4/long-unbroken-diagnostic-bundle-sha256-9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08/report.html.",
+          "Uncaught TypeError: Cannot read properties of undefined (reading 'correctness') at renderAxisBars (file:///Users/runner/.worktrees/kaggle-round-2/staged-slot-4/tmp/kaggle-viewer/index.html:689:42) when loading custom 'perf' rubric fixture."
+        ],
+        "axes": {
+          "correctness": 5.5,
+          "architecture": 6.2,
+          "verification": 4.0,
+          "visual_craft": 7.1,
+          "responsive": 4.5,
+          "interaction": 6.5
+        },
+        "total_score": 0.0,
+        "previous_score": 6.97,
+        "score_delta": -6.97,
+        "stalled": true,
+        "passed_bar": false,
+        "defects": [
+          "Hardcoded hybrid axis keys ('correctness', 'architecture', ...) crash on 'perf' and 'cli' rubric presets instead of iterating Object.keys(round.weights)."
+        ],
+        "steal_ideas": [
+          "Iterate dynamic rubric keys from round.weights with fallback to union of entry.axes keys as implemented in rival #1 build."
+        ],
+        "rank": 4
+      }
+    ],
+    "blind_markdown": "### Round 2 Leaderboard (bar: >= 9.0/10, 0 DQs)\n\n| Rank | Entry | Total | Status | correctness | architecture | verification | visual_craft | responsive | interaction |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| 1 | Entry A | 8.74 (+0.87) | ITERATE | 9.0 | 8.9 | 8.6 | 8.7 | 8.5 | 8.5 |\n| 2 | Entry B | 8.54 (+0.48) | ITERATE | 8.6 | 8.4 | 8.2 | 8.8 | 8.5 | 8.5 |\n| 3 | Entry C | 7.46 (+0.05) | STALLED (reset) | 7.7 | 7.4 | 7.1 | 7.4 | 7.5 | 7.4 |\n| 4 | Entry D | 0.00 (-6.97) | DQ | 5.5 | 6.2 | 4.0 | 7.1 | 4.5 | 6.5 |",
+    "unmasked_markdown": "### Round 2 Leaderboard (bar: >= 9.0/10, 0 DQs)\n\n| Rank | Competitor | Total | Status | correctness | architecture | verification | visual_craft | responsive | interaction |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| 1 | meridian-ui (Entry A) | 8.74 (+0.87) | ITERATE | 9.0 | 8.9 | 8.6 | 8.7 | 8.5 | 8.5 |\n| 2 | kestrel-viz (Entry B) | 8.54 (+0.48) | ITERATE | 8.6 | 8.4 | 8.2 | 8.8 | 8.5 | 8.5 |\n| 3 | ironclad-dom (Entry C) | 7.46 (+0.05) | STALLED (reset) | 7.7 | 7.4 | 7.1 | 7.4 | 7.5 | 7.4 |\n| 4 | flux-canvas (Entry D) | 0.00 (-6.97) | DQ | 5.5 | 6.2 | 4.0 | 7.1 | 4.5 | 6.5 |"
+  },
+  {
+    "round": 3,
+    "passing_score": 9.0,
+    "weights": {
+      "correctness": 0.25,
+      "architecture": 0.15,
+      "verification": 0.1,
+      "visual_craft": 0.2,
+      "responsive": 0.15,
+      "interaction": 0.15
+    },
+    "winner_reached": true,
+    "winner": {
+      "blind_id": "Entry D",
+      "competitor_id": "meridian-ui",
+      "dq": false,
+      "dq_reasons": [],
+      "axes": {
+        "correctness": 9.5,
+        "architecture": 9.3,
+        "verification": 9.1,
+        "visual_craft": 9.3,
+        "responsive": 9.2,
+        "interaction": 9.2
+      },
+      "total_score": 9.3,
+      "previous_score": 8.74,
+      "score_delta": 0.56,
+      "stalled": false,
+      "passed_bar": true,
+      "defects": [],
+      "steal_ideas": [
+        "Reference implementation: normalized multi-schema ingestion, zero-XSS DOM construction, ResizeObserver 1:1 SVG chart, and token-aware defect diffing ready to ship."
+      ],
+      "rank": 1
+    },
+    "leaderboard": [
+      {
+        "blind_id": "Entry D",
+        "competitor_id": "meridian-ui",
+        "dq": false,
+        "dq_reasons": [],
+        "axes": {
+          "correctness": 9.5,
+          "architecture": 9.3,
+          "verification": 9.1,
+          "visual_craft": 9.3,
+          "responsive": 9.2,
+          "interaction": 9.2
+        },
+        "total_score": 9.3,
+        "previous_score": 8.74,
+        "score_delta": 0.56,
+        "stalled": false,
+        "passed_bar": true,
+        "defects": [],
+        "steal_ideas": [
+          "Reference implementation: normalized multi-schema ingestion, zero-XSS DOM construction, ResizeObserver 1:1 SVG chart, and token-aware defect diffing ready to ship."
+        ],
+        "rank": 1
+      },
+      {
+        "blind_id": "Entry A",
+        "competitor_id": "kestrel-viz",
+        "dq": false,
+        "dq_reasons": [],
+        "axes": {
+          "correctness": 9.0,
+          "architecture": 8.8,
+          "verification": 8.7,
+          "visual_craft": 9.0,
+          "responsive": 8.8,
+          "interaction": 8.8
+        },
+        "total_score": 8.88,
+        "previous_score": 8.54,
+        "score_delta": 0.34,
+        "stalled": false,
+        "passed_bar": false,
+        "defects": [
+          "Minor visual polish: when 6+ entries tie within 0.05 points on Round 2, SVG score labels overlap slightly near y=8.55 (file:///workspace/staged-slot-2/tmp/kaggle-viewer/index.html#L442-L458)."
+        ],
+        "steal_ideas": [
+          "Adopt hover-activated leader callout and clean uncluttered axis ticks from rival #1 chart to prevent dense label collisions."
+        ],
+        "rank": 2
+      },
+      {
+        "blind_id": "Entry B",
+        "competitor_id": "ironclad-dom",
+        "dq": false,
+        "dq_reasons": [],
+        "axes": {
+          "correctness": 7.8,
+          "architecture": 7.5,
+          "verification": 7.2,
+          "visual_craft": 7.4,
+          "responsive": 7.5,
+          "interaction": 7.5
+        },
+        "total_score": 7.53,
+        "previous_score": 7.46,
+        "score_delta": 0.07,
+        "stalled": true,
+        "passed_bar": false,
+        "defects": [
+          "Dense 4-column table in /opt/worktrees/staged-slot-3/tmp/kaggle-viewer/index.html:512 compresses axis labels to 7px illegible micro-text at 390x844.",
+          "Context-reset retry fixed Blind/Unmask state sync in leaderboard, but mobile Paste JSON dialog footer buttons still clip below fold on 390x844 when error banner expands (https://ci.internal.bench.dev/logs/round-3/staged-slot-3/dialog-viewport-clip-check-390x844.png)."
+        ],
+        "steal_ideas": [
+          "Adopt scrollable modal body with sticky action footer and responsive 1-column axis stack from rival #1 layout."
+        ],
+        "rank": 3
+      },
+      {
+        "blind_id": "Entry C",
+        "competitor_id": "flux-canvas",
+        "dq": true,
+        "dq_reasons": [
+          "Hard gate failed (exit 1): Playwright runtime verification caught horizontal overflow at 390x844 (scrollWidth=518px > 392px) caused by unescaped code path /var/folders/kq/9z_kaggle_verify_harness_09841/T/staged-slot-4/components/LeaderboardRowDrawerContainer.js:319:104.",
+          "Security & DOM hygiene gate failed: raw innerHTML assignment failed untrusted markup escaping audit (snippet: renderRowHtml(row.competitor_id + ' \u2014 ' + row.defects[0]) \u2014 see https://sec-audit.internal.kaggle-harness.invalid/reports/2026/round-3/dom-sink-trace-slot-4-full-stack-dump.txt)."
+        ],
+        "axes": {
+          "correctness": 6.0,
+          "architecture": 6.4,
+          "verification": 4.5,
+          "visual_craft": 7.2,
+          "responsive": 5.2,
+          "interaction": 6.8
+        },
+        "total_score": 0.0,
+        "previous_score": 0.0,
+        "score_delta": 0.0,
+        "stalled": true,
+        "passed_bar": false,
+        "defects": [
+          "innerHTML template string concatenation in renderDrawerReason() fails to escape '<' and '>' characters in judge defect payloads.",
+          "Long unbroken URLs in DQ drawer lack overflow-wrap:anywhere, pushing card width past 390px mobile viewport."
+        ],
+        "steal_ideas": [
+          "Replace all innerHTML string templates with createElement + textContent helper functions from rival #1 DOM layer."
+        ],
+        "rank": 4
+      }
+    ],
+    "blind_markdown": "### Round 3 Leaderboard (bar: >= 9.0/10, 0 DQs)\n\n| Rank | Entry | Total | Status | correctness | architecture | verification | visual_craft | responsive | interaction |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| 1 | Entry D | 9.30 (+0.56) | WINNER | 9.5 | 9.3 | 9.1 | 9.3 | 9.2 | 9.2 |\n| 2 | Entry A | 8.88 (+0.34) | ITERATE | 9.0 | 8.8 | 8.7 | 9.0 | 8.8 | 8.8 |\n| 3 | Entry B | 7.53 (+0.07) | STALLED (reset) | 7.8 | 7.5 | 7.2 | 7.4 | 7.5 | 7.5 |\n| 4 | Entry C | 0.00 (+0.00) | DQ | 6.0 | 6.4 | 4.5 | 7.2 | 5.2 | 6.8 |",
+    "unmasked_markdown": "### Round 3 Leaderboard (bar: >= 9.0/10, 0 DQs)\n\n| Rank | Competitor | Total | Status | correctness | architecture | verification | visual_craft | responsive | interaction |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| 1 | meridian-ui (Entry D) | 9.30 (+0.56) | WINNER | 9.5 | 9.3 | 9.1 | 9.3 | 9.2 | 9.2 |\n| 2 | kestrel-viz (Entry A) | 8.88 (+0.34) | ITERATE | 9.0 | 8.8 | 8.7 | 9.0 | 8.8 | 8.8 |\n| 3 | ironclad-dom (Entry B) | 7.53 (+0.07) | STALLED (reset) | 7.8 | 7.5 | 7.2 | 7.4 | 7.5 | 7.5 |\n| 4 | flux-canvas (Entry C) | 0.00 (+0.00) | DQ | 6.0 | 6.4 | 4.5 | 7.2 | 5.2 | 6.8 |"
+  }
+];
+
+    const PRESET_RUBRICS = {
+      systems: { correctness: 0.35, architecture: 0.25, verification: 0.20, performance: 0.10, maintainability: 0.10 },
+      ui: { visual_craft: 0.30, responsive: 0.25, interaction: 0.20, spec_fidelity: 0.15, code_cleanliness: 0.10 },
+      hybrid: { correctness: 0.25, architecture: 0.15, verification: 0.10, visual_craft: 0.20, responsive: 0.15, interaction: 0.15 },
+      perf: { speedup: 0.40, correctness: 0.30, rigor: 0.15, simplicity: 0.15 },
+      cli: { accuracy: 0.35, ergonomics: 0.25, tests: 0.25, footprint: 0.15 }
+    };
+
+    const CONTENDER_PALETTE = [
+      '#60A5FA',
+      '#A78BFA',
+      '#38BDF8',
+      '#E879F9',
+      '#818CF8',
+      '#22D3EE',
+      '#FB923C'
+    ];
+
+    /* Single source of application state (zero dead fields) */
+    const state = {
+      trace: null,
+      sourceName: 'Built-in Sample',
+      isSample: true,
+      activeRoundIdx: 0,
+      unmasked: false,
+      selectedCanonicalId: null,
+      diffFilterId: 'ALL',
+      diffTab: 'all',
+      expandAllHistory: false,
+      openHistoryCards: new Set(),
+      expandedMobileDiffIds: new Set(),
+      openDqIds: new Set(),
+      axisView: 'cards',
+      axisViewUserChosen: false,
+      showMarkdown: false,
+      globalError: null,
+      lastModalTrigger: null,
+      chartWidth: 560
+    };
+
+    /* Safe Zero-XSS DOM & SVG Builders */
+    function h(tag, attrs, ...children) {
+      const node = document.createElement(tag);
+      if (attrs) {
+        for (const [k, v] of Object.entries(attrs)) {
+          if (v === null || v === undefined || v === false) continue;
+          if (k === 'className') {
+            node.className = String(v);
+          } else if (k === 'dataset' && typeof v === 'object') {
+            for (const [dk, dv] of Object.entries(v)) {
+              if (dv !== undefined && dv !== null) node.dataset[dk] = String(dv);
+            }
+          } else if (k === 'style' && typeof v === 'object') {
+            for (const [sk, sv] of Object.entries(v)) {
+              node.style[sk] = String(sv);
+            }
+          } else if (k.startsWith('on') && typeof v === 'function') {
+            node.addEventListener(k.slice(2).toLowerCase(), v);
+          } else if (v === true) {
+            node.setAttribute(k, '');
+          } else {
+            node.setAttribute(k, String(v));
+          }
+        }
+      }
+      appendChildren(node, children);
+      return node;
+    }
+
+    function svgEl(tag, attrs, ...children) {
+      const ns = 'http://www.w3.org/2000/svg';
+      const node = document.createElementNS(ns, tag);
+      if (attrs) {
+        for (const [k, v] of Object.entries(attrs)) {
+          if (v === null || v === undefined || v === false) continue;
+          if (k.startsWith('on') && typeof v === 'function') {
+            node.addEventListener(k.slice(2).toLowerCase(), v);
+          } else {
+            node.setAttribute(k, String(v));
+          }
+        }
+      }
+      appendChildren(node, children);
+      return node;
+    }
+
+    function appendChildren(parent, children) {
+      for (const child of children) {
+        if (child === null || child === undefined || child === false) continue;
+        if (Array.isArray(child)) {
+          appendChildren(parent, child);
+        } else if (child instanceof Node) {
+          parent.appendChild(child);
+        } else {
+          parent.appendChild(document.createTextNode(String(child)));
+        }
+      }
+    }
+
+    function clearAndMount(container, ...nodes) {
+      while (container.firstChild) container.removeChild(container.firstChild);
+      appendChildren(container, nodes);
+    }
+
+    function round2(num) {
+      return Math.round((Number(num) + Number.EPSILON) * 100) / 100;
+    }
+
+    function formatPct(weight) {
+      return Number((Number(weight) * 100).toFixed(1)) + '%';
+    }
+
+    function formatWeightDec(weight) {
+      return Number(Number(weight).toFixed(3)).toString();
+    }
+
+    function formatSigned(val) {
+      if (val === null || val === undefined || !Number.isFinite(val)) return '—';
+      const sign = val >= 0 ? '+' : '';
+      return sign + val.toFixed(2);
+    }
+
+    function strOr(val, fallback) {
+      if (val === null || val === undefined) return fallback;
+      const s = String(val).trim();
+      return s.length ? s : fallback;
+    }
+
+    function finiteOr(val, fallback) {
+      if (val === null || val === undefined || typeof val === 'boolean') return fallback;
+      if (typeof val === 'string' && val.trim() === '') return fallback;
+      const n = Number(val);
+      return Number.isFinite(n) ? n : fallback;
+    }
+
+    /* Deterministic RFC-8259 Recursive-Descent JSON Syntax Error Offset Locator (Modern V8 Compatible) */
+    function locateJsonErrorOffset(src) {
+      const len = src.length;
+      let i = 0;
+
+      function skipWs() {
+        while (i < len) {
+          const c = src.charCodeAt(i);
+          if (c === 32 || c === 9 || c === 10 || c === 13) i++;
+          else break;
+        }
+      }
+
+      function scanString() {
+        i++; /* consume opening '"' */
+        while (i < len) {
+          const c = src.charCodeAt(i);
+          if (c === 34) {
+            i++;
+            return -1;
+          }
+          if (c < 32) return i;
+          if (c === 92) {
+            i++;
+            if (i >= len) return i;
+            const esc = src[i];
+            if ('"\\/bfnrt'.includes(esc)) {
+              i++;
+            } else if (esc === 'u') {
+              i++;
+              for (let k = 0; k < 4; k++) {
+                if (i >= len || !/[0-9a-fA-F]/.test(src[i])) return i;
+                i++;
+              }
+            } else {
+              return i;
+            }
+          } else {
+            i++;
+          }
+        }
+        return i;
+      }
+
+      function scanNumber() {
+        if (src[i] === '-') {
+          i++;
+          if (i >= len || src[i] < '0' || src[i] > '9') return i;
+        }
+        if (src[i] === '0') {
+          i++;
+          if (i < len && src[i] >= '0' && src[i] <= '9') return i;
+        } else {
+          while (i < len && src[i] >= '0' && src[i] <= '9') i++;
+        }
+        if (i < len && src[i] === '.') {
+          i++;
+          if (i >= len || src[i] < '0' || src[i] > '9') return i;
+          while (i < len && src[i] >= '0' && src[i] <= '9') i++;
+        }
+        if (i < len && (src[i] === 'e' || src[i] === 'E')) {
+          i++;
+          if (i < len && (src[i] === '+' || src[i] === '-')) i++;
+          if (i >= len || src[i] < '0' || src[i] > '9') return i;
+          while (i < len && src[i] >= '0' && src[i] <= '9') i++;
+        }
+        return -1;
+      }
+
+      function scanKeyword(word) {
+        if (src.slice(i, i + word.length) === word) {
+          i += word.length;
+          return -1;
+        }
+        return i;
+      }
+
+      function scanValue() {
+        skipWs();
+        if (i >= len) return i;
+        const ch = src[i];
+        if (ch === '{') return scanObject();
+        if (ch === '[') return scanArray();
+        if (ch === '"') return scanString();
+        if (ch === '-' || (ch >= '0' && ch <= '9')) return scanNumber();
+        if (ch === 't') return scanKeyword('true');
+        if (ch === 'f') return scanKeyword('false');
+        if (ch === 'n') return scanKeyword('null');
+        return i;
+      }
+
+      function scanArray() {
+        i++; /* consume '[' */
+        skipWs();
+        if (i < len && src[i] === ']') {
+          i++;
+          return -1;
+        }
+        while (true) {
+          const err = scanValue();
+          if (err !== -1) return err;
+          skipWs();
+          if (i >= len) return i;
+          if (src[i] === ',') {
+            i++;
+            skipWs();
+            if (i >= len || src[i] === ']') return i;
+            continue;
+          }
+          if (src[i] === ']') {
+            i++;
+            return -1;
+          }
+          return i;
+        }
+      }
+
+      function scanObject() {
+        i++; /* consume '{' */
+        skipWs();
+        if (i < len && src[i] === '}') {
+          i++;
+          return -1;
+        }
+        while (true) {
+          skipWs();
+          if (i >= len || src[i] !== '"') return i;
+          const kErr = scanString();
+          if (kErr !== -1) return kErr;
+          skipWs();
+          if (i >= len || src[i] !== ':') return i;
+          i++;
+          const vErr = scanValue();
+          if (vErr !== -1) return vErr;
+          skipWs();
+          if (i >= len) return i;
+          if (src[i] === ',') {
+            i++;
+            skipWs();
+            if (i >= len || src[i] !== '"') return i;
+            continue;
+          }
+          if (src[i] === '}') {
+            i++;
+            return -1;
+          }
+          return i;
+        }
+      }
+
+      const rootErr = scanValue();
+      if (rootErr !== -1) return rootErr;
+      skipWs();
+      return i < len ? i : 0;
+    }
+
+    function buildSyntaxCaretSnippet(rawText, line, col) {
+      const allLines = rawText.split('\n');
+      const safeLine = Math.max(1, Math.min(allLines.length, line));
+      const targetLine = allLines[safeLine - 1] || '';
+      const safeCol = Math.max(1, col);
+      const visibleSlice = targetLine.slice(0, 140);
+      const caretPad = ' '.repeat(Math.max(0, Math.min(safeCol - 1, visibleSlice.length)));
+      return 'Line ' + safeLine + ', Col ' + safeCol + ':\n' + visibleSlice + '\n' + caretPad + '^';
+    }
+
+    function parseJsonSafely(rawText) {
+      if (typeof rawText !== 'string' || !rawText.trim()) {
+        return {
+          ok: false,
+          error: {
+            title: 'Empty JSON Input',
+            message: 'Provide a non-empty JSON object or multi-round array from score_round.py.',
+            snippet: ''
+          }
+        };
+      }
+      try {
+        const parsed = JSON.parse(rawText);
+        return { ok: true, value: parsed };
+      } catch (err) {
+        const msg = err && err.message ? String(err.message) : 'Malformed JSON syntax.';
+        let line = null;
+        let col = null;
+
+        /* 1. Deterministic RFC-8259 scanner offset (works across modern V8, WebKit, SpiderMonkey) */
+        const scannedOffset = locateJsonErrorOffset(rawText);
+        if (Number.isFinite(scannedOffset) && scannedOffset >= 0) {
+          const clampedPos = Math.min(rawText.length, scannedOffset);
+          const upto = rawText.slice(0, clampedPos);
+          const lines = upto.split('\n');
+          line = lines.length;
+          col = lines[lines.length - 1].length + 1;
+        } else {
+          /* 2. Regex fallbacks for line/column or character position */
+          const lcMatch = msg.match(/line\s+(\d+)\s+column\s+(\d+)/i);
+          const posMatch = msg.match(/position\s+(\d+)/i);
+          if (lcMatch) {
+            line = Number(lcMatch[1]);
+            col = Number(lcMatch[2]);
+          } else if (posMatch) {
+            const upto = rawText.slice(0, Number(posMatch[1]));
+            const lines = upto.split('\n');
+            line = lines.length;
+            col = lines[lines.length - 1].length + 1;
+          }
+        }
+
+        const snippet = (line !== null && col !== null)
+          ? buildSyntaxCaretSnippet(rawText, line, col)
+          : rawText.trim().slice(0, 140);
+
+        return {
+          ok: false,
+          error: {
+            title: 'Malformed JSON Syntax' + (line !== null ? ' · Line ' + line + ', Col ' + col : ''),
+            message: msg,
+            snippet: snippet
+          }
+        };
+      }
+    }
+
+    function detectPresetName(weights, hasAxes) {
+      if (!hasAxes) return 'unweighted';
+      const keys = Object.keys(weights);
+      if (keys.length === 0) return 'unweighted';
+      for (const [preset, map] of Object.entries(PRESET_RUBRICS)) {
+        const pKeys = Object.keys(map);
+        if (pKeys.length !== keys.length) continue;
+        let match = true;
+        for (const k of pKeys) {
+          if (!(k in weights) || Math.abs(Number(weights[k]) - map[k]) > 0.005) {
+            match = false;
+            break;
+          }
+        }
+        if (match) return preset;
+      }
+      return 'custom';
+    }
+
+    function resolveWeightsInfo(rawWeights, presetName, rowsOrEntries) {
+      if (rawWeights && typeof rawWeights === 'object' && !Array.isArray(rawWeights)) {
+        const cleaned = {};
+        let sum = 0;
+        for (const [k, v] of Object.entries(rawWeights)) {
+          const num = finiteOr(v, NaN);
+          if (k && Number.isFinite(num) && num > 0) {
+            cleaned[String(k)] = num;
+            sum += num;
+          }
+        }
+        if (sum > 0) {
+          if (Math.abs(sum - 1.0) > 1e-6) {
+            for (const k of Object.keys(cleaned)) {
+              cleaned[k] = cleaned[k] / sum;
+            }
+          }
+          return { weights: cleaned, hasAxes: true };
+        }
+      }
+
+      if (typeof presetName === 'string' && PRESET_RUBRICS[presetName]) {
+        return { weights: { ...PRESET_RUBRICS[presetName] }, hasAxes: true };
+      }
+
+      const axisSet = new Set();
+      if (Array.isArray(rowsOrEntries)) {
+        for (const item of rowsOrEntries) {
+          if (!item || typeof item !== 'object') continue;
+          if (item.axes && typeof item.axes === 'object' && !Array.isArray(item.axes)) {
+            for (const [k, v] of Object.entries(item.axes)) {
+              if (Number.isFinite(finiteOr(v, NaN))) axisSet.add(String(k));
+            }
+          }
+          if (Array.isArray(item.judge_scores)) {
+            for (const js of item.judge_scores) {
+              if (js && js.axes && typeof js.axes === 'object' && !Array.isArray(js.axes)) {
+                for (const [k, v] of Object.entries(js.axes)) {
+                  if (Number.isFinite(finiteOr(v, NaN))) axisSet.add(String(k));
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (axisSet.size > 0) {
+        const uniform = {};
+        const eq = 1 / axisSet.size;
+        for (const k of axisSet) uniform[k] = eq;
+        return { weights: uniform, hasAxes: true };
+      }
+
+      return { weights: {}, hasAxes: false };
+    }
+
+    function scoreRawPayloadClientSide(rawRound, fallbackRoundNum, defaults) {
+      const validEntries = Array.isArray(rawRound.entries)
+        ? rawRound.entries.filter(e => e !== null && typeof e === 'object' && !Array.isArray(e))
+        : [];
+      const wInfo = resolveWeightsInfo(
+        rawRound.weights ?? defaults.weights,
+        rawRound.preset ?? defaults.preset,
+        validEntries
+      );
+      const weights = wInfo.weights;
+      const passingScore = Math.max(0, Math.min(10, finiteOr(rawRound.passing_score, defaults.passing_score)));
+      const stallDelta = finiteOr(rawRound.stall_delta, defaults.stall_delta);
+      const roundNum = Math.max(1, Math.trunc(finiteOr(rawRound.round, fallbackRoundNum)));
+
+      const scored = validEntries.map((entry, idx) => {
+        const blindId = strOr(entry.blind_id, 'Entry ' + String.fromCharCode(65 + (idx % 26)));
+        const compId = strOr(entry.competitor_id, blindId);
+        const prevParsed = finiteOr(entry.previous_score, NaN);
+        const prevVal = Number.isFinite(prevParsed) ? prevParsed : null;
+        const dqReasons = Array.isArray(entry.dq_reasons)
+          ? entry.dq_reasons.filter(x => x !== null && x !== undefined && String(x).trim() !== '').map(String)
+          : [];
+        let dq = entry.dq_passed === false || Boolean(entry.dq);
+
+        const judgeScores = Array.isArray(entry.judge_scores) ? entry.judge_scores : [];
+        const buckets = {};
+        for (const axis of Object.keys(weights)) buckets[axis] = [];
+        const defects = [];
+        const stealIdeas = [];
+
+        for (const js of judgeScores) {
+          if (!js || typeof js !== 'object') continue;
+          if (js.dq_failed) {
+            dq = true;
+            const jr = Array.isArray(js.dq_reasons) && js.dq_reasons.length
+              ? js.dq_reasons.map(String)
+              : ['DQ by ' + strOr(js.judge, 'judge')];
+            dqReasons.push(...jr);
+          }
+          if (js.axes && typeof js.axes === 'object' && !Array.isArray(js.axes)) {
+            for (const [axis, val] of Object.entries(js.axes)) {
+              if (!Object.prototype.hasOwnProperty.call(buckets, axis)) continue;
+              const num = finiteOr(val, NaN);
+              if (Number.isFinite(num)) buckets[axis].push(Math.max(0, Math.min(10, num)));
+            }
+          }
+          if (Array.isArray(js.defects)) defects.push(...js.defects.map(String));
+          if (Array.isArray(js.steal_ideas)) stealIdeas.push(...js.steal_ideas.map(String));
+        }
+
+        const mergedAxes = {};
+        let totalRaw = 0;
+        for (const [axis, w] of Object.entries(weights)) {
+          const vals = buckets[axis];
+          const avg = vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : 0;
+          mergedAxes[axis] = round2(avg);
+          if (!dq) totalRaw += avg * w;
+        }
+        const total = dq ? 0 : (wInfo.hasAxes ? round2(totalRaw) : Math.max(0, Math.min(10, round2(finiteOr(entry.total_score, 0)))));
+        const delta = prevVal !== null ? round2(total - prevVal) : null;
+        const stalled = Boolean(prevVal !== null && total < passingScore && delta !== null && delta <= stallDelta);
+
+        return {
+          blind_id: blindId,
+          competitor_id: compId,
+          dq: dq,
+          dq_reasons: dqReasons,
+          axes: mergedAxes,
+          total_score: total,
+          previous_score: prevVal,
+          score_delta: delta,
+          stalled: stalled,
+          passed_bar: !dq && total >= passingScore,
+          defects: defects,
+          steal_ideas: stealIdeas
+        };
+      });
+
+      scored.sort((a, b) => {
+        if (a.dq !== b.dq) return a.dq ? 1 : -1;
+        if (b.total_score !== a.total_score) return b.total_score - a.total_score;
+        return b.blind_id.localeCompare(a.blind_id);
+      });
+      scored.forEach((item, i) => { item.rank = i + 1; });
+      const top = scored[0] || null;
+      const winnerReached = Boolean(top && top.passed_bar);
+
+      return {
+        round: roundNum,
+        passing_score: passingScore,
+        stall_delta: stallDelta,
+        weights: weights,
+        winner_reached: winnerReached,
+        winner: winnerReached ? top : null,
+        leaderboard: scored
+      };
+    }
+
+    function buildMarkdownFallback(roundObj, unmasked) {
+      const axes = Object.keys(roundObj.weights);
+      const idHeader = unmasked ? 'Competitor' : 'Entry';
+      const header = ['Rank', idHeader, 'Total', 'Status', ...axes];
+      const lines = [
+        '### Round ' + roundObj.displayLabel + ' Leaderboard (bar: >= ' + roundObj.passing_score.toFixed(1) + '/10, 0 DQs)',
+        '',
+        '| ' + header.join(' | ') + ' |',
+        '| ' + header.map(() => '---').join(' | ') + ' |'
+      ];
+      for (const row of roundObj.leaderboard) {
+        const label = unmasked
+          ? (row.competitor_id !== row.blind_id ? row.competitor_id + ' (' + row.blind_id + ')' : row.competitor_id)
+          : row.blind_id;
+        let status = 'ITERATE';
+        if (row.dq) status = 'DQ';
+        else if (row.passed_bar) status = 'WINNER';
+        else if (row.stalled) status = 'STALLED (reset)';
+
+        let deltaStr = '';
+        if (row.score_delta !== null && Number.isFinite(row.score_delta)) {
+          const sign = row.score_delta >= 0 ? '+' : '';
+          deltaStr = ' (' + sign + row.score_delta.toFixed(2) + ')';
+        }
+        const totalStr = row.total_score.toFixed(2) + deltaStr;
+        const axisVals = axes.map(a => Number(row.axes[a] ?? 0).toFixed(1));
+        lines.push('| ' + [String(row.rank), label, totalStr, status, ...axisVals].join(' | ') + ' |');
+      }
+      return lines.join('\n');
+    }
+
+    /* Normalize Any Supported Schema Variant Into Canonical Multi-Round Trace */
+    function normalizeTracePayload(raw) {
+      if (raw === null || raw === undefined || typeof raw !== 'object') {
+        return {
+          ok: false,
+          error: {
+            title: 'Unsupported Payload Type',
+            message: 'Expected a score_round.py round object or array of round objects.',
+            snippet: ''
+          }
+        };
+      }
+
+      const wrapperDefaults = {
+        passing_score: (!Array.isArray(raw) && Number.isFinite(finiteOr(raw.passing_score, NaN))) ? finiteOr(raw.passing_score, 9.0) : 9.0,
+        stall_delta: (!Array.isArray(raw) && Number.isFinite(finiteOr(raw.stall_delta, NaN))) ? finiteOr(raw.stall_delta, 0.1) : 0.1,
+        weights: (!Array.isArray(raw) && raw.weights && typeof raw.weights === 'object' && !Array.isArray(raw.weights)) ? raw.weights : null,
+        preset: (!Array.isArray(raw) && typeof raw.preset === 'string') ? raw.preset : null
+      };
+
+      let rawRounds = null;
+      if (Array.isArray(raw)) {
+        rawRounds = raw;
+      } else if (Array.isArray(raw.rounds)) {
+        rawRounds = raw.rounds;
+      } else if (Array.isArray(raw.history)) {
+        rawRounds = raw.history;
+      } else if (Array.isArray(raw.trace)) {
+        rawRounds = raw.trace;
+      } else if (Array.isArray(raw.data)) {
+        rawRounds = raw.data;
+      } else if (Array.isArray(raw.leaderboard) || Array.isArray(raw.entries)) {
+        rawRounds = [raw];
+      } else if (Array.isArray(raw.final_leaderboard)) {
+        rawRounds = [{
+          round: finiteOr(raw.rounds_run, 1),
+          passing_score: wrapperDefaults.passing_score,
+          weights: wrapperDefaults.weights,
+          preset: wrapperDefaults.preset,
+          winner_reached: Boolean(raw.winner_reached),
+          leaderboard: raw.final_leaderboard
+        }];
+      }
+
+      if (!rawRounds || rawRounds.length === 0) {
+        return {
+          ok: false,
+          error: {
+            title: 'Missing Leaderboard Data',
+            message: 'JSON object does not contain "leaderboard", "rounds", or "entries" arrays.',
+            snippet: ''
+          }
+        };
+      }
+
+      const normalizedRounds = [];
+      for (let i = 0; i < rawRounds.length; i++) {
+        const item = rawRounds[i];
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          return {
+            ok: false,
+            error: {
+              title: 'Invalid Round Element',
+              message: 'Round at index ' + i + ' must be a JSON object.',
+              snippet: ''
+            }
+          };
+        }
+
+        const baseObj = (!Array.isArray(item.leaderboard) && Array.isArray(item.entries))
+          ? scoreRawPayloadClientSide(item, i + 1, wrapperDefaults)
+          : item;
+
+        if (!Array.isArray(baseObj.leaderboard)) {
+          return {
+            ok: false,
+            error: {
+              title: 'Empty Round Leaderboard',
+              message: 'Round ' + (i + 1) + ' has no leaderboard array.',
+              snippet: ''
+            }
+          };
+        }
+
+        const validRawRows = baseObj.leaderboard.filter(r => r !== null && typeof r === 'object' && !Array.isArray(r));
+        if (validRawRows.length === 0) {
+          return {
+            ok: false,
+            error: {
+              title: 'Empty Round Leaderboard',
+              message: 'Round ' + (i + 1) + ' has no valid entry objects in leaderboard.',
+              snippet: ''
+            }
+          };
+        }
+
+        const roundNum = Math.max(1, Math.trunc(finiteOr(baseObj.round, i + 1)));
+        const passingScore = Math.max(0, Math.min(10, finiteOr(baseObj.passing_score, wrapperDefaults.passing_score)));
+        const stallDelta = finiteOr(baseObj.stall_delta, wrapperDefaults.stall_delta);
+        const wInfo = resolveWeightsInfo(
+          baseObj.weights ?? wrapperDefaults.weights,
+          baseObj.preset ?? wrapperDefaults.preset,
+          validRawRows
+        );
+        const weights = wInfo.weights;
+        const hasAxes = wInfo.hasAxes;
+        const presetName = detectPresetName(weights, hasAxes);
+
+        const rows = validRawRows.map((rowObj, rIdx) => {
+          const blindId = strOr(rowObj.blind_id, 'Entry ' + String.fromCharCode(65 + (rIdx % 26)));
+          const compId = strOr(rowObj.competitor_id, blindId);
+          const dq = Boolean(rowObj.dq) || rowObj.dq_passed === false;
+
+          const rawReasons = Array.isArray(rowObj.dq_reasons)
+            ? rowObj.dq_reasons.filter(x => x !== null && x !== undefined && String(x).trim() !== '').map(String)
+            : (typeof rowObj.dq_reasons === 'string' && rowObj.dq_reasons.trim() ? [rowObj.dq_reasons.trim()] : []);
+          if (dq && rawReasons.length === 0) {
+            rawReasons.push('Disqualified by hard gate verification (no additional reason string recorded in JSON).');
+          }
+
+          const axes = {};
+          const rawAxes = (rowObj.axes && typeof rowObj.axes === 'object' && !Array.isArray(rowObj.axes)) ? rowObj.axes : {};
+          for (const axisKey of Object.keys(weights)) {
+            axes[axisKey] = Math.max(0, Math.min(10, finiteOr(rawAxes[axisKey], 0)));
+          }
+          for (const [extraKey, extraVal] of Object.entries(rawAxes)) {
+            const parsedExtra = finiteOr(extraVal, NaN);
+            if (!(extraKey in axes) && Number.isFinite(parsedExtra)) {
+              axes[extraKey] = Math.max(0, Math.min(10, parsedExtra));
+            }
+          }
+
+          let computedWeighted = 0;
+          if (hasAxes) {
+            for (const [axisKey, w] of Object.entries(weights)) {
+              computedWeighted += (axes[axisKey] || 0) * w;
+            }
+          }
+
+          const fallbackTotal = hasAxes ? computedWeighted : 0;
+          const totalScore = dq
+            ? 0
+            : Math.max(0, Math.min(10, round2(finiteOr(rowObj.total_score, fallbackTotal))));
+
+          const prevParsed = finiteOr(rowObj.previous_score, NaN);
+          const prevScore = Number.isFinite(prevParsed) ? Math.max(0, Math.min(10, round2(prevParsed))) : null;
+
+          /* Unconditionally override score_delta to (0 - prevScore) on DQ rows when prevScore is known */
+          const deltaParsed = finiteOr(rowObj.score_delta, NaN);
+          const scoreDelta = dq
+            ? (prevScore !== null ? round2(0 - prevScore) : null)
+            : (Number.isFinite(deltaParsed)
+                ? round2(deltaParsed)
+                : (prevScore !== null ? round2(totalScore - prevScore) : null));
+
+          /* Always enforce deterministic bar check: never allow passed_bar:true when totalScore < passingScore */
+          const passedBar = !dq && totalScore >= passingScore;
+          const explicitStalled = typeof rowObj.stalled === 'boolean' ? rowObj.stalled : null;
+
+          const defects = Array.isArray(rowObj.defects)
+            ? rowObj.defects.filter(x => x !== null && x !== undefined && String(x).trim() !== '').map(String)
+            : [];
+          const stealIdeas = Array.isArray(rowObj.steal_ideas)
+            ? rowObj.steal_ideas.filter(x => x !== null && x !== undefined && String(x).trim() !== '').map(String)
+            : [];
+
+          const parsedRank = finiteOr(rowObj.rank, NaN);
+
+          return {
+            rank: Number.isFinite(parsedRank) && parsedRank >= 1 ? Math.trunc(parsedRank) : null,
+            blind_id: blindId,
+            competitor_id: compId,
+            canonical_id: '',
+            dom_key: '',
+            dq: dq,
+            dq_reasons: rawReasons,
+            axes: axes,
+            total_score: totalScore,
+            previous_score: prevScore,
+            score_delta: scoreDelta,
+            explicit_stalled: explicitStalled,
+            stalled: Boolean(explicitStalled),
+            passed_bar: passedBar,
+            defects: defects,
+            steal_ideas: stealIdeas
+          };
+        });
+
+        /* Unconditionally sort clean entries BEFORE DQ entries and renumber 1..N (prevents DQ rank:1 corruption) */
+        rows.sort((a, b) => {
+          if (a.dq !== b.dq) return a.dq ? 1 : -1;
+          if (b.total_score !== a.total_score) return b.total_score - a.total_score;
+          if (a.rank !== null && b.rank !== null && a.rank !== b.rank) return a.rank - b.rank;
+          return b.blind_id.localeCompare(a.blind_id);
+        });
+        rows.forEach((r, idx) => { r.rank = idx + 1; });
+
+        const topRow = rows[0] || null;
+        const winnerReached = (baseObj.winner_reached === false)
+          ? false
+          : Boolean(topRow && !topRow.dq && topRow.passed_bar);
+
+        normalizedRounds.push({
+          inputIdx: i,
+          round: roundNum,
+          displayLabel: String(roundNum),
+          passing_score: passingScore,
+          stall_delta: stallDelta,
+          weights: weights,
+          hasAxes: hasAxes,
+          preset: presetName,
+          winner_reached: winnerReached,
+          winner: winnerReached ? topRow : null,
+          leaderboard: rows,
+          raw_blind_md: typeof baseObj.blind_markdown === 'string' && baseObj.blind_markdown.trim() ? baseObj.blind_markdown : null,
+          raw_unmasked_md: typeof baseObj.unmasked_markdown === 'string' && baseObj.unmasked_markdown.trim() ? baseObj.unmasked_markdown : null,
+          blind_markdown: '',
+          unmasked_markdown: ''
+        });
+      }
+
+      normalizedRounds.sort((a, b) => (a.round - b.round) || (a.inputIdx - b.inputIdx));
+
+      const roundNumCounts = new Map();
+      for (const rnd of normalizedRounds) {
+        roundNumCounts.set(rnd.round, (roundNumCounts.get(rnd.round) || 0) + 1);
+      }
+      const roundNumSeen = new Map();
+      for (const rnd of normalizedRounds) {
+        if ((roundNumCounts.get(rnd.round) || 0) > 1) {
+          const occ = (roundNumSeen.get(rnd.round) || 0) + 1;
+          roundNumSeen.set(rnd.round, occ);
+          rnd.displayLabel = rnd.round + '.' + occ;
+        } else {
+          rnd.displayLabel = String(rnd.round);
+        }
+      }
+
+      let hasDistinctCompetitorIds = false;
+      for (const rnd of normalizedRounds) {
+        for (const r of rnd.leaderboard) {
+          if (r.competitor_id !== r.blind_id) {
+            hasDistinctCompetitorIds = true;
+            break;
+          }
+        }
+      }
+
+      const seriesMap = new Map();
+      let domKeyCounter = 0;
+
+      for (let rIdx = 0; rIdx < normalizedRounds.length; rIdx++) {
+        const rnd = normalizedRounds[rIdx];
+        const seenBaseInRound = new Map();
+        const seenBlindInRound = new Map();
+
+        for (const row of rnd.leaderboard) {
+          const baseId = hasDistinctCompetitorIds ? row.competitor_id : row.blind_id;
+          const occ = (seenBaseInRound.get(baseId) || 0) + 1;
+          seenBaseInRound.set(baseId, occ);
+
+          const blindOcc = (seenBlindInRound.get(row.blind_id) || 0) + 1;
+          seenBlindInRound.set(row.blind_id, blindOcc);
+
+          if (occ > 1 && hasDistinctCompetitorIds) {
+            row.competitor_id = row.competitor_id + ' #' + occ;
+          }
+          if (blindOcc > 1) {
+            row.blind_id = row.blind_id + ' #' + blindOcc;
+          }
+
+          const cid = occ > 1 ? (baseId + ' #' + occ) : baseId;
+          row.canonical_id = cid;
+
+          if (rIdx > 0 && row.previous_score === null) {
+            for (let p = rIdx - 1; p >= 0; p--) {
+              const prevMatch = normalizedRounds[p].leaderboard.find(pr => pr.canonical_id === cid);
+              if (prevMatch) {
+                row.previous_score = prevMatch.total_score;
+                break;
+              }
+            }
+          }
+
+          if (row.score_delta === null && row.previous_score !== null) {
+            row.score_delta = round2(row.total_score - row.previous_score);
+          }
+
+          if (row.explicit_stalled !== null) {
+            row.stalled = row.explicit_stalled;
+          } else {
+            row.stalled = Boolean(
+              row.previous_score !== null &&
+              row.total_score < rnd.passing_score &&
+              row.score_delta !== null &&
+              row.score_delta <= rnd.stall_delta
+            );
+          }
+
+          if (!seriesMap.has(cid)) {
+            seriesMap.set(cid, {
+              canonical_id: cid,
+              dom_key: 's' + (domKeyCounter++),
+              competitor_id: row.competitor_id,
+              latest_blind_id: row.blind_id,
+              latest_dq: row.dq,
+              latest_stalled: !row.dq && row.stalled,
+              points: []
+            });
+          }
+          const s = seriesMap.get(cid);
+          row.dom_key = s.dom_key;
+          s.latest_blind_id = row.blind_id;
+          s.competitor_id = row.competitor_id;
+          s.latest_dq = row.dq;
+          s.latest_stalled = !row.dq && row.stalled;
+          s.points.push({
+            roundIdx: rIdx,
+            round: rnd.round,
+            displayLabel: rnd.displayLabel,
+            row: row
+          });
+        }
+
+        rnd.blind_markdown = rnd.raw_blind_md || buildMarkdownFallback(rnd, false);
+        rnd.unmasked_markdown = rnd.raw_unmasked_md || buildMarkdownFallback(rnd, true);
+      }
+
+      const seriesList = Array.from(seriesMap.values());
+      const finalRound = normalizedRounds[normalizedRounds.length - 1];
+      const topCleanRow = finalRound.leaderboard.find(r => !r.dq) || null;
+      const topCleanCanonicalId = topCleanRow ? topCleanRow.canonical_id : null;
+
+      seriesList.sort((a, b) => {
+        const rA = finalRound.leaderboard.find(r => r.canonical_id === a.canonical_id);
+        const rB = finalRound.leaderboard.find(r => r.canonical_id === b.canonical_id);
+        const rankA = rA ? rA.rank : 999;
+        const rankB = rB ? rB.rank : 999;
+        return rankA - rankB;
+      });
+
+      let contenderIdx = 0;
+      const colorByCanonical = new Map();
+      for (const s of seriesList) {
+        if (s.latest_dq) {
+          s.color = '#DC143C';
+        } else if (s.canonical_id === topCleanCanonicalId) {
+          s.color = '#FFD60A';
+        } else {
+          s.color = CONTENDER_PALETTE[contenderIdx % CONTENDER_PALETTE.length];
+          contenderIdx++;
+        }
+        colorByCanonical.set(s.canonical_id, s.color);
+      }
+
+      return {
+        ok: true,
+        trace: {
+          rounds: normalizedRounds,
+          series: seriesList,
+          colorByCanonical: colorByCanonical,
+          hasDistinctCompetitorIds: hasDistinctCompetitorIds
+        }
+      };
+    }
+
+    /* Strictly Consistent Identity Color Per Entry Across ALL Widgets */
+    function colorForRow(row) {
+      if (row.dq) return '#DC143C';
+      return state.trace.colorByCanonical.get(row.canonical_id) || '#60A5FA';
+    }
+
+    function swatchForRow(row, color) {
+      if (row.dq) {
+        return h('span', { className: 'lb-swatch dq-diamond', style: { background: '#DC143C' } });
+      }
+      if (row.stalled) {
+        return h('span', { className: 'lb-swatch stall-ring', style: { color: color } });
+      }
+      return h('span', { className: 'lb-swatch', style: { background: color } });
+    }
+
+    function displayEntryLabel(row) {
+      if (!row) return '';
+      return state.unmasked ? row.competitor_id : row.blind_id;
+    }
+
+    function displaySeriesLabel(series, activeRoundIdx) {
+      const pt = series.points.find(p => p.roundIdx === activeRoundIdx) || series.points[series.points.length - 1];
+      return pt ? displayEntryLabel(pt.row) : (state.unmasked ? series.competitor_id : series.latest_blind_id);
+    }
+
+    function getEffectiveAxisView() {
+      if (state.axisViewUserChosen) return state.axisView;
+      return window.innerWidth <= 640 ? 'compare' : 'cards';
+    }
+
+    function setActiveRoundIndex(idx) {
+      if (!state.trace) return;
+      const clamped = Math.max(0, Math.min(state.trace.rounds.length - 1, idx));
+      state.activeRoundIdx = clamped;
+      const activeLb = state.trace.rounds[clamped].leaderboard;
+      if (!activeLb.some(r => r.canonical_id === state.selectedCanonicalId)) {
+        state.selectedCanonicalId = activeLb[0] ? activeLb[0].canonical_id : null;
+      }
+      if (state.diffFilterId !== 'ALL' && !activeLb.some(r => r.canonical_id === state.diffFilterId)) {
+        state.diffFilterId = 'ALL';
+      }
+    }
+
+    /* Similarity Matching for Round-Over-Round Defect & Stolen-Idea Diffs */
+    function normalizeCompareKey(str) {
+      return String(str).toLowerCase().replace(/\s+/g, ' ').trim();
+    }
+
+    function extractSignificantTokens(str) {
+      const cleaned = String(str)
+        .toLowerCase()
+        .replace(/https?:\/\/\S+/g, ' url_token ')
+        .replace(/file:\/\/\S+/g, ' path_token ')
+        .replace(/[^a-z0-9_]+/g, ' ');
+      const parts = cleaned.split(/\s+/).filter(w => w.length >= 4);
+      return new Set(parts);
+    }
+
+    function stringsRepresentSameIssue(a, b) {
+      const ka = normalizeCompareKey(a);
+      const kb = normalizeCompareKey(b);
+      if (!ka || !kb) return false;
+      if (ka === kb) return true;
+      if (ka.length > 24 && kb.length > 24 && (ka.includes(kb) || kb.includes(ka))) return true;
+
+      const ta = extractSignificantTokens(a);
+      const tb = extractSignificantTokens(b);
+      if (ta.size < 3 || tb.size < 3) return false;
+      let inter = 0;
+      for (const tok of ta) {
+        if (tb.has(tok)) inter++;
+      }
+      const union = ta.size + tb.size - inter;
+      return union > 0 && (inter / union) >= 0.56;
+    }
+
+    function computeEntryRoundDiff(roundIdx, row) {
+      const rounds = state.trace.rounds;
+      const currRound = rounds[roundIdx];
+
+      if (roundIdx <= 0) {
+        return {
+          hasPrior: false,
+          prevRoundLabel: null,
+          prevRow: null,
+          defects: row.defects.map(text => ({ status: 'initial', tag: 'Baseline', text })),
+          resolvedDefects: [],
+          ideas: row.steal_ideas.map(text => ({ status: 'rival', tag: null, text })),
+          adoptedIdeas: []
+        };
+      }
+
+      let prevRound = null;
+      let prevRow = null;
+      for (let p = roundIdx - 1; p >= 0; p--) {
+        const candidate = rounds[p].leaderboard.find(r => r.canonical_id === row.canonical_id);
+        if (candidate) {
+          prevRound = rounds[p];
+          prevRow = candidate;
+          break;
+        }
+      }
+
+      if (!prevRow || !prevRound) {
+        return {
+          hasPrior: true,
+          prevRoundLabel: rounds[roundIdx - 1].displayLabel,
+          prevRow: null,
+          defects: row.defects.map(text => ({ status: 'new', tag: 'New', text })),
+          resolvedDefects: [],
+          ideas: row.steal_ideas.map(text => ({ status: 'rival', tag: null, text })),
+          adoptedIdeas: []
+        };
+      }
+
+      const matchedPrevDefectIdx = new Set();
+      const classifiedDefects = row.defects.map(currText => {
+        let matchIdx = -1;
+        for (let i = 0; i < prevRow.defects.length; i++) {
+          if (matchedPrevDefectIdx.has(i)) continue;
+          if (stringsRepresentSameIssue(currText, prevRow.defects[i])) {
+            matchIdx = i;
+            break;
+          }
+        }
+        if (matchIdx !== -1) {
+          matchedPrevDefectIdx.add(matchIdx);
+          return {
+            status: 'persisting',
+            tag: 'Persisting',
+            text: currText
+          };
+        }
+        return {
+          status: 'new',
+          tag: 'New',
+          text: currText
+        };
+      });
+
+      const resolvedDefects = [];
+      for (let i = 0; i < prevRow.defects.length; i++) {
+        if (!matchedPrevDefectIdx.has(i)) {
+          resolvedDefects.push({
+            status: row.dq ? 'persisting' : 'resolved',
+            tag: row.dq ? 'Pre-DQ' : 'Resolved',
+            text: prevRow.defects[i]
+          });
+        }
+      }
+
+      const matchedPrevIdeaIdx = new Set();
+      const classifiedIdeas = row.steal_ideas.map(currIdea => {
+        let matchIdx = -1;
+        for (let i = 0; i < prevRow.steal_ideas.length; i++) {
+          if (matchedPrevIdeaIdx.has(i)) continue;
+          if (stringsRepresentSameIssue(currIdea, prevRow.steal_ideas[i])) {
+            matchIdx = i;
+            break;
+          }
+        }
+        if (matchIdx !== -1) {
+          matchedPrevIdeaIdx.add(matchIdx);
+          return {
+            status: 'pending',
+            tag: 'Unadopted',
+            text: currIdea
+          };
+        }
+        /* Clean single-tier hierarchy: section heading carries category without redundant STEAL NEXT / JUDGE NOTE tags */
+        return {
+          status: 'rival',
+          tag: null,
+          text: currIdea
+        };
+      });
+
+      const adoptedIdeas = [];
+      if (!row.dq) {
+        const climbed = row.score_delta === null || row.score_delta > 0.1;
+        for (let i = 0; i < prevRow.steal_ideas.length; i++) {
+          if (!matchedPrevIdeaIdx.has(i)) {
+            adoptedIdeas.push({
+              status: climbed ? 'adopted' : 'pending',
+              tag: climbed ? 'Adopted' : 'Prior',
+              text: prevRow.steal_ideas[i]
+            });
+          }
+        }
+      }
+
+      return {
+        hasPrior: true,
+        prevRoundLabel: prevRound.displayLabel,
+        prevRow: prevRow,
+        defects: classifiedDefects,
+        resolvedDefects: resolvedDefects,
+        ideas: classifiedIdeas,
+        adoptedIdeas: adoptedIdeas
+      };
+    }
+
+    function activateTrace(trace, sourceName, isSample) {
+      state.trace = trace;
+      state.sourceName = sourceName;
+      state.isSample = Boolean(isSample);
+      state.activeRoundIdx = trace.rounds.length - 1;
+      state.selectedCanonicalId = trace.rounds[state.activeRoundIdx].leaderboard[0]?.canonical_id || null;
+      state.diffFilterId = 'ALL';
+      state.openHistoryCards = new Set();
+      state.expandedMobileDiffIds = new Set();
+      state.openDqIds = new Set();
+      state.globalError = null;
+      renderAll();
+    }
+
+    function ingestRawJsonText(rawText, sourceName, fromModal) {
+      const parsed = parseJsonSafely(rawText);
+      if (!parsed.ok) {
+        handleValidationFailure(parsed.error, sourceName, fromModal);
+        return false;
+      }
+      const normalized = normalizeTracePayload(parsed.value);
+      if (!normalized.ok) {
+        handleValidationFailure(normalized.error, sourceName, fromModal);
+        return false;
+      }
+      activateTrace(normalized.trace, sourceName, false);
+      return true;
+    }
+
+    function handleValidationFailure(errObj, sourceName, fromModal) {
+      const enriched = {
+        title: errObj.title + (sourceName ? ' (' + sourceName + ')' : ''),
+        message: errObj.message,
+        snippet: errObj.snippet || ''
+      };
+      if (fromModal) {
+        renderErrorIntoSlot(document.getElementById('paste-error-slot'), enriched, false);
+      } else {
+        state.globalError = enriched;
+        renderGlobalError();
+      }
+    }
+
+    function renderErrorIntoSlot(slot, errObj, allowDismiss) {
+      if (!errObj) {
+        slot.hidden = true;
+        clearAndMount(slot);
+        return;
+      }
+      slot.hidden = false;
+      const banner = h(
+        'div',
+        { className: 'error-banner', role: 'alert' },
+        h(
+          'div',
+          { className: 'error-banner-body' },
+          h(
+            'div',
+            { className: 'error-banner-title' },
+            h('i', { className: 'led crimson', 'aria-hidden': 'true' }),
+            errObj.title
+          ),
+          h('div', { className: 'error-banner-msg' }, errObj.message),
+          errObj.snippet ? h('pre', { className: 'error-snippet' }, errObj.snippet) : null
+        ),
+        allowDismiss
+          ? h(
+              'button',
+              {
+                type: 'button',
+                className: 'btn quiet',
+                onClick: () => {
+                  state.globalError = null;
+                  renderGlobalError();
+                }
+              },
+              'Dismiss'
+            )
+          : null
+      );
+      clearAndMount(slot, banner);
+    }
+
+    function renderGlobalError() {
+      renderErrorIntoSlot(document.getElementById('global-error-slot'), state.globalError, true);
+    }
+
+    function renderAll() {
+      if (!state.trace) return;
+      renderTopBar();
+      renderGlobalError();
+      renderMetaStrip();
+      renderLeaderboard();
+      renderProgressionChart();
+      renderAxisBreakdown();
+      renderDiffPanel();
+      renderMarkdownDrawer();
+    }
+
+    function renderTopBar() {
+      const rounds = state.trace.rounds;
+      const activeRound = rounds[state.activeRoundIdx];
+
+      document.getElementById('dataset-label').textContent = state.sourceName;
+      document.getElementById('dataset-pill').title = state.sourceName;
+
+      const presetPill = document.getElementById('dataset-preset-pill');
+      presetPill.textContent = activeRound.preset.toUpperCase() + ' · ' + rounds.length + (rounds.length === 1 ? ' ROUND' : ' ROUNDS');
+
+      const led = document.getElementById('dataset-led');
+      led.className = 'led ' + (activeRound.winner_reached ? 'gold' : '');
+
+      const roundSel = document.getElementById('round-selector');
+      const btns = rounds.map((rnd, idx) => {
+        const isActive = idx === state.activeRoundIdx;
+        return h(
+          'button',
+          {
+            type: 'button',
+            className: 'seg-btn',
+            dataset: { active: String(isActive), roundIndex: String(idx) },
+            'aria-pressed': String(isActive),
+            title: 'Switch to Round ' + rnd.displayLabel + (rnd.winner_reached ? ' (Winner reached)' : ''),
+            onClick: () => {
+              setActiveRoundIndex(idx);
+              renderAll();
+            }
+          },
+          rounds.length <= 4 ? 'Round ' + rnd.displayLabel : 'R' + rnd.displayLabel,
+          rnd.winner_reached ? h('span', { className: 'seg-star', 'aria-hidden': 'true' }, '★') : null
+        );
+      });
+      clearAndMount(roundSel, btns);
+
+      const navContext = document.getElementById('nav-context-text');
+      navContext.textContent = 'Bar >= ' + activeRound.passing_score.toFixed(2) +
+        (activeRound.winner_reached ? ' · Winner reached' : ' · Iteration active');
+
+      document.getElementById('unmask-toggle').setAttribute('aria-pressed', String(state.unmasked));
+    }
+
+    function renderMetaStrip() {
+      const rounds = state.trace.rounds;
+      const rnd = rounds[state.activeRoundIdx];
+      const topClean = rnd.leaderboard.find(r => !r.dq) || null;
+      const dqCount = rnd.leaderboard.filter(r => r.dq).length;
+      const stallCount = rnd.leaderboard.filter(r => !r.dq && r.stalled).length;
+      const cleanCount = rnd.leaderboard.length - dqCount;
+      const axisCount = Object.keys(rnd.weights).length;
+      const weightSum = Object.values(rnd.weights).reduce((a, b) => a + b, 0);
+
+      const outcomeText = rnd.winner_reached && rnd.winner
+        ? 'WINNER · ' + displayEntryLabel(rnd.winner)
+        : (topClean ? 'LEAD · ' + displayEntryLabel(topClean) : 'NO VALID LEADER');
+
+      const outcomeSub = rnd.winner_reached && rnd.winner
+        ? rnd.winner.total_score.toFixed(2) + ' / 10 (cleared bar)'
+        : (topClean
+            ? (rnd.passing_score - topClean.total_score).toFixed(2) + ' pts below bar'
+            : 'All entries disqualified');
+
+      /* Crisp concise sub-captions fit cleanly on 1 line even on 390px 2-col mobile KPI grid */
+      const cells = [
+        h(
+          'div',
+          { className: 'meta-cell' },
+          h('span', { className: 'meta-label' }, 'Active Round'),
+          h('div', { className: 'meta-val' }, 'Round ' + rnd.displayLabel + ' of ' + rounds[rounds.length - 1].displayLabel),
+          h('div', { className: 'meta-sub' }, rounds.length + (rounds.length === 1 ? ' round loaded' : ' rounds in trace'))
+        ),
+        h(
+          'div',
+          { className: 'meta-cell' },
+          h('span', { className: 'meta-label' }, 'Passing Bar'),
+          h('div', { className: 'meta-val gold' }, '>= ' + rnd.passing_score.toFixed(2) + ' / 10'),
+          h('div', { className: 'meta-sub' }, '0 hard DQs required')
+        ),
+        h(
+          'div',
+          { className: 'meta-cell' },
+          h('span', { className: 'meta-label' }, 'Round Outcome'),
+          h('div', { className: 'meta-val' + (rnd.winner_reached ? ' gold' : '') }, outcomeText),
+          h('div', { className: 'meta-sub' }, outcomeSub)
+        ),
+        h(
+          'div',
+          { className: 'meta-cell' },
+          h('span', { className: 'meta-label' }, 'Rubric'),
+          h(
+            'div',
+            { className: 'meta-val' },
+            rnd.hasAxes ? rnd.preset.toUpperCase() + ' · ' + axisCount + ' Axes' : 'UNWEIGHTED'
+          ),
+          h(
+            'div',
+            { className: 'meta-sub' },
+            rnd.hasAxes ? 'Σ weights = ' + weightSum.toFixed(2) : 'Direct total scores'
+          )
+        ),
+        h(
+          'div',
+          { className: 'meta-cell' },
+          h('span', { className: 'meta-label' }, 'Gate & Stall'),
+          h('div', { className: 'meta-val' }, cleanCount + ' Clean · ' + dqCount + ' DQ'),
+          h(
+            'div',
+            { className: 'meta-sub' },
+            stallCount > 0 ? stallCount + ' stalled (reset)' : '0 stalled entries'
+          )
+        )
+      ];
+
+      clearAndMount(document.getElementById('meta-strip'), cells);
+    }
+
+    function statusBadgeForRow(row, isTopWinner) {
+      if (row.dq) return null;
+      if (isTopWinner || row.passed_bar) {
+        return h('span', { className: isTopWinner ? 'badge badge-winner' : 'badge badge-pass' }, isTopWinner ? '★ Winner' : 'Passed Bar');
+      }
+      if (row.stalled) {
+        return h('span', { className: 'badge badge-stall', title: 'Score delta <= stall threshold below bar: trigger fresh context reset' }, '◆ Stalled');
+      }
+      return h('span', { className: 'badge badge-iterate' }, 'Iterate');
+    }
+
+    function renderLeaderboard() {
+      const rnd = state.trace.rounds[state.activeRoundIdx];
+      const subtitle = document.getElementById('lb-subtitle');
+      if (state.unmasked && !state.trace.hasDistinctCompetitorIds) {
+        subtitle.textContent = 'R' + rnd.displayLabel + ' · Blind-only payload';
+      } else {
+        subtitle.textContent = 'R' + rnd.displayLabel + ' · ' + (state.unmasked ? 'Unmasked IDs' : 'Blind Labels');
+      }
+
+      const dqRows = rnd.leaderboard.filter(r => r.dq);
+      const toolsSlot = document.getElementById('lb-tools');
+      if (dqRows.length > 0) {
+        const allOpen = dqRows.every(r => state.openDqIds.has(r.canonical_id));
+        clearAndMount(
+          toolsSlot,
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'btn quiet',
+              'aria-expanded': String(allOpen),
+              onClick: () => {
+                if (allOpen) {
+                  for (const r of dqRows) state.openDqIds.delete(r.canonical_id);
+                } else {
+                  for (const r of dqRows) state.openDqIds.add(r.canonical_id);
+                }
+                renderLeaderboard();
+              }
+            },
+            allOpen ? 'Collapse DQ Drawer' : 'Inspect All DQ (' + dqRows.length + ')'
+          )
+        );
+      } else {
+        clearAndMount(toolsSlot);
+      }
+
+      const items = rnd.leaderboard.map((row, idx) => {
+        const isTopWinner = idx === 0 && rnd.winner_reached && row.passed_bar;
+        const isSelected = state.selectedCanonicalId === row.canonical_id;
+        const color = colorForRow(row);
+        const label = displayEntryLabel(row);
+        const dqOpen = row.dq && state.openDqIds.has(row.canonical_id);
+
+        let deltaClass = 'lb-delta';
+        let deltaText = 'Baseline R' + rnd.displayLabel;
+        if (row.dq) {
+          deltaClass = 'lb-delta neg';
+          deltaText = (row.previous_score !== null && row.score_delta < 0)
+            ? formatSigned(row.score_delta) + ' (DQ)'
+            : 'Hard Gate DQ';
+        } else if (row.score_delta !== null) {
+          if (row.stalled) {
+            deltaClass = 'lb-delta stall';
+            deltaText = formatSigned(row.score_delta) + ' (stall)';
+          } else if (row.score_delta > 0) {
+            deltaClass = 'lb-delta pos';
+            deltaText = formatSigned(row.score_delta) + ' vs prev';
+          } else if (row.score_delta < 0) {
+            deltaClass = 'lb-delta neg';
+            deltaText = formatSigned(row.score_delta) + ' vs prev';
+          } else {
+            deltaText = '0.00 vs prev';
+          }
+        }
+
+        const fillPct = row.dq ? 0 : Math.max(0, Math.min(100, row.total_score * 10));
+        const barThresholdPct = Math.max(0, Math.min(100, rnd.passing_score * 10));
+        /* Strictly preserve entry identity color on progress bar (never swap stalled entry's bar to amber!) */
+        const barColor = row.dq ? '#DC143C' : color;
+
+        const statusControl = row.dq
+          ? h(
+              'button',
+              {
+                type: 'button',
+                className: 'dq-badge',
+                dataset: { action: 'toggle-dq', series: row.dom_key },
+                'aria-expanded': String(dqOpen),
+                title: 'Toggle full Disqualification gate reasons',
+                onClick: (e) => {
+                  e.stopPropagation();
+                  state.selectedCanonicalId = row.canonical_id;
+                  if (state.openDqIds.has(row.canonical_id)) {
+                    state.openDqIds.delete(row.canonical_id);
+                  } else {
+                    state.openDqIds.add(row.canonical_id);
+                  }
+                  renderAll();
+                }
+              },
+              'DQ · ' + row.dq_reasons.length + (dqOpen ? ' ▴' : ' ▾')
+            )
+          : statusBadgeForRow(row, isTopWinner);
+
+        const drawerEl = (row.dq && dqOpen)
+          ? h(
+              'div',
+              { className: 'dq-drawer', role: 'region', 'aria-label': 'DQ reasons for ' + label },
+              h(
+                'div',
+                { className: 'dq-drawer-head' },
+                h('span', null, 'Hard DQ Gate Report — ' + label),
+                h('span', null, 'Score zeroed (0.00 / 10)')
+              ),
+              h(
+                'ol',
+                { className: 'dq-reason-list' },
+                row.dq_reasons.map((reason, rIdx) =>
+                  h(
+                    'li',
+                    { className: 'dq-reason-item' },
+                    h('span', { className: 'dq-reason-idx' }, '[' + (rIdx + 1) + ']'),
+                    h('span', { className: 'dq-reason-text' }, reason)
+                  )
+                )
+              )
+            )
+          : null;
+
+        return h(
+          'div',
+          {
+            className: 'lb-item',
+            role: 'listitem',
+            dataset: {
+              selected: String(isSelected),
+              winner: String(isTopWinner),
+              dq: String(row.dq),
+              series: row.dom_key
+            }
+          },
+          h(
+            'div',
+            {
+              className: 'lb-row',
+              tabindex: '0',
+              role: 'button',
+              'aria-label': 'Rank ' + row.rank + ' ' + label + ', score ' + row.total_score.toFixed(2),
+              onClick: () => {
+                state.selectedCanonicalId = row.canonical_id;
+                if (row.dq && !state.openDqIds.has(row.canonical_id)) {
+                  state.openDqIds.add(row.canonical_id);
+                }
+                renderAll();
+              },
+              onKeydown: (e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  state.selectedCanonicalId = row.canonical_id;
+                  if (row.dq) {
+                    if (state.openDqIds.has(row.canonical_id)) state.openDqIds.delete(row.canonical_id);
+                    else state.openDqIds.add(row.canonical_id);
+                  }
+                  renderAll();
+                }
+              }
+            },
+            h('div', { className: 'lb-rank' }, String(row.rank)),
+            h(
+              'div',
+              { className: 'lb-main' },
+              h(
+                'div',
+                { className: 'lb-ident-line' },
+                swatchForRow(row, color),
+                h('span', { className: 'lb-name' }, label)
+              ),
+              h(
+                'div',
+                { className: 'lb-bar-track', 'aria-hidden': 'true' },
+                h('div', { className: 'lb-bar-fill', style: { width: fillPct + '%', background: barColor } }),
+                h('div', { className: 'lb-bar-threshold', style: { left: barThresholdPct + '%' } })
+              )
+            ),
+            h('div', { className: 'lb-status-col' }, statusControl),
+            h(
+              'div',
+              { className: 'lb-metrics' },
+              h('div', { className: 'lb-score' }, row.total_score.toFixed(2)),
+              h('div', { className: deltaClass }, deltaText)
+            )
+          ),
+          drawerEl
+        );
+      });
+
+      clearAndMount(document.getElementById('lb-list'), items);
+
+      const selSeries = state.trace.series.find(s => s.canonical_id === state.selectedCanonicalId) || state.trace.series[0];
+      const selRow = rnd.leaderboard.find(r => r.canonical_id === state.selectedCanonicalId) || rnd.leaderboard[0];
+      const trajStr = selSeries
+        ? selSeries.points.map(p => 'R' + p.displayLabel + ' ' + (p.row.dq ? 'DQ' : p.row.total_score.toFixed(2))).join(' → ')
+        : '';
+
+      clearAndMount(
+        document.getElementById('lb-foot'),
+        h('span', null, selRow ? 'Selected: ' + displayEntryLabel(selRow) : 'Select an entry'),
+        h('span', { style: { color: 'var(--ink-secondary)' } }, trajStr)
+      );
+    }
+
+    /* ResizeObserver 1:1 Pixel SVG Score Progression Chart + Deterministic Vertical Cluster Dodge */
+    function renderProgressionChart() {
+      const stage = document.getElementById('chart-stage');
+      const tooltip = document.getElementById('chart-tooltip');
+      tooltip.hidden = true;
+
+      const rounds = state.trace.rounds;
+      const activeRnd = rounds[state.activeRoundIdx];
+      const passingBar = activeRnd.passing_score;
+      const isSingleRound = rounds.length === 1;
+
+      document.getElementById('chart-subtitle').textContent = isSingleRound
+        ? 'Single-round score comparison'
+        : 'Click round or marker';
+
+      clearAndMount(
+        document.getElementById('chart-tools'),
+        h('span', { className: 'badge badge-pass' }, 'Bar ' + passingBar.toFixed(1))
+      );
+
+      const measuredW = stage.clientWidth ? Math.floor(stage.clientWidth - 16) : state.chartWidth;
+      const W = Math.max(280, measuredW || 540);
+      state.chartWidth = W;
+      const H = W < 420 ? 222 : 228;
+
+      const padL = 38;
+      const padR = 58;
+      const padT = 26;
+      const padB = 32;
+      const plotW = Math.max(120, W - padL - padR);
+      const plotH = H - padT - padB;
+      const innerPadX = Math.min(26, Math.max(16, Math.round(plotW * 0.065)));
+
+      const yForScore = (score) => {
+        const clamped = Math.max(0, Math.min(10, Number(score) || 0));
+        return padT + plotH - (clamped / 10) * plotH;
+      };
+
+      const defs = svgEl(
+        'defs',
+        null,
+        svgEl(
+          'pattern',
+          { id: 'p26-dots', width: '16', height: '16', patternUnits: 'userSpaceOnUse' },
+          svgEl('circle', { cx: '2', cy: '2', r: '0.85', fill: '#23262E' })
+        )
+      );
+
+      const bgRect = svgEl('rect', {
+        x: padL,
+        y: padT,
+        width: plotW,
+        height: plotH,
+        fill: 'url(#p26-dots)',
+        stroke: '#22252C',
+        'stroke-width': '1'
+      });
+
+      const barY = yForScore(passingBar);
+      const passZone = svgEl('rect', {
+        x: padL,
+        y: padT,
+        width: plotW,
+        height: Math.max(0, barY - padT),
+        fill: 'rgba(255, 214, 10, 0.045)'
+      });
+
+      const yTicks = [0, 2, 4, 6, 8, 10].map(val => {
+        const y = yForScore(val);
+        return svgEl(
+          'g',
+          null,
+          svgEl('line', {
+            x1: padL,
+            y1: y,
+            x2: padL + plotW,
+            y2: y,
+            stroke: val === 0 ? '#2E323B' : '#1D2026',
+            'stroke-width': '1'
+          }),
+          svgEl(
+            'text',
+            {
+              x: padL - 7,
+              y: y + 3.5,
+              'text-anchor': 'end',
+              fill: '#6F7785',
+              'font-family': 'var(--mono)',
+              'font-size': '11'
+            },
+            val.toFixed(1)
+          )
+        );
+      });
+
+      const barGroup = svgEl(
+        'g',
+        null,
+        svgEl('line', {
+          x1: padL,
+          y1: barY,
+          x2: padL + plotW,
+          y2: barY,
+          stroke: '#FFD60A',
+          'stroke-width': '1.4',
+          'stroke-dasharray': '5 4'
+        }),
+        svgEl('rect', {
+          x: padL + plotW + 4,
+          y: barY - 9,
+          width: 50,
+          height: 18,
+          rx: '2',
+          fill: 'rgba(255, 214, 10, 0.14)',
+          stroke: 'rgba(255, 214, 10, 0.55)',
+          'stroke-width': '1'
+        }),
+        svgEl(
+          'text',
+          {
+            x: padL + plotW + 29,
+            y: barY + 3.5,
+            'text-anchor': 'middle',
+            fill: '#FFD60A',
+            'font-family': 'var(--mono)',
+            'font-size': '10',
+            'font-weight': '700'
+          },
+          'BAR ' + passingBar.toFixed(1)
+        )
+      );
+
+      function showTooltipAtSvgCoords(cx, cy, row, roundDisplay, seriesColor) {
+        const label = displayEntryLabel(row);
+        let statusStr = 'ITERATE';
+        let statusColor = '#A0A8B5';
+        if (row.dq) {
+          statusStr = 'DQ (' + row.dq_reasons.length + ' gate ' + (row.dq_reasons.length === 1 ? 'reason' : 'reasons') + ')';
+          statusColor = '#FF6B86';
+        } else if (row.passed_bar) {
+          statusStr = 'PASSED BAR / WINNER';
+          statusColor = '#FFD60A';
+        } else if (row.stalled) {
+          statusStr = 'STALLED (context reset)';
+          statusColor = '#FBBF24';
+        }
+
+        clearAndMount(
+          tooltip,
+          h(
+            'div',
+            { style: { display: 'flex', justifyContent: 'space-between', gap: '8px', alignItems: 'center' } },
+            h('span', { className: 'mono', style: { fontWeight: '700', color: '#ECEEF2', overflowWrap: 'anywhere' } }, label),
+            h('span', { className: 'mono', style: { color: '#6F7785', fontSize: '11px' } }, 'R' + roundDisplay)
+          ),
+          h(
+            'div',
+            { className: 'mono', style: { fontSize: '13px', fontWeight: '700', color: row.dq ? '#FF6B86' : seriesColor } },
+            row.total_score.toFixed(2) + ' / 10' + (row.score_delta !== null ? ' (' + formatSigned(row.score_delta) + ')' : '')
+          ),
+          h('div', { className: 'mono', style: { fontSize: '10.5px', color: statusColor } }, statusStr)
+        );
+
+        tooltip.hidden = false;
+        const stageRect = stage.getBoundingClientRect();
+        const tipRect = tooltip.getBoundingClientRect();
+        const normX = (cx / W) * stageRect.width;
+        const normY = (cy / H) * stageRect.height;
+
+        let left = normX - tipRect.width / 2;
+        left = Math.max(8, Math.min(stageRect.width - tipRect.width - 8, left));
+        let top = normY - tipRect.height - 14;
+        if (top < 8) top = Math.min(stageRect.height - tipRect.height - 8, normY + 14);
+
+        tooltip.style.left = Math.round(left) + 'px';
+        tooltip.style.top = Math.round(Math.max(8, top)) + 'px';
+      }
+
+      function hidePointTooltip() {
+        tooltip.hidden = true;
+      }
+
+      /* Stalled marker uses entry's consistent identity color core + amber outer reset ring */
+      function buildMarkerShape(cx, cy, row, strokeColor, isSelected) {
+        if (row.dq) {
+          const r = 4.6;
+          return svgEl(
+            'g',
+            null,
+            svgEl('polygon', {
+              points: `${cx},${cy - 8} ${cx + 8},${cy} ${cx},${cy + 8} ${cx - 8},${cy}`,
+              fill: 'rgba(220, 20, 60, 0.22)',
+              stroke: '#DC143C',
+              'stroke-width': '1.3'
+            }),
+            svgEl('path', {
+              d: `M ${cx - r} ${cy - r} L ${cx + r} ${cy + r} M ${cx + r} ${cy - r} L ${cx - r} ${cy + r}`,
+              stroke: '#FF6B86',
+              'stroke-width': '1.8',
+              'stroke-linecap': 'round'
+            })
+          );
+        }
+        if (row.passed_bar) {
+          return svgEl(
+            'g',
+            null,
+            svgEl('circle', {
+              cx: cx,
+              cy: cy,
+              r: '8.5',
+              fill: 'rgba(255, 214, 10, 0.22)',
+              stroke: '#FFD60A',
+              'stroke-width': '1.4'
+            }),
+            svgEl('circle', {
+              cx: cx,
+              cy: cy,
+              r: '4.4',
+              fill: '#FFD60A',
+              stroke: '#0B0C0E',
+              'stroke-width': '1.5'
+            })
+          );
+        }
+        if (row.stalled) {
+          return svgEl(
+            'g',
+            null,
+            svgEl('circle', {
+              cx: cx,
+              cy: cy,
+              r: '7.8',
+              fill: 'none',
+              stroke: '#F59E0B',
+              'stroke-width': '1.3',
+              'stroke-dasharray': '2.5 2'
+            }),
+            svgEl('circle', {
+              cx: cx,
+              cy: cy,
+              r: '4.2',
+              fill: '#0B0C0E',
+              stroke: strokeColor,
+              'stroke-width': '2.2'
+            })
+          );
+        }
+        return svgEl('circle', {
+          cx: cx,
+          cy: cy,
+          r: isSelected ? '4.8' : '4.1',
+          fill: strokeColor,
+          stroke: '#0B0C0E',
+          'stroke-width': '1.6'
+        });
+      }
+
+      const contentLayers = [];
+
+      if (isSingleRound) {
+        const rows = activeRnd.leaderboard;
+        const n = rows.length;
+        const xForEntry = (idx) => {
+          if (n === 1) return padL + plotW / 2;
+          const span = Math.max(40, plotW - innerPadX * 2.4);
+          return padL + (plotW - span) / 2 + (idx / (n - 1)) * span;
+        };
+        const maxChars = Math.max(6, Math.floor((plotW / Math.max(1, n)) / 7.2));
+
+        rows.forEach((row, idx) => {
+          const cx = xForEntry(idx);
+          const cy = yForScore(row.total_score);
+          const yZero = yForScore(0);
+          const color = colorForRow(row);
+          const isSel = state.selectedCanonicalId === row.canonical_id;
+          const rawLabel = displayEntryLabel(row);
+          const shortLabel = rawLabel.length > maxChars ? rawLabel.slice(0, maxChars - 1) + '…' : rawLabel;
+
+          contentLayers.push(
+            svgEl('line', {
+              x1: cx,
+              y1: yZero,
+              x2: cx,
+              y2: cy,
+              stroke: row.dq ? '#DC143C' : color,
+              'stroke-width': isSel ? '3.2' : '2.4',
+              'stroke-dasharray': row.dq ? '3 3' : null,
+              opacity: isSel ? '1' : '0.88'
+            })
+          );
+
+          contentLayers.push(
+            svgEl(
+              'text',
+              {
+                x: cx,
+                y: Math.max(13, cy - 13),
+                'text-anchor': 'middle',
+                fill: row.dq ? '#FF6B86' : (row.passed_bar ? '#FFD60A' : '#ECEEF2'),
+                'font-family': 'var(--mono)',
+                'font-size': '10.5',
+                'font-weight': '700'
+              },
+              row.dq ? 'DQ' : row.total_score.toFixed(2)
+            )
+          );
+
+          contentLayers.push(
+            svgEl(
+              'text',
+              {
+                x: cx,
+                y: padT + plotH + 20,
+                'text-anchor': 'middle',
+                fill: isSel ? '#FFD60A' : '#A0A8B5',
+                'font-family': 'var(--mono)',
+                'font-size': '10.5',
+                'font-weight': isSel ? '700' : '500'
+              },
+              shortLabel
+            )
+          );
+
+          contentLayers.push(
+            svgEl(
+              'g',
+              {
+                class: 'chart-point-group',
+                tabindex: '0',
+                role: 'button',
+                'aria-label': rawLabel + ': ' + row.total_score.toFixed(2),
+                onMouseenter: () => showTooltipAtSvgCoords(cx, cy, row, activeRnd.displayLabel, color),
+                onMouseleave: hidePointTooltip,
+                onFocus: () => showTooltipAtSvgCoords(cx, cy, row, activeRnd.displayLabel, color),
+                onBlur: hidePointTooltip,
+                onClick: () => {
+                  state.selectedCanonicalId = row.canonical_id;
+                  if (row.dq) state.openDqIds.add(row.canonical_id);
+                  renderAll();
+                },
+                onKeydown: (e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    state.selectedCanonicalId = row.canonical_id;
+                    if (row.dq) state.openDqIds.add(row.canonical_id);
+                    renderAll();
+                  }
+                }
+              },
+              svgEl('circle', { cx: cx, cy: cy, r: '13', fill: 'transparent' }),
+              buildMarkerShape(cx, cy, row, color, isSel)
+            )
+          );
+        });
+      } else {
+        const xBaseForRoundIdx = (idx) => (padL + innerPadX) + (idx / (rounds.length - 1)) * (plotW - innerPadX * 2);
+        const colStep = (plotW - innerPadX * 2) / (rounds.length - 1);
+
+        /* Compute deterministic horizontal dodge for vertically clustered points per round */
+        const dodgeOffsetMap = new Map();
+        for (let rIdx = 0; rIdx < rounds.length; rIdx++) {
+          const ptsInRound = [];
+          for (const s of state.trace.series) {
+            const pt = s.points.find(p => p.roundIdx === rIdx);
+            if (pt) ptsInRound.push({ cid: s.canonical_id, y: yForScore(pt.row.total_score), rank: pt.row.rank });
+          }
+          ptsInRound.sort((a, b) => (a.y - b.y) || (a.rank - b.rank));
+          let k = 0;
+          while (k < ptsInRound.length) {
+            let end = k + 1;
+            while (end < ptsInRound.length && Math.abs(ptsInRound[end].y - ptsInRound[end - 1].y) < 8.5) {
+              end++;
+            }
+            const clusterSize = end - k;
+            for (let m = 0; m < clusterSize; m++) {
+              const dx = clusterSize > 1 ? (m - (clusterSize - 1) / 2) * 8.5 : 0;
+              dodgeOffsetMap.set(rIdx + ':' + ptsInRound[k + m].cid, dx);
+            }
+            k = end;
+          }
+        }
+
+        const xForSeriesPoint = (rIdx, cid) => {
+          const base = xBaseForRoundIdx(rIdx);
+          const dx = dodgeOffsetMap.get(rIdx + ':' + cid) || 0;
+          return Math.max(padL + 8, Math.min(padL + plotW - 8, base + dx));
+        };
+
+        const roundCols = rounds.map((rnd, idx) => {
+          const cx = xBaseForRoundIdx(idx);
+          const isActive = idx === state.activeRoundIdx;
+          const bandW = Math.min(64, colStep * 0.76);
+          return svgEl(
+            'g',
+            {
+              class: 'chart-round-hit',
+              tabindex: '0',
+              role: 'button',
+              'aria-label': 'Select Round ' + rnd.displayLabel,
+              onClick: () => {
+                setActiveRoundIndex(idx);
+                renderAll();
+              },
+              onKeydown: (e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  setActiveRoundIndex(idx);
+                  renderAll();
+                }
+              }
+            },
+            svgEl('rect', {
+              class: 'round-hover-band',
+              x: cx - bandW / 2,
+              y: padT,
+              width: bandW,
+              height: plotH,
+              fill: isActive ? 'rgba(255, 214, 10, 0.055)' : 'rgba(255, 255, 255, 0.02)',
+              opacity: isActive ? '1' : '0'
+            }),
+            svgEl('line', {
+              x1: cx,
+              y1: padT,
+              x2: cx,
+              y2: padT + plotH,
+              stroke: isActive ? 'rgba(255, 214, 10, 0.35)' : '#1E2128',
+              'stroke-width': isActive ? '1.2' : '1'
+            }),
+            isActive
+              ? svgEl('rect', {
+                  x: cx - 22,
+                  y: padT + plotH + 6,
+                  width: 44,
+                  height: 18,
+                  rx: '2',
+                  fill: '#FFD60A'
+                })
+              : null,
+            svgEl(
+              'text',
+              {
+                x: cx,
+                y: padT + plotH + 19,
+                'text-anchor': 'middle',
+                fill: isActive ? '#0B0C0E' : '#A0A8B5',
+                'font-family': 'var(--mono)',
+                'font-size': '11',
+                'font-weight': isActive ? '700' : '500'
+              },
+              'R' + rnd.displayLabel + (rnd.winner_reached ? '★' : '')
+            )
+          );
+        });
+        contentLayers.push(roundCols);
+
+        const orderedSeries = [...state.trace.series].sort((a, b) => {
+          const aSel = a.canonical_id === state.selectedCanonicalId ? 1 : 0;
+          const bSel = b.canonical_id === state.selectedCanonicalId ? 1 : 0;
+          if (aSel !== bSel) return aSel - bSel;
+          if (a.latest_dq !== b.latest_dq) return a.latest_dq ? -1 : 1;
+          return 0;
+        });
+
+        const linesLayer = [];
+        const markersLayer = [];
+
+        for (const s of orderedSeries) {
+          const isSelected = state.selectedCanonicalId === s.canonical_id;
+          const strokeW = isSelected ? '2.75' : '1.9';
+          const baseOpacity = (!state.selectedCanonicalId || isSelected) ? '0.96' : '0.68';
+
+          for (let i = 0; i < s.points.length - 1; i++) {
+            const p1 = s.points[i];
+            const p2 = s.points[i + 1];
+            const x1 = xForSeriesPoint(p1.roundIdx, s.canonical_id);
+            const y1 = yForScore(p1.row.total_score);
+            const x2 = xForSeriesPoint(p2.roundIdx, s.canonical_id);
+            const y2 = yForScore(p2.row.total_score);
+
+            const isDqSeg = p1.row.dq || p2.row.dq;
+            const isSkippedBridge = (p2.roundIdx - p1.roundIdx) > 1;
+            const segColor = isDqSeg ? '#DC143C' : s.color;
+            const dash = isDqSeg ? '4 3' : (isSkippedBridge ? '6 4' : null);
+
+            linesLayer.push(
+              svgEl('line', {
+                x1: x1.toFixed(1),
+                y1: y1.toFixed(1),
+                x2: x2.toFixed(1),
+                y2: y2.toFixed(1),
+                stroke: segColor,
+                'stroke-width': strokeW,
+                'stroke-dasharray': dash,
+                'stroke-linecap': 'round',
+                opacity: baseOpacity
+              })
+            );
+          }
+
+          for (const pt of s.points) {
+            const cx = xForSeriesPoint(pt.roundIdx, s.canonical_id);
+            const cy = yForScore(pt.row.total_score);
+            const row = pt.row;
+            const ptColor = row.dq ? '#DC143C' : s.color;
+
+            markersLayer.push(
+              svgEl(
+                'g',
+                {
+                  class: 'chart-point-group',
+                  tabindex: '0',
+                  role: 'button',
+                  'aria-label': displayEntryLabel(row) + ' Round ' + pt.displayLabel + ': ' + row.total_score.toFixed(2),
+                  onMouseenter: () => showTooltipAtSvgCoords(cx, cy, row, pt.displayLabel, ptColor),
+                  onMouseleave: hidePointTooltip,
+                  onFocus: () => showTooltipAtSvgCoords(cx, cy, row, pt.displayLabel, ptColor),
+                  onBlur: hidePointTooltip,
+                  onClick: (e) => {
+                    e.stopPropagation();
+                    setActiveRoundIndex(pt.roundIdx);
+                    state.selectedCanonicalId = s.canonical_id;
+                    if (row.dq) state.openDqIds.add(s.canonical_id);
+                    renderAll();
+                  },
+                  onKeydown: (e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setActiveRoundIndex(pt.roundIdx);
+                      state.selectedCanonicalId = s.canonical_id;
+                      if (row.dq) state.openDqIds.add(s.canonical_id);
+                      renderAll();
+                    }
+                  }
+                },
+                svgEl('circle', { cx: cx, cy: cy, r: '12', fill: 'transparent' }),
+                buildMarkerShape(cx, cy, row, ptColor, isSelected)
+              )
+            );
+          }
+        }
+
+        contentLayers.push(linesLayer, markersLayer);
+      }
+
+      const svgRoot = svgEl(
+        'svg',
+        {
+          class: 'chart-svg',
+          viewBox: `0 0 ${W} ${H}`,
+          role: 'img',
+          'aria-label': 'Score progression chart with passing bar at ' + passingBar.toFixed(1)
+        },
+        defs,
+        bgRect,
+        passZone,
+        yTicks,
+        barGroup,
+        contentLayers
+      );
+
+      const existingSvg = stage.querySelector('svg');
+      if (existingSvg) stage.removeChild(existingSvg);
+      stage.insertBefore(svgRoot, tooltip);
+
+      const legendEl = document.getElementById('chart-legend');
+      const pills = state.trace.series.map(s => {
+        const label = displaySeriesLabel(s, state.activeRoundIdx);
+        const scoresSummary = s.points.map(p => p.row.dq ? 'DQ' : p.row.total_score.toFixed(2)).join('→');
+        const isSel = state.selectedCanonicalId === s.canonical_id;
+        return h(
+          'button',
+          {
+            type: 'button',
+            className: 'legend-pill',
+            dataset: {
+              selected: String(isSel),
+              dq: String(s.latest_dq),
+              series: s.dom_key
+            },
+            onClick: () => {
+              state.selectedCanonicalId = s.canonical_id;
+              if (s.latest_dq) state.openDqIds.add(s.canonical_id);
+              renderAll();
+            }
+          },
+          s.latest_dq
+            ? h('span', { className: 'lb-swatch dq-diamond', style: { background: '#DC143C' } })
+            : (s.latest_stalled
+                ? h('span', { className: 'lb-swatch stall-ring', style: { color: s.color } })
+                : h('span', { className: 'lb-swatch', style: { background: s.color } })),
+          h('span', { className: 'legend-pill-label' }, label),
+          h('span', { style: { color: '#6F7785' } }, scoresSummary)
+        );
+      });
+
+      const keyLegend = h(
+        'div',
+        { className: 'legend-markers' },
+        h('span', { style: { color: '#FFD60A' } }, '● Bar >=' + passingBar.toFixed(1)),
+        h('span', { style: { color: '#FBBF24' } }, '◌ Stalled'),
+        h('span', { style: { color: '#FF6B86' } }, '✕ DQ')
+      );
+
+      clearAndMount(legendEl, h('div', { className: 'legend-series' }, pills), keyLegend);
+    }
+
+    /* Weighted Axis Breakdown: Proportional Labeled Weight Chips + RAW · WEIGHTED Notation + Mobile Compare Default */
+    function renderAxisBreakdown() {
+      const rnd = state.trace.rounds[state.activeRoundIdx];
+      const weightEntries = Object.entries(rnd.weights);
+      const effectiveView = getEffectiveAxisView();
+
+      document.getElementById('axis-view-cards').dataset.active = String(effectiveView === 'cards');
+      document.getElementById('axis-view-compare').dataset.active = String(effectiveView === 'compare');
+      document.getElementById('axis-view-matrix').dataset.active = String(effectiveView === 'matrix');
+
+      const stripEl = document.getElementById('weight-strip');
+      const contentEl = document.getElementById('axes-content');
+
+      if (!rnd.hasAxes || weightEntries.length === 0) {
+        document.getElementById('axes-subtitle').textContent =
+          'Round ' + rnd.displayLabel + ' · No rubric axis weights in payload';
+        stripEl.hidden = true;
+        clearAndMount(stripEl);
+        clearAndMount(
+          contentEl,
+          h(
+            'div',
+            { className: 'empty-note neutral' },
+            'No per-axis rubric breakdown was recorded in Round ' + rnd.displayLabel + ' — total scores are reported directly on the leaderboard.'
+          )
+        );
+        return;
+      }
+
+      stripEl.hidden = false;
+      document.getElementById('axes-subtitle').textContent =
+        'Round ' + rnd.displayLabel + ' · ' + rnd.preset + ' rubric · Raw (0–10) & weighted pts';
+
+      /* Proportional Labeled Weight Chips (Each chip's flex grow & bottom bar reflects its exact weight share) */
+      const maxW = Math.max(...weightEntries.map(([, w]) => w), 0.01);
+      const propChips = weightEntries.map(([axis, w]) =>
+        h(
+          'div',
+          {
+            className: 'weight-prop-chip',
+            style: { flex: Math.max(1, Math.round(w * 100)) + ' 1 130px' }
+          },
+          h('span', { className: 'weight-prop-name' }, axis),
+          h('span', { className: 'weight-prop-pct' }, formatPct(w)),
+          h('span', {
+            className: 'weight-prop-bar',
+            style: { width: Math.min(100, Math.round((w / maxW) * 100)) + '%' },
+            'aria-hidden': 'true'
+          })
+        )
+      );
+
+      clearAndMount(stripEl, h('div', { className: 'weight-prop-row' }, propChips));
+
+      if (effectiveView === 'compare') {
+        const selRow = rnd.leaderboard.find(r => r.canonical_id === state.selectedCanonicalId) || rnd.leaderboard[0];
+        const cleanRows = rnd.leaderboard.filter(r => !r.dq);
+        const selColor = selRow ? colorForRow(selRow) : '#FFD60A';
+
+        const pickerPills = rnd.leaderboard.map(row =>
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'filter-pill',
+              dataset: { active: String(selRow && selRow.canonical_id === row.canonical_id), series: row.dom_key },
+              onClick: () => {
+                state.selectedCanonicalId = row.canonical_id;
+                renderAll();
+              }
+            },
+            '#' + row.rank + ' ' + displayEntryLabel(row)
+          )
+        );
+
+        const isCompactCompare = window.innerWidth <= 520;
+        const compRows = weightEntries.map(([axis, w]) => {
+          const selRaw = selRow ? Number(selRow.axes[axis] ?? 0) : 0;
+          const selPts = (selRow && !selRow.dq) ? selRaw * w : 0;
+          const fieldAvg = cleanRows.length > 0
+            ? cleanRows.reduce((acc, r) => acc + Number(r.axes[axis] ?? 0), 0) / cleanRows.length
+            : 0;
+
+          return h(
+            'div',
+            { className: 'axis-entry-row', style: { cursor: 'default' } },
+            h(
+              'span',
+              { className: 'axis-entry-label', style: { overflowWrap: 'normal', wordBreak: 'normal' } },
+              h('span', { style: { fontWeight: '600', overflowWrap: 'anywhere' } }, axis),
+              h('span', { style: { color: '#FFD60A', fontSize: '10.5px', whiteSpace: 'nowrap', flex: 'none' } }, formatPct(w))
+            ),
+            h(
+              'div',
+              { className: 'axis-bar-track', 'aria-hidden': 'true' },
+              h('div', {
+                className: 'axis-bar-fill',
+                style: { width: Math.max(0, Math.min(100, selRaw * 10)) + '%', background: selColor }
+              }),
+              cleanRows.length > 0
+                ? h('div', {
+                    className: 'lb-bar-threshold',
+                    style: { left: Math.max(0, Math.min(100, fieldAvg * 10)) + '%', background: '#ECEEF2' }
+                  })
+                : null
+            ),
+            h(
+              'span',
+              { className: 'axis-entry-nums' },
+              h('span', { className: 'axis-raw' }, selRaw.toFixed(1)),
+              h('span', { className: 'axis-dot-sep' }, '·'),
+              h(
+                'span',
+                { className: 'axis-contrib' + (selRow && selRow.dq ? ' dq-zero' : '') },
+                selRow && selRow.dq
+                  ? '0.00 DQ'
+                  : selPts.toFixed(2) + ' pts' + (isCompactCompare ? '' : ' (avg ' + fieldAvg.toFixed(1) + ')')
+              )
+            )
+          );
+        });
+
+        clearAndMount(
+          contentEl,
+          h('div', { className: 'compare-picker', role: 'group', 'aria-label': 'Select entry to compare' }, pickerPills),
+          h(
+            'div',
+            { className: 'axis-card' },
+            h(
+              'div',
+              { className: 'axis-card-head' },
+              h(
+                'span',
+                { className: 'axis-name' },
+                (selRow ? displayEntryLabel(selRow) : '—') + ' vs Field Clean Avg'
+              ),
+              h('span', { className: 'axis-weight-tag' }, 'Total ' + (selRow ? selRow.total_score.toFixed(2) : '0.00') + ' / 10')
+            ),
+            h(
+              'div',
+              { className: 'axis-col-subhead' },
+              h('span', null, 'Axis · Weight'),
+              h('span', null, 'Raw · Weighted (vs Field Avg)')
+            ),
+            h('div', { className: 'axis-rows' }, compRows)
+          )
+        );
+        return;
+      }
+
+      if (effectiveView === 'matrix') {
+        const thead = h(
+          'thead',
+          null,
+          h(
+            'tr',
+            null,
+            h('th', null, state.unmasked ? 'Competitor' : 'Entry'),
+            weightEntries.map(([axis, w]) =>
+              h('th', null, axis + ' (' + formatPct(w) + ')')
+            ),
+            h('th', null, 'Weighted Total')
+          )
+        );
+        const tbody = h(
+          'tbody',
+          null,
+          rnd.leaderboard.map(row => {
+            const isSel = state.selectedCanonicalId === row.canonical_id;
+            return h(
+              'tr',
+              {
+                className: isSel ? 'matrix-row-sel' : '',
+                tabindex: '0',
+                style: { cursor: 'pointer' },
+                onClick: () => {
+                  state.selectedCanonicalId = row.canonical_id;
+                  renderAll();
+                },
+                onKeydown: (e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    state.selectedCanonicalId = row.canonical_id;
+                    renderAll();
+                  }
+                }
+              },
+              h(
+                'td',
+                { style: { fontWeight: '600', overflowWrap: 'anywhere' } },
+                '#' + row.rank + ' ' + displayEntryLabel(row) + (row.dq ? ' [DQ]' : '')
+              ),
+              weightEntries.map(([axis, w]) => {
+                const raw = Number(row.axes[axis] ?? 0);
+                const contrib = row.dq ? 0 : raw * w;
+                return h(
+                  'td',
+                  null,
+                  raw.toFixed(1),
+                  h(
+                    'span',
+                    { style: { color: row.dq ? '#FF6B86' : '#6F7785', marginLeft: '5px', fontSize: '11px' } },
+                    row.dq ? '· 0.00 DQ' : '· ' + contrib.toFixed(2) + ' pts'
+                  )
+                );
+              }),
+              h(
+                'td',
+                { style: { fontWeight: '700', color: row.dq ? '#FF6B86' : (row.passed_bar ? '#FFD60A' : '#ECEEF2') } },
+                row.total_score.toFixed(2)
+              )
+            );
+          })
+        );
+        clearAndMount(contentEl, h('div', { className: 'matrix-wrap' }, h('table', { className: 'matrix-table' }, thead, tbody)));
+        return;
+      }
+
+      /* Axis Cards with Explicit RAW · WEIGHTED Header & Consistent Entry Identity Colors */
+      const cards = weightEntries.map(([axis, weight]) => {
+        const maxPts = weight * 10;
+
+        const entryRows = rnd.leaderboard.map(row => {
+          const rawScore = Number(row.axes[axis] ?? 0);
+          const weightedPts = row.dq ? 0 : rawScore * weight;
+          const isSel = state.selectedCanonicalId === row.canonical_id;
+          const seriesColor = colorForRow(row);
+          const barColor = row.dq ? 'rgba(220, 20, 60, 0.55)' : seriesColor;
+
+          return h(
+            'div',
+            {
+              className: 'axis-entry-row',
+              tabindex: '0',
+              role: 'button',
+              dataset: {
+                selected: String(isSel),
+                dq: String(row.dq),
+                series: row.dom_key
+              },
+              'aria-label': axis + ' — ' + displayEntryLabel(row) + ': ' + rawScore.toFixed(1) + ' raw, ' + weightedPts.toFixed(2) + ' weighted pts',
+              onClick: () => {
+                state.selectedCanonicalId = row.canonical_id;
+                renderAll();
+              },
+              onKeydown: (e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  state.selectedCanonicalId = row.canonical_id;
+                  renderAll();
+                }
+              }
+            },
+            h(
+              'span',
+              { className: 'axis-entry-label' },
+              swatchForRow(row, seriesColor),
+              displayEntryLabel(row)
+            ),
+            h(
+              'div',
+              { className: 'axis-bar-track', 'aria-hidden': 'true' },
+              h('div', {
+                className: 'axis-bar-fill',
+                style: { width: Math.max(0, Math.min(100, rawScore * 10)) + '%', background: barColor }
+              }),
+              h('div', {
+                className: 'lb-bar-threshold',
+                style: { left: Math.max(0, Math.min(100, rnd.passing_score * 10)) + '%' }
+              })
+            ),
+            h(
+              'span',
+              { className: 'axis-entry-nums' },
+              h('span', { className: 'axis-raw' }, rawScore.toFixed(1)),
+              h('span', { className: 'axis-dot-sep' }, '·'),
+              h(
+                'span',
+                { className: 'axis-contrib' + (row.dq ? ' dq-zero' : '') },
+                row.dq ? '0.00 DQ' : weightedPts.toFixed(2) + ' pts'
+              )
+            )
+          );
+        });
+
+        return h(
+          'div',
+          { className: 'axis-card' },
+          h(
+            'div',
+            { className: 'axis-card-head' },
+            h('span', { className: 'axis-name' }, axis),
+            h('span', { className: 'axis-weight-tag' }, 'w=' + formatWeightDec(weight) + ' · max ' + maxPts.toFixed(2))
+          ),
+          h(
+            'div',
+            { className: 'axis-col-subhead' },
+            h('span', null, 'Entry'),
+            h('span', null, 'Raw · Weighted')
+          ),
+          h('div', { className: 'axis-rows' }, entryRows)
+        );
+      });
+
+      const colsMode = (weightEntries.length === 2 || weightEntries.length === 4) ? '2' : '3';
+      clearAndMount(contentEl, h('div', { className: 'axis-cards-grid', dataset: { cols: colsMode } }, cards));
+    }
+
+    /* Masonry-Balanced & Single-Badge-Tier Judge Defects & Stolen-Ideas Diff Panel */
+    function renderDiffItem(item) {
+      return h(
+        'li',
+        { className: 'diff-item status-' + item.status },
+        h(
+          'div',
+          { className: 'diff-text' },
+          item.tag ? h('span', { className: 'diff-inline-pill ' + item.status }, item.tag) : null,
+          h('span', { className: 'diff-text-body' }, item.text)
+        )
+      );
+    }
+
+    function renderDiffPanel() {
+      const rounds = state.trace.rounds;
+      const rIdx = state.activeRoundIdx;
+      const rnd = rounds[rIdx];
+
+      const diffSub = document.getElementById('diff-subtitle');
+      if (rIdx > 0) {
+        diffSub.textContent = 'Round ' + rounds[rIdx - 1].displayLabel + ' → Round ' + rnd.displayLabel;
+      } else {
+        diffSub.textContent = 'Round ' + rnd.displayLabel + ' Baseline';
+      }
+
+      const entryDiffs = rnd.leaderboard.map(row => ({
+        row: row,
+        diff: computeEntryRoundDiff(rIdx, row)
+      }));
+
+      let totalResolved = 0;
+      let totalPersisting = 0;
+      let totalNew = 0;
+      let totalAdopted = 0;
+
+      for (const { diff } of entryDiffs) {
+        for (const d of diff.resolvedDefects) {
+          if (d.status === 'resolved') totalResolved++;
+        }
+        for (const d of diff.defects) {
+          if (d.status === 'persisting') totalPersisting++;
+          else if (d.status === 'new') totalNew++;
+        }
+        for (const idea of diff.adoptedIdeas) {
+          if (idea.status === 'adopted') totalAdopted++;
+        }
+      }
+
+      const summarySlot = document.getElementById('diff-summary-slot');
+      const totalHistoryItems = entryDiffs.reduce(
+        (acc, x) => acc + x.diff.resolvedDefects.length + x.diff.adoptedIdeas.length,
+        0
+      );
+
+      if (rIdx > 0) {
+        clearAndMount(
+          summarySlot,
+          h(
+            'div',
+            { className: 'diff-summary-quiet' },
+            totalNew > 0 ? h('span', { style: { color: 'var(--crimson-ink)' } }, totalNew + ' new') : null,
+            totalPersisting > 0 ? h('span', { style: { color: 'var(--amber-ink)' } }, totalPersisting + ' persisting') : null,
+            h('span', null, totalResolved + ' resolved · ' + totalAdopted + ' adopted'),
+            totalHistoryItems > 0
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'btn quiet',
+                    'aria-pressed': String(state.expandAllHistory),
+                    onClick: () => {
+                      state.expandAllHistory = !state.expandAllHistory;
+                      renderDiffPanel();
+                    }
+                  },
+                  state.expandAllHistory ? 'Collapse Resolved' : 'Show Resolved (' + totalHistoryItems + ')'
+                )
+              : null
+          )
+        );
+      } else {
+        clearAndMount(
+          summarySlot,
+          h('span', { className: 'diff-summary-quiet' }, 'Initial Round Snapshot')
+        );
+      }
+
+      if (state.diffFilterId !== 'ALL' && !rnd.leaderboard.some(r => r.canonical_id === state.diffFilterId)) {
+        state.diffFilterId = 'ALL';
+      }
+
+      const filterButtons = [
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'filter-pill',
+            dataset: { active: String(state.diffFilterId === 'ALL') },
+            onClick: () => {
+              state.diffFilterId = 'ALL';
+              renderDiffPanel();
+            }
+          },
+          'All (' + rnd.leaderboard.length + ')'
+        ),
+        ...rnd.leaderboard.map(row =>
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'filter-pill',
+              dataset: { active: String(state.diffFilterId === row.canonical_id), series: row.dom_key },
+              onClick: () => {
+                state.diffFilterId = state.diffFilterId === row.canonical_id ? 'ALL' : row.canonical_id;
+                state.selectedCanonicalId = row.canonical_id;
+                renderAll();
+              }
+            },
+            '#' + row.rank + ' ' + displayEntryLabel(row)
+          )
+        )
+      ];
+
+      const tabGroup = h(
+        'div',
+        { className: 'seg-group', role: 'group', 'aria-label': 'Diff content view' },
+        [
+          ['all', 'All'],
+          ['defects', 'Defects'],
+          ['ideas', 'Steal Ideas']
+        ].map(([key, label]) =>
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'seg-btn',
+              dataset: { active: String(state.diffTab === key) },
+              onClick: () => {
+                state.diffTab = key;
+                renderDiffPanel();
+              }
+            },
+            label
+          )
+        )
+      );
+
+      clearAndMount(
+        document.getElementById('diff-toolbar'),
+        h('div', { className: 'filter-pills', role: 'group', 'aria-label': 'Filter diff entries' }, filterButtons),
+        tabGroup
+      );
+
+      const visibleDiffs = state.diffFilterId === 'ALL'
+        ? entryDiffs
+        : entryDiffs.filter(item => item.row.canonical_id === state.diffFilterId);
+
+      const showDefects = state.diffTab === 'all' || state.diffTab === 'defects';
+      const showIdeas = state.diffTab === 'all' || state.diffTab === 'ideas';
+      const isNarrowViewport = window.innerWidth <= 760;
+
+      const selEntryHasDefects = entryDiffs.find(x => x.row.canonical_id === state.selectedCanonicalId)?.diff.defects.length > 0;
+      const mobilePrimaryDiffId = selEntryHasDefects
+        ? state.selectedCanonicalId
+        : (entryDiffs.find(x => x.diff.defects.length > 0)?.row.canonical_id || state.selectedCanonicalId);
+
+      const cardNodes = visibleDiffs.map(({ row, diff }) => {
+        const isTopWinner = row.rank === 1 && rnd.winner_reached && row.passed_bar;
+        const isSelected = state.selectedCanonicalId === row.canonical_id;
+        const label = displayEntryLabel(row);
+        const color = colorForRow(row);
+        const historyOpen = state.expandAllHistory || state.openHistoryCards.has(row.canonical_id);
+
+        const autoExpandMobile = (row.canonical_id === mobilePrimaryDiffId) || state.expandedMobileDiffIds.has(row.canonical_id);
+        const isCardCollapsed = isNarrowViewport && state.diffFilterId === 'ALL' && !autoExpandMobile;
+
+        const scoreStepText = diff.prevRow
+          ? 'R' + diff.prevRoundLabel + ' ' + (diff.prevRow.dq ? 'DQ' : diff.prevRow.total_score.toFixed(2)) +
+            ' → R' + rnd.displayLabel + ' ' + (row.dq ? 'DQ' : row.total_score.toFixed(2)) +
+            (!row.dq && row.score_delta !== null ? ' (' + formatSigned(row.score_delta) + ')' : '')
+          : 'R' + rnd.displayLabel + ' ' + row.total_score.toFixed(2) + ' / 10';
+
+        const trueResolvedCount = diff.resolvedDefects.filter(d => d.status === 'resolved').length;
+        const dqSupersededCount = diff.resolvedDefects.length - trueResolvedCount;
+
+        const activeDefectItems = diff.defects.map(renderDiffItem);
+        const resolvedDefectItems = diff.resolvedDefects.map(renderDiffItem);
+        const activeIdeaItems = diff.ideas.map(renderDiffItem);
+        const adoptedIdeaItems = diff.adoptedIdeas.map(renderDiffItem);
+
+        const cardHistoryTotal = (showDefects ? resolvedDefectItems.length : 0) + (showIdeas ? adoptedIdeaItems.length : 0);
+        const historySummaryParts = [];
+        if (showDefects && trueResolvedCount > 0) historySummaryParts.push(trueResolvedCount + ' resolved');
+        if (showDefects && dqSupersededCount > 0) historySummaryParts.push(dqSupersededCount + ' pre-DQ');
+        if (showIdeas && adoptedIdeaItems.length > 0) historySummaryParts.push(adoptedIdeaItems.length + ' prior ' + (adoptedIdeaItems.length === 1 ? 'nudge' : 'nudges'));
+
+        const historyToggleEl = cardHistoryTotal > 0
+          ? h(
+              'button',
+              {
+                type: 'button',
+                className: 'history-toggle-btn',
+                'aria-expanded': String(historyOpen),
+                onClick: () => {
+                  if (state.expandAllHistory) {
+                    state.expandAllHistory = false;
+                    state.openHistoryCards.delete(row.canonical_id);
+                  } else if (state.openHistoryCards.has(row.canonical_id)) {
+                    state.openHistoryCards.delete(row.canonical_id);
+                  } else {
+                    state.openHistoryCards.add(row.canonical_id);
+                  }
+                  renderDiffPanel();
+                }
+              },
+              h('span', null, (historyOpen ? '▾ Hide ' : '▸ Show ') + historySummaryParts.join(' · ')),
+              h('span', { style: { color: 'var(--ink-muted)' } }, 'R' + diff.prevRoundLabel)
+            )
+          : null;
+
+        const toggleMobileCard = () => {
+          if (isCardCollapsed) {
+            state.expandedMobileDiffIds.add(row.canonical_id);
+          } else {
+            state.expandedMobileDiffIds.delete(row.canonical_id);
+            if (state.selectedCanonicalId === row.canonical_id && visibleDiffs.length > 1) {
+              state.selectedCanonicalId = null;
+            }
+          }
+          renderAll();
+        };
+
+        return h(
+          'article',
+          {
+            className: 'diff-card',
+            dataset: {
+              winner: String(isTopWinner),
+              dq: String(row.dq),
+              selected: String(isSelected),
+              collapsed: String(isCardCollapsed),
+              series: row.dom_key
+            }
+          },
+          h(
+            'div',
+            {
+              className: 'diff-card-head',
+              tabindex: (isNarrowViewport && state.diffFilterId === 'ALL') ? '0' : null,
+              role: (isNarrowViewport && state.diffFilterId === 'ALL') ? 'button' : null,
+              'aria-expanded': (isNarrowViewport && state.diffFilterId === 'ALL') ? String(!isCardCollapsed) : null,
+              onClick: (isNarrowViewport && state.diffFilterId === 'ALL') ? toggleMobileCard : null,
+              onKeydown: (isNarrowViewport && state.diffFilterId === 'ALL')
+                ? (e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      toggleMobileCard();
+                    }
+                  }
+                : null
+            },
+            h(
+              'div',
+              { className: 'diff-card-ident' },
+              isNarrowViewport && state.diffFilterId === 'ALL'
+                ? h('span', { className: 'mono', style: { color: 'var(--gold)' } }, isCardCollapsed ? '▸' : '▾')
+                : null,
+              h('span', { className: 'mono', style: { color: '#6F7785', fontWeight: '700' } }, '#' + row.rank),
+              swatchForRow(row, color),
+              h('span', { className: 'diff-card-title' }, label),
+              row.dq
+                ? h('span', { className: 'dq-badge', style: { cursor: 'default', padding: '2px 6px' } }, 'DQ')
+                : statusBadgeForRow(row, isTopWinner)
+            ),
+            h(
+              'span',
+              { className: 'diff-card-score' },
+              isCardCollapsed
+                ? (diff.defects.length + (diff.defects.length === 1 ? ' defect · ' : ' defects · ') +
+                   diff.ideas.length + (diff.ideas.length === 1 ? ' idea' : ' ideas'))
+                : scoreStepText
+            )
+          ),
+          isCardCollapsed
+            ? null
+            : h(
+                'div',
+                { className: 'diff-card-body' },
+                showDefects
+                  ? h(
+                      'div',
+                      { className: 'diff-sect' },
+                      h(
+                        'div',
+                        { className: 'diff-sect-head' },
+                        h('span', null, 'Defects (' + diff.defects.length + ')'),
+                        trueResolvedCount > 0
+                          ? h('span', { style: { color: 'var(--emerald)' } }, trueResolvedCount + ' resolved')
+                          : (dqSupersededCount > 0
+                              ? h('span', { style: { color: 'var(--amber-ink)' } }, dqSupersededCount + ' pre-DQ')
+                              : null)
+                      ),
+                      diff.defects.length > 0
+                        ? h('ul', { className: 'diff-list' }, activeDefectItems)
+                        : h(
+                            'div',
+                            { className: row.dq ? 'empty-note neutral' : 'empty-note' },
+                            row.dq
+                              ? 'Disqualified by hard gate (no extra axis defects).'
+                              : 'Zero active defects in Round ' + rnd.displayLabel + '.'
+                          ),
+                      (historyOpen && resolvedDefectItems.length > 0)
+                        ? h('ul', { className: 'diff-list' }, resolvedDefectItems)
+                        : null
+                    )
+                  : null,
+                showIdeas
+                  ? h(
+                      'div',
+                      { className: 'diff-sect' },
+                      h(
+                        'div',
+                        { className: 'diff-sect-head' },
+                        h('span', null, 'Stolen Ideas (' + diff.ideas.length + ')')
+                      ),
+                      activeIdeaItems.length > 0
+                        ? h('ul', { className: 'diff-list' }, activeIdeaItems)
+                        : h('div', { className: 'empty-note neutral' }, 'No active cross-pollination nudges.'),
+                      (historyOpen && adoptedIdeaItems.length > 0)
+                        ? h('ul', { className: 'diff-list' }, adoptedIdeaItems)
+                        : null
+                    )
+                  : null,
+                historyToggleEl
+              )
+        );
+      });
+
+      /* Pack cards into 2 balanced independent columns on desktop (>1080px) so zero dead bottom voids appear */
+      const masonryEl = document.getElementById('diff-cards');
+      const useTwoCols = window.innerWidth > 1080 && cardNodes.length > 1;
+      masonryEl.dataset.single = String(!useTwoCols);
+
+      if (useTwoCols) {
+        const leftCol = [];
+        const rightCol = [];
+        cardNodes.forEach((node, idx) => {
+          if (idx % 2 === 0) leftCol.push(node);
+          else rightCol.push(node);
+        });
+        clearAndMount(
+          masonryEl,
+          h('div', { className: 'diff-col' }, leftCol),
+          h('div', { className: 'diff-col' }, rightCol)
+        );
+      } else {
+        clearAndMount(masonryEl, h('div', { className: 'diff-col' }, cardNodes));
+      }
+    }
+
+    function renderMarkdownDrawer() {
+      const rnd = state.trace.rounds[state.activeRoundIdx];
+      const mdText = state.unmasked ? rnd.unmasked_markdown : rnd.blind_markdown;
+
+      document.getElementById('md-subtitle').textContent =
+        'Round ' + rnd.displayLabel + ' · ' + (state.unmasked ? 'unmasked_markdown' : 'blind_markdown');
+
+      const drawer = document.getElementById('md-drawer');
+      const toggleBtn = document.getElementById('toggle-md-btn');
+      drawer.hidden = !state.showMarkdown;
+      toggleBtn.setAttribute('aria-expanded', String(state.showMarkdown));
+      toggleBtn.textContent = state.showMarkdown ? 'Hide Markdown' : 'Show Markdown';
+      document.getElementById('md-pre').textContent = mdText;
+    }
+
+    function readJsonFileObject(file, fromModal) {
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const text = typeof reader.result === 'string' ? reader.result : '';
+        const ok = ingestRawJsonText(text, file.name || 'Uploaded JSON', fromModal);
+        if (ok && fromModal) closePasteModal();
+      };
+      reader.onerror = () => {
+        handleValidationFailure(
+          { title: 'File Read Error', message: 'Unable to read dropped or selected file.', snippet: '' },
+          file.name || 'file',
+          fromModal
+        );
+      };
+      reader.readAsText(file);
+    }
+
+    const pasteBackdrop = document.getElementById('paste-backdrop');
+    const pasteTextarea = document.getElementById('paste-textarea');
+
+    function openPasteModal(triggerEl) {
+      state.lastModalTrigger = triggerEl || document.activeElement;
+      renderErrorIntoSlot(document.getElementById('paste-error-slot'), null, false);
+      pasteBackdrop.hidden = false;
+      setTimeout(() => pasteTextarea.focus(), 10);
+    }
+
+    function closePasteModal() {
+      pasteBackdrop.hidden = true;
+      if (state.lastModalTrigger && typeof state.lastModalTrigger.focus === 'function') {
+        state.lastModalTrigger.focus();
+      }
+      state.lastModalTrigger = null;
+    }
+
+    document.getElementById('unmask-toggle').addEventListener('click', () => {
+      state.unmasked = !state.unmasked;
+      renderAll();
+    });
+
+    document.getElementById('reset-sample-btn').addEventListener('click', () => {
+      const res = normalizeTracePayload(BUILTIN_SAMPLE_TRACE);
+      if (res.ok) {
+        state.unmasked = false;
+        activateTrace(res.trace, 'Built-in Sample', true);
+      }
+    });
+
+    document.getElementById('json-file-input').addEventListener('change', (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (file) readJsonFileObject(file, false);
+      e.target.value = '';
+    });
+
+    document.getElementById('modal-file-input').addEventListener('change', (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (file) readJsonFileObject(file, true);
+      e.target.value = '';
+    });
+
+    document.getElementById('open-paste-btn').addEventListener('click', (e) => openPasteModal(e.currentTarget));
+    document.getElementById('close-paste-btn').addEventListener('click', closePasteModal);
+    document.getElementById('cancel-paste-btn').addEventListener('click', closePasteModal);
+
+    pasteBackdrop.addEventListener('click', (e) => {
+      if (e.target === pasteBackdrop) closePasteModal();
+    });
+
+    document.getElementById('fill-sample-paste-btn').addEventListener('click', () => {
+      pasteTextarea.value = JSON.stringify(BUILTIN_SAMPLE_TRACE, null, 2);
+      renderErrorIntoSlot(document.getElementById('paste-error-slot'), null, false);
+      document.getElementById('paste-status-hint').textContent = 'Sample JSON inserted — click Validate & Load';
+      document.getElementById('paste-status-hint').style.color = 'var(--emerald)';
+    });
+
+    document.getElementById('apply-paste-btn').addEventListener('click', () => {
+      const ok = ingestRawJsonText(pasteTextarea.value, 'Pasted JSON', true);
+      if (ok) {
+        pasteTextarea.value = '';
+        closePasteModal();
+      }
+    });
+
+    pasteTextarea.addEventListener('keydown', (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        e.preventDefault();
+        document.getElementById('apply-paste-btn').click();
+      }
+    });
+
+    let pasteDebounceTimer = null;
+    pasteTextarea.addEventListener('input', () => {
+      if (pasteDebounceTimer) clearTimeout(pasteDebounceTimer);
+      pasteDebounceTimer = setTimeout(() => {
+        const hint = document.getElementById('paste-status-hint');
+        const raw = pasteTextarea.value.trim();
+        if (!raw) {
+          hint.textContent = 'Ctrl/Cmd + Enter to validate & load';
+          hint.style.color = 'var(--ink-muted)';
+          return;
+        }
+        const check = parseJsonSafely(raw);
+        if (!check.ok) {
+          hint.textContent = 'Syntax check: ' + check.error.title;
+          hint.style.color = 'var(--crimson-ink)';
+        } else {
+          const schemaCheck = normalizeTracePayload(check.value);
+          if (!schemaCheck.ok) {
+            hint.textContent = 'Schema check: ' + schemaCheck.error.message;
+            hint.style.color = 'var(--amber-ink)';
+          } else {
+            const rLen = schemaCheck.trace.rounds.length;
+            hint.textContent = 'Valid JSON trace (' + rLen + (rLen === 1 ? ' round' : ' rounds') + ') — ready to load';
+            hint.style.color = 'var(--emerald)';
+            renderErrorIntoSlot(document.getElementById('paste-error-slot'), null, false);
+          }
+        }
+      }, 150);
+    });
+
+    /* Axis View Switcher */
+    document.getElementById('axis-view-cards').addEventListener('click', () => {
+      state.axisView = 'cards';
+      state.axisViewUserChosen = true;
+      renderAxisBreakdown();
+    });
+    document.getElementById('axis-view-compare').addEventListener('click', () => {
+      state.axisView = 'compare';
+      state.axisViewUserChosen = true;
+      renderAxisBreakdown();
+    });
+    document.getElementById('axis-view-matrix').addEventListener('click', () => {
+      state.axisView = 'matrix';
+      state.axisViewUserChosen = true;
+      renderAxisBreakdown();
+    });
+
+    document.getElementById('toggle-md-btn').addEventListener('click', () => {
+      state.showMarkdown = !state.showMarkdown;
+      renderMarkdownDrawer();
+    });
+
+    document.getElementById('copy-md-btn').addEventListener('click', () => {
+      const rnd = state.trace.rounds[state.activeRoundIdx];
+      const text = state.unmasked ? rnd.unmasked_markdown : rnd.blind_markdown;
+      const btn = document.getElementById('copy-md-btn');
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(() => {
+          btn.textContent = 'Copied';
+          setTimeout(() => { btn.textContent = 'Copy Markdown'; }, 1400);
+        }).catch(() => {
+          state.showMarkdown = true;
+          renderMarkdownDrawer();
+        });
+      } else {
+        state.showMarkdown = true;
+        renderMarkdownDrawer();
+      }
+    });
+
+    /* File-Only Drag-and-Drop (Never Hijacks Plain-Text Drag Editing Inside Textarea) */
+    let dragDepth = 0;
+    const dropVeil = document.getElementById('drop-veil');
+    const modalDropzone = document.getElementById('modal-dropzone');
+
+    function eventHasFiles(e) {
+      if (!e.dataTransfer) return false;
+      const types = Array.from(e.dataTransfer.types || []);
+      return types.includes('Files') || (e.dataTransfer.files && e.dataTransfer.files.length > 0);
+    }
+
+    window.addEventListener('dragenter', (e) => {
+      if (!eventHasFiles(e)) return;
+      e.preventDefault();
+      dragDepth++;
+      if (pasteBackdrop.hidden) dropVeil.hidden = false;
+      else modalDropzone.dataset.dragover = 'true';
+    });
+
+    window.addEventListener('dragover', (e) => {
+      if (!eventHasFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    });
+
+    window.addEventListener('dragleave', (e) => {
+      if (dragDepth <= 0) return;
+      e.preventDefault();
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) {
+        dropVeil.hidden = true;
+        modalDropzone.dataset.dragover = 'false';
+      }
+    });
+
+    window.addEventListener('drop', (e) => {
+      const dt = e.dataTransfer;
+      if (!dt || !dt.files || dt.files.length === 0) return;
+      e.preventDefault();
+      dragDepth = 0;
+      dropVeil.hidden = true;
+      modalDropzone.dataset.dragover = 'false';
+      readJsonFileObject(dt.files[0], !pasteBackdrop.hidden);
+    });
+
+    /* Responsive Media Listeners for Masonry Columns, Mobile Accordion & Mobile Compare Default */
+    const chartStageEl = document.getElementById('chart-stage');
+    if (typeof ResizeObserver === 'function' && chartStageEl) {
+      let lastObservedW = 0;
+      const ro = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const w = Math.floor(entry.contentRect.width);
+          if (w > 0 && Math.abs(w - lastObservedW) >= 2) {
+            lastObservedW = w;
+            if (state.trace) renderProgressionChart();
+          }
+        }
+      });
+      ro.observe(chartStageEl);
+    }
+
+    window.addEventListener('resize', () => {
+      if (state.trace) {
+        renderAxisBreakdown();
+        renderDiffPanel();
+      }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !pasteBackdrop.hidden) {
+        e.preventDefault();
+        closePasteModal();
+        return;
+      }
+      const tag = e.target && e.target.tagName ? e.target.tagName.toLowerCase() : '';
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || !pasteBackdrop.hidden) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.key === 'u' || e.key === 'U') {
+        e.preventDefault();
+        state.unmasked = !state.unmasked;
+        renderAll();
+      } else if (e.key === 'p' || e.key === 'P') {
+        e.preventDefault();
+        openPasteModal(document.getElementById('open-paste-btn'));
+      } else if (e.key >= '1' && e.key <= '9') {
+        const idx = Number(e.key) - 1;
+        if (state.trace && idx < state.trace.rounds.length) {
+          e.preventDefault();
+          setActiveRoundIndex(idx);
+          renderAll();
+        }
+      }
+    });
+
+    const initial = normalizeTracePayload(BUILTIN_SAMPLE_TRACE);
+    if (initial.ok) {
+      activateTrace(initial.trace, 'Built-in Sample', true);
+    }
+  })();
+  </script>
+</body>
+</html>

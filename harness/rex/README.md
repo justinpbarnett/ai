@@ -8,6 +8,7 @@ Zero-bloat, native Rex terminal orchestration for multi-track agent workflows. N
 | --- | --- | --- |
 | OSC 7501 emitter | `harness/rex/rex-osc-status` | `~/.local/bin/rex-osc-status` |
 | Track spawner / fleet CLI | `harness/rex/rex-spawn-track` | `~/.local/bin/rex-spawn-track` |
+| Event-driven Chief bridge | `harness/rex/rex-chief-bridge` | `~/.local/bin/rex-chief-bridge` |
 | Rex config + actions + binds | `harness/rex/init.lua` | `~/.config/rex/init.lua` |
 | Chief orchestration instructions | `harness/agents/chief/agent.md` | `~/.gemini/config/agents/chief/agent.md` |
 
@@ -77,7 +78,18 @@ rex-osc-status --clear
 - `REX_DEFAULT_AGENT`: default interactive agent for `rex-spawn-track` when no command follows `--` (default: `agyy` → `agy --dangerously-skip-permissions`).
 - `REX_REMOTE_HOSTS`: comma- or space-separated remote Rex host labels included by `rex-spawn-track --status`.
 
-### 5. Attention Log (`attention.jsonl`)
+### 5. Chief Auto-Wakeup Bridge (`rex-chief-bridge`)
+
+Streams `rex events --all --json` and sends a compact `[rex-event]` wakeup into `$REX_CHIEF_WINDOW` whenever any non-chief pane transitions `working -> done|blocked|error` or `unset|idle -> blocked|error` (buffering in `~/.local/state/rex/chief_inbox.jsonl` if Chief is `working` and flushing in a single batch once Chief settles):
+
+```sh
+rex-chief-bridge start            # start detached daemon (PID/log in ~/.local/state/rex/)
+rex-chief-bridge status           # show live PID, chief block, tracked panes, delivered count
+rex-chief-bridge stop             # stop daemon cleanly
+rex-chief-bridge install-launchd  # write ~/Library/LaunchAgents/com.rex.chief-bridge.plist (--load to activate)
+```
+
+### 6. Attention Log (`attention.jsonl`)
 
 `rex 1.0.1` executes `rex.on(...)` event listeners via `rex do`:
 

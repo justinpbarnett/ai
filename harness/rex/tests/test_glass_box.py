@@ -19,6 +19,7 @@ import pytest
 REX_DIR = Path(__file__).resolve().parents[1]
 OSC_SCRIPT = REX_DIR / "rex-osc-status"
 SPAWN_SCRIPT = REX_DIR / "rex-spawn-track"
+BRIDGE_SCRIPT = REX_DIR / "rex-chief-bridge"
 INIT_LUA = REX_DIR / "init.lua"
 CHIEF_MD = REX_DIR.parent / "agents" / "chief" / "agent.md"
 
@@ -35,6 +36,7 @@ def _load_script(name: str, path: Path) -> ModuleType:
 
 osc_mod = _load_script("rex_osc_status", OSC_SCRIPT)
 spawn_mod = _load_script("rex_spawn_track", SPAWN_SCRIPT)
+bridge_mod = _load_script("rex_chief_bridge", BRIDGE_SCRIPT)
 
 
 def _decode_osc(seq: str) -> dict[str, str]:
@@ -462,6 +464,175 @@ def test_default_agent_agyy_and_override(monkeypatch: pytest.MonkeyPatch) -> Non
     assert spawn_mod._resolve_command(["-i", "fix bug"], agent="agyy") == [
         "agy", "--dangerously-skip-permissions", "-i", "fix bug",
     ]
+
+
+def _status_ev(sid: str, bid: str, state: str, *, app: str = "agyy", msg: str = "") -> str:
+    return json.dumps({
+        "type": "session_event",
+        "payload": {
+            "session_id": sid,
+            "event": {
+                "type": "block_event",
+                "payload": {
+                    "block_id": bid,
+                    "creator_name": "com.superlogical.terminal",
+                    "name": "program_status_changed",
+                    "payload": {
+                        "id": "",
+                        "record": {"state": state, "app": app, "effective_app": app, "msg": msg, "updated_at": "2026-12-08T09:00:00Z"},
+                        "reason": "report",
+                    },
+                },
+            },
+        },
+    })
+
+
+def _exit_ev(sid: str, bid: str, exit_code: int, error: str = "") -> str:
+    payload: dict[str, Any] = {"exit_code": exit_code}
+    if error:
+        payload["error"] = error
+    return json.dumps({
+        "type": "session_event",
+        "payload": {
+            "session_id": sid,
+            "event": {
+                "type": "block_event",
+                "payload": {
+                    "block_id": bid,
+                    "creator_name": "com.superlogical.terminal",
+                    "name": "child_exited",
+                    "payload": payload,
+                },
+            },
+        },
+    })
+
+
+class _FakeRexClient:
+    def __init__(self, states: dict[str, str]) -> None:
+        self.states = dict(states)
+        self.deliveries: list[tuple[str, str, str]] = []
+
+    def fetch_topology(self) -> dict[str, Any]:
+        return {
+            "block:chief": bridge_mod.BlockMeta("session:1", "work", "window:c", "chief", "block:chief"),
+            "block:chief2": bridge_mod.BlockMeta("session:1", "work", "window:c", "chief", "block:chief2"),
+            "block:w1": bridge_mod.BlockMeta("session:1", "work", "window:w1", "PROJ-1", "block:w1"),
+            "block:w2": bridge_mod.BlockMeta("session:1", "work", "window:w2", "PROJ-2", "block:w2"),
+        }
+
+    def get_program_state(self, session_id: str, block_id: str) -> str:
+        return self.states.get(block_id, "unset")
+
+    def deliver(self, session_id: str, block_id: str, text: str) -> None:
+        self.deliveries.append((session_id, block_id, text))
+
+
+def test_bridge_self_loop_transitions_and_debounce(tmp_path: Path) -> None:
+    now = [100.0]
+    client = _FakeRexClient({"block:chief": "idle", "block:chief2": "idle", "block:w1": "idle", "block:w2": "done"})
+    eng = bridge_mod.BridgeEngine(
+        chief_target="chief",
+        client=client,
+        inbox_path=tmp_path / "inbox.jsonl",
+        clock=lambda: now[0],
+    )
+    eng.refresh_topology(seed_states=True)
+
+    # Self-loop guard: chief & sibling pane in chief window NEVER trigger deliveries
+    eng.handle_ndjson_line(_status_ev("session:1", "block:chief", "working"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:chief", "done", msg="chief done"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:chief2", "blocked", msg="pane 2"))
+    assert client.deliveries == []
+
+    # Noise transitions ignored: done->done, idle->working, idle->idle
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "done", msg="repeat"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "idle"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working", msg="running"))
+    assert client.deliveries == []
+
+    # Meaningful transition: working -> done fires
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="Tests green"))
+    assert len(client.deliveries) == 1
+    assert "[rex-event] work/PROJ-1 (block:w1) working->done (agyy): Tests green." in client.deliveries[0][2]
+
+    # Debounce within 15s deduplicates identical (block, state, msg) even if re-triggered via working
+    now[0] += 5.0
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="Tests green"))
+    assert len(client.deliveries) == 1
+
+    # After 15s expires, fires again
+    now[0] += 16.0
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="Tests green"))
+    assert len(client.deliveries) == 2
+
+    # Non-OSC child_exited non-zero from working/idle fires error, and zero exit after done does NOT double-fire
+    eng.handle_ndjson_line(_exit_ev("session:1", "block:w1", 0))
+    assert len(client.deliveries) == 2
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "working"))
+    eng.handle_ndjson_line(_exit_ev("session:1", "block:w2", 2, "exit status 2"))
+    assert len(client.deliveries) == 3
+    assert "working->error" in client.deliveries[2][2]
+
+    # unset/idle -> blocked also fires cleanly
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w_new", "blocked", msg="Auth needed"))
+    assert len(client.deliveries) == 4
+    assert "unset->blocked" in client.deliveries[3][2]
+
+
+def test_bridge_queues_when_chief_working_and_batches_on_settle(tmp_path: Path) -> None:
+    now = [200.0]
+    inbox = tmp_path / "inbox.jsonl"
+    client = _FakeRexClient({"block:chief": "working", "block:w1": "working", "block:w2": "idle"})
+    eng = bridge_mod.BridgeEngine(chief_target="chief", client=client, inbox_path=inbox, clock=lambda: now[0])
+    eng.refresh_topology(seed_states=True)
+
+    # While Chief is working, buffer events instead of injecting mid-turn
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="PR ready"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "blocked", msg="Approve bash?"))
+    assert client.deliveries == []
+    assert len(eng.pending) == 2
+    assert len(inbox.read_text(encoding="utf-8").splitlines()) == 2
+
+    # Chief finishes -> 1.5s settle delay before flush
+    client.states["block:chief"] = "done"
+    eng.handle_ndjson_line(_status_ev("session:1", "block:chief", "done"))
+    assert eng.flush_due_at == pytest.approx(201.5)
+    now[0] = 201.0
+    eng.maybe_flush()
+    assert client.deliveries == []
+
+    # Chief starts another turn before settle expires -> cancels flush
+    client.states["block:chief"] = "working"
+    eng.handle_ndjson_line(_status_ev("session:1", "block:chief", "working"))
+    assert eng.flush_due_at is None
+    now[0] = 205.0
+    eng.maybe_flush()
+    assert client.deliveries == []
+
+    # Chief finishes again and settles >= 1.5s -> single batched delivery
+    client.states["block:chief"] = "done"
+    eng.handle_ndjson_line(_status_ev("session:1", "block:chief", "done"))
+    now[0] = 206.6
+    eng.maybe_flush()
+    assert len(client.deliveries) == 1
+    msg = client.deliveries[0][2]
+    assert msg.startswith("[rex-events] (2 updates)")
+    assert "work/PROJ-1 (block:w1) working->done" in msg
+    assert "work/PROJ-2 (block:w2) idle->blocked" in msg
+    assert eng.pending == []
+
+
+def test_bridge_backoff_and_launchd_no_personal_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    assert [bridge_mod.compute_backoff(i) for i in range(6)] == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0]
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    assert bridge_mod.cmd_install_launchd(chief_target="chief", load=False) == 0
+    plist = tmp_path / "Library" / "LaunchAgents" / f"{bridge_mod.LAUNCHD_LABEL}.plist"
+    assert plist.is_file()
 
 
 def test_init_lua_syntax_and_definitions() -> None:

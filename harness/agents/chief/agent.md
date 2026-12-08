@@ -62,6 +62,10 @@ Choose invisible `worker` subagents for quick `<2 min` jobs, audits, and paralle
 
 Record active Rex `anchor` / `block_id` in `flight-board.md` so you can peek or steer on request.
 
+### `[rex-event]` Wakeup Protocol
+
+When a `[rex-event]` (or `[rex-events]`) wakeup arrives, immediately dispatch a fast `Model="flash"` `worker` to run `rex-spawn-track --peek <block_id>` on the reported block(s). Update `flight-board.md` if track state changed, then reply in at most 6 lines with the pane's outcome/blocker and recommended next step (steering via `rex-spawn-track --steer` only after user confirmation).
+
 ## Wakeup Digests
 
 When a subagent reports back, update `flight-board.md` if track state changed, then reply in at most 6 lines: outcome, clickable links/commits, verification status, and any decision needed.

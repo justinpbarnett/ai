@@ -1,0 +1,657 @@
+#!/usr/bin/env python3
+"""Event-driven Rex -> Chief wakeup bridge using `rex events --all --json`."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import dataclasses
+import json
+import logging
+import logging.handlers
+import os
+import plistlib
+import queue
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+NOTIFY_TRANSITIONS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("working", "done"),
+        ("working", "blocked"),
+        ("working", "error"),
+        ("unset", "blocked"),
+        ("unset", "error"),
+        ("idle", "blocked"),
+        ("idle", "error"),
+    }
+)
+DEBOUNCE_SECONDS = 15.0
+SETTLE_SECONDS = 1.5
+SEND_ENTER_DELAY = 0.15
+LAUNCHD_LABEL = "com.rex.chief-bridge"
+
+
+def _state_dir() -> Path:
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    path = Path(base) / "rex"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _rex_bin() -> str:
+    found = shutil.which("rex")
+    if found:
+        return found
+    mac_bundled = Path.home() / "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+    return str(mac_bundled) if mac_bundled.exists() else "rex"
+
+
+def compute_backoff(attempt: int, *, base: float = 1.0, cap: float = 30.0) -> float:
+    """Compute capped exponential reconnect delay."""
+    return min(cap, base * (2 ** max(0, attempt)))
+
+
+def _rex_json(args: list[str], *, timeout: int = 10) -> Any:
+    proc = subprocess.run([_rex_bin(), *args], text=True, capture_output=True, timeout=timeout, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"rex {' '.join(args)} failed")
+    return json.loads(proc.stdout) if proc.stdout.strip() else {}
+
+
+def _rex_run(args: list[str], *, timeout: int = 10) -> None:
+    proc = subprocess.run([_rex_bin(), *args], text=True, capture_output=True, timeout=timeout, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"rex {' '.join(args)} failed")
+
+
+@dataclasses.dataclass
+class BlockMeta:
+    session_id: str
+    session_label: str
+    window_id: str
+    window_label: str
+    block_id: str
+
+
+@dataclasses.dataclass
+class WakeupEvent:
+    session_id: str
+    session_label: str
+    window_label: str
+    block_id: str
+    old_state: str
+    new_state: str
+    app: str
+    msg: str
+    ts: str
+
+
+def _short_msg(raw: str, limit: int = 140) -> str:
+    clean = " ".join(raw.split())
+    return (clean[: limit - 1] + "…") if len(clean) > limit else (clean or "-")
+
+
+def format_wakeup_message(batch: list[WakeupEvent]) -> str:
+    """Format one or more WakeupEvents into a crisp single-line Chief prompt."""
+    if len(batch) == 1:
+        e = batch[0]
+        target = f"{e.session_label or e.session_id}/{e.window_label or e.block_id}"
+        app_part = f" ({e.app})" if e.app else ""
+        return (
+            f"[rex-event] {target} ({e.block_id}) {e.old_state}->{e.new_state}{app_part}: "
+            f"{_short_msg(e.msg)}. Peek via rex-spawn-track --peek {e.block_id} and brief user on next steps."
+        )
+    parts = [
+        f"{e.session_label or e.session_id}/{e.window_label or e.block_id} ({e.block_id}) "
+        f"{e.old_state}->{e.new_state}" + (f" ({e.app})" if e.app else "") + f": {_short_msg(e.msg, 80)}"
+        for e in batch
+    ]
+    return (
+        f"[rex-events] ({len(batch)} updates) {' | '.join(parts)}. "
+        f"Peek via rex-spawn-track --peek <block_id> and brief user on next steps."
+    )
+
+
+class RexClient:
+    """Thin Rex CLI adapter for topology discovery, live status checks, and delivery."""
+
+    def fetch_topology(self) -> dict[str, BlockMeta]:
+        blocks: dict[str, BlockMeta] = {}
+        sessions = _rex_json(["ls", "--json"]).get("sessions") or []
+        for sess in sessions:
+            sid = str(sess["session_id"])
+            slabel = str(sess.get("label") or "")
+            view = _rex_json(["session", "inspect", sid, "--json"])
+            for win in view.get("windows") or []:
+                wid = str(win.get("window_id") or "")
+                wlabel = str(win.get("label") or "")
+                for layer in win.get("layers") or []:
+                    for blk in layer.get("blocks") or []:
+                        bid = str(blk.get("block_id") or "")
+                        if bid:
+                            blocks[bid] = BlockMeta(sid, slabel, wid, wlabel, bid)
+        return blocks
+
+    def get_program_state(self, session_id: str, block_id: str) -> str:
+        ps = _rex_json(["block", "call", "-s", session_id, "-b", block_id, "program_status"])
+        records = ps.get("records") or []
+        if not records:
+            return "unset"
+        rank = {"blocked": 0, "error": 1, "done": 2, "working": 3, "idle": 4}
+        best = min(records, key=lambda r: rank.get(str(r.get("state") or ""), 5))
+        return str(best.get("state") or "idle")
+
+    def deliver(self, session_id: str, block_id: str, text: str) -> None:
+        _rex_run(["send", "-s", session_id, "-b", block_id, text])
+        time.sleep(SEND_ENTER_DELAY)
+        _rex_run(["send-key", "-s", session_id, "-b", block_id, "enter"])
+
+
+class BridgeEngine:
+    """Stateful event processor with chief self-loop guard, debounce, and busy queuing."""
+
+    def __init__(
+        self,
+        *,
+        chief_target: str,
+        client: RexClient,
+        inbox_path: Path,
+        dry_run: bool = False,
+        logger: logging.Logger | None = None,
+        clock: Any = time.monotonic,
+    ) -> None:
+        self.chief_target = chief_target.strip() or "chief"
+        self.client = client
+        self.inbox_path = inbox_path
+        self.dry_run = dry_run
+        self.log = logger or logging.getLogger("rex-chief-bridge")
+        self.clock = clock
+        self.topology: dict[str, BlockMeta] = {}
+        self.chief_block_id: str | None = None
+        self.chief_session_id: str | None = None
+        self.chief_window_ids: set[str] = set()
+        self.chief_state: str = "unset"
+        self.last_state: dict[str, str] = {}
+        self.debounce: dict[tuple[str, str, str], float] = {}
+        self.pending: list[WakeupEvent] = []
+        self.flush_due_at: float | None = None
+        self.delivered_count = 0
+        self.reconnect_count = 0
+
+    def refresh_topology(self, *, seed_states: bool = False) -> None:
+        self.topology = self.client.fetch_topology()
+        want = self.chief_target.lower()
+        exact: BlockMeta | None = None
+        partial: BlockMeta | None = None
+        self.chief_window_ids.clear()
+        for meta in self.topology.values():
+            wl = meta.window_label.lower()
+            if want.startswith("block:") and meta.block_id == self.chief_target:
+                exact = meta
+                self.chief_window_ids.add(meta.window_id)
+            elif wl == want:
+                exact = exact or meta
+                self.chief_window_ids.add(meta.window_id)
+            elif want in wl:
+                partial = partial or meta
+                self.chief_window_ids.add(meta.window_id)
+        chosen = exact or partial
+        if chosen:
+            self.chief_block_id = chosen.block_id
+            self.chief_session_id = chosen.session_id
+            with contextlib.suppress(Exception):
+                self.chief_state = self.client.get_program_state(chosen.session_id, chosen.block_id)
+        else:
+            self.chief_block_id = None
+            self.chief_session_id = None
+
+        if seed_states:
+            for bid, meta in self.topology.items():
+                if self._is_chief(bid, meta):
+                    continue
+                try:
+                    self.last_state[bid] = self.client.get_program_state(meta.session_id, bid)
+                except Exception:
+                    continue
+
+    def _is_chief(self, block_id: str, meta: BlockMeta | None) -> bool:
+        if block_id == self.chief_block_id:
+            return True
+        if meta is None:
+            return False
+        if meta.window_id in self.chief_window_ids:
+            return True
+        want = self.chief_target.lower()
+        return meta.window_label.lower() == want or (not want.startswith("block:") and want in meta.window_label.lower())
+
+    def _resolve_meta(self, session_id: str, block_id: str) -> BlockMeta | None:
+        meta = self.topology.get(block_id)
+        if meta is None:
+            try:
+                self.refresh_topology(seed_states=False)
+                meta = self.topology.get(block_id)
+            except Exception:
+                return None
+        return meta
+
+    def handle_ndjson_line(self, line: str) -> None:
+        text = line.strip()
+        if not text:
+            return
+        try:
+            evt = json.loads(text)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(evt, dict) or evt.get("type") != "session_event":
+            return
+        sp = evt.get("payload") or {}
+        sid = str(sp.get("session_id") or "")
+        inner = sp.get("event") or {}
+        itype = inner.get("type")
+        ip = inner.get("payload") or {}
+
+        if itype in {"window_created", "window_label_changed", "session_label_changed", "window_closed", "block_closed"}:
+            if itype == "block_closed":
+                bid = str(ip.get("block_id") or "")
+                self.last_state.pop(bid, None)
+            with contextlib.suppress(Exception):
+                self.refresh_topology(seed_states=False)
+            return
+
+        if itype != "block_event":
+            return
+        if ip.get("creator_name") != "com.superlogical.terminal":
+            return
+        bid = str(ip.get("block_id") or "")
+        bname = str(ip.get("name") or "")
+        bp = ip.get("payload") or {}
+        if not bid:
+            return
+        meta = self._resolve_meta(sid, bid)
+        is_chief = self._is_chief(bid, meta)
+
+        if bname == "program_status_changed":
+            rec = bp.get("record") or {}
+            new_state = str(rec.get("state") or "idle")
+            if is_chief:
+                self._update_chief_state(new_state)
+                return
+            app = str(rec.get("effective_app") or rec.get("app") or "")
+            msg = str(rec.get("msg") or "")
+            ts = str(rec.get("updated_at") or "")
+            self._process_transition(sid, bid, meta, new_state, app=app, msg=msg, ts=ts)
+        elif bname == "child_exited":
+            if is_chief:
+                self._update_chief_state("idle")
+                return
+            code = bp.get("exit_code")
+            old = self.last_state.get(bid, "unset")
+            if isinstance(code, int) and 0 < code < 128 and old != "error":
+                msg = str(bp.get("error") or f"exit {code}")
+                self._process_transition(sid, bid, meta, "error", app="process", msg=msg, ts="")
+            elif code == 0 and old == "working":
+                self._process_transition(sid, bid, meta, "done", app="process", msg="Exited 0", ts="")
+
+    def _update_chief_state(self, new_state: str) -> None:
+        old = self.chief_state
+        self.chief_state = new_state
+        if new_state == "working":
+            self.flush_due_at = None
+        elif old == "working" and new_state in {"done", "idle"} and self.pending:
+            self.flush_due_at = self.clock() + SETTLE_SECONDS
+
+    def _process_transition(
+        self,
+        sid: str,
+        bid: str,
+        meta: BlockMeta | None,
+        new_state: str,
+        *,
+        app: str,
+        msg: str,
+        ts: str,
+    ) -> None:
+        old_state = self.last_state.get(bid, "unset")
+        self.last_state[bid] = new_state
+        if (old_state, new_state) not in NOTIFY_TRANSITIONS:
+            return
+        now = self.clock()
+        short = _short_msg(msg)
+        key = (bid, new_state, short)
+        prev = self.debounce.get(key)
+        if prev is not None and (now - prev) < DEBOUNCE_SECONDS:
+            return
+        self.debounce[key] = now
+        self.debounce = {k: t for k, t in self.debounce.items() if (now - t) < DEBOUNCE_SECONDS * 2}
+
+        event = WakeupEvent(
+            session_id=sid,
+            session_label=meta.session_label if meta else sid,
+            window_label=meta.window_label if meta else bid,
+            block_id=bid,
+            old_state=old_state,
+            new_state=new_state,
+            app=app,
+            msg=msg,
+            ts=ts,
+        )
+        self._enqueue_or_deliver(event)
+
+    def _refresh_chief_live(self) -> str:
+        if not self.chief_block_id or not self.chief_session_id:
+            try:
+                self.refresh_topology(seed_states=False)
+            except Exception:
+                return self.chief_state
+        if self.chief_block_id and self.chief_session_id:
+            with contextlib.suppress(Exception):
+                self.chief_state = self.client.get_program_state(self.chief_session_id, self.chief_block_id)
+        return self.chief_state
+
+    def _append_inbox(self, event: WakeupEvent) -> None:
+        self.inbox_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.inbox_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(dataclasses.asdict(event)) + "\n")
+
+    def _enqueue_or_deliver(self, event: WakeupEvent) -> None:
+        state = self._refresh_chief_live()
+        if not self.chief_block_id or not self.chief_session_id:
+            self.pending.append(event)
+            self._append_inbox(event)
+            self.log.warning("Chief window not found (%s); buffered event for %s", self.chief_target, event.block_id)
+            return
+        if state == "working":
+            self.pending.append(event)
+            self._append_inbox(event)
+            self.log.info("Chief busy (working); queued wakeup for %s (%s->%s)", event.block_id, event.old_state, event.new_state)
+            return
+        self._deliver_batch([*self.pending, event])
+        self.pending.clear()
+        self.flush_due_at = None
+
+    def maybe_flush(self) -> None:
+        if not self.pending or self.flush_due_at is None:
+            return
+        if self.clock() < self.flush_due_at:
+            return
+        if self._refresh_chief_live() == "working":
+            self.flush_due_at = None
+            return
+        if not self.chief_block_id or not self.chief_session_id:
+            return
+        self._deliver_batch(self.pending)
+        self.pending.clear()
+        self.flush_due_at = None
+
+    def _deliver_batch(self, batch: list[WakeupEvent]) -> None:
+        if not batch or not self.chief_block_id or not self.chief_session_id:
+            return
+        text = format_wakeup_message(batch)
+        if self.dry_run:
+            self.log.info("[DRY-RUN] -> %s: %s", self.chief_block_id, text)
+            print(f"[DRY-RUN -> {self.chief_block_id}] {text}", flush=True)
+            self.delivered_count += 1
+            return
+        try:
+            self.client.deliver(self.chief_session_id, self.chief_block_id, text)
+            self.delivered_count += 1
+            self.log.info("Delivered wakeup (%d event(s)) to %s", len(batch), self.chief_block_id)
+        except Exception as exc:
+            self.log.error("Failed delivery to %s: %s", self.chief_block_id, exc)
+
+
+def _setup_logger(log_path: Path) -> logging.Logger:
+    logger = logging.getLogger("rex-chief-bridge")
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()
+    handler = logging.handlers.RotatingFileHandler(log_path, maxBytes=512 * 1024, backupCount=2, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    logger.addHandler(handler)
+    return logger
+
+
+def _write_status(status_path: Path, engine: BridgeEngine, *, running: bool) -> None:
+    payload = {
+        "running": running,
+        "pid": os.getpid(),
+        "chief_target": engine.chief_target,
+        "chief_block_id": engine.chief_block_id,
+        "chief_state": engine.chief_state,
+        "tracked_panes": len(engine.last_state),
+        "queued_events": len(engine.pending),
+        "events_delivered": engine.delivered_count,
+        "reconnects": engine.reconnect_count,
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    status_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def run_bridge(chief_target: str, *, dry_run: bool) -> int:
+    sdir = _state_dir()
+    pid_file = sdir / "chief-bridge.pid"
+    status_file = sdir / "chief-bridge.status.json"
+    log_file = sdir / "chief-bridge.log"
+    inbox_file = sdir / "chief_inbox.jsonl"
+
+    pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    logger = _setup_logger(log_file)
+    engine = BridgeEngine(chief_target=chief_target, client=RexClient(), inbox_path=inbox_file, dry_run=dry_run, logger=logger)
+    stop_flag = threading.Event()
+
+    def _on_sig(_signum: int, _frame: Any) -> None:
+        stop_flag.set()
+
+    signal.signal(signal.SIGTERM, _on_sig)
+    signal.signal(signal.SIGINT, _on_sig)
+
+    attempt = 0
+    try:
+        while not stop_flag.is_set():
+            try:
+                engine.refresh_topology(seed_states=True)
+                _write_status(status_file, engine, running=True)
+                logger.info("Watching Rex events (chief=%s -> %s, seeded=%d)", engine.chief_target, engine.chief_block_id, len(engine.last_state))
+                proc = subprocess.Popen(
+                    [_rex_bin(), "events", "--all", "--json"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                )
+                ev_q: queue.Queue[tuple[str, Any]] = queue.Queue()
+
+                def _reader(p: subprocess.Popen[str] = proc, q: queue.Queue[tuple[str, Any]] = ev_q) -> None:
+                    assert p.stdout is not None
+                    for ln in p.stdout:
+                        q.put(("line", ln))
+                    q.put(("eof", p.wait()))
+
+                threading.Thread(target=_reader, daemon=True).start()
+                attempt = 0
+                last_stat = time.monotonic()
+
+                while not stop_flag.is_set():
+                    timeout = 0.5
+                    if engine.flush_due_at is not None:
+                        timeout = max(0.05, min(0.5, engine.flush_due_at - time.monotonic()))
+                    prev_deliv, prev_q = engine.delivered_count, len(engine.pending)
+                    try:
+                        kind, val = ev_q.get(timeout=timeout)
+                        if kind == "eof":
+                            logger.warning("rex events stream ended (rc=%s); reconnecting", val)
+                            engine.reconnect_count += 1
+                            break
+                        engine.handle_ndjson_line(val)
+                    except queue.Empty:
+                        if engine.pending and engine.flush_due_at is None and engine._refresh_chief_live() != "working":
+                            engine.flush_due_at = engine.clock() + SETTLE_SECONDS
+                    engine.maybe_flush()
+                    if engine.delivered_count != prev_deliv or len(engine.pending) != prev_q or (time.monotonic() - last_stat) >= 2.0:
+                        _write_status(status_file, engine, running=True)
+                        last_stat = time.monotonic()
+
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+            except Exception as exc:
+                logger.error("Bridge loop error: %s", exc)
+                engine.reconnect_count += 1
+
+            if not stop_flag.is_set():
+                delay = compute_backoff(attempt)
+                attempt += 1
+                stop_flag.wait(delay)
+    finally:
+        _write_status(status_file, engine, running=False)
+        if pid_file.exists() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            pid_file.unlink(missing_ok=True)
+    return 0
+
+
+def cmd_start(chief_target: str, *, dry_run: bool) -> int:
+    sdir = _state_dir()
+    pid_file = sdir / "chief-bridge.pid"
+    if pid_file.exists():
+        raw = pid_file.read_text(encoding="utf-8").strip()
+        if raw.isdigit() and _pid_alive(int(raw)):
+            print(f"rex-chief-bridge already running (pid={raw})")
+            return 0
+    log_file = sdir / "chief-bridge.log"
+    args = [sys.executable, str(Path(__file__).resolve()), "run", "--chief", chief_target]
+    if dry_run:
+        args.append("--dry-run")
+    with log_file.open("a", encoding="utf-8") as log_fh:
+        proc = subprocess.Popen(args, start_new_session=True, stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT)
+    time.sleep(0.5)
+    if proc.poll() is not None:
+        print(f"rex-chief-bridge failed to start (rc={proc.returncode}); check {log_file}", file=sys.stderr)
+        return 1
+    print(f"rex-chief-bridge started (pid={proc.pid}, chief={chief_target}, log={log_file})")
+    return 0
+
+
+def cmd_stop() -> int:
+    pid_file = _state_dir() / "chief-bridge.pid"
+    if not pid_file.exists():
+        print("rex-chief-bridge is not running")
+        return 0
+    raw = pid_file.read_text(encoding="utf-8").strip()
+    if not raw.isdigit() or not _pid_alive(int(raw)):
+        pid_file.unlink(missing_ok=True)
+        print("rex-chief-bridge stale pid cleaned")
+        return 0
+    pid = int(raw)
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(30):
+        if not _pid_alive(pid):
+            break
+        time.sleep(0.1)
+    if _pid_alive(pid):
+        os.kill(pid, signal.SIGKILL)
+    pid_file.unlink(missing_ok=True)
+    print(f"rex-chief-bridge stopped (pid={pid})")
+    return 0
+
+
+def cmd_status(*, as_json: bool) -> int:
+    sdir = _state_dir()
+    pid_file = sdir / "chief-bridge.pid"
+    status_file = sdir / "chief-bridge.status.json"
+    pid = int(pid_file.read_text().strip()) if pid_file.exists() and pid_file.read_text().strip().isdigit() else None
+    alive = bool(pid and _pid_alive(pid))
+    data: dict[str, Any] = json.loads(status_file.read_text(encoding="utf-8")) if status_file.exists() else {}
+    data["running"] = alive
+    data["pid"] = pid if alive else None
+    data["log_path"] = str(sdir / "chief-bridge.log")
+    if as_json:
+        print(json.dumps(data, indent=2))
+    else:
+        print(
+            f"status={'running' if alive else 'stopped'} pid={data.get('pid')} "
+            f"chief={data.get('chief_target', '-')} ({data.get('chief_block_id', '-')}, state={data.get('chief_state', '-')}) "
+            f"tracked={data.get('tracked_panes', 0)} queued={data.get('queued_events', 0)} delivered={data.get('events_delivered', 0)}"
+        )
+    return 0
+
+
+def cmd_install_launchd(*, chief_target: str, load: bool) -> int:
+    home = Path.home()
+    agents_dir = home / "Library" / "LaunchAgents"
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    plist_path = agents_dir / f"{LAUNCHD_LABEL}.plist"
+    sdir = _state_dir()
+    script_path = str(home / ".local" / "bin" / "rex-chief-bridge")
+    if not Path(script_path).exists():
+        script_path = str(Path(__file__).resolve())
+    rex_dir = str(Path(_rex_bin()).parent) if "/" in _rex_bin() else ""
+    path_parts = [str(home / ".local" / "bin"), *([rex_dir] if rex_dir else []), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+    plist_data = {
+        "Label": LAUNCHD_LABEL,
+        "ProgramArguments": [sys.executable, script_path, "run", "--chief", chief_target],
+        "EnvironmentVariables": {
+            "PATH": ":".join(dict.fromkeys(path_parts)),
+            "REX_CHIEF_WINDOW": chief_target,
+        },
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "StandardOutPath": str(sdir / "chief-bridge.launchd.log"),
+        "StandardErrorPath": str(sdir / "chief-bridge.launchd.log"),
+    }
+    plist_path.write_bytes(plistlib.dumps(plist_data))
+    if load:
+        subprocess.run(["launchctl", "unload", str(plist_path)], check=False, capture_output=True)
+        subprocess.run(["launchctl", "load", "-w", str(plist_path)], check=True)
+    print(f"Wrote {plist_path}" + (" (loaded)" if load else f"\nLoad with: launchctl load -w {plist_path}"))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Bridge non-chief Rex completion/blocked/error events to Chief.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    default_chief = os.environ.get("REX_CHIEF_WINDOW", "chief")
+    for name in ("run", "start"):
+        p = sub.add_parser(name)
+        p.add_argument("--chief", default=default_chief)
+        p.add_argument("--dry-run", action="store_true")
+
+    sub.add_parser("stop")
+    ps = sub.add_parser("status")
+    ps.add_argument("--json", action="store_true")
+
+    pl = sub.add_parser("install-launchd")
+    pl.add_argument("--chief", default=default_chief)
+    pl.add_argument("--load", action="store_true")
+
+    args = parser.parse_args(argv)
+    if args.cmd == "run":
+        return run_bridge(args.chief, dry_run=args.dry_run)
+    if args.cmd == "start":
+        return cmd_start(args.chief, dry_run=args.dry_run)
+    if args.cmd == "stop":
+        return cmd_stop()
+    if args.cmd == "status":
+        return cmd_status(as_json=args.json)
+    return cmd_install_launchd(chief_target=args.chief, load=args.load)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

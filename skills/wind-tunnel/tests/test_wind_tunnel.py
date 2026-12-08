@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""Unit tests for wind_tunnel.py and calibrate.py (100% offline, mocked HTTP)."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import csv
+import json
+import sys
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+SKILL_DIR = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = SKILL_DIR / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import calibrate  # noqa: E402
+import wind_tunnel  # noqa: E402
+
+
+def test_spearman_rank_corr_ties_and_monotonicity() -> None:
+    assert calibrate.spearman_rank_corr([1.0, 2.0, 3.0, 4.0], [10.0, 20.0, 30.0, 40.0]) == pytest.approx(1.0)
+    assert calibrate.spearman_rank_corr([1.0, 2.0, 3.0, 4.0], [40.0, 30.0, 20.0, 10.0]) == pytest.approx(-1.0)
+    # Tie handling
+    rho = calibrate.spearman_rank_corr([1.0, 2.0, 2.0, 4.0], [10.0, 20.0, 30.0, 40.0])
+    assert 0.90 < rho < 1.0
+
+
+def test_x_heavy_ranker_math_and_engagement_bait_gates() -> None:
+    sig_clean = calibrate.extract_post_signals("I measured 372 tok/s vs 275 tok/s on 12 tasks.")
+    assert not sig_clean["any_bait"]
+
+    sig_bait = calibrate.extract_post_signals("Reply with your GPU! RT to win and bookmark this now!")
+    assert sig_bait["bait"]["promotes_replies"]
+    assert sig_bait["bait"]["promotes_shares"]
+    assert sig_bait["bait"]["promotes_clicks"]
+
+    raw_rx = [
+        {
+            "archetype": "silent_domain_practitioner",
+            "ok": True,
+            "reaction": {
+                "three_sec_decision": "stop_reading",
+                "p_bookmark": 0.5,
+                "p_like": 0.4,
+                "p_repost": 0.2,
+                "p_reply": 0.3,
+                "p_quote_debate": 0.1,
+                "p_quote_dunk": 0.0,
+                "p_share_copy_link": 0.2,
+                "p_follow": 0.1,
+                "p_negative": 0.0,
+                "dwell_secs": 40.0,
+            },
+        }
+    ]
+    agg_clean = calibrate.aggregate_post_reactions(raw_rx, post_signals=sig_clean)
+    agg_bait = calibrate.aggregate_post_reactions(raw_rx, post_signals=sig_bait)
+    assert agg_clean["p_reply"] == pytest.approx(0.3)
+    assert agg_bait["p_reply"] == pytest.approx(0.0)
+    assert agg_bait["p_repost"] == pytest.approx(0.0)
+    assert agg_bait["p_share_copy_link"] == pytest.approx(0.0)
+
+    sc_clean = calibrate.compute_x_algo_score(agg_clean)
+    sc_bait = calibrate.compute_x_algo_score(agg_bait)
+    assert sc_clean["raw_score"] > sc_bait["raw_score"]
+    assert sc_clean["oon_score"] == pytest.approx(sc_clean["raw_score"] * 0.75, rel=1e-3)
+
+
+def test_no_lookahead_clamping() -> None:
+    clamped = wind_tunnel.validate_reaction({
+        "three_sec_decision": "scroll_past",
+        "reaction_tag": "bookmark",
+        "p_bookmark": 0.9,
+        "p_repost": 0.8,
+        "p_share_copy_link": 0.7,
+        "p_follow": 0.6,
+        "dwell_secs": 90.0,
+        "trigger_line": "line 1",
+        "internal_monologue": "skipped",
+    })
+    assert clamped["dwell_secs"] <= 3.0
+    assert clamped["p_bookmark"] <= 0.02
+    assert clamped["p_repost"] <= 0.01
+    assert clamped["p_share_copy_link"] <= 0.01
+    assert clamped["reaction_tag"] == "scroll_past"
+
+
+def test_spend_guard_and_aimd_limiter() -> None:
+    async def _run() -> None:
+        guard = wind_tunnel.SpendGuard(max_usd=0.01)
+        # Reserving up to budget without committing spend must NOT permanently latch cap_reached
+        assert await guard.try_reserve(0.008)
+        assert not await guard.try_reserve(0.005)
+        assert not guard.cap_reached
+        await guard.release(0.008, failed=False)
+        assert await guard.try_reserve(0.005)
+        await guard.commit(0.005, 0.011, 100, 50, 40)
+        assert guard.cap_reached
+        assert not await guard.try_reserve(0.001)
+
+        limiter = wind_tunnel.AIMDLimiter(initial=50, min_conc=4, max_conc=50)
+        assert limiter.limit == 40  # Strictly capped <= 40
+        await limiter.acquire()
+        await limiter.release(throttle=True, ok=False)
+        assert limiter.limit < 40
+
+    asyncio.run(_run())
+
+
+def test_openrouter_429_and_402_in_flight_retries() -> None:
+    calls = 0
+
+    async def fake_post(session: Any, url: str, payload: dict[str, Any], headers: dict[str, str], timeout_s: float = 45.0) -> tuple[int, str, dict[str, str]]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return 429, '{"error":"rate limit"}', {"retry-after": "0.01"}
+        if calls == 2:
+            return 402, '{"error":{"code":"openrouter_in_flight_budget"}}', {"retry-after": "0.01"}
+        return 200, json.dumps({
+            "usage": {"cost": 0.0001, "prompt_tokens": 500, "completion_tokens": 80, "prompt_tokens_details": {"cached_tokens": 400}},
+            "choices": [{"message": {"content": json.dumps({"three_sec_decision": "stop_reading", "p_bookmark": 0.4})}}],
+        }), {}
+
+    async def _run() -> None:
+        guard = wind_tunnel.SpendGuard(0.20)
+        limiter = wind_tunnel.AIMDLimiter(initial=4, min_conc=1, max_conc=8)
+        with patch.object(wind_tunnel, "_http_post_json", side_effect=fake_post):
+            res, cost = await wind_tunnel.default_openrouter_call(
+                session=None, limiter=limiter, guard=guard, api_key="k",
+                model=wind_tunnel.DEFAULT_MODEL, system_prompt="sys", user_prompt="usr",
+                max_tokens=100, session_key="s",
+            )
+            assert res is not None and res["three_sec_decision"] == "stop_reading"
+            assert cost == pytest.approx(0.0001)
+            assert calls == 3
+
+            # Fatal 402 (without in_flight or retry-after) aborts immediately
+            async def fatal_402(*args: Any, **kwargs: Any) -> tuple[int, str, dict[str, str]]:
+                return 402, '{"error":"insufficient credits"}', {}
+
+            with patch.object(wind_tunnel, "_http_post_json", side_effect=fatal_402):
+                res2, _ = await wind_tunnel.default_openrouter_call(
+                    session=None, limiter=limiter, guard=guard, api_key="k",
+                    model=wind_tunnel.DEFAULT_MODEL, system_prompt="sys", user_prompt="usr",
+                    max_tokens=100, session_key="s",
+                )
+                assert res2 is None
+
+    asyncio.run(_run())
+
+
+def test_calibrate_csv_min_guard_and_fitting(tmp_path: Path) -> None:
+    csv_path = tmp_path / "posts.csv"
+    rows = []
+    sim_by_post: dict[str, list[dict[str, Any]]] = {}
+    for i in range(15):
+        views = 100 * (2**i)
+        bm = i * 5
+        rows.append({
+            "post_id": f"p{i}",
+            "text": f"Benchmark #{i}: exact delta {i*10}% across 12 runs on 24 GB GPU.",
+            "impressions": views,
+            "bookmarks": bm,
+            "likes": bm * 2,
+            "replies": i,
+            "reposts": i // 2,
+        })
+        sim_by_post[f"p{i}"] = [
+            {
+                "post_id": f"p{i}",
+                "archetype": "silent_domain_practitioner",
+                "ok": True,
+                "reaction": {
+                    "three_sec_decision": "stop_reading" if i >= 5 else "scroll_past",
+                    "p_bookmark": min(0.95, i * 0.06),
+                    "p_like": min(0.95, i * 0.05),
+                    "p_repost": min(0.8, i * 0.03),
+                    "p_reply": 0.05,
+                    "p_quote_debate": 0.04,
+                    "p_quote_dunk": 0.01,
+                    "p_share_copy_link": min(0.6, i * 0.025),
+                    "p_follow": 0.05,
+                    "p_negative": max(0.0, 0.2 - i * 0.02),
+                    "dwell_secs": 3.0 if i < 5 else 25.0 + i * 2,
+                },
+            }
+        ]
+
+    with csv_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+
+    loaded = calibrate.load_posts_file(csv_path)
+    assert len(loaded) == 15
+
+    # Below N=5 fallback
+    small = calibrate.fit_calibration_profile(loaded[:3], sim_by_post)
+    assert small["status"] == "insufficient_data"
+
+    # Full 60/40 split calibration
+    prof = calibrate.fit_calibration_profile(loaded, sim_by_post)
+    assert prof["status"] == "calibrated"
+    assert prof["train_n"] == 9
+    assert prof["holdout_n"] == 6
+    assert prof["after_holdout"]["rho_log_views"] >= 0.85
+
+
+def test_diagnose_ab_and_staged_hillclimb_mocked(tmp_path: Path) -> None:
+    bad_draft = tmp_path / "draft.md"
+    bad_draft.write_text(
+        "# Why I Am Building Something\n\nI hit my cloud limit today. It was bad.\n\n"
+        + ("More general thoughts about workflows and engineering plans for later.\n" * 4),
+        encoding="utf-8",
+    )
+    good_draft = tmp_path / "good.md"
+    good_draft.write_text("# Faster Loops Break 24 GB GPUs (Control Data)\n\nYou hit OOMs because KV spills. Here are the 3 flags that fixed 10/12 tasks.", encoding="utf-8")
+    out_file = tmp_path / "winner.md"
+
+    assert wind_tunnel.detect_stages(bad_draft.read_text(), "auto") == ["title", "hook", "body"]
+    assert wind_tunnel.detect_stages("Short tweet body only.", "auto") == ["full"]
+
+    async def fake_caller(**kwargs: Any) -> tuple[dict[str, Any] | None, float]:
+        sp = kwargs["system_prompt"]
+        up = kwargs["user_prompt"]
+        guard: wind_tunnel.SpendGuard = kwargs["guard"]
+        await guard.commit(0.0, 0.0001, 200, 40, 150)
+
+        if "adversarial technical claim auditor" in sp:
+            if "Faster Loops" in up:
+                return {"claims": [{"claim": "10/12 tasks", "verdict": "BULLETPROOF", "fix": ""}]}, 0.0001
+            return {"claims": [{"claim": "It was bad", "verdict": "VULNERABLE_TO_DUNK", "fix": "Add numbers"}]}, 0.0001
+        if "surgical technical editor" in sp:
+            return {
+                "candidates": [
+                    "# Faster Loops Break 24 GB GPUs (Control Data)\n\nYou hit OOMs because KV spills. Exact 3 flags fixed 10/12 tasks.\n\n- Flag A\n- Flag B",
+                ]
+            }, 0.0001
+
+        is_good = "Faster Loops" in up
+        return {
+            "three_sec_decision": "stop_reading" if is_good else "scroll_past",
+            "reaction_tag": "bookmark" if is_good else "scroll_past",
+            "p_bookmark": 0.45 if is_good else 0.01,
+            "p_like": 0.40 if is_good else 0.02,
+            "p_repost": 0.15 if is_good else 0.0,
+            "p_reply": 0.10 if is_good else 0.01,
+            "p_quote_debate": 0.05,
+            "p_quote_dunk": 0.01 if is_good else 0.12,
+            "p_share_copy_link": 0.18 if is_good else 0.0,
+            "p_follow": 0.10 if is_good else 0.0,
+            "p_negative": 0.01 if is_good else 0.15,
+            "dwell_secs": 45.0 if is_good else 1.5,
+            "trigger_line": "Faster Loops" if is_good else "Why I Am Building",
+            "internal_monologue": "Solid proof." if is_good else "Boring diary.",
+            "dunk_or_reply_text": "",
+        }, 0.0001
+
+    async def _run() -> None:
+        diag = await wind_tunnel.run_diagnose_cmd(
+            argparse.Namespace(
+                draft=str(good_draft), model=wind_tunnel.DEFAULT_MODEL, panel_size=10,
+                budget_usd=0.20, seed=1, profile=None, has_media=False, is_article=False,
+                quoted_text=None, quoted_file=None, max_chars=4000, out_json=None, out_md=None,
+            ),
+            call_fn=fake_caller,
+        )
+        assert diag["metrics"]["stop_rate"] == pytest.approx(1.0)
+
+        ab = await wind_tunnel.run_ab_cmd(
+            argparse.Namespace(
+                variants=[str(bad_draft), str(good_draft)], model=wind_tunnel.DEFAULT_MODEL, panel_size=10,
+                budget_usd=0.20, seed=1, profile=None, has_media=False, is_article=False,
+                quoted_text=None, quoted_file=None, max_chars=4000, out_json=None,
+            ),
+            call_fn=fake_caller,
+        )
+        assert ab["winner"] == str(good_draft)
+
+        # Dummy deterministic linter verifying "#" heading exists
+        lint_script = tmp_path / "dummy_lint.py"
+        lint_script.write_text("import sys, pathlib; t=pathlib.Path(sys.argv[1]).read_text(); sys.exit(0 if 'Faster Loops' in t or 'Building' in t else 1)", encoding="utf-8")
+
+        hc = await wind_tunnel.run_hillclimb_cmd(
+            argparse.Namespace(
+                draft=str(bad_draft), model=wind_tunnel.DEFAULT_MODEL, panel_size=10,
+                budget_usd=0.30, seed=1, profile=None, has_media=False, is_article=False,
+                quoted_text=None, quoted_file=None, max_chars=4000, out_json=None,
+                stages="title,hook,body", rounds=1, lint_cmd=f"{sys.executable} {lint_script}",
+                red_team=True, target_stop=0.70, target_bm=0.12, max_dunk=0.05, out=str(out_file),
+            ),
+            call_fn=fake_caller,
+        )
+        assert "Faster Loops" in hc["final_text"]
+        assert out_file.is_file()
+
+    asyncio.run(_run())
+
+
+def test_zero_opsec_leaks_across_skill_tree() -> None:
+    """Ensure the public skill folder contains zero personal paths, internal names, Tailscale IPs, or tokens."""
+    # Encoded private terms so the test file itself never places sensitive literals into public source.
+    encoded_terms = [
+        "cGFzc2lvbg==",     # private org
+        "cm9jayBybXM=",     # internal platform
+        "cmF2ZW4=",         # internal tool
+        "aGVsaXg=",         # internal runtime
+        "anVzdGlucGJhcm5ldHQ=",  # personal handle
+    ]
+    import re
+    patterns = [
+        ("personal_home_path", re.compile(r"/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+")),
+        ("tailscale_domain", re.compile(r"\b[a-z0-9-]+\.tail[a-z0-9]+\.ts\.net\b", re.I)),
+        ("tailscale_cgnat", re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")),
+        ("api_key", re.compile(r"\b(?:sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{25,})\b")),
+    ]
+    for b64 in encoded_terms:
+        term = base64.b64decode(b64).decode("utf-8")
+        patterns.append((f"term_{b64}", re.compile(rf"\b{re.escape(term)}\b", re.I)))
+
+    hits: list[str] = []
+    for p in SKILL_DIR.rglob("*"):
+        if not p.is_file() or "__pycache__" in p.parts or ".pytest_cache" in p.parts or ".ruff_cache" in p.parts:
+            continue
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        for label, pat in patterns:
+            m = pat.search(txt)
+            if m:
+                hits.append(f"{p.relative_to(SKILL_DIR)}:{label}:{m.group(0)}")
+    assert not hits, f"OPSEC findings detected in public skill tree: {hits}"

@@ -1,0 +1,301 @@
+"""Tests for the Glass-Box Rex orchestration system."""
+
+from __future__ import annotations
+
+import base64
+import importlib.machinery
+import importlib.util
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+REX_DIR = Path(__file__).resolve().parents[1]
+OSC_SCRIPT = REX_DIR / "rex-osc-status"
+SPAWN_SCRIPT = REX_DIR / "rex-spawn-track"
+INIT_LUA = REX_DIR / "init.lua"
+CHIEF_MD = REX_DIR.parent / "agents" / "chief" / "agent.md"
+
+
+def _load_script(name: str, path: Path) -> ModuleType:
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+osc_mod = _load_script("rex_osc_status", OSC_SCRIPT)
+spawn_mod = _load_script("rex_spawn_track", SPAWN_SCRIPT)
+
+
+def _decode_osc(seq: str) -> dict[str, str]:
+    assert seq.startswith("\x1b]7501;")
+    assert seq.endswith("\x1b\\")
+    body = seq[len("\x1b]7501;") : -len("\x1b\\")]
+    pairs = {}
+    for pair in body.split(":"):
+        k, v = pair.split("=", 1)
+        pairs[k] = v
+    return pairs
+
+
+def test_osc7501_escaping_and_base64_utf8() -> None:
+    seq = osc_mod.build_osc7501(
+        state="blocked",
+        kind="permission",
+        progress=140,
+        record_id="build/test run!",
+        app="claude code",
+        title="PROJ-123 — Auth\nFix",
+        msg="Approve deploy\tnow\x07?",
+    )
+    fields = _decode_osc(seq)
+    assert fields["state"] == "blocked"
+    assert fields["kind"] == "permission"
+    assert fields["progress"] == "100"
+    assert fields["id"] == "build/test-run"
+    assert fields["app"] == "claude-code"
+    title_dec = base64.b64decode(fields["title"]).decode("utf-8")
+    msg_dec = base64.b64decode(fields["msg"]).decode("utf-8")
+    assert title_dec == "PROJ-123 — Auth Fix"
+    assert msg_dec == "Approve deploy now?"
+    assert not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in title_dec + msg_dec)
+
+
+def test_osc7501_clear_and_idle_shortcuts(capsys: pytest.CaptureFixture[str]) -> None:
+    assert osc_mod.main(["--set-idle", "--app", "worker", "--stdout"]) == 0
+    out_idle = capsys.readouterr().out
+    assert _decode_osc(out_idle)["state"] == "idle"
+
+    assert osc_mod.main(["--clear", "--id", "sub", "--stdout"]) == 0
+    out_clear = capsys.readouterr().out
+    fields = _decode_osc(out_clear)
+    assert fields == {"state": "clear", "id": "sub"}
+
+
+def test_osc7501_hook_stdin_modes() -> None:
+    cases = [
+        ({"hook_event_name": "PermissionRequest", "tool_name": "Bash", "cwd": "/tmp/my-repo"}, "blocked", "permission", "my-repo"),
+        ({"hook_event_name": "Notification", "notification_type": "elicitation_dialog", "message": "Which port?"}, "blocked", "question", None),
+        ({"hook_event_name": "Stop", "cwd": "/tmp/app"}, "done", None, "app"),
+        ({"hook_event_name": "PostToolUseFailure", "tool_name": "Bash", "error": "boom"}, "error", None, None),
+        ({"state": "working", "progress": 42, "app": "build", "msg": "Compiling"}, "working", None, None),
+    ]
+    for payload, want_state, want_kind, want_title in cases:
+        proc = subprocess.run(
+            [sys.executable, str(OSC_SCRIPT), "--hook-stdin", "--stdout"],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        fields = _decode_osc(proc.stdout)
+        assert fields["state"] == want_state
+        assert fields.get("kind") == want_kind
+        if want_title:
+            assert base64.b64decode(fields["title"]).decode("utf-8") == want_title
+
+
+def test_osc7501_nontty_noop_and_bad_hook_json() -> None:
+    proc = subprocess.run(
+        [sys.executable, str(OSC_SCRIPT), "--state", "working", "--tty", "/nonexistent/tty/dev"],
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert proc.stdout == ""
+
+    bad = subprocess.run(
+        [sys.executable, str(OSC_SCRIPT), "--hook-stdin", "--stdout"],
+        input="{not-json",
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert bad.stdout == ""
+
+
+def test_spawn_track_worktree_lifecycle(tmp_path: Path) -> None:
+    repo = tmp_path / "demo-repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Tester"], check=True)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    wt1 = spawn_mod._ensure_local_worktree(str(repo), "PROJ-123/fix auth", None)
+    wt_path = Path(wt1)
+    assert wt_path.is_dir()
+    assert wt_path == repo.parent / "demo-repo.worktrees" / "PROJ-123-fix-auth"
+    branch = subprocess.check_output(["git", "-C", wt1, "branch", "--show-current"], text=True).strip()
+    assert branch == "track/PROJ-123-fix-auth"
+    assert subprocess.check_output(["git", "-C", str(repo), "status", "--short"], text=True).strip() == ""
+    assert spawn_mod._ensure_local_worktree(str(repo), "PROJ-123/fix auth", None) == wt1
+
+
+def test_spawn_track_command_building(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run_json(cmd: list[str], *, timeout: int = 12) -> Any:
+        calls.append(cmd)
+        if cmd[:3] == ["rex", "-S", "devbox"] and cmd[3:5] == ["ls", "--json"]:
+            return {"sessions": [{"session_id": "session:s1", "label": "work"}]}
+        return {"window_id": "window:w1", "block_ids": ["block:b1"], "revision": 1}
+
+    monkeypatch.setattr(spawn_mod, "_run_json", fake_run_json)
+    res = spawn_mod.spawn_track(
+        type("Args", (), {
+            "anchor": "PROJ-99",
+            "repo": "~/code/app",
+            "branch": "feat/99",
+            "worktree": True,
+            "host": "devbox",
+            "app": None,
+            "session": None,
+            "focus": False,
+            "no_keep_open": False,
+        })(),
+        ["pytest", "-q", "--tb=short"],
+    )
+    assert res == {
+        "anchor": "PROJ-99",
+        "worktree": "~/code/app.worktrees/PROJ-99",
+        "window_id": "window:w1",
+        "block_id": "block:b1",
+        "host": "devbox",
+    }
+    spawn_cmd = calls[-1]
+    assert spawn_cmd[:6] == ["rex", "-S", "devbox", "window", "new", "PROJ-99"]
+    assert "--keep-open" in spawn_cmd
+    assert "--focus=false" in spawn_cmd
+    wrapper = spawn_cmd[-1]
+    assert '"$HOME/"code/app' in wrapper
+    assert "rex-osc-status" in wrapper
+    assert "pytest -q --tb=short" in wrapper
+    assert "--state done" in wrapper and "--state error" in wrapper
+    assert base64.b64encode(b"PROJ-99").decode("ascii") in wrapper
+    assert base64.b64encode(b"Completed (exit 0)").decode("ascii") in wrapper
+
+
+def test_status_sorting_and_peek_formatting(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_ls = {"sessions": [{"session_id": "session:1", "label": "main"}]}
+    fake_inspect = {
+        "windows": [
+            {
+                "window_id": "window:w1",
+                "label": "work-tab",
+                "focused_block_id": "block:b1",
+                "layers": [{"blocks": [{"block_id": "block:b1", "label": "shell", "creator_name": "com.superlogical.terminal"}]}],
+            },
+            {
+                "window_id": "window:w2",
+                "label": "blocked-tab",
+                "focused_block_id": "block:b2",
+                "layers": [{"blocks": [{"block_id": "block:b2", "label": "shell", "creator_name": "com.superlogical.terminal"}]}],
+            },
+            {
+                "window_id": "window:w3",
+                "label": "err-tab",
+                "focused_block_id": "block:b3",
+                "layers": [{"blocks": [{"block_id": "block:b3", "label": "shell", "creator_name": "com.superlogical.terminal"}]}],
+            },
+        ]
+    }
+    status_map = {
+        "block:b1": {"records": [{"state": "working", "app": "pytest", "updated_at": "2026-12-08T10:00:00Z"}]},
+        "block:b2": {"records": [{"state": "blocked", "kind": "permission", "app": "claude", "msg": "Approve?", "updated_at": "2026-12-08T09:00:00Z"}]},
+        "block:b3": {"records": []},
+    }
+    proc_map = {
+        "block:b1": {"foreground": {"name": "pytest"}, "last_exit": None},
+        "block:b2": {"foreground": {"name": "claude"}, "last_exit": None},
+        "block:b3": {"foreground": None, "last_exit": {"exit_code": 2, "error": "exit status 2"}},
+    }
+
+    def fake_run_json(cmd: list[str], *, timeout: int = 12) -> Any:
+        if "ls" in cmd:
+            return fake_ls
+        if "inspect" in cmd:
+            return fake_inspect
+        if "program_status" in cmd:
+            return status_map[cmd[cmd.index("-b") + 1]]
+        if "process" in cmd:
+            return proc_map[cmd[cmd.index("-b") + 1]]
+        return {}
+
+    monkeypatch.setattr(spawn_mod, "_run_json", fake_run_json)
+    monkeypatch.setattr(spawn_mod, "_run_text", lambda cmd, timeout=12: "line1\nline2\n")
+
+    panes = spawn_mod.collect_status([None])
+    assert [p["block_id"] for p in panes] == ["block:b2", "block:b3", "block:b1"]
+    assert panes[0]["state"] == "blocked"
+    assert panes[1]["state"] == "error"
+    assert panes[1]["msg"] == "exit 2"
+
+    peek = spawn_mod.peek_target("blocked-tab", host=None, lines=10)
+    assert peek["block_id"] == "block:b2"
+    assert peek["window"] == "blocked-tab"
+    assert peek["tail"] == "line1\nline2"
+
+
+def test_init_lua_syntax_and_definitions() -> None:
+    text = INIT_LUA.read_text(encoding="utf-8")
+    for required in (
+        'name        = "sessionizer"',
+        'name = "glassbox_jump_next_blocked"',
+        'name = "glassbox_pop_to_chief"',
+        'name = "glassbox_list_attention"',
+        'name = "glassbox_spawn_track"',
+        'rex.on("terminal.program_status_changed"',
+        "attention.jsonl",
+        'rex.bind("ctrl+cmd+b"',
+        'rex.bind("ctrl+cmd+c"',
+        'rex.bind("ctrl+cmd+a"',
+        'rex.bind("ctrl+cmd+t"',
+    ):
+        assert required in text
+    assert "osascript" not in text
+
+    if shutil.which("luac"):
+        subprocess.run(["luac", "-p", str(INIT_LUA)], check=True)
+    if shutil.which("rex"):
+        proc = subprocess.run(["rex", "config", "check", str(INIT_LUA)], text=True, capture_output=True, check=True)
+        assert "warning:" not in proc.stderr.lower()
+        assert "warning:" not in proc.stdout.lower()
+
+
+def test_opsec_hygiene_in_public_files() -> None:
+    forbidden = (
+        "pa" + "ssion",
+        "rock" + " rms",
+        "rock" + "rms",
+        "hel" + "ix",
+        "rav" + "en",
+        "pl" + "e",
+        "$400" + "k",
+        "omar" + "chy",
+        ".ts." + "net",
+        "/Users" + "/",
+        "/home" + "/",
+        "justin." + "barnett",
+    )
+    targets = [p for p in REX_DIR.rglob("*") if p.is_file() and "__pycache__" not in p.parts and p != Path(__file__).resolve()]
+    targets.append(CHIEF_MD)
+    for path in targets:
+        lower = path.read_text(encoding="utf-8", errors="ignore").lower()
+        for tok in forbidden:
+            if tok == "ple":
+                assert not re.search(r"\bple\b", lower), f"OPSEC token {tok!r} in {path}"
+            else:
+                assert tok.lower() not in lower, f"OPSEC token {tok!r} in {path}"

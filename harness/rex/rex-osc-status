@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""Emit spec-compliant OSC 7501 program status escape sequences to /dev/tty."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+VALID_STATES = frozenset({"idle", "working", "done", "blocked", "error", "clear"})
+VALID_KINDS = frozenset({"permission", "question", "auth"})
+SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9_.+-]+")
+
+HOOK_EVENT_MAP: dict[str, tuple[str, str | None, str]] = {
+    "PermissionRequest": ("blocked", "permission", "Permission required"),
+    "UserPromptSubmit": ("working", None, "Working on prompt"),
+    "PreToolUse": ("working", None, "Running tool"),
+    "PostToolUse": ("working", None, "Working"),
+    "SubagentStart": ("working", None, "Subagent running"),
+    "PostToolUseFailure": ("error", None, "Tool failed"),
+    "StopFailure": ("error", None, "Stopped on error"),
+    "Stop": ("done", None, "Ready for review"),
+    "SubagentStop": ("done", None, "Subagent finished"),
+    "SessionStart": ("idle", None, "Session ready"),
+    "SessionEnd": ("clear", None, ""),
+}
+
+NOTIF_MAP: dict[str, tuple[str, str | None, str]] = {
+    "permission_prompt": ("blocked", "permission", "Permission required"),
+    "elicitation_dialog": ("blocked", "question", "Waiting for answer"),
+    "idle_prompt": ("idle", None, "Waiting for input"),
+    "auth_success": ("working", None, "Authenticated"),
+}
+
+
+def _clean_line(text: str, max_bytes: int) -> str:
+    """Strip C0/C1 control chars and clamp UTF-8 byte length cleanly."""
+    chars = [
+        " " if ch in "\r\n\t" else ("" if (ord(ch) < 0x20 or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F) else ch)
+        for ch in text
+    ]
+    cleaned = " ".join("".join(chars).split())
+    encoded = cleaned.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return cleaned
+    return encoded[:max_bytes].decode("utf-8", errors="ignore").rstrip()
+
+
+def _b64(text: str, max_bytes: int) -> str:
+    cleaned = _clean_line(text, max_bytes)
+    return base64.b64encode(cleaned.encode("utf-8")).decode("ascii") if cleaned else ""
+
+
+def _sanitize_app(raw: str) -> str:
+    return SAFE_TOKEN_RE.sub("-", raw).strip("-.")[:32]
+
+
+def _sanitize_id(raw: str) -> str:
+    segs = [SAFE_TOKEN_RE.sub("-", s).strip("-.")[:32] for s in raw.split("/") if s]
+    segs = [s for s in segs if s][:8]
+    joined = "/".join(segs)
+    while len(joined.encode("utf-8")) > 128 and segs:
+        segs.pop()
+        joined = "/".join(segs)
+    return joined
+
+
+def build_osc7501(
+    *,
+    state: str,
+    kind: str | None = None,
+    progress: int | None = None,
+    record_id: str | None = None,
+    app: str | None = None,
+    title: str | None = None,
+    msg: str | None = None,
+) -> str:
+    """Build a spec-compliant OSC 7501 escape sequence."""
+    if state not in VALID_STATES:
+        raise ValueError(f"Unsupported OSC 7501 state: {state!r}")
+
+    pairs: list[str] = [f"state={state}"]
+    if record_id:
+        clean_id = _sanitize_id(record_id)
+        if clean_id:
+            pairs.append(f"id={clean_id}")
+
+    if state != "clear":
+        if state == "blocked" and kind in VALID_KINDS:
+            pairs.append(f"kind={kind}")
+        if state in {"working", "blocked"} and progress is not None:
+            pairs.append(f"progress={max(0, min(100, int(progress)))}")
+        if app:
+            clean_app = _sanitize_app(app)
+            if clean_app:
+                pairs.append(f"app={clean_app}")
+        if title:
+            enc_title = _b64(title, 192)
+            if enc_title:
+                pairs.append(f"title={enc_title}")
+        if msg:
+            enc_msg = _b64(msg, 2048)
+            if enc_msg:
+                pairs.append(f"msg={enc_msg}")
+
+    seq = f"\x1b]7501;{':'.join(pairs)}\x1b\\"
+    if len(seq.encode("ascii")) > 4096:
+        pairs = [p for p in pairs if not p.startswith("msg=")]
+        seq = f"\x1b]7501;{':'.join(pairs)}\x1b\\"
+    return seq
+
+
+def parse_hook_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Map Claude Code or generic agent hook JSON into OSC 7501 parameters."""
+    event = str(payload.get("hook_event_name") or payload.get("hookEventName") or "")
+    notif = str(payload.get("notification_type") or payload.get("notificationType") or "")
+    tool = str(payload.get("tool_name") or (payload.get("toolCall") or {}).get("name") or "")
+    cwd = str(payload.get("cwd") or "")
+
+    state: str | None = payload.get("state") if payload.get("state") in VALID_STATES else None
+    kind: str | None = payload.get("kind") if payload.get("kind") in VALID_KINDS else None
+    default_msg = ""
+
+    if state is None:
+        if event == "Notification":
+            state, kind, default_msg = NOTIF_MAP.get(notif, ("blocked", "question", "Needs attention"))
+        elif event in HOOK_EVENT_MAP:
+            state, kind, default_msg = HOOK_EVENT_MAP[event]
+            if tool and event in {"PreToolUse", "PermissionRequest", "PostToolUseFailure"}:
+                default_msg = f"{default_msg}: {tool}"
+
+    raw_msg = payload.get("msg") or payload.get("message") or payload.get("error") or payload.get("reason") or default_msg
+    raw_title = payload.get("title") or (Path(cwd).name if cwd else "")
+    default_app = "claude-code" if any(k in payload for k in ("hook_event_name", "transcript_path", "session_id")) else "agent"
+    raw_app = payload.get("app") or default_app
+
+    return {
+        "state": state,
+        "kind": kind,
+        "progress": payload.get("progress"),
+        "record_id": payload.get("id"),
+        "app": str(raw_app) if raw_app else None,
+        "title": str(raw_title) if raw_title else None,
+        "msg": str(raw_msg) if raw_msg else None,
+    }
+
+
+def _emit(seq: str, *, use_stdout: bool, tty_path: str) -> None:
+    data = seq.encode("ascii")
+    if use_stdout:
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+        return
+    try:
+        with open(tty_path, "wb", buffering=0) as tty:
+            tty.write(data)
+    except OSError:
+        return
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Emit OSC 7501 program status.")
+    parser.add_argument("--state", choices=sorted(VALID_STATES))
+    parser.add_argument("--kind", choices=sorted(VALID_KINDS))
+    parser.add_argument("--progress", type=int)
+    parser.add_argument("--id", dest="record_id")
+    parser.add_argument("--app")
+    parser.add_argument("--title")
+    parser.add_argument("--msg")
+    parser.add_argument("--hook-stdin", action="store_true", help="Parse agent hook JSON from stdin.")
+    parser.add_argument("--set-idle", action="store_true", help="Shortcut for --state idle.")
+    parser.add_argument("--clear", action="store_true", help="Shortcut for --state clear.")
+    parser.add_argument("--stdout", action="store_true", help="Write escape sequence to stdout instead of /dev/tty.")
+    parser.add_argument("--tty", default="/dev/tty", help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+
+    params: dict[str, Any] = {}
+    if args.hook_stdin:
+        raw = sys.stdin.read().strip()
+        if raw:
+            try:
+                loaded = json.loads(raw)
+                if isinstance(loaded, dict):
+                    params = parse_hook_payload(loaded)
+            except json.JSONDecodeError:
+                return 0
+
+    state = "clear" if args.clear else ("idle" if args.set_idle else (args.state or params.get("state")))
+    if not state:
+        if args.hook_stdin:
+            return 0
+        state = "working"
+
+    seq = build_osc7501(
+        state=state,
+        kind=args.kind or params.get("kind"),
+        progress=args.progress if args.progress is not None else params.get("progress"),
+        record_id=args.record_id or params.get("record_id"),
+        app=args.app or params.get("app"),
+        title=args.title or params.get("title"),
+        msg=args.msg if args.msg is not None else params.get("msg"),
+    )
+    _emit(seq, use_stdout=args.stdout, tty_path=args.tty)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

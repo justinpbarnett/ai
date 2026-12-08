@@ -1,0 +1,346 @@
+-- tmux, prefix ctrl+b
+rex.bind("ctrl+b>ctrl+b", "pane.send_key", { key = "ctrl+b" })
+rex.bind("ctrl+b>g", "pane.split", { direction = "right" })
+rex.bind("ctrl+b>shift+g", "pane.split", { direction = "right" })
+
+-- Alacritty sent ESC CR on shift+enter, which is the alt+enter key.
+rex.bind("shift+enter", "pane.send_key", { key = "alt+enter" })
+
+-- Fuzzy-pick an open session or project directory, creating/naming or switching to its session.
+rex.action{
+  name        = "sessionizer",
+  title       = "Open Project Session…",
+  description = "Switch to an open session or create a named session from a project directory",
+  keywords    = "project folder directory switch sessionizer fuzzy session",
+  run         = function()
+    local home = os.getenv("HOME") or ""
+    local candidates = {
+      home .. "/dev",
+      home .. "/.config",
+      home .. "/dev/practice",
+    }
+
+    local existing_by_label = {}
+    local all_sessions = {}
+    local list = rex.call("session.list")
+    if list and list.sessions then
+      all_sessions = list.sessions
+      for _, s in ipairs(all_sessions) do
+        existing_by_label[s.label] = s.session_id
+      end
+    end
+
+    local args = { "find" }
+    local found_root = false
+    for _, dir in ipairs(candidates) do
+      local check = rex.exec({ "test", "-d", dir })
+      if check and check.code == 0 then
+        table.insert(args, dir)
+        found_root = true
+      end
+    end
+
+    local open_items, dir_items = {}, {}
+    local matched_sessions = {}
+
+    if found_root then
+      table.insert(args, "-maxdepth")
+      table.insert(args, "2")
+      table.insert(args, "-type")
+      table.insert(args, "d")
+
+      local res = rex.exec(args)
+      if res and res.stdout ~= "" then
+        local seen = {}
+        for line in res.stdout:gmatch("[^\n]+") do
+          local dir = line:gsub("/+$", "")
+          if dir ~= "" and not seen[dir] then
+            seen[dir] = true
+            local base = dir:match("([^/]+)$") or dir
+            local session_name = base:gsub("%.", "_")
+            local subtitle = dir
+            if home ~= "" and dir:sub(1, #home) == home then
+              subtitle = "~" .. dir:sub(#home + 1)
+            end
+            local is_open = existing_by_label[session_name] ~= nil
+            local item = {
+              id       = "dir:" .. dir,
+              title    = base,
+              subtitle = subtitle,
+              icon     = "folder",
+              detail   = is_open and "open" or nil,
+            }
+            if is_open then
+              matched_sessions[session_name] = true
+              table.insert(open_items, item)
+            else
+              table.insert(dir_items, item)
+            end
+          end
+        end
+      end
+    end
+
+    -- Include any open sessions that aren't tied to a scanned directory
+    for _, s in ipairs(all_sessions) do
+      if not matched_sessions[s.label] then
+        table.insert(open_items, {
+          id       = "session:" .. s.session_id,
+          title    = s.label,
+          subtitle = "Open session",
+          icon     = "terminal",
+          detail   = "open",
+        })
+      end
+    end
+
+    table.sort(open_items, function(a, b) return a.title:lower() < b.title:lower() end)
+    table.sort(dir_items, function(a, b) return a.id < b.id end)
+
+    local items = {}
+    for _, item in ipairs(open_items) do table.insert(items, item) end
+    for _, item in ipairs(dir_items) do table.insert(items, item) end
+
+    local selected = rex.ui.pick{
+      title       = "Switch or Open Session",
+      placeholder = "Filter sessions and projects…",
+      items       = items,
+    }
+    if not selected then return end
+
+    if selected:sub(1, 8) == "session:" then
+      rex.client.queue("session.select", { session_id = selected:sub(9) })
+      return
+    end
+
+    local dir = selected:sub(5)
+    local base = dir:match("([^/]+)$") or dir
+    local session_name = base:gsub("%.", "_")
+
+    if existing_by_label[session_name] then
+      rex.client.queue("session.select", { session_id = existing_by_label[session_name] })
+      return
+    end
+
+    local created, err = rex.call("session.create", {
+      label = session_name,
+      initial_windows = {
+        {
+          layout = rex.layout.block{
+            flavor  = "com.superlogical.terminal.shell",
+            options = { cwd = dir },
+          },
+        },
+      },
+    })
+    if err then error(err, 0) end
+    if created and created.session_id then
+      rex.client.queue("session.select", { session_id = created.session_id })
+    end
+  end,
+}
+
+rex.bind("cmd+k", "sessionizer")
+rex.bind("cmd+n", "sessionizer")
+rex.bind("cmd+shift+r", "client.tab.rename")
+
+-- =============================================================================
+-- Glass-Box Orchestration (actions, keybinds, JSONL attention log)
+-- =============================================================================
+
+local GB_RANK = { blocked = 1, error = 2, done = 3, working = 4, idle = 5 }
+
+local function gb_best_record(records)
+  local best = nil
+  local best_rank = 99
+  for _, r in ipairs(records or {}) do
+    local rank = GB_RANK[r.state or "idle"] or 5
+    if not best or rank < best_rank or (rank == best_rank and (r.updated_at or "") < (best.updated_at or "")) then
+      best, best_rank = r, rank
+    end
+  end
+  return best, best_rank
+end
+
+local function gb_collect_panes()
+  local sl = rex.call("session.list")
+  local panes = {}
+  for _, s in ipairs((sl and sl.sessions) or {}) do
+    local view = rex.call("session.view", { session_id = s.session_id })
+    for _, w in ipairs((view and view.windows) or {}) do
+      for _, layer in ipairs(w.layers or {}) do
+        for _, b in ipairs(layer.blocks or {}) do
+          if b.creator_name == "com.superlogical.terminal" then
+            local ps = rex.call("block.method", {
+              session_id = s.session_id, block_id = b.block_id, method = "program_status", args = {},
+            })
+            local rec, rank = gb_best_record(ps and ps.records)
+            table.insert(panes, {
+              session_id = s.session_id,
+              session_label = s.label or "",
+              window_id = w.window_id,
+              window_label = w.label or "",
+              block_id = b.block_id,
+              block_label = b.label or "",
+              state = (rec and rec.state) or "idle",
+              kind = (rec and rec.kind) or "",
+              app = (rec and (rec.effective_app or rec.app)) or "",
+              msg = (rec and rec.msg) or "",
+              updated_at = (rec and rec.updated_at) or "",
+              rank = rank,
+            })
+          end
+        end
+      end
+    end
+  end
+  table.sort(panes, function(a, b)
+    if a.rank ~= b.rank then return a.rank < b.rank end
+    local ta, tb = a.updated_at ~= "" and a.updated_at or "9", b.updated_at ~= "" and b.updated_at or "9"
+    if ta ~= tb then return ta < tb end
+    if a.window_label ~= b.window_label then return a.window_label < b.window_label end
+    return a.block_id < b.block_id
+  end)
+  return panes
+end
+
+local function gb_focus(ctx, session_id, window_id, block_id)
+  if block_id and block_id ~= "" then
+    rex.call("session.focus_block", { session_id = session_id, block_id = block_id })
+  elseif window_id and window_id ~= "" then
+    rex.call("session.focus_window", { session_id = session_id, window_id = window_id })
+  end
+  if ctx and ctx.client_id then
+    rex.client.queue("session.select", { session_id = session_id, window_id = window_id })
+  end
+end
+
+rex.action{
+  name = "glassbox_jump_next_blocked",
+  title = "Glass-Box: Jump to Next Blocked",
+  category = "Glass-Box",
+  keywords = "glassbox blocked error waiting attention jump next",
+  run = function(ctx)
+    local panes = gb_collect_panes()
+    local cands = {}
+    for _, want in ipairs({ "blocked", "error" }) do
+      for _, p in ipairs(panes) do
+        if p.state == want then table.insert(cands, p) end
+      end
+      if #cands > 0 then break end
+    end
+    if #cands == 0 then return { jumped = false, reason = "none_blocked" } end
+    local target = (ctx and cands[1].block_id == ctx.block_id and #cands > 1) and cands[2] or cands[1]
+    gb_focus(ctx, target.session_id, target.window_id, target.block_id)
+    return { jumped = true, block_id = target.block_id, window = target.window_label, state = target.state }
+  end,
+}
+
+rex.action{
+  name = "glassbox_pop_to_chief",
+  title = "Glass-Box: Pop to Chief",
+  category = "Glass-Box",
+  keywords = "glassbox chief orchestrator home return focus",
+  run = function(ctx)
+    local want = (os.getenv("REX_CHIEF_WINDOW") or "chief"):lower()
+    local sl = rex.call("session.list")
+    local exact, fallback = nil, nil
+    for _, s in ipairs((sl and sl.sessions) or {}) do
+      local view = rex.call("session.view", { session_id = s.session_id })
+      for _, w in ipairs((view and view.windows) or {}) do
+        local wl = (w.label or ""):lower()
+        local item = { sid = s.session_id, wid = w.window_id, bid = w.focused_block_id }
+        if wl == want then exact = item; break end
+        if not fallback and (wl:find(want, 1, true) or (s.label or ""):lower() == want) then fallback = item end
+      end
+      if exact then break end
+    end
+    local target = exact or fallback
+    if not target then return { jumped = false, target = want } end
+    gb_focus(ctx, target.sid, target.wid, target.bid)
+    return { jumped = true, window_id = target.wid, block_id = target.bid }
+  end,
+}
+
+rex.action{
+  name = "glassbox_list_attention",
+  title = "Glass-Box: Attention Inbox…",
+  category = "Glass-Box",
+  keywords = "glassbox attention list pick status blocked error done",
+  run = function(ctx)
+    local panes = gb_collect_panes()
+    if #panes == 0 then return { count = 0 } end
+    local items, by_id = {}, {}
+    for _, p in ipairs(panes) do
+      local id = p.session_id .. "|" .. p.window_id .. "|" .. p.block_id
+      by_id[id] = p
+      local prefix = p.app ~= "" and (p.app .. ": ") or ""
+      table.insert(items, {
+        id = id,
+        title = string.format("[%s] %s / %s", p.state:upper(), p.session_label, p.window_label),
+        subtitle = prefix .. (p.msg ~= "" and p.msg or p.block_label),
+        detail = p.kind ~= "" and p.kind or (p.updated_at ~= "" and p.updated_at:sub(12, 19) or nil),
+        icon = "terminal",
+      })
+    end
+    local chosen = rex.ui.pick{ title = "Glass-Box Attention", placeholder = "Filter panes by state, anchor, or message…", items = items }
+    if chosen and by_id[chosen] then
+      local t = by_id[chosen]
+      gb_focus(ctx, t.session_id, t.window_id, t.block_id)
+    end
+  end,
+}
+
+rex.action{
+  name = "glassbox_spawn_track",
+  title = "Glass-Box: Spawn Track…",
+  category = "Glass-Box",
+  keywords = "glassbox spawn track window anchor new",
+  args = { anchor = "string?", workdir = "string?" },
+  run = function(_, args)
+    local anchor = (args and args.anchor) or rex.ui.input{
+      title = "Spawn Glass-Box Track", placeholder = "TICKET-123 or track-name", confirm = "Open Track",
+    }
+    if not anchor then return end
+    anchor = anchor:gsub("^%s+", ""):gsub("%s+$", "")
+    if anchor == "" then return end
+    local workdir = (args and args.workdir) or os.getenv("REX_DEFAULT_WORKDIR") or os.getenv("HOME")
+    local w, err = rex.session.new_window{
+      window_label = anchor,
+      layout = rex.layout.block{ flavor = "com.superlogical.terminal.shell", label = anchor, options = { cwd = workdir } },
+    }
+    if err then error(err, 0) end
+    return { anchor = anchor, window_id = w.window_id, block_ids = w.block_ids }
+  end,
+}
+
+rex.bind("ctrl+cmd+b", "glassbox_jump_next_blocked")
+rex.bind("ctrl+cmd+c", "glassbox_pop_to_chief")
+rex.bind("ctrl+cmd+a", "glassbox_list_attention")
+rex.bind("ctrl+cmd+t", "glassbox_spawn_track")
+
+-- Rex 1.0.1 runs rex.on handlers in `rex do ... --all`; guarding avoids config-load warnings.
+if rex.sleep ~= nil and type(rex.on) == "function" then
+  local state_dir = (os.getenv("XDG_STATE_HOME") or ((os.getenv("HOME") or "") .. "/.local/state")) .. "/rex"
+  rex.exec({ "mkdir", "-p", state_dir })
+  local log_path = state_dir .. "/attention.jsonl"
+  rex.on("terminal.program_status_changed", function(ctx, ev)
+    local rec = ev.record or {}
+    local line = rex.json.encode({
+      ts = rec.updated_at or os.date("!%Y-%m-%dT%H:%M:%SZ"),
+      session_id = ev.session_id or ctx.session_id,
+      block_id = ev.block_id or ctx.block_id,
+      id = ev.id,
+      reason = ev.reason,
+      state = rec.state,
+      kind = rec.kind,
+      app = rec.effective_app or rec.app,
+      title = rec.title,
+      msg = rec.msg,
+    })
+    if line then
+      local fh = io.open(log_path, "a")
+      if fh then fh:write(line .. "\n"); fh:close() end
+    end
+  end)
+end

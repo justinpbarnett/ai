@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Spawn, peek, and monitor Glass-Box Rex panes across local and remote hosts."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import concurrent.futures
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+STATE_PRIORITY = {"blocked": 0, "error": 1, "done": 2, "working": 3, "idle": 4, "": 5}
+SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _slug(text: str) -> str:
+    return SAFE_RE.sub("-", text).strip("-._") or "track"
+
+
+def _b64(text: str) -> str:
+    chars = [" " if ch in "\r\n\t" else ("" if (ord(ch) < 0x20 or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F) else ch) for ch in text]
+    clean = " ".join("".join(chars).split())
+    return base64.b64encode(clean.encode("utf-8")[:2048]).decode("ascii")
+
+
+def _rex_cmd(host: str | None, *args: str) -> list[str]:
+    return ["rex", *(["-S", host] if host else []), *args]
+
+
+def _run_json(cmd: list[str], *, timeout: int = 12) -> Any:
+    proc = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"Command failed: {' '.join(cmd)}")
+    return json.loads(proc.stdout) if proc.stdout.strip() else {}
+
+
+def _run_text(cmd: list[str], *, timeout: int = 12) -> str:
+    proc = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or f"Command failed: {' '.join(cmd)}")
+    return proc.stdout
+
+
+def _ensure_local_worktree(repo: str, anchor: str, branch: str | None) -> str:
+    repo_root = Path(_run_text(["git", "-C", str(Path(repo).expanduser()), "rev-parse", "--show-toplevel"]).strip())
+    slug = _slug(anchor)
+    wt_path = repo_root.parent / f"{repo_root.name}.worktrees" / slug
+    target_branch = branch or f"track/{slug}"
+    if wt_path.exists():
+        check = subprocess.run(["git", "-C", str(wt_path), "rev-parse", "--is-inside-work-tree"], text=True, capture_output=True, check=False)
+        if check.returncode == 0:
+            return str(wt_path)
+    wt_path.parent.mkdir(parents=True, exist_ok=True)
+    has_branch = subprocess.run(["git", "-C", str(repo_root), "show-ref", "--verify", "--quiet", f"refs/heads/{target_branch}"], check=False).returncode == 0
+    cmd = ["git", "-C", str(repo_root), "worktree", "add"] + ([str(wt_path), target_branch] if has_branch else ["-b", target_branch, str(wt_path)])
+    proc = subprocess.run(cmd, text=True, capture_output=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or "git worktree add failed")
+    return str(wt_path)
+
+
+def _osc_snippet(state: str, app: str, title: str, msg: str, *, shell_msg_expr: str | None = None) -> str:
+    msg_arg = shell_msg_expr if shell_msg_expr else shlex.quote(msg)
+    args = f"--state {shlex.quote(state)} --app {shlex.quote(app)} --title {shlex.quote(title)} --msg {msg_arg}"
+    raw = f"\\033]7501;state={state}:app={app}:title={_b64(title)}:msg={_b64(msg)}\\033\\\\"
+    return f"if command -v rex-osc-status >/dev/null 2>&1; then rex-osc-status {args}; else printf '{raw}'; fi"
+
+
+def _remote_shell_path(raw: str) -> str:
+    if raw == "~":
+        return '"$HOME"'
+    if raw.startswith("~/"):
+        return '"$HOME/"' + shlex.quote(raw[2:])
+    return shlex.quote(raw)
+
+
+def build_wrapped_shell(
+    cmd: list[str],
+    *,
+    anchor: str,
+    app: str,
+    remote_worktree: tuple[str, str, str] | None = None,
+) -> str:
+    """Build POSIX wrapper script that emits working/done/error OSC 7501 around CMD."""
+    parts: list[str] = []
+    if remote_worktree:
+        repo, wt, branch = remote_worktree
+        q_repo, q_wt, q_br = _remote_shell_path(repo), _remote_shell_path(wt), shlex.quote(branch)
+        parts.append(
+            f"root=$(git -C {q_repo} rev-parse --show-toplevel) && mkdir -p \"$(dirname {q_wt})\" && "
+            f"if [ ! -d {q_wt} ]; then "
+            f"(git -C \"$root\" show-ref --verify --quiet refs/heads/{q_br} && git -C \"$root\" worktree add {q_wt} {q_br} || "
+            f"git -C \"$root\" worktree add -b {q_br} {q_wt}); fi && cd {q_wt}"
+        )
+    if cmd:
+        preview = " ".join(cmd)[:80]
+        parts.append(_osc_snippet("working", app, anchor, preview))
+        parts.append(f"{shlex.join(cmd)}; rc=$?")
+        done_cmd = _osc_snippet("done", app, anchor, "Completed (exit 0)")
+        err_cmd = _osc_snippet("error", app, anchor, "Command failed", shell_msg_expr='"Failed (exit $rc)"')
+        parts.append(f'if [ "$rc" -eq 0 ]; then {done_cmd}; else {err_cmd}; fi')
+        parts.append('exit "$rc"')
+    return "; ".join(parts)
+
+
+def _resolve_session(host: str | None, explicit_session: str | None, anchor: str) -> str | None:
+    if explicit_session:
+        return explicit_session
+    if not host and os.environ.get("REX_BLOCK"):
+        return None
+    sessions = _run_json(_rex_cmd(host, "ls", "--json")).get("sessions") or []
+    if sessions:
+        return str(sessions[0]["session_id"])
+    created = _run_json(_rex_cmd(host, "new", anchor, "--json"))
+    return str(created["session_id"])
+
+
+def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
+    """Create optional worktree, open named Rex window, and return structured metadata."""
+    anchor = args.anchor
+    host = args.host
+    slug = _slug(anchor)
+    app = re.sub(r"[^A-Za-z0-9_.+-]+", "-", args.app or (Path(cmd[0]).name if cmd else "shell")).strip("-.")[:32] or "track"
+    worktree: str | None = None
+    remote_wt: tuple[str, str, str] | None = None
+    workdir = args.repo
+
+    if args.worktree:
+        branch = args.branch or f"track/{slug}"
+        if host:
+            base = args.repo.rstrip("/") or "."
+            worktree = f"{base}.worktrees/{slug}"
+            remote_wt = (args.repo, worktree, branch)
+        else:
+            worktree = _ensure_local_worktree(args.repo, anchor, args.branch)
+            workdir = worktree
+    elif not host:
+        workdir = str(Path(args.repo).expanduser())
+
+    session_id = _resolve_session(host, args.session, anchor)
+    rex_args = _rex_cmd(host, "window", "new", anchor)
+    if session_id:
+        rex_args += ["-s", session_id]
+    if not host or not args.worktree:
+        rex_args += ["-c", workdir]
+    if not args.focus:
+        rex_args += ["--focus=false"]
+    if cmd and not args.no_keep_open:
+        rex_args += ["--keep-open"]
+    rex_args += ["--json"]
+    if cmd or remote_wt:
+        wrapper = build_wrapped_shell(cmd, anchor=anchor, app=app, remote_worktree=remote_wt)
+        rex_args += ["--", "/bin/sh", "-c", wrapper]
+
+    created = _run_json(rex_args, timeout=20)
+    block_ids = created.get("block_ids") or []
+    return {
+        "anchor": anchor,
+        "worktree": worktree,
+        "window_id": created.get("window_id"),
+        "block_id": block_ids[0] if block_ids else None,
+        "host": host or "local",
+    }
+
+
+def _pick_record(records: list[dict[str, Any]]) -> dict[str, Any]:
+    if not records:
+        return {}
+    return min(records, key=lambda r: (STATE_PRIORITY.get(r.get("state", ""), 5), r.get("updated_at", "")))
+
+
+def _collect_host_panes(host: str | None) -> list[dict[str, Any]]:
+    label = host or "local"
+    sessions = _run_json(_rex_cmd(host, "ls", "--json")).get("sessions") or []
+    entries: list[tuple[str, str, str, str, str, str]] = []
+    for sess in sessions:
+        sid = str(sess["session_id"])
+        view = _run_json(_rex_cmd(host, "session", "inspect", sid, "--json"))
+        for win in view.get("windows") or []:
+            wid = str(win.get("window_id") or "")
+            wlabel = str(win.get("label") or "")
+            for layer in win.get("layers") or []:
+                for blk in layer.get("blocks") or []:
+                    if blk.get("creator_name") == "com.superlogical.terminal":
+                        entries.append((sid, str(sess.get("label") or ""), wid, wlabel, str(blk["block_id"]), str(blk.get("label") or "")))
+
+    def _inspect(item: tuple[str, str, str, str, str, str]) -> dict[str, Any]:
+        sid, slabel, wid, wlabel, bid, blabel = item
+        ps = _run_json(_rex_cmd(host, "block", "call", "-s", sid, "-b", bid, "program_status"))
+        proc = _run_json(_rex_cmd(host, "block", "call", "-s", sid, "-b", bid, "process"))
+        rec = _pick_record(ps.get("records") or [])
+        state = str(rec.get("state") or "")
+        last_exit = proc.get("last_exit")
+        exit_code = last_exit.get("exit_code") if isinstance(last_exit, dict) else last_exit
+        if not state and isinstance(exit_code, int) and exit_code != 0:
+            state = "error"
+        fg = (proc.get("foreground") or {}).get("name") or ""
+        return {
+            "host": label,
+            "session_id": sid,
+            "session": slabel,
+            "window_id": wid,
+            "window": wlabel,
+            "block_id": bid,
+            "block": blabel,
+            "state": state or "idle",
+            "kind": rec.get("kind") or "",
+            "app": rec.get("effective_app") or rec.get("app") or fg,
+            "title": rec.get("title") or "",
+            "msg": rec.get("msg") or (f"exit {exit_code}" if isinstance(exit_code, int) and exit_code != 0 else ""),
+            "updated_at": rec.get("updated_at") or "",
+            "last_exit": last_exit,
+            "foreground": fg,
+        }
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        return list(pool.map(_inspect, entries))
+
+
+def collect_status(hosts: list[str | None]) -> list[dict[str, Any]]:
+    """Collect and sort panes across hosts with blocked and error first."""
+    panes: list[dict[str, Any]] = []
+    for host in hosts:
+        try:
+            panes.extend(_collect_host_panes(host))
+        except Exception as exc:
+            panes.append({"host": host or "local", "session": "-", "window": "-", "block_id": "-",
+                          "state": "error", "kind": "", "app": "rex", "title": "", "msg": str(exc), "updated_at": ""})
+    panes.sort(key=lambda p: (STATE_PRIORITY.get(p["state"], 5), p.get("updated_at") or "9", p["host"], p["window"], p["block_id"]))
+    return panes
+
+
+def peek_target(target: str, *, host: str | None, lines: int) -> dict[str, Any]:
+    """Capture recent output, program_status, and process info for a block or window."""
+    sessions = _run_json(_rex_cmd(host, "ls", "--json")).get("sessions") or []
+    match: tuple[str, str, str, str, str] | None = None
+    for sess in sessions:
+        sid = str(sess["session_id"])
+        view = _run_json(_rex_cmd(host, "session", "inspect", sid, "--json"))
+        for win in view.get("windows") or []:
+            wid = str(win.get("window_id") or "")
+            wlabel = str(win.get("label") or "")
+            wblocks = [b for layer in (win.get("layers") or []) for b in (layer.get("blocks") or [])]
+            if target in {wid, wlabel} or wid.endswith(target):
+                bid = str(win.get("focused_block_id") or (wblocks[0]["block_id"] if wblocks else ""))
+                if bid:
+                    match = (sid, str(sess.get("label") or ""), wid, wlabel, bid)
+                    break
+            for blk in wblocks:
+                bid = str(blk["block_id"])
+                if target in {bid, str(blk.get("label") or "")} or bid.endswith(target):
+                    match = (sid, str(sess.get("label") or ""), wid, wlabel, bid)
+                    break
+            if match:
+                break
+        if match:
+            break
+    if not match:
+        raise RuntimeError(f"Target not found: {target}")
+    sid, slabel, wid, wlabel, bid = match
+    cap = _run_text(_rex_cmd(host, "capture", "-s", sid, "-b", bid, "--trim", "--unwrap"))
+    ps = _run_json(_rex_cmd(host, "block", "call", "-s", sid, "-b", bid, "program_status"))
+    proc = _run_json(_rex_cmd(host, "block", "call", "-s", sid, "-b", bid, "process"))
+    tail = "\n".join(cap.splitlines()[-lines:]) if cap else ""
+    return {
+        "host": host or "local",
+        "session_id": sid,
+        "session": slabel,
+        "window_id": wid,
+        "window": wlabel,
+        "block_id": bid,
+        "program_status": ps.get("records") or [],
+        "process": {"foreground": (proc.get("foreground") or {}).get("name"), "last_exit": proc.get("last_exit")},
+        "tail": tail,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    cmd: list[str] = []
+    if "--" in raw_argv:
+        idx = raw_argv.index("--")
+        raw_argv, cmd = raw_argv[:idx], raw_argv[idx + 1 :]
+
+    parser = argparse.ArgumentParser(description="Spawn, peek, and check Glass-Box Rex tracks.")
+    parser.add_argument("--anchor", help="Window/worktree anchor label (e.g. PROJ-123).")
+    parser.add_argument("--repo", default=os.environ.get("REX_DEFAULT_WORKDIR", "."), help="Repository or working directory.")
+    parser.add_argument("--branch", help="Git branch name for --worktree.")
+    parser.add_argument("--worktree", action="store_true", help="Create an isolated git worktree named after --anchor.")
+    parser.add_argument("--host", help="Remote Rex host label or ssh:// target.")
+    parser.add_argument("--app", help="App identifier for OSC 7501.")
+    parser.add_argument("--session", help="Target Rex session ID or label.")
+    parser.add_argument("--focus", action="store_true", help="Focus the newly opened window.")
+    parser.add_argument("--no-keep-open", action="store_true", help="Close window when command exits.")
+    parser.add_argument("--peek", metavar="BLOCK_OR_WINDOW", help="Summarize live pane output, status, and process.")
+    parser.add_argument("--lines", type=int, default=35, help="Tail lines for --peek.")
+    parser.add_argument("--status", action="store_true", help="List live Rex panes across local + $REX_REMOTE_HOSTS.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON for --status or --peek.")
+    args = parser.parse_args(raw_argv)
+
+    if args.status:
+        extra = [h for h in re.split(r"[\s,]+", os.environ.get("REX_REMOTE_HOSTS", "")) if h]
+        hosts: list[str | None] = [args.host] if args.host else [None, *dict.fromkeys(extra)]
+        panes = collect_status(hosts)
+        if args.json:
+            print(json.dumps(panes, indent=2))
+        else:
+            for p in panes:
+                tag = p["state"].upper() + (f"/{p['kind']}" if p.get("kind") else "")
+                msg = f" - {p['msg']}" if p.get("msg") else ""
+                print(f"[{tag}] {p['host']} {p['session']}/{p['window']} {p['block_id']} ({p.get('app') or '-'}){msg}")
+        return 0
+
+    if args.peek:
+        info = peek_target(args.peek, host=args.host, lines=args.lines)
+        if args.json:
+            print(json.dumps(info, indent=2))
+        else:
+            rec = _pick_record(info["program_status"])
+            st = rec.get("state") or "idle"
+            le = info["process"]["last_exit"]
+            exit_val = le.get("exit_code") if isinstance(le, dict) else le
+            print(f"TARGET: {info['host']} {info['session']}/{info['window']} ({info['block_id']})")
+            print(f"STATUS: {st}" + (f" ({rec.get('kind')})" if rec.get("kind") else "") + (f" - {rec.get('msg')}" if rec.get("msg") else ""))
+            print(f"PROCESS: fg={info['process']['foreground'] or '-'} last_exit={exit_val}")
+            if info["tail"]:
+                print("---\n" + info["tail"])
+        return 0
+
+    if not args.anchor:
+        parser.error("Specify --anchor (to spawn), --peek, or --status.")
+    print(json.dumps(spawn_track(args, cmd), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

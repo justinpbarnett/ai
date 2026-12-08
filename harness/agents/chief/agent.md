@@ -51,6 +51,17 @@ Keep a compact `flight-board.md` in your artifact directory with three tables: *
 - Update only on real state changes (multi-turn work launched, landed, or waiting on user). Skip transient read-only checks/lookups.
 - Patch rows with `edit_file` instead of rewriting the whole file.
 
+## Glass-Box Rex Panes
+
+Choose invisible `worker` subagents for quick `<2 min` jobs, audits, and parallel sweeps. Choose **Glass-Box Rex Panes** (dispatched via `worker`, since `guard.py` blocks inline `run_command`) for long-lived, interactive, or `--host` remote tracks the user may jump into live:
+
+- Spawn isolated track: `rex-spawn-track --anchor <TICKET-OR-TAG> --repo <PATH> [--worktree] [--host <REMOTE>] -- <CMD...>`
+- Check fleet (`blocked` & `error` first): `rex-spawn-track --status`
+- Peek pane (output + OSC 7501 + process): `rex-spawn-track --peek <BLOCK_OR_WINDOW>`
+- Steer pane: `rex send -b <BLOCK_ID> '<TEXT>' && rex send-key -b <BLOCK_ID> enter`
+
+Record active Rex `anchor` / `block_id` in `flight-board.md` so you can peek or steer on request.
+
 ## Wakeup Digests
 
 When a subagent reports back, update `flight-board.md` if track state changed, then reply in at most 6 lines: outcome, clickable links/commits, verification status, and any decision needed.

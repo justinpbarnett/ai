@@ -31,15 +31,18 @@ Key production behaviors modeled:
 - **Multiplicative Fold & Dwell Gate** (`scoring.rs`): A weak 3-second hook (`stop_rate`) scales down downstream positive engagement via `(0.15 + 0.85 * stop_rate) ** skip_exp`, while reading duration enters via `log1p(dwell_secs)`.
 - **Out-of-Network (OON) Sensitivity**: Reports both raw Distribution Score and `oon_multiplier` (`0.75`) adjusted reach score.
 
-## 3. Staged Hill-Climb Protocol & Local Calibration
+## 3. Staged Hill-Climb Protocol & Default Thresholds
 
-- **Staged Optimization (`hillclimb`)**: Optimizes sequentially (`Title -> Opening Hook -> Full Body` for articles, `Lead -> Thread` for `---` threads) with deterministic slice-and-stitch locking so body tables never subsidize weak 3-second fold hooks, paired matched-panel round A/B at calibrated low judge temperature (`0.2`), repeatable `--gate-cmd` deterministic checks with corrective retries, claim-level red-team auditing (`--red-team`), and fresh unseen-seed held-out validation (`--holdout-panel-size`) to detect panel Goodharting.
+- **Staged Optimization (`hillclimb`)**: Optimizes sequentially (`Title -> Opening Hook -> Full Body` for articles, `Lead -> Thread` for `---` threads) with deterministic slice-and-stitch locking so body tables never subsidize weak 3-second fold hooks, paired matched-panel round A/B at calibrated low judge temperature (`0.2`), repeatable `--gate-cmd` deterministic checks with corrective retries, claim-level red-team auditing (`--red-team`), anti-Goodhart template hygiene (`--max-goodhart 0`), and fresh unseen-seed held-out validation (`--holdout-panel-size 40`) to detect panel Goodharting.
+- **Format-Calibrated Default Targets**: Anchored above the `Mid` (`2.5K–45K` impressions) cohort ceiling (`raw` max `18.34`) and aligned with top-decile `Viral` (`100K–2.13M` views) posts (`stop` mean `89.9%` / med `100%`, `dunk` med `2.6%`, `neg` med `3.3%`, top `raw` `16.8–21.4`, top `p_bm` `50%–72%`, top `copy_link` `27%–43%`):
+  - `post` & `article`: `min_raw >= 19.5`, `min_stop >= 0.90`, `min_bm >= 0.65`, `min_copy_link >= 0.35`, `max_dunk <= 0.03`, `max_neg <= 0.03`, `max_vuln = 0`, `max_goodhart = 0`
+  - `thread`: `min_raw >= 20.5`, `min_stop >= 0.90`, `min_bm >= 0.70`, `min_copy_link >= 0.38`, `max_dunk <= 0.03`, `max_neg <= 0.03`, `max_vuln = 0`, `max_goodhart = 0`
 - **Local Audience Profile Calibration (`calibrate.py`)**: Accepts any user-supplied CSV, JSONL, or JSON post history (`text`, `views`/`impressions`, `bookmarks`, `likes`, `replies`, `reposts`), requires `N >= 5` non-zero impression posts (`60/40` stratified train/holdout split when `N >= 10`), fits L2-regularized weights + macro-cohort multipliers on Train only, and exports a standalone `--profile-out` JSON without mutating the skill directory.
 
 
 ## 4. Empirical Calibration Benchmark (60/40 Stratified Split, N=45 Public X Posts)
 
-Evaluated across 45 real technical/AI root X posts spanning `106` to `2.13M` views inside the `400..55K` follower builder band (27 Train / 18 Held-Out Validation, zero author/follower leakage to the simulator):
+Evaluated across 45 real technical/AI root X posts spanning `106` to `2.13M` views inside the `400..55K` follower builder band (27 Train / 18 Held-Out Validation, zero author/follower leakage to the simulator; cohort medians: Low `<2.5K` `raw=0.10`/`stop=11.4%`, Mid `2.5K–45K` `raw=1.03`/`stop=29.5%`, Viral `100K–2.13M` `raw=14.69`/`stop=100%`):
 
 | Arm / Split | Train $\rho$ (`log_views`) | Holdout $\rho$ (`log_views`) | Holdout $\rho$ (`log_bookmarks`) | Holdout Top-25% Recall |
 | :--- | ---: | ---: | ---: | ---: |

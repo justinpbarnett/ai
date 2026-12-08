@@ -17,20 +17,23 @@ Empirically calibrated social post simulator modeling 3-second scroll attention,
 
 ## 1. `hillclimb` — Staged Self-Optimizing Engine (Default Workflow)
 
-Automatically climb articles (`title -> hook -> body`), threads (`lead -> thread`), or standalone posts (`full`) via `--staged auto` until explicit minimum targets pass or `--patience` plateaus:
+Automatically climb articles (`title -> hook -> body`), threads (`lead -> thread`), or standalone posts (`full`) via `--staged auto` until calibrated format defaults (or explicit overrides) pass or `--patience` plateaus:
 
 ```bash
 uv run --with aiohttp python3 <skill-dir>/scripts/wind_tunnel.py hillclimb <draft.md> \
-  --staged auto --max-rounds 3 --patience 2 --panel-size 40 --holdout-panel-size 60 --budget-usd 0.50 \
-  --min-raw 18.0 --min-stop 0.85 --min-bm 0.50 --min-copy-link 0.30 --max-dunk 0.03 --max-neg 0.03 \
+  --staged auto --max-rounds 3 --patience 2 --panel-size 40 --budget-usd 0.50 \
   --gate-cmd "python3 <skills-dir>/x/scripts/lint_x.py --mode article" --strict-lint \
-  --red-team --max-vuln 0 --out <winning_draft.md> --out-json <hc.json>
+  --red-team --out <winning_draft.md> --out-json <hc.json>
 ```
 
-- **Slice-and-stitch locking:** `title`, `hook`, `lead`, and `thread` stages mutate and evaluate only the active slice, stitching deterministically back onto locked sections so body tables never subsidize weak hooks or corrupt locked openers.
-- **Multi-gate retry + paired A/B:** Repeatable `--gate-cmd` feeds exact linter/OPSEC/taste failures back into a corrective retry if `0` candidates survive, evaluates champion and candidates on identical matched round panels, and validates the final winner on `--holdout-panel-size` unseen persona seeds (`goodhart_gap`).
+- **Calibrated "super good" format defaults** (override any `--min-*`/`--max-*` flag explicitly; pass `0` on `--min-raw`/`--min-copy-link` or `-1` on `--max-goodhart` to disable):
+  - `post` & `article`: `min_raw >= 19.5`, `min_stop >= 0.90`, `min_bm >= 0.65`, `min_copy_link >= 0.35`, `max_dunk <= 0.03`, `max_neg <= 0.03`, `max_vuln = 0` (`--red-team`), `max_goodhart = 0`, `--holdout-panel-size 40`
+  - `thread`: same ceilings & holdout (`40`), raised conversion floor (`min_raw >= 20.5`, `min_bm >= 0.70`, `min_copy_link >= 0.38`)
+- **Slice-and-stitch locking & wrapper hygiene:** `title`, `hook`, `lead`, and `thread` stages mutate and evaluate only the active slice, stitching deterministically back onto locked sections while automatically preserving YAML frontmatter, trailing `## Story/Post brief` notes, and `## Post N` thread blocks (normalizing wrappers for `lint_x` while passing full files to OPSEC gates).
+- **Editorial voice preservation (`--preserve-voice auto|on|off`):** Auto-activates on `type: story|essay` frontmatter, footnote citations (`[^1]`), or `## Sources`, protecting literary narrative cadence, citations, and quiet endings from generic X-thread tables or defensive Q&A cards.
+- **Multi-gate retry + paired A/B + anti-Goodhart hygiene:** Repeatable `--gate-cmd` feeds exact linter/OPSEC/taste failures back into a corrective retry if `0` candidates survive, blocks template-convergence clichés (`max_goodhart = 0`), evaluates champion and candidates on identical matched round panels, and validates the final winner on `40` unseen persona seeds (`goodhart_gap`).
 
-**Done when:** `--out` holds the winning gate-clean draft, `final_metrics` and `holdout_metrics` pass all `--min-*`/`--max-*` targets (with `<= --max-vuln` red-team claims), and `hc.json` logs round deltas, drop reasons, cache hit %, and USD spend.
+**Done when:** `--out` holds the winning gate-clean draft, `final_metrics` and `holdout_metrics` pass all format targets (with `0` Goodhart flags and `<= --max-vuln` red-team claims), and `hc.json` logs round deltas, drop reasons, cache hit %, and USD spend.
 
 ## 2. `diagnose` — Stratified Audience & Trigger Audit
 

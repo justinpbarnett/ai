@@ -57,8 +57,50 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 MAX_CONCURRENCY_CEILING = 40
 DEFAULT_MAX_CHARS = 16000
 DEFAULT_TEMPERATURE = 0.2
+DEFAULT_HOLDOUT_PANEL_SIZE = 40
+
+# Calibrated "super good" format defaults grounded in Exp #8 real-X top-decile (100K-1.6M views)
+# and calibrated bake-off medians across standalone posts, threads, and long-form articles/essays.
+DEFAULT_FORMAT_TARGETS: dict[str, dict[str, float | int]] = {
+    "post": {
+        "min_raw": 19.5,
+        "min_stop": 0.90,
+        "min_bm": 0.65,
+        "min_copy_link": 0.35,
+        "max_dunk": 0.03,
+        "max_neg": 0.03,
+        "max_vuln": 0,
+        "max_goodhart": 0,
+    },
+    "thread": {
+        "min_raw": 20.5,
+        "min_stop": 0.90,
+        "min_bm": 0.70,
+        "min_copy_link": 0.38,
+        "max_dunk": 0.03,
+        "max_neg": 0.03,
+        "max_vuln": 0,
+        "max_goodhart": 0,
+    },
+    "article": {
+        "min_raw": 19.5,
+        "min_stop": 0.90,
+        "min_bm": 0.65,
+        "min_copy_link": 0.35,
+        "max_dunk": 0.03,
+        "max_neg": 0.03,
+        "max_vuln": 0,
+        "max_goodhart": 0,
+    },
+}
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 _THREAD_DIV_RE = re.compile(r"^\s*-{3,}\s*$")
+_TRAILING_BRIEF_RE = re.compile(
+    r"\n[ \t]*-{3,}[ \t]*\n+(?:#{1,3}\s+(?:Story|Post|Thread|Draft|Publishing)\s+(?:brief|notes|checklist)\b[\s\S]*)$",
+    re.IGNORECASE,
+)
+_MD_POST_HDR_RE = re.compile(r"(?m)^##\s+Post\s+\d+\b[^\n]*$")
+_FENCE_BODY_RE = re.compile(r"```(?:text|markdown|md)?\s*\n([\s\S]*?)\n?```", re.IGNORECASE)
 _LINT_WARN_RE = re.compile(r"^\s*(?:\[?(?:lint_x|taste|gate)\s+)?WARN(?:\b|:|\])", re.IGNORECASE | re.MULTILINE)
 _LINT_FAIL_RE = re.compile(r"^\s*(?:\[?(?:lint_x|taste|opsec|gate)\s+)?FAIL(?:\b|:|\])", re.IGNORECASE | re.MULTILINE)
 _GOODHART_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -359,16 +401,26 @@ def load_openrouter_key() -> str:
 
 
 def extract_json_obj(raw: str) -> dict[str, Any]:
-    """Parse JSON object from model output, tolerating fenced blocks."""
+    """Parse JSON object from model output, tolerating outer markdown fences."""
     text = raw.strip()
-    m = _JSON_FENCE_RE.search(text)
-    if m:
-        text = m.group(1).strip()
-    else:
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+    if text.startswith("```"):
+        first_nl = text.find("\n")
+        last_fence = text.rfind("```")
+        if first_nl != -1 and last_fence > first_nl:
+            text = text[first_nl + 1 : last_fence].strip()
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError:
         s, e = text.find("{"), text.rfind("}")
         if s != -1 and e > s:
             text = text[s : e + 1]
-    obj = json.loads(text)
+        obj = json.loads(text)
     if not isinstance(obj, dict):
         raise ValueError("Expected JSON object")
     return obj
@@ -396,6 +448,13 @@ def split_fold_and_body(text: str) -> tuple[str, str]:
                     return "", ""
                 lines = clean.splitlines()
                 break
+
+    # Support markdown-wrapped threads (`## Post 1 ...` + ```text``` blocks) directly.
+    if len(_MD_POST_HDR_RE.findall(clean)) >= 2:
+        md_posts = split_thread_posts(clean)
+        if len(md_posts) >= 2:
+            lead = md_posts[0].strip()
+            return (lead if len(lead) <= 280 else lead[:280]), "\n---\n".join(md_posts[1:])
 
     seen_content = False
     tail_rest = ""
@@ -832,7 +891,8 @@ async def evaluate_draft(
 
 def detect_goodhart_flags(text: str) -> list[str]:
     """Detect template-convergence clichés (formulaic openers, closers, or number-stuffed titles)."""
-    clean = text.strip()
+    _, core, _ = split_editorial_wrappers(text)
+    clean = core.strip()
     if not clean:
         return []
     flags: list[str] = []
@@ -868,13 +928,13 @@ def resolve_auto_lint_cmd(text: str, *, is_article: bool = False) -> str | None:
     lx = discover_lint_x_path()
     if not lx:
         return None
-    _, body = split_frontmatter(text)
-    posts = split_thread_posts(body)
-    if is_article or (body.lstrip().startswith("# ") and len(body.strip()) >= 200):
+    fmt = detect_draft_format(text, is_article=is_article)
+    _, core, _ = split_editorial_wrappers(text)
+    if fmt == "article":
         mode_flags = "--mode article"
-    elif len(posts) >= 2:
+    elif fmt == "thread":
         mode_flags = "--mode thread"
-    elif len(body.strip()) > 280:
+    elif len(core.strip()) > 280:
         mode_flags = "--mode post --long"
     else:
         mode_flags = "--mode post"
@@ -915,6 +975,19 @@ def _parse_single_gate_output(
     return ok, fail_cnt, warn_cnt, raw_out[:1500]
 
 
+def _gate_input_text(cmd: str, draft_text: str) -> str:
+    """Normalize wrapper metadata when invoking prose linters (`lint_x`), keeping full text for OPSEC/other gates."""
+    cmd_low = cmd.lower()
+    if "lint_x" not in cmd_low:
+        return draft_text
+    _, core, _ = split_editorial_wrappers(draft_text)
+    if len(_MD_POST_HDR_RE.findall(core)) >= 2:
+        posts = split_thread_posts(core)
+        if len(posts) >= 2:
+            return "\n---\n".join(posts)
+    return core.strip() or draft_text
+
+
 def run_gate_commands_detailed(
     gate_cmds: list[str],
     draft_text: str,
@@ -925,16 +998,22 @@ def run_gate_commands_detailed(
     cmds = [c.strip() for c in gate_cmds if c and c.strip()]
     if not cmds:
         return True, 0, 0, ""
-    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as tf:
-        tf.write(draft_text)
-        tmp_path = Path(tf.name)
     all_ok = True
     total_fails = 0
     total_warns = 0
     outputs: list[str] = []
+    tmp_paths: list[Path] = []
+    written: dict[str, Path] = {}
     try:
         for idx, cmd in enumerate(cmds, start=1):
-            parts = shlex.split(cmd) + [str(tmp_path)]
+            gate_txt = _gate_input_text(cmd, draft_text)
+            if gate_txt not in written:
+                with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as tf:
+                    tf.write(gate_txt)
+                    p = Path(tf.name)
+                written[gate_txt] = p
+                tmp_paths.append(p)
+            parts = shlex.split(cmd) + [str(written[gate_txt])]
             proc = subprocess.run(parts, capture_output=True, text=True, timeout=30, check=False)
             ok, f_cnt, w_cnt, msg = _parse_single_gate_output(
                 idx, proc.returncode, proc.stdout, proc.stderr, strict_lint=strict_lint
@@ -947,7 +1026,8 @@ def run_gate_commands_detailed(
                 outputs.append(msg)
         return all_ok, total_fails, total_warns, "\n".join(outputs)[:2400]
     finally:
-        tmp_path.unlink(missing_ok=True)
+        for p in tmp_paths:
+            p.unlink(missing_ok=True)
 
 
 def run_gate_commands(
@@ -981,18 +1061,76 @@ def split_frontmatter(text: str) -> tuple[str, str]:
     return "", text
 
 
+def parse_frontmatter_fields(text: str) -> dict[str, str]:
+    """Extract lowercase scalar key/value pairs from leading YAML frontmatter."""
+    fm, _ = split_frontmatter(text)
+    fields: dict[str, str] = {}
+    if not fm:
+        return fields
+    for ln in fm.splitlines():
+        if _THREAD_DIV_RE.match(ln) or ":" not in ln:
+            continue
+        k, v = ln.split(":", 1)
+        k_clean = k.strip().lower()
+        v_clean = v.strip().strip('"').strip("'").lower()
+        if k_clean and v_clean:
+            fields[k_clean] = v_clean
+    return fields
+
+
+def split_trailing_brief(body: str) -> tuple[str, str]:
+    """Separate optional trailing author brief/notes section (`---\\n## Story brief...`) from core body."""
+    m = _TRAILING_BRIEF_RE.search(body)
+    if not m:
+        return body, ""
+    return body[: m.start()].rstrip(), m.group(0).lstrip("\n")
+
+
+def split_editorial_wrappers(text: str) -> tuple[str, str, str]:
+    """Return (leading_frontmatter, core_publishable_body, trailing_brief_block)."""
+    fm, body = split_frontmatter(text)
+    core, brief = split_trailing_brief(body)
+    return fm, core, brief
+
+
+def _reassemble_wrappers(fm: str, core: str, brief: str) -> str:
+    """Reattach preserved frontmatter prefix and trailing brief block onto mutated core prose."""
+    out = core.strip()
+    if fm.strip():
+        sep = "\n\n" if out and not fm.endswith("\n\n") else "\n"
+        out = f"{fm.rstrip()}{sep}{out}" if out else fm.strip()
+    if brief.strip():
+        out = f"{out.rstrip()}\n\n{brief.strip()}" if out else brief.strip()
+    return out
+
+
 def split_thread_posts(text: str) -> list[str]:
-    """Split a thread draft on `---` dividers after ignoring any leading frontmatter."""
-    _, body = split_frontmatter(text)
-    if not re.search(r"^\s*-{3,}\s*$", body, re.MULTILINE):
-        return [body.strip()] if body.strip() else []
-    return [p.strip() for p in re.split(r"(?m)^[ \t]*-{3,}[ \t]*$", body) if p.strip()]
+    """Split a thread draft on `---` dividers or `## Post N` headings, ignoring wrappers."""
+    _, core, _ = split_editorial_wrappers(text)
+    md_matches = list(_MD_POST_HDR_RE.finditer(core))
+    if len(md_matches) >= 2:
+        posts: list[str] = []
+        for idx, m in enumerate(md_matches):
+            end = md_matches[idx + 1].start() if idx + 1 < len(md_matches) else len(core)
+            sec = core[m.end() : end]
+            fenced = _FENCE_BODY_RE.search(sec)
+            if fenced:
+                posts.append(fenced.group(1).strip())
+            else:
+                cleaned_lines = [ln for ln in sec.splitlines() if not ln.strip().lower().startswith("attach:")]
+                post_txt = "\n".join(cleaned_lines).strip()
+                if post_txt:
+                    posts.append(post_txt)
+        return [p for p in posts if p]
+    if not re.search(r"^\s*-{3,}\s*$", core, re.MULTILINE):
+        return [core.strip()] if core.strip() else []
+    return [p.strip() for p in re.split(r"(?m)^[ \t]*-{3,}[ \t]*$", core) if p.strip()]
 
 
 def slice_stage_parts(stage: str, draft_text: str) -> tuple[str, str, str]:
     """Split draft_text into (locked_prefix, mutable_slice, locked_suffix) for a stage."""
-    fm, body = split_frontmatter(draft_text)
-    clean_body = body.strip()
+    fm, core, brief = split_editorial_wrappers(draft_text)
+    clean_body = core.strip()
     if stage == "title":
         lines = clean_body.splitlines()
         for idx, ln in enumerate(lines):
@@ -1043,18 +1181,18 @@ def slice_stage_parts(stage: str, draft_text: str) -> tuple[str, str, str]:
             return prefix, "\n---\n".join(posts[1:]), ""
         return fm.strip(), clean_body, ""
 
-    return "", draft_text, ""
+    return fm.strip(), clean_body, brief.strip()
 
 
 def stitch_stage_candidate(stage: str, raw_candidate: str, original_text: str) -> str:
-    """Deterministically reassemble a stage-mutated candidate onto locked draft sections."""
+    """Deterministically reassemble a stage-mutated candidate onto locked draft sections and wrappers."""
     cand = raw_candidate.strip()
     if not cand:
         return ""
+    fm, _, brief = split_editorial_wrappers(original_text)
     prefix, _, suffix = slice_stage_parts(stage, original_text)
 
     if stage == "title":
-        # Support either slice-only title or accidental full-document output (extracting first # Title line).
         cand_lines = [ln.strip() for ln in cand.splitlines() if ln.strip()]
         title_cand = cand_lines[0] if cand_lines else cand
         for ln in cand_lines:
@@ -1064,43 +1202,48 @@ def stitch_stage_candidate(stage: str, raw_candidate: str, original_text: str) -
         title_clean = "# " + title_cand.lstrip("#").strip()
         parts = [p for p in (prefix.strip(), title_clean, suffix.strip()) if p]
         if prefix.strip() and len(parts) == 3:
-            return f"{prefix.strip()}\n{title_clean}\n\n{suffix.strip()}".strip()
-        return "\n\n".join(parts).strip()
+            core_out = f"{prefix.strip()}\n{title_clean}\n\n{suffix.strip()}".strip()
+        else:
+            core_out = "\n\n".join(parts).strip()
+        return f"{core_out}\n\n{brief.strip()}" if brief.strip() else core_out
 
     if stage == "hook":
-        # If candidate included the locked `# Title` line, strip it before stitching between prefix & suffix.
-        cand_body = cand
+        _, cand_core, _ = split_editorial_wrappers(cand)
+        cand_body = cand_core
         if prefix:
-            first_line = cand.splitlines()[0].strip() if cand.splitlines() else ""
+            first_line = cand_core.splitlines()[0].strip() if cand_core.splitlines() else ""
             if first_line.lstrip().startswith("# "):
-                cand_body = "\n".join(cand.splitlines()[1:]).strip()
-            # If full-doc fallback included suffix heading, slice up to first ## heading.
+                cand_body = "\n".join(cand_core.splitlines()[1:]).strip()
             if suffix and suffix.splitlines()[0].strip().startswith("## "):
                 m_h2 = re.search(r"(?m)^##\s+", cand_body)
                 if m_h2:
                     cand_body = cand_body[: m_h2.start()].strip()
         parts = [p for p in (prefix.strip(), cand_body.strip(), suffix.strip()) if p]
-        return "\n\n".join(parts).strip()
+        core_out = "\n\n".join(parts).strip()
+        return f"{core_out}\n\n{brief.strip()}" if brief.strip() else core_out
 
     if stage == "lead":
         posts = split_thread_posts(cand)
         lead = posts[0] if posts else cand
         lead_block = f"{prefix.strip()}\n{lead}".strip() if prefix.strip() else lead
-        return f"{lead_block}\n---\n{suffix.strip()}" if suffix.strip() else lead_block
+        core_out = f"{lead_block}\n---\n{suffix.strip()}" if suffix.strip() else lead_block
+        return f"{core_out}\n\n{brief.strip()}" if brief.strip() else core_out
 
     if stage == "thread":
         posts = split_thread_posts(cand)
         if prefix:
-            # Strip duplicate Post 1 if model echoed full thread.
             prefix_lead = split_thread_posts(prefix)[-1] if split_thread_posts(prefix) else prefix.strip()
             if posts and posts[0].strip() == prefix_lead.strip() and len(posts) >= 2:
                 rest_block = "\n---\n".join(posts[1:])
             else:
                 rest_block = "\n---\n".join(posts) if posts else cand
-            return f"{prefix.strip()}\n---\n{rest_block.strip()}".strip()
-        return cand
+            core_out = f"{prefix.strip()}\n---\n{rest_block.strip()}".strip()
+        else:
+            core_out = cand
+        return f"{core_out}\n\n{brief.strip()}" if brief.strip() else core_out
 
-    return cand
+    _, cand_core, _ = split_editorial_wrappers(cand)
+    return _reassemble_wrappers(fm, cand_core, brief)
 
 
 def stage_eval_text(stage: str, full_text: str) -> tuple[str, bool]:
@@ -1114,6 +1257,9 @@ def stage_eval_text(stage: str, full_text: str) -> tuple[str, bool]:
     if stage == "lead":
         _, lead_slice, _ = slice_stage_parts("lead", full_text)
         return lead_slice, False
+    fm, core, brief = split_editorial_wrappers(full_text)
+    if brief:
+        return f"{fm}{core}".strip(), False
     return full_text, False
 
 
@@ -1133,6 +1279,7 @@ async def generate_rewrites(
     lint_cmd: str = "",
     lock_title_hook: bool = False,
     retry_reason: str = "",
+    voice_mode: str = "",
 ) -> list[str]:
     """Generate targeted stage-specific candidate rewrites using simulator triggers and stitch cleanly."""
     triggers = "\n".join(f"- ({t['count']}x) {t['line']}" for t in eval_summary.get("top_scroll_triggers", [])[:5])
@@ -1141,58 +1288,114 @@ async def generate_rewrites(
 
     prefix, mutable_slice, suffix = slice_stage_parts(stage, draft_text)
     slice_only = stage in ("title", "hook", "lead", "thread")
-    has_thread_divs = bool(re.search(r"^\s*-{3,}\s*$", draft_text, re.MULTILINE))
+    fm_fields = parse_frontmatter_fields(draft_text)
+    has_thread_divs = bool(re.search(r"^\s*-{3,}\s*$", mutable_slice if not slice_only else draft_text, re.MULTILINE))
     is_thread = (
         stage in ("lead", "thread")
+        or fm_fields.get("format") == "thread"
         or ("thread" in (lint_cmd + " " + lint_feedback).lower())
-        or (has_thread_divs and not is_article and not draft_text.lstrip().startswith("# "))
+        or (has_thread_divs and not is_article and not voice_mode and not draft_text.lstrip().startswith("# "))
     )
-    is_long_article = is_article or draft_text.lstrip().startswith("# ") or len(draft_text) >= 1500
+    is_long_article = bool(voice_mode) or is_article or mutable_slice.lstrip().startswith("# ") or len(mutable_slice) >= 1500
+
+    next_h2_preview = ""
+    if stage == "hook" and suffix and suffix.splitlines()[0].strip().startswith("## "):
+        next_lines = [ln.strip() for ln in suffix.splitlines()[:4] if ln.strip()]
+        if next_lines:
+            next_h2_preview = f" Avoid duplicating the `# Title` or this opening section below: `{' / '.join(next_lines[:2])[:220]}`."
+
+    if voice_mode == "story":
+        body_inst = (
+            "Refine this personal story"
+            + (" while keeping the opening hook intact" if lock_title_hook else "")
+            + ". Preserve chronological scenes, named family/personal details, concrete sensory anchors, and a quiet, earned ending. "
+            "Never add comparison tables, checklists, synthetic skeptic Q&A blocks, or '---' tweet splits."
+        )
+    elif voice_mode == "essay":
+        body_inst = (
+            "Refine this research/reflective essay"
+            + (" while keeping the `# Title` and opening hook EXACTLY intact" if lock_title_hook else "")
+            + ". Preserve EVERY citation tag (`[^1]`..), verbatim quote, `## Sources` list, and epistemic uncertainty caveat faithfully; "
+            "improve paragraph pacing, clarify transitions, remove thesis repetition across opener/first heading, and address supported red-team qualifiers."
+        )
+    else:
+        body_inst = (
+            "Refine the draft body"
+            + (" while keeping the `# Title` and opening hook EXACTLY intact" if lock_title_hook else "")
+            + ". Fix every quoted skepticism/dunk trigger and every VULNERABLE_TO_DUNK claim using only verified facts, remove any duplicate tables or meta references ('my draft'), and pack one save-worthy table or checklist."
+        )
+
+    hook_voice_extra = (
+        " Preserve authentic author voice without X-thread buzzwords; do NOT restate `# Title` or the `## ` opening sentence below."
+        if voice_mode
+        else " Open with reader stakes (`you`/`your`) + immediate concrete delta, without duplicating tables from later sections."
+    )
 
     stage_inst = {
         "title": "Rewrite ONLY the `# Title` headline (return ONLY the single-line title string, without the body). Pair a sharp counterintuitive tension with concrete verified proof.",
-        "hook": "Rewrite ONLY the opening 2-4 hook sentences above the fold (return ONLY those opening sentences, omitting `# Title`, body sections, and markdown tables). Open with reader stakes (`you`/`your`) + immediate concrete delta, without duplicating tables from later sections.",
+        "hook": f"Rewrite ONLY the opening 1-3 hook sentences above the fold (return ONLY those opening sentences, omitting `# Title`, body sections, and markdown tables).{hook_voice_extra}{next_h2_preview}",
         "lead": "Rewrite ONLY Post 1 (the lead tweet) of this thread (<= 280 chars, self-contained above the fold, zero em-dashes or hashtags).",
         "thread": "Rewrite ONLY Posts 2..N following the locked Post 1. Preserve '---' dividers between posts, keep EVERY post <= 280 chars, answer skeptic gaps, and include a concrete artifact/checklist.",
-        "body": "Refine the draft body" + (" while keeping the `# Title` and opening hook EXACTLY intact" if lock_title_hook else "") + ". Fix every quoted skepticism/dunk trigger and every VULNERABLE_TO_DUNK claim using only verified facts, remove any duplicate tables or meta references ('my draft'), and pack one save-worthy table or checklist.",
+        "body": body_inst,
         "full": "Rewrite the complete post to maximize 3-second scroll stop, save-worthy utility, and zero fluff or hype.",
     }.get(stage, "Rewrite the draft to fix the top scroll-past and quote-dunk triggers.")
 
     if stage == "title":
         fmt_constraints = "Return crisp 7-15 word headlines only (zero em-dashes, zero hashtags, max 3 numeric tokens)."
     elif stage in ("lead", "thread") or is_thread:
+        split_rule = (
+            " If adding proof/caveats pushes ANY tweet past 260 chars, split it cleanly into an extra '---' post (increasing post count rather than overflowing 280 chars)."
+            if stage == "thread"
+            else ""
+        )
         fmt_constraints = (
             "Preserve exact '---' thread dividers between posts; keep EVERY individual post "
-            "<= 280 characters (zero char-limit overflow); zero em-dashes or hashtags; fix all lint errors and warnings."
+            f"<= 280 characters (zero char-limit overflow);{split_rule} zero em-dashes or hashtags; fix all lint errors and warnings."
         )
     elif is_long_article:
         fmt_constraints = (
-            "Preserve complete markdown article structure, headings, tables, code/commands, and empirical caveats; "
-            "output the FULL revised section without summarizing or clipping."
+            "Preserve complete markdown structure, headings, citations/tables/code, and empirical caveats; "
+            "output the FULL revised body without summarizing, dropping `## Sources`, or clipping."
         )
-        if "lint_x" in lint_cmd or "fk grade" in lint_feedback.lower() or "1-sentence" in lint_feedback.lower():
+        if voice_mode == "story":
             fmt_constraints += (
-                " STYLE RULES: First prose paragraph <= 20 words; put >= 45% of paragraphs as standalone 1-sentence lines "
-                "separated by blank lines (no multi-sentence blocks everywhere); short plain words and crisp sentences (FK Grade <= 6.0); "
-                ">= 1.5% 'you'/'your' reader address; P90 paragraph <= 60w; zero em-dashes or curly quotes; keep one comparison table or numbered checklist."
+                " STORY STYLE: Natural literary cadence; shorter paragraphs cleanly separated by blank lines; zero em-dashes or curly quotes; "
+                "DO NOT add tables, numbered checklists, FAQ bullets, or '---' tweet cards."
+            )
+        elif "lint_x" in lint_cmd or "fk grade" in lint_feedback.lower() or "1-sentence" in lint_feedback.lower():
+            fmt_constraints += (
+                " STYLE RULES: First prose paragraph <= 20 words; mix crisp standalone 1-sentence lines cleanly without breaking verbatim academic quotes; "
+                "short plain words where clarity allows; P90 paragraph <= 60w; zero em-dashes or curly quotes"
+                + ("; optionally include one concise summary table only if helpful." if voice_mode == "essay" else "; >= 1.5% 'you'/'your' reader address; keep one comparison table or numbered checklist.")
             )
     else:
-        max_c = 900 if ("--long" in lint_cmd or len(draft_text) > 280) else 280
-        fmt_constraints = f"Keep single-post char limit <= {max_c} chars, zero em-dashes/hashtags, and satisfy all lint rules."
-    if stage == "hook" and ("lint_x" in lint_cmd or "opening hook beat" in lint_feedback.lower() or "you" in lint_feedback.lower()):
+        max_c = 900 if ("--long" in lint_cmd or len(mutable_slice) > 280) else 280
+        cur_chars = len(mutable_slice.strip())
+        char_hint = (
+            f" STRICT COUNT: current body is {cur_chars} chars (MUST trim >= {cur_chars - max_c} chars to fit <= {max_c})."
+            if cur_chars > max_c
+            else ""
+        )
+        fmt_constraints = f"Keep single-post char limit <= {max_c} chars, zero em-dashes/hashtags, and satisfy all lint rules.{char_hint}"
+    if stage == "hook" and not voice_mode and ("lint_x" in lint_cmd or "opening hook beat" in lint_feedback.lower() or "you" in lint_feedback.lower()):
         fmt_constraints += " HOOK RULES: Paragraph 1 MUST be <= 20 words, address 'you'/'your', FK Grade <= 6.0, zero em-dashes."
 
     # Keep token sizing high enough for body/full rewrites while keeping slice stages crisp.
-    target_text_for_tokens = mutable_slice if slice_only else draft_text
+    target_text_for_tokens = mutable_slice
     est_tokens = int((len(target_text_for_tokens) / 3.0) * max(1, n_candidates)) + 1400
     rewrite_max_tokens = min(16000, max(6000 if (is_long_article and not slice_only) else 3200, est_tokens))
 
-    sys_p = (
-        "You are a surgical technical editor optimizing an X post, thread, or article using live Wind Tunnel audience telemetry. "
-        "Keep ALL factual numbers and constraints strictly intact (never invent fake benchmarks). "
-        "ANTI-GOODHART VOICE GUARD: Preserve the author's concrete engineering voice and structural variety. "
+    voice_guard = (
+        f"EDITORIAL VOICE PRESERVATION ({voice_mode.upper()}): Respect the author's real human cadence, scenes, and epistemic honesty; NEVER flatten into generic X-thread templates or '---' Q&A cards."
+        if voice_mode
+        else "ANTI-GOODHART VOICE GUARD: Preserve the author's concrete engineering voice and structural variety. "
         "Avoid falling back into cliché templates ('Your AI ... probably', 'Ask an LLM to ...', 'You don't need to ...', "
-        "'Copy this N-part loop', 'Run N checks before...') unless the source draft authentically uses that voice. "
+        "'Copy this N-part loop', 'Run N checks before...') unless the source draft authentically uses that voice."
+    )
+    sys_p = (
+        "You are a surgical technical editor optimizing an X post, thread, essay, or story using live Wind Tunnel audience telemetry. "
+        "Keep ALL factual numbers and constraints strictly intact (never invent fake benchmarks or erase citations). "
+        f"{voice_guard} "
         'Return strict JSON ONLY: {"candidates": ["<revised slice or draft 1>", ...]}'
     )
 
@@ -1205,7 +1408,7 @@ async def generate_rewrites(
             suffix_preview = suffix[:1800] + ("\n...(truncated preview)" if len(suffix) > 1800 else "")
             context_blocks.append(f"=== LOCKED FOLLOWING SECTIONS (READ-ONLY, DO NOT REPEAT) ===\n{suffix_preview}")
     else:
-        context_blocks.append(f"=== CURRENT DRAFT ===\n{draft_text}")
+        context_blocks.append(f"=== CURRENT DRAFT ===\n{mutable_slice}")
 
     user_p = (
         f"STAGE: {stage.upper()}\nINSTRUCTION: {stage_inst}\n"
@@ -1268,25 +1471,35 @@ async def red_team_audit(
     guard: SpendGuard,
     model: str,
     caller: CallFn,
+    voice_mode: str = "",
 ) -> dict[str, Any]:
     """Audit empirical claims across the full draft for ungrounded hype or missing qualifiers."""
+    scope_note = (
+        " For personal narrative/memoir/essay prose, treat private biographical events, personal finances, and dates "
+        "as BULLETPROOF unless self-contradictory; reserve VULNERABLE_TO_DUNK strictly for ungrounded external empirical metrics, "
+        "misquoted citations, or unsupported general absolutes."
+        if voice_mode
+        else ""
+    )
     sys_p = (
         "You are an adversarial technical claim auditor. Extract up to 8 key empirical/quantitative claims from the draft "
-        "and classify each as `BULLETPROOF`, `NEEDS_QUALIFIER`, or `VULNERABLE_TO_DUNK`. "
+        f"and classify each as `BULLETPROOF`, `NEEDS_QUALIFIER`, or `VULNERABLE_TO_DUNK`.{scope_note} "
         "Return strict JSON ONLY: {\"claims\": [{\"claim\": \"...\", \"verdict\": \"...\", \"fix\": \"...\"}]}"
     )
+    _, clean_core, _ = split_editorial_wrappers(draft_text)
+    audit_text = clean_core.strip() or draft_text
     limiter = AIMDLimiter(initial=2, min_conc=1, max_conc=2)
     if caller is default_openrouter_call and aiohttp is not None:
         async with aiohttp.ClientSession() as sess:
             parsed, _ = await caller(
                 session=sess, limiter=limiter, guard=guard, api_key=api_key, model=model,
-                system_prompt=sys_p, user_prompt=draft_text, max_tokens=1400,
+                system_prompt=sys_p, user_prompt=audit_text, max_tokens=1400,
                 session_key="wind-tunnel-redteam", temperature=0.2,
             )
     else:
         parsed, _ = await caller(
             session=None, limiter=limiter, guard=guard, api_key=api_key, model=model,
-            system_prompt=sys_p, user_prompt=draft_text, max_tokens=1400,
+            system_prompt=sys_p, user_prompt=audit_text, max_tokens=1400,
             session_key="wind-tunnel-redteam", temperature=0.2,
         )
     claims = parsed.get("claims", []) if isinstance(parsed, dict) and isinstance(parsed.get("claims"), list) else []
@@ -1294,25 +1507,102 @@ async def red_team_audit(
     return {"claims": claims, "vulnerable_count": len(vulnerable), "passed": len(vulnerable) == 0}
 
 
-def detect_stages(text: str, stage_arg: str = "auto", *, staged: str = "auto") -> list[str]:
-    """Detect staged optimization pipeline: article -> [title,hook,body], thread -> [lead,thread], else [full]."""
+def detect_voice_mode(text: str, *, preserve_voice: str = "auto", is_article: bool = False) -> str:
+    """Return 'story', 'essay', or '' when strong editorial voice preservation should override X templates."""
+    mode = (preserve_voice or "auto").strip().lower()
+    if mode == "off":
+        return ""
+    fm_fields = parse_frontmatter_fields(text)
+    fm_type = fm_fields.get("type", "")
+    if fm_type == "story":
+        return "story"
+    _, core, _ = split_editorial_wrappers(text)
+    if fm_type == "essay" or re.search(r"\[\^\d+\]", core) or re.search(r"(?m)^##\s+(?:Sources|References)\b", core):
+        return "essay"
+    if mode == "on":
+        return "story" if fm_type == "story" else "essay"
+    if (is_article or fm_type == "article") and len(core.strip()) >= 3500:
+        return "essay"
+    return ""
+
+
+def detect_draft_format(text: str, *, is_article: bool = False, staged: str = "auto") -> str:
+    """Classify draft format as 'article', 'thread', or 'post' for calibrated defaults."""
+    mode = (staged or "auto").strip().lower()
+    if mode == "article" or is_article:
+        return "article"
+    if mode == "thread":
+        return "thread"
+    fm_fields = parse_frontmatter_fields(text)
+    fm_fmt = fm_fields.get("format", "")
+    fm_type = fm_fields.get("type", "")
+    if fm_fmt == "thread":
+        return "thread"
+    if fm_fmt in ("single", "single-long", "post"):
+        return "post"
+    if fm_type in ("essay", "story", "article"):
+        return "article"
+    _, body, _ = split_editorial_wrappers(text)
+    if len(_MD_POST_HDR_RE.findall(body)) >= 2:
+        return "thread"
+    lines = [ln for ln in body.strip().splitlines() if ln.strip()]
+    has_title = bool(lines and lines[0].lstrip().startswith("# "))
+    has_h2 = bool(re.search(r"(?m)^##\s+", body))
+    if has_title and (len(body.strip()) >= 200 or has_h2):
+        return "article"
+    if not has_title and len(split_thread_posts(body)) >= 2:
+        return "thread"
+    return "post"
+
+
+def resolve_hillclimb_targets(draft_text: str, args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
+    """Resolve format-aware super-good targets with explicit CLI/Namespace overrides."""
+    staged_mode = str(getattr(args, "staged", "auto") or "auto")
+    fmt = detect_draft_format(draft_text, is_article=bool(getattr(args, "is_article", False)), staged=staged_mode)
+    defaults = DEFAULT_FORMAT_TARGETS[fmt]
+    from_cli = bool(getattr(args, "_from_cli", False))
+
+    def _pick(attr: str, fallback_key: str, legacy_fallback: Any = None) -> Any:
+        val = getattr(args, attr, None)
+        if val is not None:
+            return val
+        return defaults[fallback_key] if from_cli else legacy_fallback
+
+    targets: dict[str, Any] = {
+        "min_raw": _pick("min_raw", "min_raw", None),
+        "min_stop": float(_pick("target_stop", "min_stop", 0.70)),
+        "min_bm": float(_pick("target_bm", "min_bm", 0.12)),
+        "min_copy_link": _pick("min_copy_link", "min_copy_link", None),
+        "min_dist_index": getattr(args, "min_dist_index", None),
+        "max_dunk": float(_pick("max_dunk", "max_dunk", 0.05)),
+        "max_neg": float(_pick("max_neg", "max_neg", 0.06)),
+        "max_vuln": int(_pick("max_vuln", "max_vuln", 0)),
+        "max_goodhart": _pick("max_goodhart", "max_goodhart", None),
+    }
+    # Allow explicit 0.0 on CLI to disable min_raw / min_copy_link, or <0 to disable max_goodhart.
+    if targets["min_raw"] is not None and float(targets["min_raw"]) <= 0.0:
+        targets["min_raw"] = None
+    if targets["min_copy_link"] is not None and float(targets["min_copy_link"]) <= 0.0:
+        targets["min_copy_link"] = None
+    if targets["max_goodhart"] is not None and int(targets["max_goodhart"]) < 0:
+        targets["max_goodhart"] = None
+    return fmt, targets
+
+
+def detect_stages(text: str, stage_arg: str = "auto", *, staged: str = "auto", is_article: bool = False) -> list[str]:
+    """Detect staged optimization pipeline: article -> [title?,hook,body], thread -> [lead,thread], else [full]."""
     if stage_arg and stage_arg != "auto":
         return [s.strip() for s in stage_arg.split(",") if s.strip()]
     mode = (staged or "auto").strip().lower()
     if mode == "off":
         return ["full"]
-    if mode == "article":
-        return ["title", "hook", "body"]
-    if mode == "thread":
+    fmt = detect_draft_format(text, is_article=is_article, staged=mode)
+    if fmt == "thread":
         return ["lead", "thread"]
-    _, body = split_frontmatter(text)
-    lines = [ln for ln in body.strip().splitlines() if ln.strip()]
-    has_title = bool(lines and lines[0].lstrip().startswith("# "))
-    has_h2 = bool(re.search(r"(?m)^##\s+", body))
-    if has_title and (len(body.strip()) >= 200 or has_h2):
-        return ["title", "hook", "body"]
-    if not has_title and len(split_thread_posts(body)) >= 2:
-        return ["lead", "thread"]
+    if fmt == "article":
+        _, core, _ = split_editorial_wrappers(text)
+        first_line = next((ln.strip() for ln in core.splitlines() if ln.strip()), "")
+        return ["title", "hook", "body"] if first_line.startswith("# ") or mode == "article" else ["hook", "body"]
     return ["full"]
 
 
@@ -1416,9 +1706,9 @@ def accept_hillclimb_candidate(
     dunk_limit = max_dunk if best_m["p_quote_dunk"] <= max_dunk else best_m["p_quote_dunk"]
     neg_limit = max_neg if best_m["p_negative"] <= max_neg else best_m["p_negative"]
     if cand_m["p_quote_dunk"] > dunk_limit + 1e-9:
-        return False, f"p_quote_dunk {cand_m['p_quote_dunk']:.3f} > ceiling {dunk_limit:.3f}"
+        return False, f"p_quote_dunk {cand_m['p_quote_dunk']:.4f} > ceiling {dunk_limit:.4f}"
     if cand_m["p_negative"] > neg_limit + 1e-9:
-        return False, f"p_negative {cand_m['p_negative']:.3f} > ceiling {neg_limit:.3f}"
+        return False, f"p_negative {cand_m['p_negative']:.4f} > ceiling {neg_limit:.4f}"
     if cand_m["raw_score"] <= best_m["raw_score"]:
         return False, f"raw_score {cand_m['raw_score']:.3f} <= best {best_m['raw_score']:.3f}"
     return True, "accepted"
@@ -1440,6 +1730,8 @@ def check_hillclimb_targets(
     min_copy_link: float | None = None,
     min_dist_index: float | None = None,
     all_stages: list[str] | None = None,
+    goodhart_flags: list[str] | None = None,
+    max_goodhart: int | None = None,
 ) -> tuple[bool, list[str]]:
     """Check whether current stage metrics & deterministic gates satisfy all explicit targets."""
     unmet: list[str] = []
@@ -1452,7 +1744,7 @@ def check_hillclimb_targets(
     if m["p_negative"] > max_neg + 1e-9:
         unmet.append(f"p_negative {m['p_negative']:.3f} > max_neg {max_neg:.3f}")
 
-    # Full-piece conversion, raw score, and red-team targets apply on final/full stages
+    # Full-piece conversion, raw score, goodhart hygiene, and red-team targets apply on final/full stages
     # (or if an early stage is the only stage requested).
     is_final_scope = stage in ("body", "thread", "full") or (all_stages is not None and len(all_stages) == 1)
     if is_final_scope:
@@ -1466,15 +1758,25 @@ def check_hillclimb_targets(
             unmet.append(f"distribution_index {m['distribution_index']:.1f} < min_dist_index {min_dist_index:.1f}")
         if red_team_enabled and rt_vuln > max_vuln:
             unmet.append(f"red_team_vuln {rt_vuln} > max_vuln {max_vuln}")
+        if max_goodhart is not None and len(goodhart_flags or []) > max_goodhart:
+            unmet.append(f"goodhart_flags {len(goodhart_flags or [])} > max_goodhart {max_goodhart} ({', '.join(goodhart_flags or [])})")
     return len(unmet) == 0, unmet
 
 
 def format_hillclimb_markdown(payload: dict[str, Any], cur_eval: dict[str, Any]) -> str:
     """Render concise Markdown summary of hill-climb progression, final metrics, and held-out check."""
+    t = payload.get("targets", {})
+    fmt_lbl = payload.get("format", "auto")
+    tgt_str = (
+        f"raw>={t.get('min_raw') or 0:.1f} stop>={t.get('min_stop', 0)*100:.0f}% "
+        f"bm>={t.get('min_bm', 0)*100:.0f}% copy>={(t.get('min_copy_link') or 0)*100:.0f}% "
+        f"dunk<={t.get('max_dunk', 0)*100:.0f}% neg<={t.get('max_neg', 0)*100:.0f}%"
+    )
     lines = [
         "# Wind Tunnel Staged Hill-Climb",
         "",
-        f"- **Stages:** `{' -> '.join(payload['stages'])}` · **Spend:** `${payload['spend_usd']:.4f}` · **Prefix Cache Hit:** `{payload.get('cache_hit_pct', 0.0):.1f}%`",
+        f"- **Format:** `{fmt_lbl}` · **Stages:** `{' -> '.join(payload['stages'])}` · **Spend:** `${payload['spend_usd']:.4f}` · **Prefix Cache Hit:** `{payload.get('cache_hit_pct', 0.0):.1f}%`",
+        f"- **Targets:** `{tgt_str}`",
         "",
         "| Stage | Rnd | Action | Raw | Stop % | BM % | Copy % | Dunk % | Neg % | RT Vuln | Gates | Cache % |",
         "| :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: |",
@@ -1651,6 +1953,8 @@ def _filter_gate_candidates(
     champ_ok: bool = True,
     champ_gate_score: tuple[int, int] = (0, 0),
     allow_equal_on_redteam: bool = False,
+    champ_goodhart_count: int = 0,
+    max_goodhart: int | None = None,
 ) -> list[tuple[int, str, bool, tuple[int, int], str]]:
     """Run deterministic gate commands over rewrite candidates with monotonic staged filtering."""
     valid: list[tuple[int, str, bool, tuple[int, int], str]] = []
@@ -1662,6 +1966,16 @@ def _filter_gate_candidates(
             print(f"[hillclimb] {reason}", file=sys.stderr)
             dropped_reasons.append(reason)
             continue
+        if max_goodhart is not None:
+            gh_flags = detect_goodhart_flags(cand)
+            if len(gh_flags) > max_goodhart and len(gh_flags) > champ_goodhart_count:
+                reason = (
+                    f"Stage {stage} round {rnd}{attempt_tag} candidate {cand_idx} "
+                    f"dropped (goodhart): {', '.join(gh_flags)}"
+                )
+                print(f"[hillclimb] {reason}", file=sys.stderr)
+                dropped_reasons.append(reason)
+                continue
         c_ok, c_fails, c_warns, c_msg = run_gate_commands_detailed(gate_cmds, cand, strict_lint=strict_lint)
         c_score = (c_fails, c_warns)
         keep = c_ok
@@ -1685,20 +1999,28 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
     guard = SpendGuard(args.budget_usd)
     caller = call_fn or default_openrouter_call
     strict_lint = bool(getattr(args, "strict_lint", False))
-    max_neg = float(getattr(args, "max_neg", 0.06))
-    max_vuln = int(getattr(args, "max_vuln", 0))
-    min_raw = getattr(args, "min_raw", None)
-    min_copy_link = getattr(args, "min_copy_link", None)
-    min_dist_index = getattr(args, "min_dist_index", None)
     patience = max(1, int(getattr(args, "patience", 2)))
     n_candidates = max(1, int(getattr(args, "candidates", 2)))
-    holdout_size = max(0, int(getattr(args, "holdout_panel_size", 60)))
+    holdout_size = max(0, int(getattr(args, "holdout_panel_size", DEFAULT_HOLDOUT_PANEL_SIZE)))
     temp = float(getattr(args, "temperature", DEFAULT_TEMPERATURE))
     staged_mode = str(getattr(args, "staged", "auto") or "auto")
     stage_override = str(getattr(args, "stages", "auto") or "auto")
+    preserve_voice = str(getattr(args, "preserve_voice", "auto") or "auto")
 
     cur_text, truncated, orig_chars = _read_draft_text(Path(args.draft), args.max_chars)
-    stages = detect_stages(cur_text, stage_override, staged=staged_mode)
+    draft_format, targets = resolve_hillclimb_targets(cur_text, args)
+    voice_mode = detect_voice_mode(cur_text, preserve_voice=preserve_voice, is_article=bool(args.is_article))
+    min_raw = targets["min_raw"]
+    min_stop = float(targets["min_stop"])
+    min_bm = float(targets["min_bm"])
+    min_copy_link = targets["min_copy_link"]
+    min_dist_index = targets["min_dist_index"]
+    max_dunk = float(targets["max_dunk"])
+    max_neg = float(targets["max_neg"])
+    max_vuln = int(targets["max_vuln"])
+    max_goodhart = targets["max_goodhart"]
+
+    stages = detect_stages(cur_text, stage_override, staged=staged_mode, is_article=bool(args.is_article))
     gate_cmds = _resolve_gate_cmds(args, cur_text)
     gate_cmd_str = " ; ".join(gate_cmds)
     history: list[dict[str, Any]] = []
@@ -1708,18 +2030,19 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
     qtxt = _resolve_quoted_text(args)
     session_key = f"wt-hc-{args.seed}"
     panel0 = build_panel(args.panel_size, seed=args.seed)
-    init_eval_txt, init_title_only = stage_eval_text(stages[0], cur_text) if stages else (cur_text, False)
+    # Baseline full initial draft on panel0 for apples-to-apples before -> after -> holdout comparisons.
+    full_init_txt, full_title_only = stage_eval_text("full", cur_text)
     cur_eval = await evaluate_draft(
-        init_eval_txt, panel0, api_key=api_key, guard=guard, model=args.model,
+        full_init_txt, panel0, api_key=api_key, guard=guard, model=args.model,
         archetype_weights=arch_w, algo_weights=algo_w,
         has_media=args.has_media, is_article=args.is_article,
         quoted_text=qtxt, session_key=session_key,
-        temperature=temp, seed=args.seed, title_only=init_title_only, call_fn=call_fn,
+        temperature=temp, seed=args.seed, title_only=full_title_only, call_fn=call_fn,
     )
     cur_eval["truncated"] = truncated
     cur_eval["orig_chars"] = orig_chars
     initial_metrics = dict(cur_eval["metrics"])
-    last_eval_txt = init_eval_txt
+    last_eval_txt = full_init_txt
     last_eval_seed = args.seed
 
     global_round = 0
@@ -1759,25 +2082,30 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                 if last_rt_text == cur_text:
                     rt_res = last_rt_res
                 else:
-                    rt_res = await red_team_audit(cur_text, api_key=api_key, guard=guard, model=args.model, caller=caller)
+                    rt_res = await red_team_audit(
+                        cur_text, api_key=api_key, guard=guard, model=args.model, caller=caller, voice_mode=voice_mode
+                    )
                     last_rt_res = rt_res
                     last_rt_text = cur_text
 
             stage_lint_ok = (_slice_hygiene_check(stage, cur_text) is None) if stage in ("title", "hook", "lead") else lint_ok
+            champ_gh_flags = detect_goodhart_flags(cur_text)
             passed_gate, unmet_reasons = check_hillclimb_targets(
                 stage, m,
                 lint_ok=stage_lint_ok,
                 rt_vuln=int(rt_res.get("vulnerable_count", 0)),
                 red_team_enabled=bool(args.red_team),
-                min_stop=args.target_stop,
-                min_bm=args.target_bm,
-                max_dunk=args.max_dunk,
+                min_stop=min_stop,
+                min_bm=min_bm,
+                max_dunk=max_dunk,
                 max_neg=max_neg,
                 max_vuln=max_vuln,
                 min_raw=min_raw,
                 min_copy_link=min_copy_link,
                 min_dist_index=min_dist_index,
                 all_stages=stages,
+                goodhart_flags=champ_gh_flags,
+                max_goodhart=max_goodhart,
             )
 
             # Log Round 0 baseline for the first round of this stage if targets already pass (or before rewriting).
@@ -1817,13 +2145,14 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                 red_team_feedback=rt_fb,
                 api_key=api_key, guard=guard, model=args.model, caller=caller,
                 n_candidates=n_candidates, is_article=bool(args.is_article),
-                lint_cmd=gate_cmd_str, lock_title_hook=lock_th,
+                lint_cmd=gate_cmd_str, lock_title_hook=lock_th, voice_mode=voice_mode,
             )
 
             dropped_reasons: list[str] = []
             valid_cands: list[tuple[int, str, bool, tuple[int, int], str]] = []
 
             rt_vuln_pending = bool(args.red_team) and int(rt_res.get("vulnerable_count", 0)) > max_vuln
+            champ_gh_cnt = len(champ_gh_flags)
             if cands:
                 valid_cands.extend(
                     _filter_gate_candidates(
@@ -1831,6 +2160,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                         stage=stage, rnd=rnd, attempt_tag="", dropped_reasons=dropped_reasons,
                         champ_ok=lint_ok, champ_gate_score=champ_gate_score,
                         allow_equal_on_redteam=rt_vuln_pending,
+                        champ_goodhart_count=champ_gh_cnt, max_goodhart=max_goodhart,
                     )
                 )
             else:
@@ -1848,7 +2178,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                     red_team_feedback=rt_fb,
                     api_key=api_key, guard=guard, model=args.model, caller=caller,
                     n_candidates=1, is_article=bool(args.is_article),
-                    lint_cmd=gate_cmd_str, lock_title_hook=lock_th, retry_reason=retry_fb,
+                    lint_cmd=gate_cmd_str, lock_title_hook=lock_th, retry_reason=retry_fb, voice_mode=voice_mode,
                 )
                 if retry_cands:
                     valid_cands.extend(
@@ -1857,6 +2187,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                             stage=stage, rnd=rnd, attempt_tag=" (retry)", dropped_reasons=dropped_reasons,
                             champ_ok=lint_ok, champ_gate_score=champ_gate_score,
                             allow_equal_on_redteam=rt_vuln_pending,
+                            champ_goodhart_count=champ_gh_cnt, max_goodhart=max_goodhart,
                         )
                     )
                 else:
@@ -1882,7 +2213,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                 )
                 ok_accept, rej_reason = accept_hillclimb_candidate(
                     best_cand_eval["metrics"], ce["metrics"],
-                    max_dunk=args.max_dunk, max_neg=max_neg,
+                    max_dunk=max_dunk, max_neg=max_neg,
                     best_lint_ok=best_cand_lint_ok, cand_lint_ok=c_lint_ok,
                     best_gate_score=best_cand_gate_score, cand_gate_score=c_gate_score,
                 )
@@ -1905,7 +2236,9 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                 cur_eval["orig_chars"] = orig_chars
                 no_improve_streak = 0
                 if args.red_team and stage in ("body", "thread", "full") and not guard.cap_reached:
-                    rt_res = await red_team_audit(cur_text, api_key=api_key, guard=guard, model=args.model, caller=caller)
+                    rt_res = await red_team_audit(
+                        cur_text, api_key=api_key, guard=guard, model=args.model, caller=caller, voice_mode=voice_mode
+                    )
                     last_rt_res = rt_res
                     last_rt_text = cur_text
             else:
@@ -1918,20 +2251,23 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                 else (lint_ok, lint_fails, lint_warns, lint_msg)
             )
             after_stage_lint_ok = (_slice_hygiene_check(stage, cur_text) is None) if stage in ("title", "hook", "lead") else after_lint_ok
+            after_gh_flags = detect_goodhart_flags(cur_text)
             after_passed, after_unmet = check_hillclimb_targets(
                 stage, cm,
                 lint_ok=after_stage_lint_ok,
                 rt_vuln=int(rt_res.get("vulnerable_count", 0)),
                 red_team_enabled=bool(args.red_team),
-                min_stop=args.target_stop,
-                min_bm=args.target_bm,
-                max_dunk=args.max_dunk,
+                min_stop=min_stop,
+                min_bm=min_bm,
+                max_dunk=max_dunk,
                 max_neg=max_neg,
                 max_vuln=max_vuln,
                 min_raw=min_raw,
                 min_copy_link=min_copy_link,
                 min_dist_index=min_dist_index,
                 all_stages=stages,
+                goodhart_flags=after_gh_flags,
+                max_goodhart=max_goodhart,
             )
             history.append({
                 "stage": stage,
@@ -1970,10 +2306,11 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
         if stage in ("title", "hook"):
             seen_title_or_hook = True
 
-    # Ensure final_eval always reflects the FULL final draft (even if only preview stages ran).
-    if last_eval_txt != cur_text and not guard.cap_reached:
+    # Ensure final_eval always reflects the FULL final draft on canonical panel0 (`args.seed`).
+    full_final_txt, _ = stage_eval_text("full", cur_text)
+    if (last_eval_txt != full_final_txt or last_eval_seed != args.seed) and not guard.cap_reached:
         cur_eval = await evaluate_draft(
-            cur_text, panel0, api_key=api_key, guard=guard, model=args.model,
+            full_final_txt, panel0, api_key=api_key, guard=guard, model=args.model,
             archetype_weights=arch_w, algo_weights=algo_w,
             has_media=args.has_media, is_article=args.is_article,
             quoted_text=qtxt, session_key=session_key,
@@ -1983,7 +2320,9 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
         cur_eval["orig_chars"] = orig_chars
 
     if args.red_team and last_rt_text != cur_text and not guard.cap_reached:
-        last_rt_res = await red_team_audit(cur_text, api_key=api_key, guard=guard, model=args.model, caller=caller)
+        last_rt_res = await red_team_audit(
+            cur_text, api_key=api_key, guard=guard, model=args.model, caller=caller, voice_mode=voice_mode
+        )
 
     # Fresh held-out validation panel on unseen persona seeds to catch overfitting / Goodharting.
     holdout_eval: dict[str, Any] | None = None
@@ -1994,7 +2333,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
         holdout_seed = args.seed + 100003
         holdout_panel = build_panel(holdout_size, seed=holdout_seed)
         holdout_eval = await evaluate_draft(
-            cur_text, holdout_panel, api_key=api_key, guard=guard, model=args.model,
+            full_final_txt, holdout_panel, api_key=api_key, guard=guard, model=args.model,
             archetype_weights=arch_w, algo_weights=algo_w,
             has_media=args.has_media, is_article=args.is_article,
             quoted_text=qtxt, session_key=session_key,
@@ -2008,34 +2347,40 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
             lint_ok=final_lint_ok,
             rt_vuln=int(last_rt_res.get("vulnerable_count", 0)),
             red_team_enabled=bool(args.red_team),
-            min_stop=args.target_stop,
-            min_bm=args.target_bm,
-            max_dunk=args.max_dunk,
+            min_stop=min_stop,
+            min_bm=min_bm,
+            max_dunk=max_dunk,
             max_neg=max_neg,
             max_vuln=max_vuln,
             min_raw=min_raw,
             min_copy_link=min_copy_link,
             min_dist_index=min_dist_index,
+            goodhart_flags=detect_goodhart_flags(cur_text),
+            max_goodhart=max_goodhart,
         )
 
     goodhart_flags = detect_goodhart_flags(cur_text)
+    goodhart_ok = max_goodhart is None or len(goodhart_flags) <= max_goodhart
     cache_pct = round((guard.cached_tokens / max(1, guard.prompt_tokens)) * 100, 2)
 
     if args.out:
         Path(args.out).write_text(cur_text, encoding="utf-8")
     payload = {
         "mode": "hillclimb",
+        "format": draft_format,
+        "voice_mode": voice_mode or None,
         "staged": staged_mode,
         "stages": stages,
         "targets": {
             "min_raw": min_raw,
-            "min_stop": args.target_stop,
-            "min_bm": args.target_bm,
+            "min_stop": min_stop,
+            "min_bm": min_bm,
             "min_copy_link": min_copy_link,
             "min_dist_index": min_dist_index,
-            "max_dunk": args.max_dunk,
+            "max_dunk": max_dunk,
             "max_neg": max_neg,
             "max_vuln": max_vuln if args.red_team else None,
+            "max_goodhart": max_goodhart,
             "strict_lint": strict_lint,
             "patience": patience,
             "holdout_panel_size": holdout_size,
@@ -2050,6 +2395,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
         "goodhart_gap": goodhart_gap,
         "holdout_targets_passed": holdout_targets_passed,
         "goodhart_flags": goodhart_flags,
+        "goodhart_ok": goodhart_ok,
         "red_team_audit": last_rt_res,
         "red_team_claims": last_rt_res["claims"],
         "history": history,
@@ -2135,26 +2481,28 @@ def build_parser() -> argparse.ArgumentParser:
     sp_hc = sub.add_parser("hillclimb", help="Staged iterative optimizer with paired rounds, multi-gate retries, and held-out check.")
     sp_hc.add_argument("draft", help="Path to starting draft file.")
     add_common(sp_hc)
-    sp_hc.set_defaults(panel_size=40, budget_usd=0.80)
+    sp_hc.set_defaults(panel_size=40, budget_usd=0.80, _from_cli=True)
     sp_hc.add_argument("--staged", default="auto", choices=("auto", "off", "thread", "article"), help="Staged optimization mode (default: auto).")
     sp_hc.add_argument("--stages", default="auto", help="Override stage list (auto | title,hook,body | lead,thread | full).")
+    sp_hc.add_argument("--preserve-voice", default="auto", choices=("auto", "on", "off"), help="Preserve literary/essay voice instead of X-thread tables/cards (default: auto).")
     sp_hc.add_argument("--max-rounds", "--rounds", dest="rounds", type=int, default=2, help="Max rewrite rounds per stage (default: 2).")
     sp_hc.add_argument("--patience", type=int, default=2, help="Early-stop stage after N non-improving rounds (default: 2).")
     sp_hc.add_argument("--candidates", type=int, default=2, help="Candidate rewrites generated per round (default: 2).")
-    sp_hc.add_argument("--holdout-panel-size", type=int, default=60, help="Fresh unseen persona panel size for final validation (0 to disable; default: 60).")
+    sp_hc.add_argument("--holdout-panel-size", type=int, default=DEFAULT_HOLDOUT_PANEL_SIZE, help=f"Fresh unseen persona panel size for final validation (0 to disable; default: {DEFAULT_HOLDOUT_PANEL_SIZE}).")
     sp_hc.add_argument("--gate-cmd", action="append", default=[], help="Repeatable deterministic gate command receiving draft file path.")
     sp_hc.add_argument("--lint-cmd", default=None, help="External lint command (alias appended to --gate-cmd; 'auto' detects sibling x/scripts/lint_x.py).")
     sp_hc.add_argument("--auto-lint", action="store_true", help="Automatically run sibling x/scripts/lint_x.py if present.")
     sp_hc.add_argument("--strict-lint", action="store_true", help="Treat linter WARN lines as failures.")
     sp_hc.add_argument("--red-team", action="store_true", help="Run adversarial claim audit before passing Body/Thread/Full stage.")
-    sp_hc.add_argument("--min-raw", type=float, default=None, help="Minimum Raw Algo Score target.")
-    sp_hc.add_argument("--min-stop", "--target-stop", dest="target_stop", type=float, default=0.70, help="Minimum 3-sec stop rate (default: 0.70).")
-    sp_hc.add_argument("--min-bm", "--target-bm", dest="target_bm", type=float, default=0.12, help="Minimum bookmark probability (default: 0.12).")
-    sp_hc.add_argument("--min-copy-link", type=float, default=None, help="Minimum share-via-copy-link probability.")
+    sp_hc.add_argument("--min-raw", type=float, default=None, help="Minimum Raw Algo Score target (default: 19.5 post/article, 20.5 thread; 0 disables).")
+    sp_hc.add_argument("--min-stop", "--target-stop", dest="target_stop", type=float, default=None, help="Minimum 3-sec stop rate (default: 0.90).")
+    sp_hc.add_argument("--min-bm", "--target-bm", dest="target_bm", type=float, default=None, help="Minimum bookmark probability (default: 0.65 post/article, 0.70 thread).")
+    sp_hc.add_argument("--min-copy-link", type=float, default=None, help="Minimum share-via-copy-link probability (default: 0.35 post/article, 0.38 thread; 0 disables).")
     sp_hc.add_argument("--min-dist-index", type=float, default=None, help="Minimum Distribution Index (0-100).")
-    sp_hc.add_argument("--max-dunk", type=float, default=0.05, help="Max quote-dunk rate ceiling (default: 0.05).")
-    sp_hc.add_argument("--max-neg", type=float, default=0.06, help="Max negative-feedback rate ceiling (default: 0.06).")
-    sp_hc.add_argument("--max-vuln", type=int, default=0, help="Max allowed VULNERABLE_TO_DUNK claims when --red-team is set (default: 0).")
+    sp_hc.add_argument("--max-dunk", type=float, default=None, help="Max quote-dunk rate ceiling (default: 0.03).")
+    sp_hc.add_argument("--max-neg", type=float, default=None, help="Max negative-feedback rate ceiling (default: 0.03).")
+    sp_hc.add_argument("--max-vuln", type=int, default=None, help="Max allowed VULNERABLE_TO_DUNK claims when --red-team is set (default: 0).")
+    sp_hc.add_argument("--max-goodhart", type=int, default=None, help="Max allowed Goodhart cliché flags (default: 0; -1 disables).")
     sp_hc.add_argument("--out", default=None, help="Output file path for winning draft.")
 
     sp_cal = sub.add_parser("calibrate", help="Tune weights against past X posts CSV/JSONL.")

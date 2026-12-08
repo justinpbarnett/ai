@@ -924,6 +924,229 @@ def test_staged_monotonic_lint_progression_under_strict_lint(tmp_path: Path) -> 
     assert hc["history"][-1]["gate_passed"] is True
 
 
+def test_format_calibrated_super_good_defaults_and_goodhart_enforcement(tmp_path: Path) -> None:
+    parser = wind_tunnel.build_parser()
+    base_hc = parser.parse_args(["hillclimb", "draft.md"])
+    assert base_hc._from_cli is True
+    assert base_hc.holdout_panel_size == 40
+
+    # Post defaults
+    fmt_post, t_post = wind_tunnel.resolve_hillclimb_targets("Short post without dividers.", base_hc)
+    assert fmt_post == "post"
+    assert t_post["min_raw"] == pytest.approx(19.5)
+    assert t_post["min_stop"] == pytest.approx(0.90)
+    assert t_post["min_bm"] == pytest.approx(0.65)
+    assert t_post["min_copy_link"] == pytest.approx(0.35)
+    assert t_post["max_dunk"] == pytest.approx(0.03)
+    assert t_post["max_neg"] == pytest.approx(0.03)
+    assert t_post["max_vuln"] == 0
+    assert t_post["max_goodhart"] == 0
+
+    # Thread defaults
+    fmt_thread, t_thread = wind_tunnel.resolve_hillclimb_targets("Post 1\n---\nPost 2\n---\nPost 3", base_hc)
+    assert fmt_thread == "thread"
+    assert t_thread["min_raw"] == pytest.approx(20.5)
+    assert t_thread["min_bm"] == pytest.approx(0.70)
+    assert t_thread["min_copy_link"] == pytest.approx(0.38)
+
+    # Article defaults (with YAML frontmatter)
+    art_txt = "---\ntitle: Deep Test\n---\n# Title Line\n\nOpening sentence.\n\n## Section\n\nBody details " + ("word " * 60)
+    fmt_art, t_art = wind_tunnel.resolve_hillclimb_targets(art_txt, base_hc)
+    assert fmt_art == "article"
+    assert t_art["min_raw"] == pytest.approx(19.5)
+    assert t_art["max_goodhart"] == 0
+
+    # Explicit overrides and 0 / -1 opt-outs work cleanly
+    over_hc = parser.parse_args([
+        "hillclimb", "draft.md", "--min-raw", "0", "--min-copy-link", "0",
+        "--min-bm", "0.55", "--max-goodhart", "-1", "--holdout-panel-size", "0",
+    ])
+    _, t_over = wind_tunnel.resolve_hillclimb_targets("Short post.", over_hc)
+    assert t_over["min_raw"] is None
+    assert t_over["min_copy_link"] is None
+    assert t_over["min_bm"] == pytest.approx(0.55)
+    assert t_over["max_goodhart"] is None
+    assert over_hc.holdout_panel_size == 0
+
+    # Goodhart detector strips frontmatter before finding # Title & opener
+    fm_cliche = "---\ntitle: Ignored\n---\n# Good Title\n\nAsk an LLM to review your PR and it guesses.\n"
+    assert "formulaic_opener_your_ai" in wind_tunnel.detect_goodhart_flags(fm_cliche)
+
+    # check_hillclimb_targets + _filter_gate_candidates block Goodhart cliché regressions
+    ok_gh, unmet_gh = wind_tunnel.check_hillclimb_targets(
+        "full",
+        {"raw_score": 21.0, "stop_rate": 0.95, "p_bookmark": 0.70, "p_share_copy_link": 0.40, "p_quote_dunk": 0.01, "p_negative": 0.01, "distribution_index": 85.0},
+        lint_ok=True, rt_vuln=0, red_team_enabled=False,
+        min_stop=0.90, min_bm=0.65, max_dunk=0.03, max_neg=0.03,
+        goodhart_flags=["formulaic_opener_your_ai"], max_goodhart=0,
+    )
+    assert not ok_gh and any("goodhart_flags" in u for u in unmet_gh)
+
+    dropped: list[str] = []
+    valid = wind_tunnel._filter_gate_candidates(
+        ["Your AI agent probably forgets every rule.", "OS-level sandboxes stop silent file reads."],
+        [],
+        strict_lint=False, stage="full", rnd=1, attempt_tag="",
+        dropped_reasons=dropped, champ_goodhart_count=0, max_goodhart=0,
+    )
+    assert len(valid) == 1 and "OS-level sandboxes" in valid[0][1]
+    assert any("dropped (goodhart)" in r for r in dropped)
+
+
+def test_extract_json_obj_and_wrapper_parsing_regressions(tmp_path: Path) -> None:
+    # 1. JSON objects containing embedded triple-backtick code fences must parse without truncation.
+    embedded_raw = json.dumps({
+        "candidates": [
+            "## Post 1\n\n```text\nFirst fenced tweet body.\n```\n\n## Post 2\n\n```text\nSecond fenced tweet body.\n```"
+        ]
+    })
+    parsed_plain = wind_tunnel.extract_json_obj(embedded_raw)
+    assert "Second fenced tweet body." in parsed_plain["candidates"][0]
+    parsed_wrapped = wind_tunnel.extract_json_obj(f"```json\n{embedded_raw}\n```")
+    assert parsed_wrapped == parsed_plain
+
+    # 2. YAML format: thread + ## Post N wrappers route to thread stages, not article title/hook/body.
+    md_thread = (
+        "---\ntitle: Two-Lane Queue\nformat: thread\nstatus: draft\n---\n"
+        "# Two-Lane Queue (Thread)\n\n"
+        "## Post 1 (120/280 chars)\n\n```text\nStop merging agent PRs blindly.\n```\n\nAttach: `img.png`\n\n"
+        "## Post 2 (130/280 chars)\n\n```text\nSplit bug fixes from UI changes in CI.\n```\n\n"
+        "## Post 3 (110/280 chars)\n\n```text\nAttach failing-to-passing test cards.\n```"
+    )
+    posts = wind_tunnel.split_thread_posts(md_thread)
+    assert len(posts) == 3 and posts[0] == "Stop merging agent PRs blindly."
+    fold, _ = wind_tunnel.split_fold_and_body(md_thread)
+    assert fold == "Stop merging agent PRs blindly."
+    assert wind_tunnel.detect_draft_format(md_thread) == "thread"
+    assert wind_tunnel.detect_stages(md_thread, "auto") == ["lead", "thread"]
+
+    stitched_lead = wind_tunnel.stitch_stage_candidate("lead", "New Post 1 <= 280 chars.", md_thread)
+    assert stitched_lead.startswith("---\ntitle: Two-Lane Queue\nformat: thread\nstatus: draft\n---")
+    assert "New Post 1 <= 280 chars.\n---\nSplit bug fixes" in stitched_lead
+
+    # 3. type: story with --is-article and trailing ## Story brief stays story-article [hook, body], never thread.
+    story_txt = (
+        "---\ndate: 2026-07-18\ntype: story\n---\n"
+        "The invite hits at 8am.\n\n"
+        "Ninety minutes later my desk is cleared and two months of runway sit in checking.\n\n"
+        "We pay every bill and keep moving.\n\n"
+        "---\n\n"
+        "## Story brief: The invite\n\n- Voice rule: KEEP_BRIEF_UNTOUCHED\n"
+    )
+    assert wind_tunnel.detect_draft_format(story_txt, is_article=True) == "article"
+    assert wind_tunnel.detect_stages(story_txt, "auto", is_article=True) == ["hook", "body"]
+    assert wind_tunnel.detect_voice_mode(story_txt, is_article=True) == "story"
+    stitched_body = wind_tunnel.stitch_stage_candidate("body", "The invite hits at 8am.\n\nSharp clean ending.", story_txt)
+    assert stitched_body.startswith("---\ndate: 2026-07-18\ntype: story\n---")
+    assert "KEEP_BRIEF_UNTOUCHED" in stitched_body
+    eval_slice, _ = wind_tunnel.stage_eval_text("body", story_txt)
+    assert "KEEP_BRIEF_UNTOUCHED" not in eval_slice
+
+    # 4. Gate normalization strips YAML frontmatter & ## Post N wrappers for lint_x while keeping FULL draft for OPSEC gates.
+    assert "format: thread" not in wind_tunnel._gate_input_text("python3 lint_x.py --mode thread", md_thread)
+    assert "\n---\nSplit bug fixes" in wind_tunnel._gate_input_text("python3 lint_x.py --mode thread", md_thread)
+    opsec_gate_script = tmp_path / "opsec_gate.py"
+    opsec_gate_script.write_text(
+        "import sys, pathlib\nt=pathlib.Path(sys.argv[1]).read_text()\n"
+        "if 'FRONTMATTER_SECRET' in t:\n    print('FAIL: leaked')\n    sys.exit(1)\nprint('OK')\n",
+        encoding="utf-8",
+    )
+    lint_mock_script = tmp_path / "lint_x_mock.py"
+    lint_mock_script.write_text(
+        "import sys, pathlib\nt=pathlib.Path(sys.argv[1]).read_text()\n"
+        "if len(t) > 120:\n    print('FAIL: >120 chars')\n    sys.exit(1)\nprint('PASS')\n",
+        encoding="utf-8",
+    )
+    fm_short_post = "---\ndate: 2026-04-05\nnote: FRONTMATTER_SECRET\n---\n\nShort 25-char body text."
+    ok_lint_only, _ = wind_tunnel.run_gate_commands([f"{sys.executable} {lint_mock_script}"], fm_short_post)
+    assert ok_lint_only is True  # wrapper stripped ONLY for lint_x, so 25-char body passes 120-char limit!
+    ok_with_opsec, op_msg = wind_tunnel.run_gate_commands(
+        [f"{sys.executable} {lint_mock_script}", f"{sys.executable} {opsec_gate_script}"], fm_short_post
+    )
+    assert ok_with_opsec is False and "FAIL: leaked" in op_msg
+
+
+def test_editorial_voice_preservation_and_full_baseline_metrics(tmp_path: Path) -> None:
+    essay_path = tmp_path / "essay.md"
+    essay_path.write_text(
+        "---\ndate: 2026-12-08\ntype: essay\n---\n"
+        "# Weak Academic Heading\n\n"
+        "## Opening Section\n\n"
+        "A model grading its own weights keeps its errors[^1]. " + ("Dense background evidence. " * 25) + "\n\n"
+        "## Sources\n\n[^1]: Paper One (2025). https://doi.org/10.1000/test\n",
+        encoding="utf-8",
+    )
+    seen_prompts: list[str] = []
+    eval_texts: list[str] = []
+
+    async def fake_caller(**kwargs: Any) -> tuple[dict[str, Any] | None, float]:
+        sp = kwargs["system_prompt"]
+        up = kwargs["user_prompt"]
+        guard: wind_tunnel.SpendGuard = kwargs["guard"]
+        await guard.commit(0.0, 0.0001, 100, 20, 80)
+        if "adversarial technical claim auditor" in sp:
+            seen_prompts.append(sp)
+            return {"claims": [{"claim": "C1", "verdict": "BULLETPROOF", "fix": ""}]}, 0.0001
+        if "surgical technical editor" in sp:
+            seen_prompts.append(sp + "\n" + up)
+            if "STAGE: TITLE" in up:
+                return {"candidates": ["# Sharp Essay Title About Self-Grading"]}, 0.0001
+            if "STAGE: HOOK" in up:
+                return {"candidates": ["Your grader hides its own mistakes. Look at what changes with an external test."]}, 0.0001
+            return {
+                "candidates": [
+                    "# Sharp Essay Title About Self-Grading\n\n"
+                    "Your grader hides its own mistakes. Look at what changes with an external test.\n\n"
+                    "## Opening Section\n\n"
+                    "Cleaner essay prose preserving citation[^1].\n\n## Sources\n\n[^1]: Paper One (2025). https://doi.org/10.1000/test"
+                ]
+            }, 0.0001
+        eval_texts.append(up)
+        is_good = "Sharp Essay Title" in up
+        return {
+            "three_sec_decision": "stop_reading" if is_good else "scroll_past",
+            "reaction_tag": "bookmark" if is_good else "scroll_past",
+            "p_bookmark": 0.70 if is_good else 0.15,
+            "p_like": 0.45 if is_good else 0.10,
+            "p_repost": 0.20 if is_good else 0.02,
+            "p_reply": 0.12 if is_good else 0.02,
+            "p_quote_debate": 0.08 if is_good else 0.01,
+            "p_quote_dunk": 0.01,
+            "p_share_copy_link": 0.40 if is_good else 0.05,
+            "p_follow": 0.15 if is_good else 0.02,
+            "p_negative": 0.01,
+            "dwell_secs": 55.0 if is_good else 4.0,
+            "trigger_line": "Hook",
+            "internal_monologue": "Useful essay.",
+            "dunk_or_reply_text": "",
+        }, 0.0001
+
+    res = asyncio.run(
+        wind_tunnel.run_hillclimb_cmd(
+            argparse.Namespace(
+                draft=str(essay_path), model=wind_tunnel.DEFAULT_MODEL, panel_size=4,
+                budget_usd=0.30, seed=11, profile=None, has_media=False, is_article=True,
+                quoted_text=None, quoted_file=None, max_chars=16000, out_json=None,
+                staged="auto", stages="auto", preserve_voice="auto", rounds=1, patience=2,
+                candidates=1, holdout_panel_size=0, gate_cmd=[], lint_cmd=None, auto_lint=False,
+                strict_lint=False, red_team=True, target_stop=0.90, target_bm=0.65,
+                min_raw=None, min_copy_link=None, max_dunk=0.05, max_neg=0.05, max_vuln=0, out=None,
+            ),
+            call_fn=fake_caller,
+        )
+    )
+    assert res["voice_mode"] == "essay"
+    # Baseline initial_metrics evaluated the FULL draft (including ## Sources / is_article=1.0), not title-only!
+    assert res["initial_metrics"]["is_article"] == pytest.approx(1.0)
+    # Final full-draft eval must also be scored cleanly on canonical panel0 (seed 11) even after shifted round seeds.
+    p0_marker = wind_tunnel.build_panel(4, seed=11)[0].self_report
+    assert any(p0_marker in txt and "Your grader hides its own mistakes." in txt and "Dense background evidence." in txt for txt in eval_texts)
+    assert any("EDITORIAL VOICE PRESERVATION (ESSAY)" in p for p in seen_prompts)
+    assert any("private biographical events" in p for p in seen_prompts)
+    assert res["final_text"].startswith("---\ndate: 2026-12-08\ntype: essay\n---")
+    assert "[^1]: Paper One (2025)" in res["final_text"]
+
+
 def test_zero_opsec_leaks_across_skill_tree() -> None:
     """Ensure the public skill folder contains zero personal paths, internal names, Tailscale IPs, or tokens."""
     # Encoded private terms so the test file itself never places sensitive literals into public source.

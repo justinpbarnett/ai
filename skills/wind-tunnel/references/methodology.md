@@ -33,7 +33,7 @@ Key production behaviors modeled:
 
 ## 3. Staged Hill-Climb Protocol & Local Calibration
 
-- **Staged Optimization (`hillclimb`)**: Optimizes sequentially (`Title -> Opening Hook -> Full Body`) to prevent late-body edits from masking broken 2-second fold hooks, with optional external deterministic lint (`--lint-cmd`) and claim-level red-team auditing (`--red-team`).
+- **Staged Optimization (`hillclimb`)**: Optimizes sequentially (`Title -> Opening Hook -> Full Body` for articles, `Lead -> Thread` for `---` threads) with deterministic slice-and-stitch locking so body tables never subsidize weak 3-second fold hooks, paired matched-panel round A/B at calibrated low judge temperature (`0.2`), repeatable `--gate-cmd` deterministic checks with corrective retries, claim-level red-team auditing (`--red-team`), and fresh unseen-seed held-out validation (`--holdout-panel-size`) to detect panel Goodharting.
 - **Local Audience Profile Calibration (`calibrate.py`)**: Accepts any user-supplied CSV, JSONL, or JSON post history (`text`, `views`/`impressions`, `bookmarks`, `likes`, `replies`, `reposts`), requires `N >= 5` non-zero impression posts (`60/40` stratified train/holdout split when `N >= 10`), fits L2-regularized weights + macro-cohort multipliers on Train only, and exports a standalone `--profile-out` JSON without mutating the skill directory.
 
 

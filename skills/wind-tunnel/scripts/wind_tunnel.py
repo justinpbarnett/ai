@@ -56,10 +56,15 @@ DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1017"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 MAX_CONCURRENCY_CEILING = 40
 DEFAULT_MAX_CHARS = 16000
+DEFAULT_TEMPERATURE = 0.2
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 _THREAD_DIV_RE = re.compile(r"^\s*-{3,}\s*$")
-_LINT_WARN_RE = re.compile(r"^\s*WARN(?:\b|:)", re.IGNORECASE | re.MULTILINE)
-_LINT_FAIL_RE = re.compile(r"^\s*FAIL(?:\b|:)", re.IGNORECASE | re.MULTILINE)
+_LINT_WARN_RE = re.compile(r"^\s*(?:\[?(?:lint_x|taste|gate)\s+)?WARN(?:\b|:|\])", re.IGNORECASE | re.MULTILINE)
+_LINT_FAIL_RE = re.compile(r"^\s*(?:\[?(?:lint_x|taste|opsec|gate)\s+)?FAIL(?:\b|:|\])", re.IGNORECASE | re.MULTILINE)
+_GOODHART_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("formulaic_opener_your_ai", re.compile(r"^\s*(?:your\s+ai\s+\w+\s+(?:probably|lies)|ask\s+an\s+llm\s+to\b|you['\u2019]re\s+probably\s+still\b|you\s+don['\u2019]t\s+need\s+to\b)", re.IGNORECASE)),
+    ("formulaic_closer_copy_loop", re.compile(r"\b(?:copy\s+this\s+(?:\d+-part|exact)\s+loop|run\s+(?:these\s+)?\d+\s+checks\s+before)\b", re.IGNORECASE)),
+)
 
 
 @dataclass(frozen=True)
@@ -212,7 +217,12 @@ ARCHETYPE_SPECS: dict[str, dict[str, Any]] = {
 
 
 def build_panel(panel_size: int = 100, seed: int = 20261208) -> list[Persona]:
-    """Build a deterministic stratified panel across all 10 archetypes."""
+    """Build a deterministic stratified panel across all 10 archetypes.
+
+    Per-archetype trait offsets are drawn from ``seed`` so different seeds produce
+    genuinely unseen persona combinations while keeping balanced coverage within each
+    archetype and exact determinism for a fixed seed.
+    """
     rng = random.Random(seed)
     archetypes = list(ARCHETYPE_SPECS.keys())
     per_arch = max(1, panel_size // len(archetypes))
@@ -222,20 +232,27 @@ def build_panel(panel_size: int = 100, seed: int = 20261208) -> list[Persona]:
     for a_i, arch in enumerate(archetypes):
         spec = ARCHETYPE_SPECS[arch]
         count = per_arch + (1 if a_i < rem else 0)
+        off_ctx = rng.randrange(len(spec["contexts"]))
+        off_role = rng.randrange(len(spec["roles"]))
+        off_sr = rng.randrange(len(spec["self_reports"]))
+        off_bud = rng.randrange(len(spec["budgets"]))
+        off_temp = rng.randrange(len(spec["temperaments"]))
+        off_pv = rng.randrange(len(spec["peeves"]))
+        off_bar = rng.randrange(len(spec["bars"]))
         for j in range(count):
             panel.append(
                 Persona(
                     persona_id=f"P{idx:03d}_{arch}_{j}",
                     archetype=arch,
                     archetype_label=spec["label"],
-                    platform_context=spec["contexts"][j % len(spec["contexts"])],
-                    role=spec["roles"][j % len(spec["roles"])],
+                    platform_context=spec["contexts"][(j + off_ctx) % len(spec["contexts"])],
+                    role=spec["roles"][(j + off_role) % len(spec["roles"])],
                     years_exp=rng.randint(3, 15),
-                    self_report=spec["self_reports"][j % len(spec["self_reports"])],
-                    attention_budget=spec["budgets"][j % len(spec["budgets"])],
-                    action_temperament=spec["temperaments"][j % len(spec["temperaments"])],
-                    pet_peeve=spec["peeves"][j % len(spec["peeves"])],
-                    conversion_bar=spec["bars"][j % len(spec["bars"])],
+                    self_report=spec["self_reports"][(j + off_sr) % len(spec["self_reports"])],
+                    attention_budget=spec["budgets"][(j + off_bud) % len(spec["budgets"])],
+                    action_temperament=spec["temperaments"][(j + off_temp) % len(spec["temperaments"])],
+                    pet_peeve=spec["peeves"][(j + off_pv) % len(spec["peeves"])],
+                    conversion_bar=spec["bars"][(j + off_bar) % len(spec["bars"])],
                 )
             )
             idx += 1
@@ -529,10 +546,18 @@ def build_persona_user_prompt(
     signals: dict[str, Any],
     *,
     quoted_text: str = "",
+    title_only: bool = False,
 ) -> str:
     """Build user prompt with shared post content FIRST for prefix-cache reuse across personas."""
     fold, body = split_fold_and_body(text)
-    fmt = "X Article" if signals.get("is_article") else ("Quote Post" if quoted_text else "Post")
+    if title_only:
+        fmt = "Article Title Preview"
+    elif signals.get("is_article"):
+        fmt = "X Article"
+    elif quoted_text:
+        fmt = "Quote Post"
+    else:
+        fmt = "Post"
     meta = (
         f"Format: {fmt} | Attached Media: {'Yes' if signals.get('has_media') else 'No'} | "
         f"External Link: {'Yes' if signals.get('has_external_url') else 'No'}"
@@ -544,7 +569,12 @@ def build_persona_user_prompt(
     ]
     if quoted_text:
         parts.append(f"\n=== QUOTED POST SHOWN IN CARD ===\n{quoted_text[:500]}")
-    if body:
+    if title_only:
+        parts.append(
+            "\n=== TITLE-ONLY EVALUATION (JUDGE HEADLINE STOP & CLICK APPEAL ONLY) ===\n"
+            "(No body text shown in this title-stage preview; judge purely whether this headline stops your scroll and earns a click.)"
+        )
+    elif body:
         parts.append(f"\n=== REMAINDER OF POST (ONLY READ IF YOU STOPPED) ===\n{body}")
     parts.extend([
         "",
@@ -608,7 +638,8 @@ async def default_openrouter_call(
     user_prompt: str,
     max_tokens: int,
     session_key: str,
-    temperature: float = 0.45,
+    temperature: float = DEFAULT_TEMPERATURE,
+    seed: int | None = None,
 ) -> tuple[dict[str, Any] | None, float]:
     """Execute one OpenRouter call with SpendGuard reservation, AIMD backoff, and 402/429 retry."""
     est_in = int((len(system_prompt) + len(user_prompt)) / 3.2) + 80
@@ -622,7 +653,7 @@ async def default_openrouter_call(
         ok_call = False
         backoff = 0.5
         try:
-            payload = {
+            payload: dict[str, Any] = {
                 "model": model,
                 "messages": [
                     {"role": "system", "content": system_prompt},
@@ -636,6 +667,8 @@ async def default_openrouter_call(
                 "prompt_cache_key": session_key,
                 "provider": {"quantizations": ["fp8"], "max_price": {"prompt": 0.14, "completion": 0.40}, "allow_fallbacks": True},
             }
+            if seed is not None:
+                payload["seed"] = int(seed)
             headers = {
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
@@ -703,6 +736,9 @@ async def evaluate_draft(
     quoted_text: str = "",
     session_key: str = "wind-tunnel-v1",
     max_conc: int = 36,
+    temperature: float = DEFAULT_TEMPERATURE,
+    seed: int | None = None,
+    title_only: bool = False,
     call_fn: CallFn | None = None,
 ) -> dict[str, Any]:
     """Run 1-call prefix warmup + concurrent stratified persona evaluation on one draft."""
@@ -713,7 +749,8 @@ async def evaluate_draft(
 
     async def run_with_session(session: Any) -> list[dict[str, Any]]:
         async def eval_p(p: Persona) -> dict[str, Any]:
-            up = build_persona_user_prompt(p, text, signals, quoted_text=quoted_text)
+            up = build_persona_user_prompt(p, text, signals, quoted_text=quoted_text, title_only=title_only)
+            extra = {"seed": seed} if (seed is not None and caller is default_openrouter_call) else {}
             raw_parsed, cost = await caller(
                 session=session,
                 limiter=limiter,
@@ -724,7 +761,8 @@ async def evaluate_draft(
                 user_prompt=up,
                 max_tokens=480,
                 session_key=session_key,
-                temperature=0.45,
+                temperature=temperature,
+                **extra,
             )
             if raw_parsed is None:
                 return {"persona_id": p.persona_id, "archetype": p.archetype, "ok": False, "reaction": None, "cost": cost}
@@ -792,6 +830,137 @@ async def evaluate_draft(
     }
 
 
+def detect_goodhart_flags(text: str) -> list[str]:
+    """Detect template-convergence clichés (formulaic openers, closers, or number-stuffed titles)."""
+    clean = text.strip()
+    if not clean:
+        return []
+    flags: list[str] = []
+    lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
+    first_prose = ""
+    if lines:
+        if lines[0].startswith("# "):
+            title = lines[0][2:].strip()
+            num_tokens = re.findall(r"(?:\$?\d+(?:[.,]\d+)?%?|\b[Nn]=\d+\b)", title)
+            if len(num_tokens) > 3:
+                flags.append(f"number_stuffed_title ({len(num_tokens)} numbers in headline)")
+            for ln in lines[1:]:
+                if not ln.startswith("#") and not _THREAD_DIV_RE.match(ln):
+                    first_prose = ln
+                    break
+        else:
+            first_prose = lines[0]
+    for label, pat in _GOODHART_PATTERNS:
+        target = first_prose if "opener" in label else clean
+        if target and pat.search(target):
+            flags.append(label)
+    return flags
+
+
+def discover_lint_x_path() -> Path | None:
+    """Locate sibling x/scripts/lint_x.py if installed next to this skill."""
+    candidate = SCRIPT_DIR.parent.parent / "x" / "scripts" / "lint_x.py"
+    return candidate if candidate.is_file() else None
+
+
+def resolve_auto_lint_cmd(text: str, *, is_article: bool = False) -> str | None:
+    """Build a default lint_x.py command for the draft format if sibling skill exists."""
+    lx = discover_lint_x_path()
+    if not lx:
+        return None
+    _, body = split_frontmatter(text)
+    posts = split_thread_posts(body)
+    if is_article or (body.lstrip().startswith("# ") and len(body.strip()) >= 200):
+        mode_flags = "--mode article"
+    elif len(posts) >= 2:
+        mode_flags = "--mode thread"
+    elif len(body.strip()) > 280:
+        mode_flags = "--mode post --long"
+    else:
+        mode_flags = "--mode post"
+    return f"{shlex.quote(sys.executable)} {shlex.quote(str(lx))} {mode_flags}"
+
+
+def _parse_single_gate_output(
+    cmd_idx: int,
+    returncode: int,
+    stdout: str,
+    stderr: str,
+    *,
+    strict_lint: bool,
+) -> tuple[bool, int, int, str]:
+    """Parse one gate command's exit code, JSON payload (if any), and fail/warn counts."""
+    raw_out = (stdout + "\n" + stderr).strip()
+    stripped_stdout = stdout.strip()
+    if stripped_stdout.startswith("{"):
+        try:
+            obj = json.loads(stripped_stdout)
+            if isinstance(obj, dict) and ("ok" in obj or "fails" in obj or "warns" in obj):
+                fails = [str(x) for x in (obj.get("fails") or [])]
+                warns = [str(x) for x in (obj.get("warns") or [])]
+                fail_cnt = len(fails) if fails else (1 if (returncode != 0 or obj.get("ok") is False) else 0)
+                warn_cnt = len(warns)
+                lines = [f"[gate {cmd_idx}] ok={fail_cnt == 0} fails={fail_cnt} warns={warn_cnt}"]
+                lines.extend(f"FAIL: {f}" for f in fails[:8])
+                lines.extend(f"WARN: {w}" for w in warns[:8])
+                ok = (fail_cnt == 0) and (not strict_lint or warn_cnt == 0)
+                return ok, fail_cnt, warn_cnt, "\n".join(lines)[:1500]
+        except json.JSONDecodeError:
+            pass
+    warn_hits = _LINT_WARN_RE.findall(raw_out)
+    fail_hits = _LINT_FAIL_RE.findall(raw_out)
+    fail_cnt = len(fail_hits) if fail_hits else (1 if returncode != 0 else 0)
+    warn_cnt = len(warn_hits)
+    ok = (fail_cnt == 0) and (not strict_lint or warn_cnt == 0)
+    return ok, fail_cnt, warn_cnt, raw_out[:1500]
+
+
+def run_gate_commands_detailed(
+    gate_cmds: list[str],
+    draft_text: str,
+    *,
+    strict_lint: bool = False,
+) -> tuple[bool, int, int, str]:
+    """Run deterministic gate commands and return (all_ok, total_fails, total_warns, msg)."""
+    cmds = [c.strip() for c in gate_cmds if c and c.strip()]
+    if not cmds:
+        return True, 0, 0, ""
+    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as tf:
+        tf.write(draft_text)
+        tmp_path = Path(tf.name)
+    all_ok = True
+    total_fails = 0
+    total_warns = 0
+    outputs: list[str] = []
+    try:
+        for idx, cmd in enumerate(cmds, start=1):
+            parts = shlex.split(cmd) + [str(tmp_path)]
+            proc = subprocess.run(parts, capture_output=True, text=True, timeout=30, check=False)
+            ok, f_cnt, w_cnt, msg = _parse_single_gate_output(
+                idx, proc.returncode, proc.stdout, proc.stderr, strict_lint=strict_lint
+            )
+            total_fails += f_cnt
+            total_warns += w_cnt
+            if not ok:
+                all_ok = False
+            if msg:
+                outputs.append(msg)
+        return all_ok, total_fails, total_warns, "\n".join(outputs)[:2400]
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def run_gate_commands(
+    gate_cmds: list[str],
+    draft_text: str,
+    *,
+    strict_lint: bool = False,
+) -> tuple[bool, str]:
+    """Run one or more external deterministic gate commands against a temp draft file."""
+    ok, _, _, msg = run_gate_commands_detailed(gate_cmds, draft_text, strict_lint=strict_lint)
+    return ok, msg
+
+
 def run_lint_command(
     lint_cmd: str,
     draft_text: str,
@@ -799,19 +968,153 @@ def run_lint_command(
     strict_lint: bool = False,
 ) -> tuple[bool, str]:
     """Run optional external lint command against a temp draft file."""
-    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as tf:
-        tf.write(draft_text)
-        tmp_path = Path(tf.name)
-    try:
-        parts = shlex.split(lint_cmd) + [str(tmp_path)]
-        proc = subprocess.run(parts, capture_output=True, text=True, timeout=30, check=False)
-        out = (proc.stdout + "\n" + proc.stderr).strip()
-        has_warn = bool(_LINT_WARN_RE.search(out))
-        has_fail = bool(_LINT_FAIL_RE.search(out))
-        ok = (proc.returncode == 0) and not has_fail and (not strict_lint or not has_warn)
-        return ok, out[:2000]
-    finally:
-        tmp_path.unlink(missing_ok=True)
+    return run_gate_commands([lint_cmd], draft_text, strict_lint=strict_lint)
+
+
+def split_frontmatter(text: str) -> tuple[str, str]:
+    """Separate optional leading YAML frontmatter (`---\\n...\\n---`) from body text."""
+    lines = text.splitlines(keepends=True)
+    if lines and _THREAD_DIV_RE.match(lines[0]):
+        for idx in range(1, min(len(lines), 40)):
+            if _THREAD_DIV_RE.match(lines[idx]):
+                return "".join(lines[: idx + 1]), "".join(lines[idx + 1 :]).lstrip("\n")
+    return "", text
+
+
+def split_thread_posts(text: str) -> list[str]:
+    """Split a thread draft on `---` dividers after ignoring any leading frontmatter."""
+    _, body = split_frontmatter(text)
+    if not re.search(r"^\s*-{3,}\s*$", body, re.MULTILINE):
+        return [body.strip()] if body.strip() else []
+    return [p.strip() for p in re.split(r"(?m)^[ \t]*-{3,}[ \t]*$", body) if p.strip()]
+
+
+def slice_stage_parts(stage: str, draft_text: str) -> tuple[str, str, str]:
+    """Split draft_text into (locked_prefix, mutable_slice, locked_suffix) for a stage."""
+    fm, body = split_frontmatter(draft_text)
+    clean_body = body.strip()
+    if stage == "title":
+        lines = clean_body.splitlines()
+        for idx, ln in enumerate(lines):
+            if ln.strip():
+                rest = "\n".join(lines[idx + 1 :]).lstrip("\n")
+                return fm, ln.strip(), rest
+        return fm, "", ""
+
+    if stage == "hook":
+        lines = clean_body.splitlines()
+        title_line = ""
+        rest_start = 0
+        for idx, ln in enumerate(lines):
+            if ln.strip():
+                if ln.lstrip().startswith("# "):
+                    title_line = ln.strip()
+                    rest_start = idx + 1
+                break
+        after_title = "\n".join(lines[rest_start:]).strip()
+        m_h2 = re.search(r"(?m)^##\s+", after_title)
+        if m_h2:
+            hook_slice = after_title[: m_h2.start()].strip()
+            suffix = after_title[m_h2.start() :].strip()
+        else:
+            paras = [p.strip() for p in re.split(r"\n\s*\n", after_title) if p.strip()]
+            hook_paras: list[str] = []
+            wcount = 0
+            for p in paras:
+                if hook_paras and (len(hook_paras) >= 3 or wcount >= 120):
+                    break
+                hook_paras.append(p)
+                wcount += len(p.split())
+            hook_slice = "\n\n".join(hook_paras)
+            suffix = "\n\n".join(paras[len(hook_paras) :])
+        prefix = f"{fm}{title_line}".strip()
+        return prefix, hook_slice, suffix
+
+    if stage == "lead":
+        posts = split_thread_posts(draft_text)
+        if len(posts) >= 2:
+            return fm.strip(), posts[0], "\n---\n".join(posts[1:])
+        return fm.strip(), clean_body, ""
+
+    if stage == "thread":
+        posts = split_thread_posts(draft_text)
+        if len(posts) >= 2:
+            prefix = f"{fm}{posts[0]}".strip()
+            return prefix, "\n---\n".join(posts[1:]), ""
+        return fm.strip(), clean_body, ""
+
+    return "", draft_text, ""
+
+
+def stitch_stage_candidate(stage: str, raw_candidate: str, original_text: str) -> str:
+    """Deterministically reassemble a stage-mutated candidate onto locked draft sections."""
+    cand = raw_candidate.strip()
+    if not cand:
+        return ""
+    prefix, _, suffix = slice_stage_parts(stage, original_text)
+
+    if stage == "title":
+        # Support either slice-only title or accidental full-document output (extracting first # Title line).
+        cand_lines = [ln.strip() for ln in cand.splitlines() if ln.strip()]
+        title_cand = cand_lines[0] if cand_lines else cand
+        for ln in cand_lines:
+            if ln.startswith("# "):
+                title_cand = ln
+                break
+        title_clean = "# " + title_cand.lstrip("#").strip()
+        parts = [p for p in (prefix.strip(), title_clean, suffix.strip()) if p]
+        if prefix.strip() and len(parts) == 3:
+            return f"{prefix.strip()}\n{title_clean}\n\n{suffix.strip()}".strip()
+        return "\n\n".join(parts).strip()
+
+    if stage == "hook":
+        # If candidate included the locked `# Title` line, strip it before stitching between prefix & suffix.
+        cand_body = cand
+        if prefix:
+            first_line = cand.splitlines()[0].strip() if cand.splitlines() else ""
+            if first_line.lstrip().startswith("# "):
+                cand_body = "\n".join(cand.splitlines()[1:]).strip()
+            # If full-doc fallback included suffix heading, slice up to first ## heading.
+            if suffix and suffix.splitlines()[0].strip().startswith("## "):
+                m_h2 = re.search(r"(?m)^##\s+", cand_body)
+                if m_h2:
+                    cand_body = cand_body[: m_h2.start()].strip()
+        parts = [p for p in (prefix.strip(), cand_body.strip(), suffix.strip()) if p]
+        return "\n\n".join(parts).strip()
+
+    if stage == "lead":
+        posts = split_thread_posts(cand)
+        lead = posts[0] if posts else cand
+        lead_block = f"{prefix.strip()}\n{lead}".strip() if prefix.strip() else lead
+        return f"{lead_block}\n---\n{suffix.strip()}" if suffix.strip() else lead_block
+
+    if stage == "thread":
+        posts = split_thread_posts(cand)
+        if prefix:
+            # Strip duplicate Post 1 if model echoed full thread.
+            prefix_lead = split_thread_posts(prefix)[-1] if split_thread_posts(prefix) else prefix.strip()
+            if posts and posts[0].strip() == prefix_lead.strip() and len(posts) >= 2:
+                rest_block = "\n---\n".join(posts[1:])
+            else:
+                rest_block = "\n---\n".join(posts) if posts else cand
+            return f"{prefix.strip()}\n---\n{rest_block.strip()}".strip()
+        return cand
+
+    return cand
+
+
+def stage_eval_text(stage: str, full_text: str) -> tuple[str, bool]:
+    """Return the text slice evaluated during a stage and whether it is a title-only preview."""
+    if stage == "title" and len(full_text) > 500:
+        _, title_line, _ = slice_stage_parts("title", full_text)
+        return title_line, True
+    if stage == "hook" and len(full_text) > 900:
+        prefix, hook_slice, _ = slice_stage_parts("hook", full_text)
+        return f"{prefix}\n\n{hook_slice}".strip(), False
+    if stage == "lead":
+        _, lead_slice, _ = slice_stage_parts("lead", full_text)
+        return lead_slice, False
+    return full_text, False
 
 
 async def generate_rewrites(
@@ -828,75 +1131,134 @@ async def generate_rewrites(
     n_candidates: int = 2,
     is_article: bool = False,
     lint_cmd: str = "",
+    lock_title_hook: bool = False,
+    retry_reason: str = "",
 ) -> list[str]:
-    """Generate targeted stage-specific candidate rewrites using simulator triggers."""
+    """Generate targeted stage-specific candidate rewrites using simulator triggers and stitch cleanly."""
     triggers = "\n".join(f"- ({t['count']}x) {t['line']}" for t in eval_summary.get("top_scroll_triggers", [])[:5])
     dunks = "\n".join(f"- [{d['archetype']}] {d['comment']} (on: {d['trigger_line']})" for d in eval_summary.get("sample_dunks_and_replies", [])[:5])
+    goodhart_flags = detect_goodhart_flags(draft_text)
+
+    prefix, mutable_slice, suffix = slice_stage_parts(stage, draft_text)
+    slice_only = stage in ("title", "hook", "lead", "thread")
+    has_thread_divs = bool(re.search(r"^\s*-{3,}\s*$", draft_text, re.MULTILINE))
+    is_thread = (
+        stage in ("lead", "thread")
+        or ("thread" in (lint_cmd + " " + lint_feedback).lower())
+        or (has_thread_divs and not is_article and not draft_text.lstrip().startswith("# "))
+    )
+    is_long_article = is_article or draft_text.lstrip().startswith("# ") or len(draft_text) >= 1500
+
     stage_inst = {
-        "title": "Rewrite ONLY the `# Title` line (keep the rest of the body identical). Make the title pair a concrete counterintuitive tension or surprising empirical contrast with a specific artifact.",
-        "hook": "Rewrite ONLY the opening 2-4 hook lines above the 240-char fold (keep any `# Title` and later sections intact). Lead with reader stakes (`you`/`your`) + immediate concrete proof or surprising delta.",
-        "body": "Refine the full draft body while preserving the locked title and opening hook. Fix every quoted skepticism/dunk trigger, keep concrete numbers/caveats honest, and pack a save-worthy table or checklist.",
-        "full": "Rewrite the complete short post to maximize 3-second scroll stop, save-worthy concrete utility, and zero fluff or hype.",
+        "title": "Rewrite ONLY the `# Title` headline (return ONLY the single-line title string, without the body). Pair a sharp counterintuitive tension with concrete verified proof.",
+        "hook": "Rewrite ONLY the opening 2-4 hook sentences above the fold (return ONLY those opening sentences, omitting `# Title`, body sections, and markdown tables). Open with reader stakes (`you`/`your`) + immediate concrete delta, without duplicating tables from later sections.",
+        "lead": "Rewrite ONLY Post 1 (the lead tweet) of this thread (<= 280 chars, self-contained above the fold, zero em-dashes or hashtags).",
+        "thread": "Rewrite ONLY Posts 2..N following the locked Post 1. Preserve '---' dividers between posts, keep EVERY post <= 280 chars, answer skeptic gaps, and include a concrete artifact/checklist.",
+        "body": "Refine the draft body" + (" while keeping the `# Title` and opening hook EXACTLY intact" if lock_title_hook else "") + ". Fix every quoted skepticism/dunk trigger and every VULNERABLE_TO_DUNK claim using only verified facts, remove any duplicate tables or meta references ('my draft'), and pack one save-worthy table or checklist.",
+        "full": "Rewrite the complete post to maximize 3-second scroll stop, save-worthy utility, and zero fluff or hype.",
     }.get(stage, "Rewrite the draft to fix the top scroll-past and quote-dunk triggers.")
 
-    has_thread_divs = bool(re.search(r"^\s*-{3,}\s*$", draft_text, re.MULTILINE))
-    is_thread = has_thread_divs or ("thread" in (lint_cmd + " " + lint_feedback).lower())
-    is_long_article = is_article or draft_text.lstrip().startswith("# ") or len(draft_text) >= 1500
-    if is_thread:
+    if stage == "title":
+        fmt_constraints = "Return crisp 7-15 word headlines only (zero em-dashes, zero hashtags, max 3 numeric tokens)."
+    elif stage in ("lead", "thread") or is_thread:
         fmt_constraints = (
             "Preserve exact '---' thread dividers between posts; keep EVERY individual post "
-            "<= 280 characters (zero char-limit overflow); fix all lint errors and warnings."
+            "<= 280 characters (zero char-limit overflow); zero em-dashes or hashtags; fix all lint errors and warnings."
         )
     elif is_long_article:
         fmt_constraints = (
             "Preserve complete markdown article structure, headings, tables, code/commands, and empirical caveats; "
-            "output the FULL revised article without summarizing or clipping sections."
+            "output the FULL revised section without summarizing or clipping."
         )
+        if "lint_x" in lint_cmd or "fk grade" in lint_feedback.lower() or "1-sentence" in lint_feedback.lower():
+            fmt_constraints += (
+                " STYLE RULES: First prose paragraph <= 20 words; put >= 45% of paragraphs as standalone 1-sentence lines "
+                "separated by blank lines (no multi-sentence blocks everywhere); short plain words and crisp sentences (FK Grade <= 6.0); "
+                ">= 1.5% 'you'/'your' reader address; P90 paragraph <= 60w; zero em-dashes or curly quotes; keep one comparison table or numbered checklist."
+            )
     else:
-        fmt_constraints = "Keep single-post char limits tight (<= 280 chars unless explicitly long-form) and satisfy all lint rules."
+        max_c = 900 if ("--long" in lint_cmd or len(draft_text) > 280) else 280
+        fmt_constraints = f"Keep single-post char limit <= {max_c} chars, zero em-dashes/hashtags, and satisfy all lint rules."
+    if stage == "hook" and ("lint_x" in lint_cmd or "opening hook beat" in lint_feedback.lower() or "you" in lint_feedback.lower()):
+        fmt_constraints += " HOOK RULES: Paragraph 1 MUST be <= 20 words, address 'you'/'your', FK Grade <= 6.0, zero em-dashes."
 
-    est_tokens = int((len(draft_text) / 3.0) * max(1, n_candidates)) + 1400
-    rewrite_max_tokens = min(16000, max(6000 if is_long_article else 3200, est_tokens))
+    # Keep token sizing high enough for body/full rewrites while keeping slice stages crisp.
+    target_text_for_tokens = mutable_slice if slice_only else draft_text
+    est_tokens = int((len(target_text_for_tokens) / 3.0) * max(1, n_candidates)) + 1400
+    rewrite_max_tokens = min(16000, max(6000 if (is_long_article and not slice_only) else 3200, est_tokens))
 
     sys_p = (
-        "You are a surgical technical editor optimizing an X post or article using live Wind Tunnel audience telemetry. "
+        "You are a surgical technical editor optimizing an X post, thread, or article using live Wind Tunnel audience telemetry. "
         "Keep ALL factual numbers and constraints strictly intact (never invent fake benchmarks). "
-        "Return strict JSON ONLY: {\"candidates\": [\"<full revised draft text 1>\", ...]}"
+        "ANTI-GOODHART VOICE GUARD: Preserve the author's concrete engineering voice and structural variety. "
+        "Avoid falling back into cliché templates ('Your AI ... probably', 'Ask an LLM to ...', 'You don't need to ...', "
+        "'Copy this N-part loop', 'Run N checks before...') unless the source draft authentically uses that voice. "
+        'Return strict JSON ONLY: {"candidates": ["<revised slice or draft 1>", ...]}'
     )
+
+    context_blocks: list[str] = []
+    if slice_only:
+        if prefix:
+            context_blocks.append(f"=== LOCKED PREFIX (READ-ONLY, DO NOT REPEAT) ===\n{prefix}")
+        context_blocks.append(f"=== MUTABLE TARGET SLICE ({stage.upper()}) ===\n{mutable_slice}")
+        if suffix:
+            suffix_preview = suffix[:1800] + ("\n...(truncated preview)" if len(suffix) > 1800 else "")
+            context_blocks.append(f"=== LOCKED FOLLOWING SECTIONS (READ-ONLY, DO NOT REPEAT) ===\n{suffix_preview}")
+    else:
+        context_blocks.append(f"=== CURRENT DRAFT ===\n{draft_text}")
+
     user_p = (
         f"STAGE: {stage.upper()}\nINSTRUCTION: {stage_inst}\n"
         f"FORMAT CONSTRAINTS: {fmt_constraints}\n"
         f"CURRENT METRICS: stop_rate={eval_summary['metrics']['stop_rate']:.2%}, "
         f"p_bookmark={eval_summary['metrics']['p_bookmark']:.3f}, "
+        f"p_copy_link={eval_summary['metrics'].get('p_share_copy_link', 0.0):.3f}, "
         f"p_dunk={eval_summary['metrics']['p_quote_dunk']:.3f}, "
         f"p_negative={eval_summary['metrics']['p_negative']:.3f}, "
         f"distribution_index={eval_summary['metrics']['distribution_index']:.1f}, "
         f"raw_score={eval_summary['metrics']['raw_score']:.3f}\n\n"
         f"TOP SCROLL-PAST TRIGGERS:\n{triggers or '(none)'}\n\n"
         f"TOP SKEPTICAL REPLIES / DUNKS:\n{dunks or '(none)'}\n\n"
-        f"LINT FEEDBACK:\n{lint_feedback or 'PASS'}\n\n"
+        f"LINT / GATE FEEDBACK:\n{lint_feedback or 'PASS'}\n\n"
         f"RED-TEAM AUDIT:\n{red_team_feedback or '(not run)'}\n\n"
-        f"Produce {n_candidates} distinct revised versions of the FULL draft text.\n\n"
-        f"=== CURRENT DRAFT ===\n{draft_text}"
+        f"ANTI-GOODHART FLAGS:\n{', '.join(goodhart_flags) if goodhart_flags else '(none)'}\n\n"
+        + (f"CORRECTIVE RETRY REQUIREMENT (PREVIOUS CANDIDATES FAILED):\n{retry_reason}\n\n" if retry_reason else "")
+        + f"Produce {n_candidates} distinct revised versions of the {'target slice ONLY' if slice_only else 'FULL draft text'}.\n\n"
+        + "\n\n".join(context_blocks)
     )
-    limiter = AIMDLimiter(initial=2, min_conc=1, max_conc=2)
-    session = None
-    if caller is default_openrouter_call and aiohttp is not None:
-        async with aiohttp.ClientSession() as sess:
+
+    async def _invoke(num_cand: int, prompt_txt: str) -> list[str]:
+        limiter = AIMDLimiter(initial=2, min_conc=1, max_conc=2)
+        if caller is default_openrouter_call and aiohttp is not None:
+            async with aiohttp.ClientSession() as sess:
+                parsed, _ = await caller(
+                    session=sess, limiter=limiter, guard=guard, api_key=api_key, model=model,
+                    system_prompt=sys_p, user_prompt=prompt_txt, max_tokens=rewrite_max_tokens,
+                    session_key="wind-tunnel-rewrite", temperature=0.7,
+                )
+        else:
             parsed, _ = await caller(
-                session=sess, limiter=limiter, guard=guard, api_key=api_key, model=model,
-                system_prompt=sys_p, user_prompt=user_p, max_tokens=rewrite_max_tokens,
+                session=None, limiter=limiter, guard=guard, api_key=api_key, model=model,
+                system_prompt=sys_p, user_prompt=prompt_txt, max_tokens=rewrite_max_tokens,
                 session_key="wind-tunnel-rewrite", temperature=0.7,
             )
-    else:
-        parsed, _ = await caller(
-            session=session, limiter=limiter, guard=guard, api_key=api_key, model=model,
-            system_prompt=sys_p, user_prompt=user_p, max_tokens=rewrite_max_tokens,
-            session_key="wind-tunnel-rewrite", temperature=0.7,
-        )
-    if not parsed or not isinstance(parsed.get("candidates"), list):
-        return []
-    return [str(c).strip() for c in parsed["candidates"] if isinstance(c, str) and len(c.strip()) >= 20][:n_candidates]
+        if not parsed or not isinstance(parsed.get("candidates"), list):
+            return []
+        min_len = 8 if stage == "title" else 20
+        raw_list = [str(c).strip() for c in parsed["candidates"] if isinstance(c, str) and len(c.strip()) >= min_len][:num_cand]
+        stitched: list[str] = []
+        for item in raw_list:
+            full = stitch_stage_candidate(stage, item, draft_text)
+            if full and full not in stitched:
+                stitched.append(full)
+        return stitched
+
+    out = await _invoke(n_candidates, user_p)
+    # Fallback to 1-candidate call if multi-candidate JSON truncated/failed on long drafts.
+    if not out and n_candidates > 1 and not guard.cap_reached:
+        single_prompt = user_p.replace(f"Produce {n_candidates} distinct revised versions", "Produce 1 revised version")
+        out = await _invoke(1, single_prompt)
+    return out
 
 
 async def red_team_audit(
@@ -932,13 +1294,25 @@ async def red_team_audit(
     return {"claims": claims, "vulnerable_count": len(vulnerable), "passed": len(vulnerable) == 0}
 
 
-def detect_stages(text: str, stage_arg: str) -> list[str]:
-    if stage_arg != "auto":
+def detect_stages(text: str, stage_arg: str = "auto", *, staged: str = "auto") -> list[str]:
+    """Detect staged optimization pipeline: article -> [title,hook,body], thread -> [lead,thread], else [full]."""
+    if stage_arg and stage_arg != "auto":
         return [s.strip() for s in stage_arg.split(",") if s.strip()]
-    lines = text.strip().splitlines()
-    has_title = bool(lines and lines[0].lstrip().startswith("# "))
-    if has_title and len(text.strip()) >= 200:
+    mode = (staged or "auto").strip().lower()
+    if mode == "off":
+        return ["full"]
+    if mode == "article":
         return ["title", "hook", "body"]
+    if mode == "thread":
+        return ["lead", "thread"]
+    _, body = split_frontmatter(text)
+    lines = [ln for ln in body.strip().splitlines() if ln.strip()]
+    has_title = bool(lines and lines[0].lstrip().startswith("# "))
+    has_h2 = bool(re.search(r"(?m)^##\s+", body))
+    if has_title and (len(body.strip()) >= 200 or has_h2):
+        return ["title", "hook", "body"]
+    if not has_title and len(split_thread_posts(body)) >= 2:
+        return ["lead", "thread"]
     return ["full"]
 
 
@@ -1015,8 +1389,30 @@ def accept_hillclimb_candidate(
     *,
     max_dunk: float,
     max_neg: float,
+    best_lint_ok: bool = True,
+    cand_lint_ok: bool = True,
+    best_gate_score: tuple[int, int] = (0, 0),
+    cand_gate_score: tuple[int, int] = (0, 0),
 ) -> tuple[bool, str]:
-    """Gate hill-climb acceptance strictly on raw_score, p_quote_dunk, and p_negative."""
+    """Gate hill-climb acceptance on raw_score while enforcing ceilings and monotonic gate fixes."""
+    if cand_gate_score > best_gate_score:
+        return False, f"gate regressions {cand_gate_score} > champion {best_gate_score}"
+    if not cand_lint_ok and best_lint_ok:
+        return False, "candidate failed deterministic gates while champion passed"
+
+    best_ceil_ok = (best_m["p_quote_dunk"] <= max_dunk + 1e-9) and (best_m["p_negative"] <= max_neg + 1e-9)
+    cand_ceil_ok = (cand_m["p_quote_dunk"] <= max_dunk + 1e-9) and (cand_m["p_negative"] <= max_neg + 1e-9)
+
+    # Monotonic gate progress: accept strictly fewer fails/warns if score does not collapse.
+    if cand_gate_score < best_gate_score and (cand_ceil_ok or not best_ceil_ok) and cand_m["raw_score"] >= best_m["raw_score"] * 0.70:
+        return True, f"accepted (improved gates {best_gate_score} -> {cand_gate_score})"
+
+    # If champion violates a ceiling (or lint) and candidate fixes compliance without collapsing score, accept.
+    if not best_ceil_ok and cand_ceil_ok and cand_m["raw_score"] >= best_m["raw_score"] * 0.75:
+        return True, "accepted (fixed ceiling violation)"
+    if not best_lint_ok and cand_lint_ok and cand_ceil_ok:
+        return True, "accepted (fixed deterministic gates)"
+
     dunk_limit = max_dunk if best_m["p_quote_dunk"] <= max_dunk else best_m["p_quote_dunk"]
     neg_limit = max_neg if best_m["p_negative"] <= max_neg else best_m["p_negative"]
     if cand_m["p_quote_dunk"] > dunk_limit + 1e-9:
@@ -1028,18 +1424,102 @@ def accept_hillclimb_candidate(
     return True, "accepted"
 
 
+def check_hillclimb_targets(
+    stage: str,
+    m: dict[str, float],
+    *,
+    lint_ok: bool,
+    rt_vuln: int,
+    red_team_enabled: bool,
+    min_stop: float,
+    min_bm: float,
+    max_dunk: float,
+    max_neg: float,
+    max_vuln: int = 0,
+    min_raw: float | None = None,
+    min_copy_link: float | None = None,
+    min_dist_index: float | None = None,
+    all_stages: list[str] | None = None,
+) -> tuple[bool, list[str]]:
+    """Check whether current stage metrics & deterministic gates satisfy all explicit targets."""
+    unmet: list[str] = []
+    if not lint_ok:
+        unmet.append("lint/gate check failed")
+    if m["stop_rate"] < min_stop - 1e-9:
+        unmet.append(f"stop_rate {m['stop_rate']:.3f} < min_stop {min_stop:.3f}")
+    if m["p_quote_dunk"] > max_dunk + 1e-9:
+        unmet.append(f"p_quote_dunk {m['p_quote_dunk']:.3f} > max_dunk {max_dunk:.3f}")
+    if m["p_negative"] > max_neg + 1e-9:
+        unmet.append(f"p_negative {m['p_negative']:.3f} > max_neg {max_neg:.3f}")
+
+    # Full-piece conversion, raw score, and red-team targets apply on final/full stages
+    # (or if an early stage is the only stage requested).
+    is_final_scope = stage in ("body", "thread", "full") or (all_stages is not None and len(all_stages) == 1)
+    if is_final_scope:
+        if m["p_bookmark"] < min_bm - 1e-9:
+            unmet.append(f"p_bookmark {m['p_bookmark']:.3f} < min_bm {min_bm:.3f}")
+        if min_raw is not None and m["raw_score"] < min_raw - 1e-9:
+            unmet.append(f"raw_score {m['raw_score']:.3f} < min_raw {min_raw:.3f}")
+        if min_copy_link is not None and m.get("p_share_copy_link", 0.0) < min_copy_link - 1e-9:
+            unmet.append(f"p_share_copy_link {m.get('p_share_copy_link', 0.0):.3f} < min_copy_link {min_copy_link:.3f}")
+        if min_dist_index is not None and m["distribution_index"] < min_dist_index - 1e-9:
+            unmet.append(f"distribution_index {m['distribution_index']:.1f} < min_dist_index {min_dist_index:.1f}")
+        if red_team_enabled and rt_vuln > max_vuln:
+            unmet.append(f"red_team_vuln {rt_vuln} > max_vuln {max_vuln}")
+    return len(unmet) == 0, unmet
+
+
+def format_hillclimb_markdown(payload: dict[str, Any], cur_eval: dict[str, Any]) -> str:
+    """Render concise Markdown summary of hill-climb progression, final metrics, and held-out check."""
+    lines = [
+        "# Wind Tunnel Staged Hill-Climb",
+        "",
+        f"- **Stages:** `{' -> '.join(payload['stages'])}` · **Spend:** `${payload['spend_usd']:.4f}` · **Prefix Cache Hit:** `{payload.get('cache_hit_pct', 0.0):.1f}%`",
+        "",
+        "| Stage | Rnd | Action | Raw | Stop % | BM % | Copy % | Dunk % | Neg % | RT Vuln | Gates | Cache % |",
+        "| :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: |",
+    ]
+    for h in payload.get("history", []):
+        g_lbl = "PASS" if h.get("gate_passed") else "OPEN"
+        lines.append(
+            f"| `{h['stage']}` | {h['round']} | {h.get('action', 'eval')} | `{h['raw_score']:.3f}` | "
+            f"{h['stop_rate']*100:.1f}% | {h['p_bookmark']*100:.1f}% | {h.get('p_share_copy_link', 0.0)*100:.1f}% | "
+            f"{h['p_quote_dunk']*100:.1f}% | {h['p_negative']*100:.1f}% | {h.get('red_team_vuln', 0)} | "
+            f"{g_lbl} | {h.get('cache_hit_pct', 0.0):.1f}% |"
+        )
+    if payload.get("holdout_metrics"):
+        hm = payload["holdout_metrics"]
+        gap = payload.get("goodhart_gap", 0.0)
+        lines.extend([
+            "",
+            "## Fresh Held-Out Validation (Unseen Persona Seeds)",
+            f"- **Holdout Panel (`N={int(hm['n_valid'])}`):** Raw `{hm['raw_score']:.3f}` (`gap {gap:+.3f}` vs opt panel) · "
+            f"Dist `{hm['distribution_index']:.1f}` · Stop `{hm['stop_rate']*100:.1f}%` · BM `{hm['p_bookmark']*100:.1f}%` · "
+            f"Copy `{hm['p_share_copy_link']*100:.1f}%` · Dunk `{hm['p_quote_dunk']*100:.1f}%` · Neg `{hm['p_negative']*100:.1f}%`",
+            f"- **Holdout Targets Passed:** `{payload.get('holdout_targets_passed')}`",
+        ])
+    if payload.get("goodhart_flags"):
+        lines.append(f"- **Anti-Goodhart Warnings:** `{', '.join(payload['goodhart_flags'])}`")
+    lines.extend(["", format_diagnose_markdown(cur_eval, payload["spend_usd"])])
+    return "\n".join(lines)
+
+
 async def run_diagnose_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None) -> dict[str, Any]:
     text, truncated, orig_chars = _read_draft_text(Path(args.draft), args.max_chars)
     arch_w, algo_w = load_profile(Path(args.profile) if args.profile else None)
     api_key = "mock-key" if call_fn is not None else load_openrouter_key()
     guard = SpendGuard(args.budget_usd)
     panel = build_panel(args.panel_size, seed=args.seed)
+    temp = float(getattr(args, "temperature", DEFAULT_TEMPERATURE))
+    title_only = bool(getattr(args, "title_only", False))
     res = await evaluate_draft(
         text, panel, api_key=api_key, guard=guard, model=args.model,
         archetype_weights=arch_w, algo_weights=algo_w,
         has_media=args.has_media, is_article=args.is_article,
         quoted_text=_resolve_quoted_text(args),
-        session_key=f"wt-diag-{args.seed}", call_fn=call_fn,
+        session_key=f"wt-diag-{args.seed}",
+        temperature=temp, seed=args.seed, title_only=title_only,
+        call_fn=call_fn,
     )
     res["truncated"] = truncated
     res["orig_chars"] = orig_chars
@@ -1065,6 +1545,8 @@ async def run_ab_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None)
     panel = build_panel(args.panel_size, seed=args.seed)
     max_dunk = float(getattr(args, "max_dunk", 0.08))
     max_neg = float(getattr(args, "max_neg", 0.08))
+    temp = float(getattr(args, "temperature", DEFAULT_TEMPERATURE))
+    title_only = bool(getattr(args, "title_only", False))
 
     qtxt = _resolve_quoted_text(args)
     arms: list[dict[str, Any]] = []
@@ -1075,7 +1557,9 @@ async def run_ab_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None)
             archetype_weights=arch_w, algo_weights=algo_w,
             has_media=args.has_media, is_article=args.is_article,
             quoted_text=qtxt,
-            session_key=f"wt-ab-{args.seed}", call_fn=call_fn,
+            session_key=f"wt-ab-{args.seed}",
+            temperature=temp, seed=args.seed, title_only=title_only,
+            call_fn=call_fn,
         )
         arms.append({
             "arm": f"Arm_{idx+1}",
@@ -1089,10 +1573,11 @@ async def run_ab_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None)
         })
 
     ranked = rank_ab_arms(arms, max_dunk=max_dunk, max_neg=max_neg)
+    cache_pct = round((guard.cached_tokens / max(1, guard.prompt_tokens)) * 100, 2)
     lines = [
         "# Wind Tunnel Blind A/B Bake-Off",
         "",
-        f"Ceilings: `p_quote_dunk <= {max_dunk:.2%}`, `p_negative <= {max_neg:.2%}`",
+        f"Ceilings: `p_quote_dunk <= {max_dunk:.2%}`, `p_negative <= {max_neg:.2%}` · Spend: `${guard.spent_usd:.4f}` · Cache Hit: `{cache_pct:.1f}%`",
         "",
         "| Rank | Arm | File | Dist Index | Raw Score | Stop % | Bookmark % | Dunk % | Neg % | Ceiling |",
         "| :---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
@@ -1109,6 +1594,7 @@ async def run_ab_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None)
     payload = {
         "mode": "ab",
         "spend_usd": round(guard.spent_usd, 6),
+        "cache_hit_pct": cache_pct,
         "max_dunk": max_dunk,
         "max_neg": max_neg,
         "winner": ranked[0]["file"] if ranked else None,
@@ -1119,128 +1605,451 @@ async def run_ab_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None)
     return payload
 
 
+def _resolve_gate_cmds(args: argparse.Namespace, draft_text: str) -> list[str]:
+    """Combine repeatable --gate-cmd, legacy --lint-cmd, and optional --auto-lint."""
+    cmds: list[str] = [str(c).strip() for c in (getattr(args, "gate_cmd", None) or []) if str(c).strip()]
+    lint_cmd = getattr(args, "lint_cmd", None)
+    auto_lint = bool(getattr(args, "auto_lint", False))
+    if lint_cmd:
+        if str(lint_cmd).strip().lower() == "auto":
+            auto_lint = True
+        else:
+            cmds.append(str(lint_cmd).strip())
+    if auto_lint:
+        resolved = resolve_auto_lint_cmd(draft_text, is_article=bool(getattr(args, "is_article", False)))
+        if resolved and resolved not in cmds:
+            cmds.append(resolved)
+    return cmds
+
+
+def _slice_hygiene_check(stage: str, full_text: str) -> str | None:
+    """Return failure reason if the newly edited slice violates basic formatting hygiene."""
+    _, slice_txt, _ = slice_stage_parts(stage, full_text)
+    if not slice_txt:
+        return "empty stage slice"
+    no_code = re.sub(r"```[\s\S]*?```", "", slice_txt)
+    if re.search(r"[\u2014\u2015]|(?<=\s)--(?=\s)", no_code):
+        return f"{stage} slice contains prohibited emdash"
+    if re.search(r"(?:^|(?<=\s))#[A-Za-z][A-Za-z0-9_]{1,}\b", no_code):
+        return f"{stage} slice contains hashtag"
+    if stage == "lead" and len(slice_txt.strip()) > 280:
+        return f"lead slice exceeds 280 chars ({len(slice_txt.strip())})"
+    if stage == "title" and len(slice_txt.strip().lstrip("# ")) > 120:
+        return f"title slice exceeds 120 chars ({len(slice_txt.strip().lstrip('# '))})"
+    return None
+
+
+def _filter_gate_candidates(
+    raw_cands: list[str],
+    gate_cmds: list[str],
+    *,
+    strict_lint: bool,
+    stage: str,
+    rnd: int,
+    attempt_tag: str,
+    dropped_reasons: list[str],
+    champ_ok: bool = True,
+    champ_gate_score: tuple[int, int] = (0, 0),
+    allow_equal_on_redteam: bool = False,
+) -> list[tuple[int, str, bool, tuple[int, int], str]]:
+    """Run deterministic gate commands over rewrite candidates with monotonic staged filtering."""
+    valid: list[tuple[int, str, bool, tuple[int, int], str]] = []
+    early_slice = stage in ("title", "hook", "lead")
+    for cand_idx, cand in enumerate(raw_cands, start=1):
+        hyg_err = _slice_hygiene_check(stage, cand) if early_slice else None
+        if hyg_err:
+            reason = f"Stage {stage} round {rnd}{attempt_tag} candidate {cand_idx} dropped (lint): {hyg_err}"
+            print(f"[hillclimb] {reason}", file=sys.stderr)
+            dropped_reasons.append(reason)
+            continue
+        c_ok, c_fails, c_warns, c_msg = run_gate_commands_detailed(gate_cmds, cand, strict_lint=strict_lint)
+        c_score = (c_fails, c_warns)
+        keep = c_ok
+        if not keep:
+            if early_slice or (allow_equal_on_redteam and c_fails == 0):
+                keep = c_score <= champ_gate_score
+            elif not champ_ok:
+                keep = c_score < champ_gate_score
+        if not keep:
+            reason = f"Stage {stage} round {rnd}{attempt_tag} candidate {cand_idx} dropped (lint): {c_msg}"
+            print(f"[hillclimb] {reason}", file=sys.stderr)
+            dropped_reasons.append(reason)
+        else:
+            valid.append((cand_idx, cand, c_ok, c_score, c_msg))
+    return valid
+
+
 async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None) -> dict[str, Any]:
     arch_w, algo_w = load_profile(Path(args.profile) if args.profile else None)
     api_key = "mock-key" if call_fn is not None else load_openrouter_key()
     guard = SpendGuard(args.budget_usd)
     caller = call_fn or default_openrouter_call
-    panel = build_panel(args.panel_size, seed=args.seed)
     strict_lint = bool(getattr(args, "strict_lint", False))
     max_neg = float(getattr(args, "max_neg", 0.06))
+    max_vuln = int(getattr(args, "max_vuln", 0))
+    min_raw = getattr(args, "min_raw", None)
+    min_copy_link = getattr(args, "min_copy_link", None)
+    min_dist_index = getattr(args, "min_dist_index", None)
+    patience = max(1, int(getattr(args, "patience", 2)))
+    n_candidates = max(1, int(getattr(args, "candidates", 2)))
+    holdout_size = max(0, int(getattr(args, "holdout_panel_size", 60)))
+    temp = float(getattr(args, "temperature", DEFAULT_TEMPERATURE))
+    staged_mode = str(getattr(args, "staged", "auto") or "auto")
+    stage_override = str(getattr(args, "stages", "auto") or "auto")
 
     cur_text, truncated, orig_chars = _read_draft_text(Path(args.draft), args.max_chars)
-    stages = detect_stages(cur_text, args.stages)
+    stages = detect_stages(cur_text, stage_override, staged=staged_mode)
+    gate_cmds = _resolve_gate_cmds(args, cur_text)
+    gate_cmd_str = " ; ".join(gate_cmds)
     history: list[dict[str, Any]] = []
     last_rt_res: dict[str, Any] = {"claims": [], "vulnerable_count": 0, "passed": True}
     last_rt_text: str | None = None
 
     qtxt = _resolve_quoted_text(args)
+    session_key = f"wt-hc-{args.seed}"
+    panel0 = build_panel(args.panel_size, seed=args.seed)
+    init_eval_txt, init_title_only = stage_eval_text(stages[0], cur_text) if stages else (cur_text, False)
     cur_eval = await evaluate_draft(
-        cur_text, panel, api_key=api_key, guard=guard, model=args.model,
+        init_eval_txt, panel0, api_key=api_key, guard=guard, model=args.model,
         archetype_weights=arch_w, algo_weights=algo_w,
         has_media=args.has_media, is_article=args.is_article,
-        quoted_text=qtxt,
-        session_key=f"wt-hc-{args.seed}", call_fn=call_fn,
+        quoted_text=qtxt, session_key=session_key,
+        temperature=temp, seed=args.seed, title_only=init_title_only, call_fn=call_fn,
     )
     cur_eval["truncated"] = truncated
     cur_eval["orig_chars"] = orig_chars
+    initial_metrics = dict(cur_eval["metrics"])
+    last_eval_txt = init_eval_txt
+    last_eval_seed = args.seed
+
+    global_round = 0
+    seen_title_or_hook = False
 
     for stage in stages:
+        no_improve_streak = 0
         for rnd in range(1, args.rounds + 1):
             if guard.cap_reached:
                 break
-            m = cur_eval["metrics"]
-            lint_ok, lint_msg = (
-                (True, "")
-                if not args.lint_cmd
-                else run_lint_command(args.lint_cmd, cur_text, strict_lint=strict_lint)
-            )
-            rt_res = {"passed": True, "vulnerable_count": 0, "claims": []}
-            if args.red_team and stage in ("body", "full"):
-                rt_res = await red_team_audit(cur_text, api_key=api_key, guard=guard, model=args.model, caller=caller)
-                last_rt_res = rt_res
-                last_rt_text = cur_text
+            global_round += 1
+            round_seed = args.seed if global_round == 1 else (args.seed + global_round * 97)
+            round_panel = panel0 if round_seed == args.seed else build_panel(args.panel_size, seed=round_seed)
+            eval_txt, eval_title_only = stage_eval_text(stage, cur_text)
 
-            passed_gate = (
-                m["stop_rate"] >= args.target_stop
-                and m["p_bookmark"] >= args.target_bm
-                and m["p_quote_dunk"] <= args.max_dunk
-                and m["p_negative"] <= max_neg
-                and lint_ok
-                and rt_res["passed"]
+            # Re-evaluate champion on this round's matched panel if stage slice or round seed changed.
+            if eval_txt != last_eval_txt or round_seed != last_eval_seed:
+                cur_eval = await evaluate_draft(
+                    eval_txt, round_panel, api_key=api_key, guard=guard, model=args.model,
+                    archetype_weights=arch_w, algo_weights=algo_w,
+                    has_media=args.has_media, is_article=args.is_article,
+                    quoted_text=qtxt, session_key=session_key,
+                    temperature=temp, seed=round_seed, title_only=eval_title_only, call_fn=call_fn,
+                )
+                cur_eval["truncated"] = truncated
+                cur_eval["orig_chars"] = orig_chars
+                last_eval_txt = eval_txt
+                last_eval_seed = round_seed
+
+            m = cur_eval["metrics"]
+            lint_ok, lint_fails, lint_warns, lint_msg = run_gate_commands_detailed(
+                gate_cmds, cur_text, strict_lint=strict_lint
             )
-            dropped_reasons: list[str] = []
-            hist_entry: dict[str, Any] = {
-                "stage": stage,
-                "round": rnd - 1,
-                "distribution_index": m["distribution_index"],
-                "raw_score": m["raw_score"],
-                "stop_rate": m["stop_rate"],
-                "p_bookmark": m["p_bookmark"],
-                "p_quote_dunk": m["p_quote_dunk"],
-                "p_negative": m["p_negative"],
-                "lint_ok": lint_ok,
-                "red_team_ok": rt_res["passed"],
-                "gate_passed": passed_gate,
-                "dropped_reasons": dropped_reasons,
-            }
-            history.append(hist_entry)
-            if passed_gate:
+            champ_gate_score = (lint_fails, lint_warns)
+            rt_res = {"passed": True, "vulnerable_count": 0, "claims": []}
+            if args.red_team and stage in ("body", "thread", "full"):
+                if last_rt_text == cur_text:
+                    rt_res = last_rt_res
+                else:
+                    rt_res = await red_team_audit(cur_text, api_key=api_key, guard=guard, model=args.model, caller=caller)
+                    last_rt_res = rt_res
+                    last_rt_text = cur_text
+
+            stage_lint_ok = (_slice_hygiene_check(stage, cur_text) is None) if stage in ("title", "hook", "lead") else lint_ok
+            passed_gate, unmet_reasons = check_hillclimb_targets(
+                stage, m,
+                lint_ok=stage_lint_ok,
+                rt_vuln=int(rt_res.get("vulnerable_count", 0)),
+                red_team_enabled=bool(args.red_team),
+                min_stop=args.target_stop,
+                min_bm=args.target_bm,
+                max_dunk=args.max_dunk,
+                max_neg=max_neg,
+                max_vuln=max_vuln,
+                min_raw=min_raw,
+                min_copy_link=min_copy_link,
+                min_dist_index=min_dist_index,
+                all_stages=stages,
+            )
+
+            # Log Round 0 baseline for the first round of this stage if targets already pass (or before rewriting).
+            if rnd == 1:
+                history.append({
+                    "stage": stage,
+                    "round": 0,
+                    "action": "baseline",
+                    "seed": round_seed,
+                    "distribution_index": m["distribution_index"],
+                    "raw_score": m["raw_score"],
+                    "stop_rate": m["stop_rate"],
+                    "p_bookmark": m["p_bookmark"],
+                    "p_share_copy_link": m.get("p_share_copy_link", 0.0),
+                    "p_quote_dunk": m["p_quote_dunk"],
+                    "p_negative": m["p_negative"],
+                    "lint_ok": stage_lint_ok,
+                    "lint_fails": lint_fails,
+                    "lint_warns": lint_warns,
+                    "red_team_ok": rt_res["passed"] and int(rt_res.get("vulnerable_count", 0)) <= max_vuln,
+                    "red_team_vuln": int(rt_res.get("vulnerable_count", 0)),
+                    "gate_passed": passed_gate,
+                    "unmet_targets": unmet_reasons,
+                    "cache_hit_pct": round((guard.cached_tokens / max(1, guard.prompt_tokens)) * 100, 2),
+                    "round_spend_usd": 0.0,
+                    "dropped_reasons": [],
+                })
+            if passed_gate or guard.cap_reached:
                 break
 
-            rt_fb = "" if rt_res["passed"] else json.dumps([c for c in rt_res["claims"] if c.get("verdict") != "BULLETPROOF"][:4])
+            spend_before = guard.spent_usd
+            rt_fb = "" if rt_res["passed"] else json.dumps([c for c in rt_res["claims"] if c.get("verdict") != "BULLETPROOF"][:5])
+            lock_th = seen_title_or_hook and stage == "body"
             cands = await generate_rewrites(
                 stage, cur_text, cur_eval,
                 lint_feedback=lint_msg,
                 red_team_feedback=rt_fb,
                 api_key=api_key, guard=guard, model=args.model, caller=caller,
-                n_candidates=2, is_article=bool(args.is_article), lint_cmd=str(args.lint_cmd or ""),
+                n_candidates=n_candidates, is_article=bool(args.is_article),
+                lint_cmd=gate_cmd_str, lock_title_hook=lock_th,
             )
+
+            dropped_reasons: list[str] = []
+            valid_cands: list[tuple[int, str, bool, tuple[int, int], str]] = []
+
+            rt_vuln_pending = bool(args.red_team) and int(rt_res.get("vulnerable_count", 0)) > max_vuln
+            if cands:
+                valid_cands.extend(
+                    _filter_gate_candidates(
+                        cands, gate_cmds, strict_lint=strict_lint,
+                        stage=stage, rnd=rnd, attempt_tag="", dropped_reasons=dropped_reasons,
+                        champ_ok=lint_ok, champ_gate_score=champ_gate_score,
+                        allow_equal_on_redteam=rt_vuln_pending,
+                    )
+                )
+            else:
+                reason = f"Stage {stage} round {rnd} candidate generation returned empty list (JSON/length failure)"
+                print(f"[hillclimb] {reason}", file=sys.stderr)
+                dropped_reasons.append(reason)
+
+            # One corrective retry if 0 candidates parsed OR all candidates failed gates.
+            if not valid_cands and not guard.cap_reached:
+                retry_fb = "\n".join(dropped_reasons[-3:])
+                print(f"[hillclimb] Stage {stage} round {rnd}: 0 surviving candidates; running 1 corrective retry.", file=sys.stderr)
+                retry_cands = await generate_rewrites(
+                    stage, cur_text, cur_eval,
+                    lint_feedback=lint_msg,
+                    red_team_feedback=rt_fb,
+                    api_key=api_key, guard=guard, model=args.model, caller=caller,
+                    n_candidates=1, is_article=bool(args.is_article),
+                    lint_cmd=gate_cmd_str, lock_title_hook=lock_th, retry_reason=retry_fb,
+                )
+                if retry_cands:
+                    valid_cands.extend(
+                        _filter_gate_candidates(
+                            retry_cands, gate_cmds, strict_lint=strict_lint,
+                            stage=stage, rnd=rnd, attempt_tag=" (retry)", dropped_reasons=dropped_reasons,
+                            champ_ok=lint_ok, champ_gate_score=champ_gate_score,
+                            allow_equal_on_redteam=rt_vuln_pending,
+                        )
+                    )
+                else:
+                    dropped_reasons.append(f"Stage {stage} round {rnd} retry returned empty list")
+
             best_cand_text = cur_text
             best_cand_eval = cur_eval
-            for cand_idx, cand in enumerate(cands, start=1):
+            best_cand_lint_ok = lint_ok
+            best_cand_gate_score = champ_gate_score
+            champ_raw = m["raw_score"]
+            improved = False
+
+            for cand_idx, cand, c_lint_ok, c_gate_score, _ in valid_cands:
                 if guard.cap_reached:
                     break
-                if args.lint_cmd:
-                    c_lint_ok, c_lint_msg = run_lint_command(args.lint_cmd, cand, strict_lint=strict_lint)
-                    if not c_lint_ok:
-                        reason = f"Stage {stage} round {rnd} candidate {cand_idx} dropped (lint): {c_lint_msg}"
-                        print(f"[hillclimb] {reason}", file=sys.stderr)
-                        dropped_reasons.append(reason)
-                        continue
+                c_eval_txt, c_title_only = stage_eval_text(stage, cand)
                 ce = await evaluate_draft(
-                    cand, panel, api_key=api_key, guard=guard, model=args.model,
+                    c_eval_txt, round_panel, api_key=api_key, guard=guard, model=args.model,
                     archetype_weights=arch_w, algo_weights=algo_w,
                     has_media=args.has_media, is_article=args.is_article,
-                    quoted_text=qtxt,
-                    session_key=f"wt-hc-{args.seed}", call_fn=call_fn,
+                    quoted_text=qtxt, session_key=session_key,
+                    temperature=temp, seed=round_seed, title_only=c_title_only, call_fn=call_fn,
                 )
                 ok_accept, rej_reason = accept_hillclimb_candidate(
-                    best_cand_eval["metrics"], ce["metrics"], max_dunk=args.max_dunk, max_neg=max_neg
+                    best_cand_eval["metrics"], ce["metrics"],
+                    max_dunk=args.max_dunk, max_neg=max_neg,
+                    best_lint_ok=best_cand_lint_ok, cand_lint_ok=c_lint_ok,
+                    best_gate_score=best_cand_gate_score, cand_gate_score=c_gate_score,
                 )
                 if ok_accept:
                     best_cand_text = cand
                     best_cand_eval = ce
+                    best_cand_lint_ok = c_lint_ok
+                    best_cand_gate_score = c_gate_score
+                    improved = True
+                    last_eval_txt = c_eval_txt
+                    last_eval_seed = round_seed
                 else:
                     reason = f"Stage {stage} round {rnd} candidate {cand_idx} rejected ({rej_reason})"
                     print(f"[hillclimb] {reason}", file=sys.stderr)
                     dropped_reasons.append(reason)
-            cur_text, cur_eval = best_cand_text, best_cand_eval
-            cur_eval["truncated"] = truncated
-            cur_eval["orig_chars"] = orig_chars
+
+            if improved:
+                cur_text, cur_eval = best_cand_text, best_cand_eval
+                cur_eval["truncated"] = truncated
+                cur_eval["orig_chars"] = orig_chars
+                no_improve_streak = 0
+                if args.red_team and stage in ("body", "thread", "full") and not guard.cap_reached:
+                    rt_res = await red_team_audit(cur_text, api_key=api_key, guard=guard, model=args.model, caller=caller)
+                    last_rt_res = rt_res
+                    last_rt_text = cur_text
+            else:
+                no_improve_streak += 1
+
+            cm = cur_eval["metrics"]
+            after_lint_ok, after_fails, after_warns, _ = (
+                run_gate_commands_detailed(gate_cmds, cur_text, strict_lint=strict_lint)
+                if improved
+                else (lint_ok, lint_fails, lint_warns, lint_msg)
+            )
+            after_stage_lint_ok = (_slice_hygiene_check(stage, cur_text) is None) if stage in ("title", "hook", "lead") else after_lint_ok
+            after_passed, after_unmet = check_hillclimb_targets(
+                stage, cm,
+                lint_ok=after_stage_lint_ok,
+                rt_vuln=int(rt_res.get("vulnerable_count", 0)),
+                red_team_enabled=bool(args.red_team),
+                min_stop=args.target_stop,
+                min_bm=args.target_bm,
+                max_dunk=args.max_dunk,
+                max_neg=max_neg,
+                max_vuln=max_vuln,
+                min_raw=min_raw,
+                min_copy_link=min_copy_link,
+                min_dist_index=min_dist_index,
+                all_stages=stages,
+            )
+            history.append({
+                "stage": stage,
+                "round": rnd,
+                "action": "rewrite" if improved else "no_change",
+                "seed": round_seed,
+                "candidates_generated": len(cands),
+                "candidates_passed_gates": len(valid_cands),
+                "paired_champion_raw": champ_raw,
+                "best_candidate_raw": cm["raw_score"],
+                "raw_delta": round(cm["raw_score"] - champ_raw, 4),
+                "distribution_index": cm["distribution_index"],
+                "raw_score": cm["raw_score"],
+                "stop_rate": cm["stop_rate"],
+                "p_bookmark": cm["p_bookmark"],
+                "p_share_copy_link": cm.get("p_share_copy_link", 0.0),
+                "p_quote_dunk": cm["p_quote_dunk"],
+                "p_negative": cm["p_negative"],
+                "lint_ok": after_stage_lint_ok,
+                "lint_fails": after_fails,
+                "lint_warns": after_warns,
+                "red_team_ok": rt_res["passed"] and int(rt_res.get("vulnerable_count", 0)) <= max_vuln,
+                "red_team_vuln": int(rt_res.get("vulnerable_count", 0)),
+                "gate_passed": after_passed,
+                "unmet_targets": after_unmet,
+                "cache_hit_pct": round((guard.cached_tokens / max(1, guard.prompt_tokens)) * 100, 2),
+                "round_spend_usd": round(guard.spent_usd - spend_before, 6),
+                "dropped_reasons": dropped_reasons,
+            })
+            if after_passed:
+                break
+            if no_improve_streak >= patience:
+                print(f"[hillclimb] Stage {stage} stopping early on plateau (patience={patience}).", file=sys.stderr)
+                break
+
+        if stage in ("title", "hook"):
+            seen_title_or_hook = True
+
+    # Ensure final_eval always reflects the FULL final draft (even if only preview stages ran).
+    if last_eval_txt != cur_text and not guard.cap_reached:
+        cur_eval = await evaluate_draft(
+            cur_text, panel0, api_key=api_key, guard=guard, model=args.model,
+            archetype_weights=arch_w, algo_weights=algo_w,
+            has_media=args.has_media, is_article=args.is_article,
+            quoted_text=qtxt, session_key=session_key,
+            temperature=temp, seed=args.seed, call_fn=call_fn,
+        )
+        cur_eval["truncated"] = truncated
+        cur_eval["orig_chars"] = orig_chars
 
     if args.red_team and last_rt_text != cur_text and not guard.cap_reached:
         last_rt_res = await red_team_audit(cur_text, api_key=api_key, guard=guard, model=args.model, caller=caller)
+
+    # Fresh held-out validation panel on unseen persona seeds to catch overfitting / Goodharting.
+    holdout_eval: dict[str, Any] | None = None
+    holdout_metrics: dict[str, float] | None = None
+    goodhart_gap: float | None = None
+    holdout_targets_passed: bool | None = None
+    if holdout_size > 0 and not guard.cap_reached:
+        holdout_seed = args.seed + 100003
+        holdout_panel = build_panel(holdout_size, seed=holdout_seed)
+        holdout_eval = await evaluate_draft(
+            cur_text, holdout_panel, api_key=api_key, guard=guard, model=args.model,
+            archetype_weights=arch_w, algo_weights=algo_w,
+            has_media=args.has_media, is_article=args.is_article,
+            quoted_text=qtxt, session_key=session_key,
+            temperature=temp, seed=holdout_seed, call_fn=call_fn,
+        )
+        holdout_metrics = holdout_eval["metrics"]
+        goodhart_gap = round(holdout_metrics["raw_score"] - cur_eval["metrics"]["raw_score"], 4)
+        final_lint_ok, _ = run_gate_commands(gate_cmds, cur_text, strict_lint=strict_lint)
+        holdout_targets_passed, _ = check_hillclimb_targets(
+            "full", holdout_metrics,
+            lint_ok=final_lint_ok,
+            rt_vuln=int(last_rt_res.get("vulnerable_count", 0)),
+            red_team_enabled=bool(args.red_team),
+            min_stop=args.target_stop,
+            min_bm=args.target_bm,
+            max_dunk=args.max_dunk,
+            max_neg=max_neg,
+            max_vuln=max_vuln,
+            min_raw=min_raw,
+            min_copy_link=min_copy_link,
+            min_dist_index=min_dist_index,
+        )
+
+    goodhart_flags = detect_goodhart_flags(cur_text)
+    cache_pct = round((guard.cached_tokens / max(1, guard.prompt_tokens)) * 100, 2)
 
     if args.out:
         Path(args.out).write_text(cur_text, encoding="utf-8")
     payload = {
         "mode": "hillclimb",
+        "staged": staged_mode,
         "stages": stages,
+        "targets": {
+            "min_raw": min_raw,
+            "min_stop": args.target_stop,
+            "min_bm": args.target_bm,
+            "min_copy_link": min_copy_link,
+            "min_dist_index": min_dist_index,
+            "max_dunk": args.max_dunk,
+            "max_neg": max_neg,
+            "max_vuln": max_vuln if args.red_team else None,
+            "strict_lint": strict_lint,
+            "patience": patience,
+            "holdout_panel_size": holdout_size,
+        },
         "spend_usd": round(guard.spent_usd, 6),
+        "cache_hit_pct": cache_pct,
         "truncated": truncated,
         "orig_chars": orig_chars,
+        "initial_metrics": initial_metrics,
         "final_metrics": cur_eval["metrics"],
+        "holdout_metrics": holdout_metrics,
+        "goodhart_gap": goodhart_gap,
+        "holdout_targets_passed": holdout_targets_passed,
+        "goodhart_flags": goodhart_flags,
         "red_team_audit": last_rt_res,
         "red_team_claims": last_rt_res["claims"],
         "history": history,
@@ -1248,7 +2057,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
     }
     if args.out_json:
         Path(args.out_json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    print(format_diagnose_markdown(cur_eval, guard.spent_usd))
+    print(format_hillclimb_markdown(payload, cur_eval))
     return payload
 
 
@@ -1256,6 +2065,7 @@ async def run_calibrate_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
     posts = load_posts_file(Path(args.posts))
     by_post: dict[str, list[dict[str, Any]]] = {}
     guard = SpendGuard(args.budget_usd)
+    temp = float(getattr(args, "temperature", DEFAULT_TEMPERATURE))
 
     if args.sim_cache and Path(args.sim_cache).is_file():
         cached = json.loads(Path(args.sim_cache).read_text(encoding="utf-8"))
@@ -1271,7 +2081,8 @@ async def run_calibrate_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
             res = await evaluate_draft(
                 p["text"], panel, api_key=api_key, guard=guard, model=args.model,
                 has_media=bool(p.get("has_media")), is_article=bool(p.get("is_article")),
-                session_key=f"wt-cal-{args.seed}", call_fn=call_fn,
+                session_key=f"wt-cal-{args.seed}",
+                temperature=temp, seed=args.seed, call_fn=call_fn,
             )
             for row in res["raw_results"]:
                 row["post_id"] = p["id"]
@@ -1298,9 +2109,11 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--panel-size", type=int, default=60)
         sp.add_argument("--budget-usd", type=float, default=0.50)
         sp.add_argument("--seed", type=int, default=20261208)
+        sp.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE, help=f"Judge sampling temperature (default: {DEFAULT_TEMPERATURE}).")
         sp.add_argument("--profile", default=None, help="Optional calibrated profile JSON.")
         sp.add_argument("--has-media", action="store_true")
         sp.add_argument("--is-article", action="store_true")
+        sp.add_argument("--title-only", action="store_true", help="Evaluate bare headline with explicit title-only framing.")
         sp.add_argument("--quoted-text", default=None, help="Optional quoted post text shown in card.")
         sp.add_argument("--quoted-file", default=None, help="Optional file containing quoted post text.")
         sp.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS, help=f"Maximum characters read from drafts (default: {DEFAULT_MAX_CHARS}).")
@@ -1319,19 +2132,29 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ab.add_argument("--max-dunk", type=float, default=0.08, help="Max quote-dunk ceiling when selecting winner (default: 0.08).")
     sp_ab.add_argument("--max-neg", type=float, default=0.08, help="Max negative-feedback ceiling when selecting winner (default: 0.08).")
 
-    sp_hc = sub.add_parser("hillclimb", help="Staged Title -> Hook -> Body iterative optimizer.")
+    sp_hc = sub.add_parser("hillclimb", help="Staged iterative optimizer with paired rounds, multi-gate retries, and held-out check.")
     sp_hc.add_argument("draft", help="Path to starting draft file.")
     add_common(sp_hc)
     sp_hc.set_defaults(panel_size=40, budget_usd=0.80)
-    sp_hc.add_argument("--stages", default="auto", help="auto | title,hook,body | full")
-    sp_hc.add_argument("--rounds", type=int, default=2)
-    sp_hc.add_argument("--lint-cmd", default=None, help="Optional deterministic linter command receiving draft file path.")
+    sp_hc.add_argument("--staged", default="auto", choices=("auto", "off", "thread", "article"), help="Staged optimization mode (default: auto).")
+    sp_hc.add_argument("--stages", default="auto", help="Override stage list (auto | title,hook,body | lead,thread | full).")
+    sp_hc.add_argument("--max-rounds", "--rounds", dest="rounds", type=int, default=2, help="Max rewrite rounds per stage (default: 2).")
+    sp_hc.add_argument("--patience", type=int, default=2, help="Early-stop stage after N non-improving rounds (default: 2).")
+    sp_hc.add_argument("--candidates", type=int, default=2, help="Candidate rewrites generated per round (default: 2).")
+    sp_hc.add_argument("--holdout-panel-size", type=int, default=60, help="Fresh unseen persona panel size for final validation (0 to disable; default: 60).")
+    sp_hc.add_argument("--gate-cmd", action="append", default=[], help="Repeatable deterministic gate command receiving draft file path.")
+    sp_hc.add_argument("--lint-cmd", default=None, help="External lint command (alias appended to --gate-cmd; 'auto' detects sibling x/scripts/lint_x.py).")
+    sp_hc.add_argument("--auto-lint", action="store_true", help="Automatically run sibling x/scripts/lint_x.py if present.")
     sp_hc.add_argument("--strict-lint", action="store_true", help="Treat linter WARN lines as failures.")
-    sp_hc.add_argument("--red-team", action="store_true", help="Run adversarial claim audit before passing Body/Full stage.")
-    sp_hc.add_argument("--target-stop", type=float, default=0.70)
-    sp_hc.add_argument("--target-bm", type=float, default=0.12)
-    sp_hc.add_argument("--max-dunk", type=float, default=0.05)
+    sp_hc.add_argument("--red-team", action="store_true", help="Run adversarial claim audit before passing Body/Thread/Full stage.")
+    sp_hc.add_argument("--min-raw", type=float, default=None, help="Minimum Raw Algo Score target.")
+    sp_hc.add_argument("--min-stop", "--target-stop", dest="target_stop", type=float, default=0.70, help="Minimum 3-sec stop rate (default: 0.70).")
+    sp_hc.add_argument("--min-bm", "--target-bm", dest="target_bm", type=float, default=0.12, help="Minimum bookmark probability (default: 0.12).")
+    sp_hc.add_argument("--min-copy-link", type=float, default=None, help="Minimum share-via-copy-link probability.")
+    sp_hc.add_argument("--min-dist-index", type=float, default=None, help="Minimum Distribution Index (0-100).")
+    sp_hc.add_argument("--max-dunk", type=float, default=0.05, help="Max quote-dunk rate ceiling (default: 0.05).")
     sp_hc.add_argument("--max-neg", type=float, default=0.06, help="Max negative-feedback rate ceiling (default: 0.06).")
+    sp_hc.add_argument("--max-vuln", type=int, default=0, help="Max allowed VULNERABLE_TO_DUNK claims when --red-team is set (default: 0).")
     sp_hc.add_argument("--out", default=None, help="Output file path for winning draft.")
 
     sp_cal = sub.add_parser("calibrate", help="Tune weights against past X posts CSV/JSONL.")

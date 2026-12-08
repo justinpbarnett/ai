@@ -617,6 +617,313 @@ def test_default_max_chars_16000_and_loud_truncation_warning(tmp_path: Path, cap
     assert res["orig_chars"] == 300
 
 
+def test_staged_detection_and_deterministic_slice_stitching() -> None:
+    thread_txt = (
+        "Post 1 lead hook on isolated sandboxes.\n---\n"
+        "Post 2 deep-dive config flags.\n---\n"
+        "Post 3 benchmark receipts and checks."
+    )
+    assert wind_tunnel.detect_stages(thread_txt, "auto") == ["lead", "thread"]
+    assert wind_tunnel.detect_stages(thread_txt, "auto", staged="off") == ["full"]
+
+    article_txt = (
+        "# Old Headline\n\nOpening paragraph 1.\n\nOpening paragraph 2.\n\n"
+        "## Section One\n\nBody table and code.\n\n---\n\nFooter section."
+    )
+    assert wind_tunnel.detect_stages(article_txt, "auto") == ["title", "hook", "body"]
+    assert wind_tunnel.detect_stages(article_txt, "auto", staged="thread") == ["lead", "thread"]
+
+    # Title stage mutates only `# Title`, preserving hook and body verbatim.
+    stitched_title = wind_tunnel.stitch_stage_candidate("title", "New Crisp Headline", article_txt)
+    assert stitched_title.startswith("# New Crisp Headline\n\nOpening paragraph 1.")
+    assert "## Section One\n\nBody table and code." in stitched_title
+
+    # Hook stage mutates only opening hook, keeping locked `# Title` and `## Section One`.
+    stitched_hook = wind_tunnel.stitch_stage_candidate("hook", "Sharp reader hook line.", stitched_title)
+    assert stitched_hook.startswith("# New Crisp Headline\n\nSharp reader hook line.\n\n## Section One")
+    assert "Footer section." in stitched_hook
+
+    # Lead stage mutates only Post 1; Thread stage locks Post 1 and updates Posts 2..N.
+    stitched_lead = wind_tunnel.stitch_stage_candidate("lead", "Locked Post 1 hook.", thread_txt)
+    assert stitched_lead.startswith("Locked Post 1 hook.\n---\nPost 2")
+    stitched_thread = wind_tunnel.stitch_stage_candidate(
+        "thread", "Updated Post 2.\n---\nUpdated Post 3.", stitched_lead
+    )
+    assert stitched_thread == "Locked Post 1 hook.\n---\nUpdated Post 2.\n---\nUpdated Post 3."
+
+
+def test_repeatable_gate_cmd_json_warn_and_corrective_retry(tmp_path: Path) -> None:
+    gate1 = tmp_path / "gate_json.py"
+    gate1.write_text(
+        "import json, sys, pathlib\n"
+        "t = pathlib.Path(sys.argv[1]).read_text()\n"
+        "fails = ['exceeds 280 chars'] if 'TOO_LONG' in t else []\n"
+        "warns = ['FK Grade 7.9'] if 'DENSE_PROSE' in t else []\n"
+        "print(json.dumps({'ok': not fails, 'fails': fails, 'warns': warns}))\n"
+        "sys.exit(0 if not fails else 1)\n",
+        encoding="utf-8",
+    )
+    gate2 = tmp_path / "gate_opsec.py"
+    gate2.write_text(
+        "import sys, pathlib\n"
+        "t = pathlib.Path(sys.argv[1]).read_text()\n"
+        "if 'BAD_SECRET' in t:\n"
+        "    print('FAIL: secret found')\n"
+        "    sys.exit(1)\n"
+        "print('PASS: clean')\n",
+        encoding="utf-8",
+    )
+    cmds = [f"{sys.executable} {gate1}", f"{sys.executable} {gate2}"]
+    assert wind_tunnel.run_gate_commands(cmds, "Clean prose", strict_lint=True)[0] is True
+    assert wind_tunnel.run_gate_commands(cmds, "DENSE_PROSE", strict_lint=False)[0] is True
+    assert wind_tunnel.run_gate_commands(cmds, "DENSE_PROSE", strict_lint=True)[0] is False
+    ok_fail, msg_fail = wind_tunnel.run_gate_commands(cmds, "TOO_LONG BAD_SECRET", strict_lint=False)
+    assert ok_fail is False and "exceeds 280 chars" in msg_fail and "secret found" in msg_fail
+
+    # Thread hillclimb where Round 1 initially generates failing candidates, triggering 1 corrective retry!
+    thread_draft = tmp_path / "thread.md"
+    thread_draft.write_text("Weak Post 1 opener.\n---\nPost 2 baseline.\n---\nPost 3 baseline.", encoding="utf-8")
+
+    seen_retries: list[str] = []
+    rewrite_calls = 0
+
+    async def fake_caller(**kwargs: Any) -> tuple[dict[str, Any] | None, float]:
+        nonlocal rewrite_calls
+        sp = kwargs["system_prompt"]
+        up = kwargs["user_prompt"]
+        guard: wind_tunnel.SpendGuard = kwargs["guard"]
+        await guard.commit(0.0, 0.0001, 150, 30, 120)
+
+        if "adversarial technical claim auditor" in sp:
+            return {"claims": [{"claim": "baseline", "verdict": "BULLETPROOF", "fix": ""}]}, 0.0001
+        if "surgical technical editor" in sp:
+            rewrite_calls += 1
+            if "CORRECTIVE RETRY REQUIREMENT" in up:
+                seen_retries.append(up)
+                if "STAGE: LEAD" in up:
+                    return {"candidates": ["GOOD_LEAD Concrete sandbox hook under 280 chars."]}, 0.0001
+                return {"candidates": ["GOOD_THREAD Post 2 receipt.\n---\nGOOD_THREAD Post 3 checklist."]}, 0.0001
+            # First attempt intentionally fails gate1 / gate2
+            return {"candidates": ["TOO_LONG BAD_SECRET bad draft candidate."]}, 0.0001
+
+        is_good_lead = "GOOD_LEAD" in up
+        is_good_thread = "GOOD_THREAD" in up
+        return {
+            "three_sec_decision": "stop_reading" if (is_good_lead or is_good_thread) else "scroll_past",
+            "reaction_tag": "bookmark" if (is_good_lead or is_good_thread) else "scroll_past",
+            "p_bookmark": 0.65 if is_good_thread else (0.45 if is_good_lead else 0.02),
+            "p_like": 0.40, "p_repost": 0.20, "p_reply": 0.10, "p_quote_debate": 0.05,
+            "p_quote_dunk": 0.01 if (is_good_lead or is_good_thread) else 0.08,
+            "p_share_copy_link": 0.35 if is_good_thread else (0.20 if is_good_lead else 0.01),
+            "p_follow": 0.12,
+            "p_negative": 0.01 if (is_good_lead or is_good_thread) else 0.07,
+            "dwell_secs": 45.0 if is_good_thread else 12.0,
+            "trigger_line": "GOOD_LEAD" if is_good_lead else "Weak",
+            "internal_monologue": "Useful." if is_good_lead else "Skip.",
+            "dunk_or_reply_text": "",
+        }, 0.0001
+
+    hc = asyncio.run(
+        wind_tunnel.run_hillclimb_cmd(
+            argparse.Namespace(
+                draft=str(thread_draft), model=wind_tunnel.DEFAULT_MODEL, panel_size=6,
+                budget_usd=0.50, seed=11, profile=None, has_media=False, is_article=False,
+                quoted_text=None, quoted_file=None, max_chars=16000, out_json=None,
+                staged="auto", stages="auto", rounds=1, patience=2, candidates=2,
+                holdout_panel_size=10, gate_cmd=cmds, lint_cmd=None, auto_lint=False,
+                strict_lint=True, red_team=True, target_stop=0.90, target_bm=0.55,
+                min_raw=14.0, min_copy_link=0.25, max_dunk=0.03, max_neg=0.03, max_vuln=0, out=None,
+            ),
+            call_fn=fake_caller,
+        )
+    )
+    assert hc["stages"] == ["lead", "thread"]
+    assert seen_retries  # corrective retry actually fired with gate errors!
+    assert "exceeds 280 chars" in seen_retries[0] and "secret found" in seen_retries[0]
+    assert "GOOD_LEAD" in hc["final_text"] and "GOOD_THREAD" in hc["final_text"]
+    assert hc["holdout_metrics"] is not None and hc["holdout_metrics"]["n_valid"] == 10.0
+    assert hc["holdout_targets_passed"] is True
+    assert hc["goodhart_gap"] is not None
+
+
+def test_paired_panel_patience_ceiling_fix_and_unseen_holdout_seed(tmp_path: Path) -> None:
+    # Distinct seeds must generate distinct persona trait combinations (not just years_exp).
+    p_a = wind_tunnel.build_panel(20, seed=101)
+    p_b = wind_tunnel.build_panel(20, seed=101 + 100003)
+    sigs_a = [(p.platform_context, p.role, p.self_report, p.attention_budget, p.years_exp) for p in p_a]
+    sigs_b = [(p.platform_context, p.role, p.self_report, p.attention_budget, p.years_exp) for p in p_b]
+    assert sigs_a != sigs_b
+
+    # Candidate fixing ceiling violation (p_quote_dunk > max_dunk) must be accepted even if raw_score dips slightly.
+    ok_fix, msg_fix = wind_tunnel.accept_hillclimb_candidate(
+        {"raw_score": 18.4, "p_quote_dunk": 0.045, "p_negative": 0.02},
+        {"raw_score": 17.5, "p_quote_dunk": 0.025, "p_negative": 0.02},
+        max_dunk=0.03,
+        max_neg=0.05,
+    )
+    assert ok_fix and "ceiling" in msg_fix
+
+    # Plateau patience=1 stops early before exhausting max_rounds=4 when candidates do not beat champion.
+    post = tmp_path / "flat.md"
+    post.write_text("Flat baseline post with stable metrics.", encoding="utf-8")
+    rewrite_n = 0
+
+    async def flat_caller(**kwargs: Any) -> tuple[dict[str, Any] | None, float]:
+        nonlocal rewrite_n
+        sp = kwargs["system_prompt"]
+        guard: wind_tunnel.SpendGuard = kwargs["guard"]
+        await guard.commit(0.0, 0.0001, 100, 20, 80)
+        if "surgical technical editor" in sp:
+            rewrite_n += 1
+            return {"candidates": [f"Candidate {rewrite_n} flat variant."]}, 0.0001
+        return {
+            "three_sec_decision": "stop_reading", "reaction_tag": "bookmark",
+            "p_bookmark": 0.30, "p_like": 0.25, "p_repost": 0.10, "p_reply": 0.05,
+            "p_quote_debate": 0.03, "p_quote_dunk": 0.01, "p_share_copy_link": 0.15,
+            "p_follow": 0.05, "p_negative": 0.01, "dwell_secs": 25.0,
+            "trigger_line": "Flat", "internal_monologue": "Okay.", "dunk_or_reply_text": "",
+        }, 0.0001
+
+    res = asyncio.run(
+        wind_tunnel.run_hillclimb_cmd(
+            argparse.Namespace(
+                draft=str(post), model=wind_tunnel.DEFAULT_MODEL, panel_size=4,
+                budget_usd=0.50, seed=7, profile=None, has_media=False, is_article=False,
+                quoted_text=None, quoted_file=None, max_chars=16000, out_json=None,
+                staged="off", stages="auto", rounds=4, patience=1, candidates=1,
+                holdout_panel_size=0, gate_cmd=[], lint_cmd=None, auto_lint=False,
+                strict_lint=False, red_team=False, target_stop=0.90, target_bm=0.80,
+                min_raw=None, min_copy_link=None, max_dunk=0.05, max_neg=0.05, max_vuln=0, out=None,
+            ),
+            call_fn=flat_caller,
+        )
+    )
+    assert rewrite_n == 1  # stopped after 1 non-improving round instead of 4!
+    assert res["history"][-1]["action"] == "no_change"
+
+
+def test_calibrated_temperature_title_only_and_goodhart_detector() -> None:
+    parser = wind_tunnel.build_parser()
+    assert parser.parse_args(["diagnose", "a.md"]).temperature == pytest.approx(0.2)
+    assert parser.parse_args(["ab", "a.md", "b.md"]).temperature == pytest.approx(0.2)
+    hc_args = parser.parse_args([
+        "hillclimb", "a.md", "--staged", "thread", "--min-raw", "19.5",
+        "--min-stop", "0.90", "--min-bm", "0.60", "--min-copy-link", "0.35",
+        "--max-vuln", "0", "--patience", "2", "--holdout-panel-size", "60",
+        "--gate-cmd", "echo ok", "--gate-cmd", "echo ok2",
+    ])
+    assert hc_args.staged == "thread"
+    assert hc_args.min_raw == pytest.approx(19.5)
+    assert hc_args.target_stop == pytest.approx(0.90)
+    assert hc_args.target_bm == pytest.approx(0.60)
+    assert hc_args.min_copy_link == pytest.approx(0.35)
+    assert hc_args.holdout_panel_size == 60
+    assert len(hc_args.gate_cmd) == 2
+
+    panel = wind_tunnel.build_panel(2, seed=9)
+    sig = calibrate.extract_post_signals("# Bold Headline")
+    prompt = wind_tunnel.build_persona_user_prompt(panel[0], "# Bold Headline", sig, title_only=True)
+    assert "TITLE-ONLY EVALUATION" in prompt
+    assert "(no body below fold)" not in prompt
+
+    cliche_draft = (
+        "# How 1,171 Agents Cut 730 Bugs to 16 Real Bugs for $0.345\n\n"
+        "Ask an LLM to audit your code, and it guesses.\n\nCopy this 3-part loop:\n1. A\n2. B\n3. C"
+    )
+    flags = wind_tunnel.detect_goodhart_flags(cliche_draft)
+    assert any("number_stuffed_title" in f for f in flags)
+    assert "formulaic_opener_your_ai" in flags
+    assert "formulaic_closer_copy_loop" in flags
+
+    clean_draft = "# Why Sandboxes Leak ~/.ssh\n\nClaude Code Read bypasses bash isolation.\n\nPut rules in the OS."
+    assert wind_tunnel.detect_goodhart_flags(clean_draft) == []
+
+
+def test_staged_monotonic_lint_progression_under_strict_lint(tmp_path: Path) -> None:
+    """Early slice stages must not be blocked by un-edited body lint fails, and body must climb (fails, warns) monotonically."""
+    # Gate script checking body-level tokens (BODY_FAIL, BODY_WARN) + slice-level token (SLICE_FAIL)
+    gate = tmp_path / "staged_gate.py"
+    gate.write_text(
+        "import json, sys, pathlib\n"
+        "t = pathlib.Path(sys.argv[1]).read_text()\n"
+        "fails = []\n"
+        "warns = []\n"
+        "if 'BODY_FAIL' in t:\n    fails.append('FK Grade 8.5 exceeds 8.0')\n"
+        "if 'SLICE_FAIL' in t:\n    fails.append('emdash detected')\n"
+        "if 'BODY_WARN' in t:\n    warns.append('you_pct 0.0% < 1.5%')\n"
+        "print(json.dumps({'ok': not fails, 'fails': fails, 'warns': warns}))\n"
+        "sys.exit(1 if fails else 0)\n",
+        encoding="utf-8",
+    )
+    gate_cmd = f"{sys.executable} {gate}"
+    draft = tmp_path / "draft.md"
+    draft.write_text(
+        "# Weak Diary Title\n\n"
+        "Old hook line.\n\n"
+        "## Body Section\n\n"
+        + ("BODY_FAIL BODY_WARN verbose prose line.\n" * 18),
+        encoding="utf-8",
+    )
+
+    body_round = 0
+
+    async def fake_caller(**kwargs: Any) -> tuple[dict[str, Any] | None, float]:
+        nonlocal body_round
+        sp = kwargs["system_prompt"]
+        up = kwargs["user_prompt"]
+        guard: wind_tunnel.SpendGuard = kwargs["guard"]
+        await guard.commit(0.0, 0.0001, 120, 20, 90)
+        if "surgical technical editor" in sp:
+            if "STAGE: TITLE" in up:
+                return {"candidates": ["STRONG_TITLE 24 GB Gate Test"]}, 0.0001
+            if "STAGE: HOOK" in up:
+                return {"candidates": ["STRONG_HOOK You lose silent edits without AST checks."]}, 0.0001
+            body_round += 1
+            if body_round == 1:
+                # Fixes BODY_FAIL (fails 1 -> 0) while still having BODY_WARN (warns 1)
+                return {
+                    "candidates": [
+                        "# STRONG_TITLE 24 GB Gate Test\n\nSTRONG_HOOK You lose silent edits.\n\n## Body\n\nBODY_WARN cleaner prose."
+                    ]
+                }, 0.0001
+            # Round 2 clears BODY_WARN -> (0, 0) clean!
+            return {
+                "candidates": [
+                    "# STRONG_TITLE 24 GB Gate Test\n\nSTRONG_HOOK You lose silent edits.\n\n## Body\n\nClean final prose with table."
+                ]
+            }, 0.0001
+
+        is_strong = "STRONG_TITLE" in up or "STRONG_HOOK" in up or "Clean final prose" in up
+        return {
+            "three_sec_decision": "stop_reading" if is_strong else "scroll_past",
+            "reaction_tag": "bookmark" if is_strong else "scroll_past",
+            "p_bookmark": 0.60 if "Clean final prose" in up else 0.40,
+            "p_like": 0.40, "p_repost": 0.15, "p_reply": 0.10, "p_quote_debate": 0.05,
+            "p_quote_dunk": 0.01, "p_share_copy_link": 0.30, "p_follow": 0.10,
+            "p_negative": 0.01, "dwell_secs": 40.0,
+            "trigger_line": "STRONG", "internal_monologue": "Clear.", "dunk_or_reply_text": "",
+        }, 0.0001
+
+    hc = asyncio.run(
+        wind_tunnel.run_hillclimb_cmd(
+            argparse.Namespace(
+                draft=str(draft), model=wind_tunnel.DEFAULT_MODEL, panel_size=4,
+                budget_usd=0.30, seed=19, profile=None, has_media=False, is_article=True,
+                quoted_text=None, quoted_file=None, max_chars=16000, out_json=None,
+                staged="auto", stages="auto", rounds=2, patience=2, candidates=1,
+                holdout_panel_size=0, gate_cmd=[gate_cmd], lint_cmd=None, auto_lint=False,
+                strict_lint=True, red_team=False, target_stop=0.80, target_bm=0.50,
+                min_raw=None, min_copy_link=None, max_dunk=0.05, max_neg=0.05, max_vuln=0, out=None,
+            ),
+            call_fn=fake_caller,
+        )
+    )
+    assert "STRONG_TITLE" in hc["final_text"]
+    assert "Clean final prose" in hc["final_text"]
+    assert hc["history"][-1]["lint_fails"] == 0 and hc["history"][-1]["lint_warns"] == 0
+    assert hc["history"][-1]["gate_passed"] is True
+
+
 def test_zero_opsec_leaks_across_skill_tree() -> None:
     """Ensure the public skill folder contains zero personal paths, internal names, Tailscale IPs, or tokens."""
     # Encoded private terms so the test file itself never places sensitive literals into public source.
@@ -626,6 +933,8 @@ def test_zero_opsec_leaks_across_skill_tree() -> None:
         "cmF2ZW4=",         # internal tool
         "aGVsaXg=",         # internal runtime
         "anVzdGlucGJhcm5ldHQ=",  # personal handle
+        "b21hcmNoeQ==",     # private host
+        "NDAwaw==",         # embargoed prize
     ]
     import re
     patterns = [

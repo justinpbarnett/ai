@@ -157,6 +157,7 @@ def test_spawn_track_command_building(monkeypatch: pytest.MonkeyPatch, tmp_path:
             return {"sessions": [{"session_id": "session:s1", "label": "work"}]}
         return {"window_id": "window:w1", "block_ids": ["block:b1"], "revision": 1}
 
+    monkeypatch.delenv("REX_TRUSTED_CWD", raising=False)
     monkeypatch.setattr(spawn_mod, "_run_json", fake_run_json)
     res = spawn_mod.spawn_track(
         type("Args", (), {
@@ -175,6 +176,8 @@ def test_spawn_track_command_building(monkeypatch: pytest.MonkeyPatch, tmp_path:
     assert res == {
         "anchor": "PROJ-99",
         "worktree": "~/code/app.worktrees/PROJ-99",
+        "cwd": "~/code/app.worktrees/PROJ-99",
+        "target_dir": "~/code/app.worktrees/PROJ-99",
         "window_id": "window:w1",
         "block_id": "block:b1",
         "host": "devbox",
@@ -466,6 +469,88 @@ def test_default_agent_agyy_and_override(monkeypatch: pytest.MonkeyPatch) -> Non
     assert spawn_mod._resolve_command(["-i", "fix bug"], agent="agyy") == [
         "agy", "--dangerously-skip-permissions", "-i", "fix bug",
     ]
+
+
+def test_spawn_track_trusted_cwd_and_interactive_directive(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    repo = tmp_path / "app-repo"
+    trusted = tmp_path / "trusted-ws"
+    repo.mkdir()
+    trusted.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Tester"], check=True)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    calls: list[list[str]] = []
+    monkeypatch.setattr(spawn_mod, "_run_json", lambda cmd, timeout=12: calls.append(cmd) or {"window_id": "window:w7", "block_ids": ["block:b7"]})
+    monkeypatch.setenv("REX_TRUSTED_CWD", str(trusted))
+    monkeypatch.delenv("REX_DEFAULT_AGENT", raising=False)
+
+    # 1. $REX_TRUSTED_CWD differs from created worktree -> -c trusted, REX_TRACK_DIR/BRANCH exported, agyy -i prepended
+    res = spawn_mod.spawn_track(
+        type("Args", (), {
+            "anchor": "PROJ-300",
+            "repo": str(repo),
+            "cwd": None,
+            "branch": "feat/300",
+            "worktree": True,
+            "host": None,
+            "app": None,
+            "agent": None,
+            "session": "session:s1",
+            "focus": False,
+            "no_keep_open": False,
+            "auto_close": False,
+            "notify_chief": False,
+        })(),
+        ["agyy", "-i", "Fix failing tests"],
+    )
+    expected_wt = str(repo.parent / "app-repo.worktrees" / "PROJ-300")
+    assert res["cwd"] == str(trusted)
+    assert res["target_dir"] == expected_wt
+    assert res["worktree"] == expected_wt
+    spawn_cmd = calls[-1]
+    assert spawn_cmd[spawn_cmd.index("-c") + 1] == str(trusted)
+    assert f"REX_TRACK_DIR={expected_wt}" in spawn_cmd
+    assert "REX_TRACK_BRANCH=feat/300" in spawn_cmd
+    wrapper = spawn_cmd[-1]
+    assert f"export REX_TRACK_DIR={expected_wt}" in wrapper
+    assert "export REX_TRACK_BRANCH=feat/300" in wrapper
+    assert f"Target working directory for all repo edits/commands: {expected_wt} (branch feat/300)." in wrapper
+    assert f"Your starting cwd is {trusted} for shared KB context." in wrapper
+    assert "Fix failing tests" in wrapper
+
+    # 2. Explicit --cwd overrides $REX_TRUSTED_CWD
+    explicit = tmp_path / "custom-trusted"
+    explicit.mkdir()
+    res2 = spawn_mod.spawn_track(
+        type("Args", (), {
+            "anchor": "PROJ-301",
+            "repo": str(repo),
+            "cwd": str(explicit),
+            "branch": None,
+            "worktree": False,
+            "host": None,
+            "app": None,
+            "agent": "shell",
+            "session": "session:s1",
+            "focus": False,
+            "no_keep_open": False,
+            "auto_close": False,
+            "notify_chief": False,
+        })(),
+        [],
+    )
+    assert res2["cwd"] == str(explicit)
+    assert res2["target_dir"] == str(repo)
+    assert calls[-1][calls[-1].index("-c") + 1] == str(explicit)
+
+    # 3. Non-agent command with -i (e.g. git rebase -i) is NEVER rewritten
+    assert spawn_mod._rewrite_interactive_prompt(
+        ["git", "rebase", "-i", "HEAD~2"], target_dir=expected_wt, spawn_cwd=str(trusted), branch="feat/300"
+    ) == ["git", "rebase", "-i", "HEAD~2"]
 
 
 def _status_ev(sid: str, bid: str, state: str, *, app: str = "agyy", msg: str = "") -> str:

@@ -106,26 +106,57 @@ def _ping_snippet(anchor: str, msg: str, *, shell_msg_expr: str | None = None) -
     )
 
 
+def _rewrite_interactive_prompt(
+    cmd: list[str], *, target_dir: str, spawn_cwd: str, branch: str
+) -> list[str]:
+    """Prepend target-directory directive to agy/agyy -i/--prompt-interactive when cwd differs."""
+    if not cmd or Path(cmd[0]).name not in {"agy", "agyy"} or os.path.normpath(spawn_cwd) == os.path.normpath(target_dir):
+        return cmd
+    branch_part = f" (branch {branch})" if branch else ""
+    directive = (
+        f"Target working directory for all repo edits/commands: {target_dir}{branch_part}. "
+        f"Your starting cwd is {spawn_cwd} for shared KB context."
+    )
+    out = list(cmd)
+    for i, tok in enumerate(out):
+        if tok in {"-i", "--prompt-interactive"} and i + 1 < len(out):
+            out[i + 1] = f"{directive}\n\n{out[i + 1]}"
+            break
+        if tok.startswith("--prompt-interactive="):
+            val = tok.split("=", 1)[1]
+            out[i] = f"--prompt-interactive={directive}\n\n{val}"
+            break
+    return out
+
+
 def build_wrapped_shell(
     cmd: list[str],
     *,
     anchor: str,
     app: str,
     remote_worktree: tuple[str, str, str] | None = None,
+    target_dir: str | None = None,
+    spawn_cwd: str | None = None,
+    branch: str = "",
     auto_close: bool = False,
     notify_chief: bool = False,
 ) -> str:
     """Build POSIX wrapper script that emits working/done/error OSC 7501 around CMD."""
     parts: list[str] = []
     if remote_worktree:
-        repo, wt, branch = remote_worktree
-        q_repo, q_wt, q_br = _remote_shell_path(repo), _remote_shell_path(wt), shlex.quote(branch)
+        repo, wt, wt_branch = remote_worktree
+        q_repo, q_wt, q_br = _remote_shell_path(repo), _remote_shell_path(wt), shlex.quote(wt_branch)
+        cd_tail = "" if (spawn_cwd and target_dir and os.path.normpath(spawn_cwd) != os.path.normpath(target_dir)) else f" && cd {q_wt}"
         parts.append(
             f"root=$(git -C {q_repo} rev-parse --show-toplevel) && mkdir -p \"$(dirname {q_wt})\" && "
             f"if [ ! -d {q_wt} ]; then "
             f"(git -C \"$root\" show-ref --verify --quiet refs/heads/{q_br} && git -C \"$root\" worktree add {q_wt} {q_br} || "
-            f"git -C \"$root\" worktree add -b {q_br} {q_wt}); fi && cd {q_wt}"
+            f"git -C \"$root\" worktree add -b {q_br} {q_wt}); fi{cd_tail}"
         )
+    if target_dir:
+        parts.append(f"export REX_TRACK_DIR={_remote_shell_path(target_dir) if remote_worktree else shlex.quote(target_dir)}")
+    if branch:
+        parts.append(f"export REX_TRACK_BRANCH={shlex.quote(branch)}")
     if cmd:
         preview = " ".join(cmd)[:80]
         parts.append(_osc_snippet("working", app, anchor, preview))
@@ -162,26 +193,43 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
     app = re.sub(r"[^A-Za-z0-9_.+-]+", "-", args.app or (Path(cmd[0]).name if cmd else "shell")).strip("-.")[:32] or "track"
     worktree: str | None = None
     remote_wt: tuple[str, str, str] | None = None
-    workdir = args.repo
+    branch = str(getattr(args, "branch", None) or "")
+    target_dir = args.repo
 
     if args.worktree:
-        branch = args.branch or f"track/{slug}"
+        branch = branch or f"track/{slug}"
         if host:
             base = args.repo.rstrip("/") or "."
             worktree = f"{base}.worktrees/{slug}"
+            target_dir = worktree
             remote_wt = (args.repo, worktree, branch)
         else:
             worktree = _ensure_local_worktree(args.repo, anchor, args.branch)
-            workdir = worktree
+            target_dir = worktree
     elif not host:
-        workdir = str(Path(args.repo).expanduser())
+        target_dir = str(Path(args.repo).expanduser())
+
+    explicit_cwd = getattr(args, "cwd", None)
+    env_trusted = os.environ.get("REX_TRUSTED_CWD", "").strip()
+    if explicit_cwd:
+        spawn_cwd = explicit_cwd if host else str(Path(explicit_cwd).expanduser())
+    elif not host and env_trusted and Path(env_trusted).expanduser().is_dir():
+        spawn_cwd = str(Path(env_trusted).expanduser())
+    else:
+        spawn_cwd = target_dir
+
+    cmd = _rewrite_interactive_prompt(cmd, target_dir=target_dir, spawn_cwd=spawn_cwd, branch=branch)
 
     session_id = _resolve_session(host, args.session, anchor)
     rex_args = _rex_cmd(host, "window", "new", anchor)
     if session_id:
         rex_args += ["-s", session_id]
-    if not host or not args.worktree:
-        rex_args += ["-c", workdir]
+    if not host or not args.worktree or explicit_cwd:
+        rex_args += ["-c", spawn_cwd]
+    if not remote_wt:
+        rex_args += ["--env", f"REX_TRACK_DIR={target_dir}"]
+        if branch:
+            rex_args += ["--env", f"REX_TRACK_BRANCH={branch}"]
     if not args.focus:
         rex_args += ["--focus=false"]
     auto_close = bool(getattr(args, "auto_close", False))
@@ -191,7 +239,15 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
     rex_args += ["--json"]
     if cmd or remote_wt:
         wrapper = build_wrapped_shell(
-            cmd, anchor=anchor, app=app, remote_worktree=remote_wt, auto_close=auto_close, notify_chief=notify_chief
+            cmd,
+            anchor=anchor,
+            app=app,
+            remote_worktree=remote_wt,
+            target_dir=target_dir,
+            spawn_cwd=spawn_cwd,
+            branch=branch,
+            auto_close=auto_close,
+            notify_chief=notify_chief,
         )
         rex_args += ["--", "/bin/sh", "-c", wrapper]
 
@@ -200,6 +256,8 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
     return {
         "anchor": anchor,
         "worktree": worktree,
+        "cwd": spawn_cwd,
+        "target_dir": target_dir,
         "window_id": created.get("window_id"),
         "block_id": block_ids[0] if block_ids else None,
         "host": host or "local",
@@ -462,6 +520,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Spawn, peek, check, and clean up Glass-Box Rex tracks.")
     parser.add_argument("--anchor", help="Window/worktree anchor label (e.g. PROJ-123).")
     parser.add_argument("--repo", default=os.environ.get("REX_DEFAULT_WORKDIR", "."), help="Repository or working directory.")
+    parser.add_argument("--cwd", help="Trusted starting workspace dir (defaults to $REX_TRUSTED_CWD if set, else target repo/worktree).")
     parser.add_argument("--branch", help="Git branch name for --worktree.")
     parser.add_argument("--worktree", action="store_true", help="Create an isolated git worktree named after --anchor.")
     parser.add_argument("--host", help="Remote Rex host label or ssh:// target.")

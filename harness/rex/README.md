@@ -43,7 +43,7 @@ rex-spawn-track --anchor PROJ-125 --repo ~/dev/my-app --auto-close -- pytest -q
 rex-spawn-track --anchor PROJ-456 --repo ~/code/api --worktree --host devbox -- pytest -q
 ```
 
-Prints JSON with `anchor`, `worktree`, `window_id`, `block_id`, and `host`. When no command follows `--`, it launches `$REX_DEFAULT_AGENT` (default `agyy` → `agy --dangerously-skip-permissions`, which natively emits OSC 7501; pass `--agent shell` for a bare shell). Exit `0` emits `done`, non-zero emits `error`, and `--keep-open` preserves output and status until you close the pane (or omit with `--auto-close`).
+Prints JSON with `anchor`, `worktree`, `cwd`, `target_dir`, `window_id`, `block_id`, and `host`. When `--cwd` / `$REX_TRUSTED_CWD` differs from `--repo` / the created worktree, the window starts in the trusted workspace (avoiding per-worktree trust prompts) with `REX_TRACK_DIR` / `REX_TRACK_BRANCH` exported and any `agyy -i` prompt automatically directed to `target_dir`. When no command follows `--`, it launches `$REX_DEFAULT_AGENT` (default `agyy` → `agy --dangerously-skip-permissions`, which natively emits OSC 7501; pass `--agent shell` for a bare shell). Exit `0` emits `done`, non-zero emits `error`, and `--keep-open` preserves output and status until you close the pane (or omit with `--auto-close`).
 
 ### 2. Inspect fleet status, peek, or clean up finished windows
 
@@ -76,6 +76,7 @@ rex-osc-status --clear
 
 - `REX_CHIEF_WINDOW`: window/session name `ctrl+cmd+c` jumps to (default: `chief`).
 - `REX_DEFAULT_WORKDIR`: default `--repo` / `glassbox_spawn_track` directory (default: `.` / `$HOME`).
+- `REX_TRUSTED_CWD`: already-trusted workspace directory for starting `rex-spawn-track` panes without triggering per-worktree trust prompts (overridden by `--cwd`; target repo/worktree stays in `$REX_TRACK_DIR`).
 - `REX_DEFAULT_AGENT`: default interactive agent for `rex-spawn-track` when no command follows `--` (default: `agyy` → `agy --dangerously-skip-permissions`).
 - `REX_REMOTE_HOSTS`: comma- or space-separated remote Rex host labels included by `rex-spawn-track --status`.
 

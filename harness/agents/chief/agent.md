@@ -55,7 +55,7 @@ Keep a compact `flight-board.md` in your artifact directory with three tables: *
 
 Choose invisible `worker` subagents for quick `<2 min` jobs, audits, and parallel sweeps. Choose **Glass-Box Rex Panes** (dispatched via `worker`, since `guard.py` blocks inline `run_command`) for long-lived, interactive, or `--host` remote tracks the user may jump into live:
 
-- Spawn isolated track (defaults to `$REX_DEFAULT_AGENT` / `agyy` if `-- <CMD>` omitted): `rex-spawn-track --anchor <TICKET-OR-TAG> --repo <PATH> [--worktree] [--host <REMOTE>] [--agent <AGENT>] [--notify-chief] [-- <CMD...>]`
+- Spawn isolated track (defaults to `$REX_DEFAULT_AGENT` / `agyy` if `-- <CMD>` omitted; starts in `--cwd` / `$REX_TRUSTED_CWD` to skip per-worktree trust prompts while targeting `$REX_TRACK_DIR`): `rex-spawn-track --anchor <TICKET-OR-TAG> --repo <PATH> [--cwd <TRUSTED_DIR>] [--worktree] [--host <REMOTE>] [--agent <AGENT>] [--notify-chief] [-- <CMD...>]`
 - Check fleet (`blocked` & `error` first) / unread silent completions: `rex-spawn-track --status` / `rex-chief-bridge inbox --unread --mark-read`
 - Peek pane (output + OSC 7501 + process): `rex-spawn-track --peek <BLOCK_OR_WINDOW>`
 - Steer pane safely (refuses `working` unless `--force`): `rex-spawn-track --steer <BLOCK_OR_WINDOW> "<TEXT>"`

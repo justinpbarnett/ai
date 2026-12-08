@@ -11,9 +11,9 @@ Empirically calibrated social post simulator modeling 3-second scroll attention,
 ## Setup & Guardrails
 
 - Provide `OPENROUTER_API_KEY` in the environment or current working `.env`.
-- Run commands with `uv run --with aiohttp python3 <skill-dir>/scripts/wind_tunnel.py ...` (falls back to stdlib HTTP when `aiohttp` is absent, and uses `1` warmup call + shared `session_id` prefix caching + AIMD concurrency `<= 40` + atomic `--budget-usd` cap).
+- Run commands with `uv run --with aiohttp python3 <skill-dir>/scripts/wind_tunnel.py ...` (falls back to stdlib HTTP when `aiohttp` is absent, puts shared draft text first in persona prompts for prefix caching, uses `1` warmup call + shared `session_id` + AIMD concurrency `<= 40` + atomic `--budget-usd` cap, and reads up to `--max-chars 16000` by default with loud truncation warnings).
 - Keep personal X analytics CSVs, calibration datasets, and `--profile-out` profiles inside your workspace (`tmp/` or local config), outside this skill directory.
-- Pair cleanly with `/x` and `/react` drafts by passing `--lint-cmd "python3 <skills-dir>/x/scripts/lint_x.py --mode <post|article> [--long]"` and `--quoted-file <quoted-post.txt>`.
+- Pair cleanly with `/x` and `/react` drafts by passing `--lint-cmd "python3 <skills-dir>/x/scripts/lint_x.py --mode <post|article> [--long]"` (add `--strict-lint` to treat `WARN:` lines as failures) and `--quoted-file <quoted-post.txt>`.
 
 ## 1. `diagnose` — Stratified Audience & Trigger Audit
 
@@ -30,24 +30,24 @@ Add `--has-media`, `--is-article`, `--quoted-file <quoted.txt>`, or `--profile <
 
 ## 2. `ab` — Matched Blind Variant Bake-Off
 
-Evaluate 2+ hooks or drafts against the exact same deterministic persona panel so rank differences come strictly from copy rather than panel variance:
+Evaluate 2+ hooks or drafts against the exact same deterministic persona panel so rank differences come strictly from copy rather than panel variance (`--out-json` preserves full `per_archetype` breakdowns and `sample_dunks_and_replies` per arm; winner selection enforces `--max-dunk` and `--max-neg` ceilings):
 
 ```bash
 uv run --with aiohttp python3 <skill-dir>/scripts/wind_tunnel.py ab <variant_a.md> <variant_b.md> [<variant_c.md>] \
-  --panel-size 50 --budget-usd 0.50 --out-json <ab.json>
+  --panel-size 50 --budget-usd 0.50 --max-dunk 0.08 --max-neg 0.08 --out-json <ab.json>
 ```
 
-**Done when:** variants are ranked by `Raw Score` / `Distribution Index` with matched stop, bookmark, dunk, and negative-friction deltas.
+**Done when:** variants are ranked by `Raw Score` / `Distribution Index` within `--max-dunk` / `--max-neg` ceilings with matched stop, bookmark, dunk, and negative-friction deltas.
 
 ## 3. `hillclimb` — Staged Title → Hook → Body Optimizer
 
-Iteratively optimize a draft in sequential stages (`Title -> Hook -> Body` for markdown articles, or `Full` for short posts via `--stages auto`) against calibrated thresholds (`--target-stop`, `--target-bm`, `--max-dunk`), optional external lint, and optional claim-level red-team auditing (`--red-team`):
+Iteratively optimize a draft in sequential stages (`Title -> Hook -> Body` for markdown articles, or `Full` for short posts via `--stages auto`) against calibrated thresholds (`--target-stop`, `--target-bm`, `--max-dunk`, `--max-neg`), optional external lint (`--lint-cmd`, `--strict-lint`), and optional claim-level red-team auditing (`--red-team`, saved as `red_team_claims` in `--out-json`):
 
 ```bash
 uv run --with aiohttp python3 <skill-dir>/scripts/wind_tunnel.py hillclimb <draft.md> \
   --stages auto --rounds 2 --panel-size 40 --budget-usd 0.80 \
   --lint-cmd "python3 <skills-dir>/x/scripts/lint_x.py --mode article" \
-  --red-team --out <winning_draft.md>
+  --red-team --out <winning_draft.md> --out-json <hc.json>
 ```
 
 **Done when:** `--out` holds the highest-scoring lint-clean candidate with `0 VULNERABLE_TO_DUNK` claims (when `--red-team` is enabled) and final metrics pass or hit budget/round limits.

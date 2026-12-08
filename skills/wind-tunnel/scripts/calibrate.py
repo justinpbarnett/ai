@@ -72,10 +72,23 @@ DEFAULT_MACRO_MULTIPLIERS: dict[str, float] = {
 }
 
 # Engagement-bait regexes mirroring xai-org/x-algorithm PROMOTES_REPLIES / SHARES / CLICKS labels.
+_CODE_SPAN_RE = re.compile(r"```[\s\S]*?```|`[^`\n]+`")
+_ANALYTICAL_QUOTES_RES = (
+    re.compile(r'(^|[\s(\[:,])"([^"\n]{1,160})"(?=\s|$|[.,;:!?)\]])'),
+    re.compile(r"(^|[\s(\[:,])\u201c([^\u201d\n]{1,160})\u201d(?=\s|$|[.,;:!?)\]])"),
+    re.compile(r"(^|[\s(\[:,])'((?:[^'\n]|(?<=\w)'(?=\w)){1,160}?)'(?=\s|$|[.,;:!?)\]])"),
+    re.compile(r"(^|[\s(\[:,])\u2018((?:[^\u2019\n]|(?<=\w)\u2019(?=\w)){1,160}?)\u2019(?=\s|$|[.,;:!?)\]])"),
+)
 _BAIT_REPLIES_RE = re.compile(
-    r"\b(?:reply\s+with|comment\s+['\"]?\w+|drop\s+your|tell\s+me\s+below|"
-    r"what\s+do\s+you\s+think\?\s*reply)\b",
+    r"(?:\b(?:reply\s+(?:with\s+your\b|with\s+<Q>|below\b)|"
+    r"(?:drop|leave)\s+(?:a\s+comment|your\s+(?:thoughts|answer|take|favorite|stack))\b|"
+    r"tell\s+me\s+(?:below|in\s+the\s+replies)\b|"
+    r"what\s+do\s+you\s+think\?\s*reply\b)|"
+    r"\bcomment\s+(?:<Q>|below\b|your\b))",
     re.IGNORECASE,
+)
+_BAIT_UPPER_COMMENT_RE = re.compile(
+    r"\b(?:[Cc]omment|COMMENT)\s+[A-Z0-9_-]{2,16}\s+(?:[Bb]elow|for\s+the|to\s+get)\b"
 )
 _BAIT_SHARES_RE = re.compile(
     r"\b(?:rt\s+to\s+win|retweet\s+to|repost\s+if\s+you|share\s+this\s+to\s+win|"
@@ -83,19 +96,29 @@ _BAIT_SHARES_RE = re.compile(
     re.IGNORECASE,
 )
 _BAIT_CLICKS_RE = re.compile(
-    r"\b(?:bookmark\s+this|you\s+must\s+save|must\s+save\s+this|"
-    r"don['\u2019]t\s+scroll\s+past|read\s+till\s+the\s+end)\b",
+    r"\b(?:bookmark\s+this\b|save\s+this\s+(?:post|thread|for\s+later)\b|"
+    r"(?:you\s+)?must\s+(?:save|bookmark)\s+this\b|"
+    r"don['\u2019]t\s+scroll\s+past\b|read\s+till\s+the\s+end\b)",
     re.IGNORECASE,
 )
 _URL_RE = re.compile(r"https?://(?!(?:x\.com|twitter\.com|t\.co)/)\S+", re.IGNORECASE)
 
 
+def _strip_code_and_analytical_quotes(text: str) -> str:
+    """Mask code spans and quoted example strings so meta/tech prose does not trigger bait flags."""
+    cleaned = _CODE_SPAN_RE.sub(" <CODE> ", text)
+    for pat in _ANALYTICAL_QUOTES_RES:
+        cleaned = pat.sub(r"\1 <Q> ", cleaned)
+    return cleaned
+
+
 def detect_engagement_bait(text: str) -> dict[str, bool]:
     """Detect deterministic engagement-bait signals (PROMOTES_REPLIES/SHARES/CLICKS)."""
+    cta_text = _strip_code_and_analytical_quotes(text)
     return {
-        "promotes_replies": bool(_BAIT_REPLIES_RE.search(text)),
-        "promotes_shares": bool(_BAIT_SHARES_RE.search(text)),
-        "promotes_clicks": bool(_BAIT_CLICKS_RE.search(text)),
+        "promotes_replies": bool(_BAIT_REPLIES_RE.search(cta_text) or _BAIT_UPPER_COMMENT_RE.search(cta_text)),
+        "promotes_shares": bool(_BAIT_SHARES_RE.search(cta_text)),
+        "promotes_clicks": bool(_BAIT_CLICKS_RE.search(cta_text)),
     }
 
 
@@ -298,9 +321,10 @@ def compute_x_algo_score(
     skip_gate = (0.15 + 0.85 * max(0.0, min(1.0, features["stop_rate"]))) ** max(0.0, w["skip_exp"])
     raw_score = skip_gate * engage if engage >= 0 else engage
     oon_score = raw_score * w.get("oon_multiplier", 0.75) if raw_score >= 0 else raw_score
-    # Normalized 0..100 human-readable distribution index (calibrated to empirical raw_score range)
-    clamped = max(-25.0, min(35.0, raw_score))
-    norm_score = 100.0 / (1.0 + math.exp(-0.35 * (clamped - 3.5)))
+    # Normalized 0..100 human-readable distribution index widened to preserve contrast across 15..25 raw scores
+    # (strictly monotone in raw_score so Spearman rank correlation is invariant).
+    clamped = max(-30.0, min(45.0, raw_score))
+    norm_score = 100.0 / (1.0 + math.exp(-0.16 * (clamped - 8.5)))
     return {
         "raw_score": round(raw_score, 4),
         "oon_score": round(oon_score, 4),

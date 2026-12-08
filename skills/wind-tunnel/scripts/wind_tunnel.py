@@ -55,7 +55,11 @@ from calibrate import (  # noqa: E402
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1017"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 MAX_CONCURRENCY_CEILING = 40
+DEFAULT_MAX_CHARS = 16000
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+_THREAD_DIV_RE = re.compile(r"^\s*-{3,}\s*$")
+_LINT_WARN_RE = re.compile(r"^\s*WARN(?:\b|:)", re.IGNORECASE | re.MULTILINE)
+_LINT_FAIL_RE = re.compile(r"^\s*FAIL(?:\b|:)", re.IGNORECASE | re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -354,20 +358,57 @@ def extract_json_obj(raw: str) -> dict[str, Any]:
 
 
 def split_fold_and_body(text: str) -> tuple[str, str]:
-    """Split post text into above-the-fold preview (~240-280 chars) and remainder."""
+    """Split post text into above-the-fold preview (~240-280 chars) and remainder.
+
+    Respects ``---`` thread separators so Post 1 never bleeds into Post 2 even when
+    Post 1 is shorter than 220 chars / 3 lines, and strips leading YAML frontmatter
+    markers when scanning for thread breaks.
+    """
     clean = text.strip()
-    if len(clean) <= 260:
-        return clean, ""
+    if not clean:
+        return "", ""
     lines = clean.splitlines()
+
+    # Strip optional leading YAML frontmatter (`---\n...\n---`) so fold shows actual hook content.
+    if lines and _THREAD_DIV_RE.match(lines[0]):
+        for fm_end in range(1, min(len(lines), 40)):
+            if _THREAD_DIV_RE.match(lines[fm_end]):
+                lines = lines[fm_end + 1 :]
+                clean = "\n".join(lines).strip()
+                if not clean:
+                    return "", ""
+                lines = clean.splitlines()
+                break
+
+    seen_content = False
+    tail_rest = ""
+    for idx, ln in enumerate(lines):
+        if _THREAD_DIV_RE.match(ln):
+            if seen_content:
+                post1 = "\n".join(lines[:idx]).strip()
+                tail_rest = "\n".join(lines[idx:]).strip()
+                if len(post1) <= 280:
+                    return post1, tail_rest
+                clean = post1
+                lines = post1.splitlines()
+                break
+        elif ln.strip():
+            seen_content = True
+
+    if len(clean) <= 260:
+        return clean, tail_rest
     fold_lines: list[str] = []
     chars = 0
     for idx, ln in enumerate(lines):
         fold_lines.append(ln)
         chars += len(ln) + 1
         if chars >= 220 or len([x for x in fold_lines if x.strip()]) >= 3:
-            rest = "\n".join(lines[idx + 1 :]).strip()
+            rem = "\n".join(lines[idx + 1 :]).strip()
+            rest = f"{rem}\n{tail_rest}".strip() if (rem and tail_rest) else (rem or tail_rest)
             return "\n".join(fold_lines).strip()[:280], rest
-    return clean[:260], clean[260:].strip()
+    rem_tail = clean[260:].strip()
+    rest = f"{rem_tail}\n{tail_rest}".strip() if (rem_tail and tail_rest) else (rem_tail or tail_rest)
+    return clean[:260], rest
 
 
 def validate_reaction(raw_obj: dict[str, Any]) -> dict[str, Any]:
@@ -489,26 +530,33 @@ def build_persona_user_prompt(
     *,
     quoted_text: str = "",
 ) -> str:
+    """Build user prompt with shared post content FIRST for prefix-cache reuse across personas."""
     fold, body = split_fold_and_body(text)
     fmt = "X Article" if signals.get("is_article") else ("Quote Post" if quoted_text else "Post")
     meta = (
         f"Format: {fmt} | Attached Media: {'Yes' if signals.get('has_media') else 'No'} | "
         f"External Link: {'Yes' if signals.get('has_external_url') else 'No'}"
     )
-    quoted_block = f"\n=== QUOTED POST SHOWN IN CARD ===\n{quoted_text[:500]}\n" if quoted_text else ""
-    return (
-        f"PERSONA CARD ({persona.persona_id} | {persona.archetype}):\n"
-        f"Context: {persona.platform_context} | Role: {persona.role} ({persona.years_exp} yrs exp)\n"
-        f"Self-Report: \"{persona.self_report}\"\n"
-        f"Attention Budget: {persona.attention_budget}\n"
-        f"Temperament: {persona.action_temperament}\n"
-        f"Pet Peeve: {persona.pet_peeve}\n"
-        f"Conversion Bar: {persona.conversion_bar}\n\n"
-        f"POST METADATA: {meta}\n\n"
-        f"=== ABOVE THE FOLD (FIRST 240 CHARS VISIBLE WHILE SCROLLING) ===\n{fold}\n"
-        f"{quoted_block}\n"
-        f"=== REMAINDER OF POST (ONLY READ IF YOU STOPPED) ===\n{body or '(no body below fold)'}"
-    )
+    parts = [
+        f"POST METADATA: {meta}",
+        "",
+        f"=== ABOVE THE FOLD (FIRST 240 CHARS VISIBLE WHILE SCROLLING) ===\n{fold}",
+    ]
+    if quoted_text:
+        parts.append(f"\n=== QUOTED POST SHOWN IN CARD ===\n{quoted_text[:500]}")
+    if body:
+        parts.append(f"\n=== REMAINDER OF POST (ONLY READ IF YOU STOPPED) ===\n{body}")
+    parts.extend([
+        "",
+        f"PERSONA CARD ({persona.persona_id} | {persona.archetype}):",
+        f"Context: {persona.platform_context} | Role: {persona.role} ({persona.years_exp} yrs exp)",
+        f'Self-Report: "{persona.self_report}"',
+        f"Attention Budget: {persona.attention_budget}",
+        f"Temperament: {persona.action_temperament}",
+        f"Pet Peeve: {persona.pet_peeve}",
+        f"Conversion Bar: {persona.conversion_bar}",
+    ])
+    return "\n".join(parts)
 
 
 CallFn = Callable[..., Awaitable[tuple[dict[str, Any] | None, float]]]
@@ -744,7 +792,12 @@ async def evaluate_draft(
     }
 
 
-def run_lint_command(lint_cmd: str, draft_text: str) -> tuple[bool, str]:
+def run_lint_command(
+    lint_cmd: str,
+    draft_text: str,
+    *,
+    strict_lint: bool = False,
+) -> tuple[bool, str]:
     """Run optional external lint command against a temp draft file."""
     with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as tf:
         tf.write(draft_text)
@@ -753,7 +806,10 @@ def run_lint_command(lint_cmd: str, draft_text: str) -> tuple[bool, str]:
         parts = shlex.split(lint_cmd) + [str(tmp_path)]
         proc = subprocess.run(parts, capture_output=True, text=True, timeout=30, check=False)
         out = (proc.stdout + "\n" + proc.stderr).strip()
-        return proc.returncode == 0, out[:1500]
+        has_warn = bool(_LINT_WARN_RE.search(out))
+        has_fail = bool(_LINT_FAIL_RE.search(out))
+        ok = (proc.returncode == 0) and not has_fail and (not strict_lint or not has_warn)
+        return ok, out[:2000]
     finally:
         tmp_path.unlink(missing_ok=True)
 
@@ -770,6 +826,8 @@ async def generate_rewrites(
     model: str,
     caller: CallFn,
     n_candidates: int = 2,
+    is_article: bool = False,
+    lint_cmd: str = "",
 ) -> list[str]:
     """Generate targeted stage-specific candidate rewrites using simulator triggers."""
     triggers = "\n".join(f"- ({t['count']}x) {t['line']}" for t in eval_summary.get("top_scroll_triggers", [])[:5])
@@ -781,6 +839,25 @@ async def generate_rewrites(
         "full": "Rewrite the complete short post to maximize 3-second scroll stop, save-worthy concrete utility, and zero fluff or hype.",
     }.get(stage, "Rewrite the draft to fix the top scroll-past and quote-dunk triggers.")
 
+    has_thread_divs = bool(re.search(r"^\s*-{3,}\s*$", draft_text, re.MULTILINE))
+    is_thread = has_thread_divs or ("thread" in (lint_cmd + " " + lint_feedback).lower())
+    is_long_article = is_article or draft_text.lstrip().startswith("# ") or len(draft_text) >= 1500
+    if is_thread:
+        fmt_constraints = (
+            "Preserve exact '---' thread dividers between posts; keep EVERY individual post "
+            "<= 280 characters (zero char-limit overflow); fix all lint errors and warnings."
+        )
+    elif is_long_article:
+        fmt_constraints = (
+            "Preserve complete markdown article structure, headings, tables, code/commands, and empirical caveats; "
+            "output the FULL revised article without summarizing or clipping sections."
+        )
+    else:
+        fmt_constraints = "Keep single-post char limits tight (<= 280 chars unless explicitly long-form) and satisfy all lint rules."
+
+    est_tokens = int((len(draft_text) / 3.0) * max(1, n_candidates)) + 1400
+    rewrite_max_tokens = min(16000, max(6000 if is_long_article else 3200, est_tokens))
+
     sys_p = (
         "You are a surgical technical editor optimizing an X post or article using live Wind Tunnel audience telemetry. "
         "Keep ALL factual numbers and constraints strictly intact (never invent fake benchmarks). "
@@ -788,10 +865,13 @@ async def generate_rewrites(
     )
     user_p = (
         f"STAGE: {stage.upper()}\nINSTRUCTION: {stage_inst}\n"
+        f"FORMAT CONSTRAINTS: {fmt_constraints}\n"
         f"CURRENT METRICS: stop_rate={eval_summary['metrics']['stop_rate']:.2%}, "
         f"p_bookmark={eval_summary['metrics']['p_bookmark']:.3f}, "
         f"p_dunk={eval_summary['metrics']['p_quote_dunk']:.3f}, "
-        f"distribution_index={eval_summary['metrics']['distribution_index']:.1f}\n\n"
+        f"p_negative={eval_summary['metrics']['p_negative']:.3f}, "
+        f"distribution_index={eval_summary['metrics']['distribution_index']:.1f}, "
+        f"raw_score={eval_summary['metrics']['raw_score']:.3f}\n\n"
         f"TOP SCROLL-PAST TRIGGERS:\n{triggers or '(none)'}\n\n"
         f"TOP SKEPTICAL REPLIES / DUNKS:\n{dunks or '(none)'}\n\n"
         f"LINT FEEDBACK:\n{lint_feedback or 'PASS'}\n\n"
@@ -805,13 +885,13 @@ async def generate_rewrites(
         async with aiohttp.ClientSession() as sess:
             parsed, _ = await caller(
                 session=sess, limiter=limiter, guard=guard, api_key=api_key, model=model,
-                system_prompt=sys_p, user_prompt=user_p, max_tokens=2400,
+                system_prompt=sys_p, user_prompt=user_p, max_tokens=rewrite_max_tokens,
                 session_key="wind-tunnel-rewrite", temperature=0.7,
             )
     else:
         parsed, _ = await caller(
             session=session, limiter=limiter, guard=guard, api_key=api_key, model=model,
-            system_prompt=sys_p, user_prompt=user_p, max_tokens=2400,
+            system_prompt=sys_p, user_prompt=user_p, max_tokens=rewrite_max_tokens,
             session_key="wind-tunnel-rewrite", temperature=0.7,
         )
     if not parsed or not isinstance(parsed.get("candidates"), list):
@@ -827,9 +907,9 @@ async def red_team_audit(
     model: str,
     caller: CallFn,
 ) -> dict[str, Any]:
-    """Audit empirical claims in the draft for ungrounded hype or missing qualifiers."""
+    """Audit empirical claims across the full draft for ungrounded hype or missing qualifiers."""
     sys_p = (
-        "You are an adversarial technical claim auditor. Extract up to 6 key empirical/quantitative claims from the draft "
+        "You are an adversarial technical claim auditor. Extract up to 8 key empirical/quantitative claims from the draft "
         "and classify each as `BULLETPROOF`, `NEEDS_QUALIFIER`, or `VULNERABLE_TO_DUNK`. "
         "Return strict JSON ONLY: {\"claims\": [{\"claim\": \"...\", \"verdict\": \"...\", \"fix\": \"...\"}]}"
     )
@@ -838,13 +918,13 @@ async def red_team_audit(
         async with aiohttp.ClientSession() as sess:
             parsed, _ = await caller(
                 session=sess, limiter=limiter, guard=guard, api_key=api_key, model=model,
-                system_prompt=sys_p, user_prompt=draft_text[:5000], max_tokens=900,
+                system_prompt=sys_p, user_prompt=draft_text, max_tokens=1400,
                 session_key="wind-tunnel-redteam", temperature=0.2,
             )
     else:
         parsed, _ = await caller(
             session=None, limiter=limiter, guard=guard, api_key=api_key, model=model,
-            system_prompt=sys_p, user_prompt=draft_text[:5000], max_tokens=900,
+            system_prompt=sys_p, user_prompt=draft_text, max_tokens=1400,
             session_key="wind-tunnel-redteam", temperature=0.2,
         )
     claims = parsed.get("claims", []) if isinstance(parsed, dict) and isinstance(parsed.get("claims"), list) else []
@@ -864,16 +944,20 @@ def detect_stages(text: str, stage_arg: str) -> list[str]:
 
 def format_diagnose_markdown(res: dict[str, Any], spent_usd: float) -> str:
     m = res["metrics"]
-    lines = [
-        "# Wind Tunnel Diagnosis",
-        "",
-        f"- **Distribution Index:** `{m['distribution_index']:.1f} / 100` (raw `{m['raw_score']:.3f}` · OON `{m['oon_score']:.3f}` · spend `${spent_usd:.4f}`)",
+    lines = ["# Wind Tunnel Diagnosis", ""]
+    if res.get("truncated"):
+        lines.append(
+            f"> **WARNING:** Draft truncated at `--max-chars` (original `{res.get('orig_chars')}` chars). "
+            "Pass a higher `--max-chars` for full evaluation.\n"
+        )
+    lines.extend([
+        f"- **Distribution Index:** `{m['distribution_index']:.1f} / 100` | **Raw Algo Score:** `{m['raw_score']:.3f}` (OON `{m['oon_score']:.3f}` · spend `${spent_usd:.4f}`)",
         f"- **3s Hook Stop Rate:** `{m['stop_rate']*100:.1f}%` · **Mean Dwell:** `{m['dwell_secs']:.1f}s`",
         f"- **Positive Signals:** Bookmark `{m['p_bookmark']*100:.1f}%` · Like `{m['p_like']*100:.1f}%` · Repost `{m['p_repost']*100:.1f}%` · Reply `{m['p_reply']*100:.1f}%` · Copy-Link Share `{m['p_share_copy_link']*100:.1f}%` · Debate Quote `{m['p_quote_debate']*100:.1f}%`",
         f"- **Negative Friction:** Quote-Dunk `{m['p_quote_dunk']*100:.1f}%` · Mute/Not-Interested `{m['p_negative']*100:.1f}%` · Bait Flags `{sum(res['signals']['bait'].values())}`",
         "",
         "## Top Scroll-Past Triggers",
-    ]
+    ])
     for t in res["top_scroll_triggers"]:
         lines.append(f"- `{t['count']}x` \"{t['line']}\"")
     if not res["top_scroll_triggers"]:
@@ -892,8 +976,60 @@ def _resolve_quoted_text(args: argparse.Namespace) -> str:
     return str(getattr(args, "quoted_text", "") or "")[:600]
 
 
+def _read_draft_text(path: Path, max_chars: int) -> tuple[str, bool, int]:
+    """Read draft text, warning loudly on stderr if truncated to max_chars."""
+    raw = path.read_text(encoding="utf-8")
+    orig_chars = len(raw)
+    if max_chars > 0 and orig_chars > max_chars:
+        print(
+            f"WARNING: Input {path.name} truncated from {orig_chars} to {max_chars} chars "
+            f"(omitted {orig_chars - max_chars} chars). Pass --max-chars {orig_chars} for full coverage.",
+            file=sys.stderr,
+        )
+        return raw[:max_chars], True, orig_chars
+    return raw, False, orig_chars
+
+
+def rank_ab_arms(
+    arms: list[dict[str, Any]],
+    *,
+    max_dunk: float = 0.08,
+    max_neg: float = 0.08,
+) -> list[dict[str, Any]]:
+    """Rank A/B arms by raw_score while enforcing max-dunk and negative-feedback ceilings."""
+    for arm in arms:
+        m = arm["metrics"]
+        arm["ceiling_ok"] = (m["p_quote_dunk"] <= max_dunk + 1e-9) and (m["p_negative"] <= max_neg + 1e-9)
+
+    def _sort_key(arm: dict[str, Any]) -> tuple[int, float, float]:
+        m = arm["metrics"]
+        excess = max(0.0, m["p_quote_dunk"] - max_dunk) + max(0.0, m["p_negative"] - max_neg)
+        return (0 if arm["ceiling_ok"] else 1, round(excess, 6), -m["raw_score"])
+
+    return sorted(arms, key=_sort_key)
+
+
+def accept_hillclimb_candidate(
+    best_m: dict[str, float],
+    cand_m: dict[str, float],
+    *,
+    max_dunk: float,
+    max_neg: float,
+) -> tuple[bool, str]:
+    """Gate hill-climb acceptance strictly on raw_score, p_quote_dunk, and p_negative."""
+    dunk_limit = max_dunk if best_m["p_quote_dunk"] <= max_dunk else best_m["p_quote_dunk"]
+    neg_limit = max_neg if best_m["p_negative"] <= max_neg else best_m["p_negative"]
+    if cand_m["p_quote_dunk"] > dunk_limit + 1e-9:
+        return False, f"p_quote_dunk {cand_m['p_quote_dunk']:.3f} > ceiling {dunk_limit:.3f}"
+    if cand_m["p_negative"] > neg_limit + 1e-9:
+        return False, f"p_negative {cand_m['p_negative']:.3f} > ceiling {neg_limit:.3f}"
+    if cand_m["raw_score"] <= best_m["raw_score"]:
+        return False, f"raw_score {cand_m['raw_score']:.3f} <= best {best_m['raw_score']:.3f}"
+    return True, "accepted"
+
+
 async def run_diagnose_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None) -> dict[str, Any]:
-    text = Path(args.draft).read_text(encoding="utf-8")[: args.max_chars]
+    text, truncated, orig_chars = _read_draft_text(Path(args.draft), args.max_chars)
     arch_w, algo_w = load_profile(Path(args.profile) if args.profile else None)
     api_key = "mock-key" if call_fn is not None else load_openrouter_key()
     guard = SpendGuard(args.budget_usd)
@@ -905,7 +1041,14 @@ async def run_diagnose_cmd(args: argparse.Namespace, *, call_fn: CallFn | None =
         quoted_text=_resolve_quoted_text(args),
         session_key=f"wt-diag-{args.seed}", call_fn=call_fn,
     )
-    payload = {"mode": "diagnose", "spend_usd": round(guard.spent_usd, 6), "cache_hit_pct": round((guard.cached_tokens / max(1, guard.prompt_tokens)) * 100, 2), **res}
+    res["truncated"] = truncated
+    res["orig_chars"] = orig_chars
+    payload = {
+        "mode": "diagnose",
+        "spend_usd": round(guard.spent_usd, 6),
+        "cache_hit_pct": round((guard.cached_tokens / max(1, guard.prompt_tokens)) * 100, 2),
+        **res,
+    }
     if args.out_json:
         Path(args.out_json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
     md = format_diagnose_markdown(res, guard.spent_usd)
@@ -920,11 +1063,13 @@ async def run_ab_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None)
     api_key = "mock-key" if call_fn is not None else load_openrouter_key()
     guard = SpendGuard(args.budget_usd)
     panel = build_panel(args.panel_size, seed=args.seed)
+    max_dunk = float(getattr(args, "max_dunk", 0.08))
+    max_neg = float(getattr(args, "max_neg", 0.08))
 
     qtxt = _resolve_quoted_text(args)
     arms: list[dict[str, Any]] = []
     for idx, fpath in enumerate(args.variants):
-        txt = Path(fpath).read_text(encoding="utf-8")[: args.max_chars]
+        txt, truncated, orig_chars = _read_draft_text(Path(fpath), args.max_chars)
         res = await evaluate_draft(
             txt, panel, api_key=api_key, guard=guard, model=args.model,
             archetype_weights=arch_w, algo_weights=algo_w,
@@ -932,15 +1077,43 @@ async def run_ab_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None)
             quoted_text=qtxt,
             session_key=f"wt-ab-{args.seed}", call_fn=call_fn,
         )
-        arms.append({"arm": f"Arm_{idx+1}", "file": fpath, "metrics": res["metrics"], "top_scroll_triggers": res["top_scroll_triggers"][:3]})
+        arms.append({
+            "arm": f"Arm_{idx+1}",
+            "file": fpath,
+            "truncated": truncated,
+            "orig_chars": orig_chars,
+            "metrics": res["metrics"],
+            "top_scroll_triggers": res["top_scroll_triggers"][:6],
+            "per_archetype": res["per_archetype"],
+            "sample_dunks_and_replies": res["sample_dunks_and_replies"],
+        })
 
-    ranked = sorted(arms, key=lambda a: a["metrics"]["raw_score"], reverse=True)
-    lines = ["# Wind Tunnel Blind A/B Bake-Off", "", "| Rank | Arm | File | Dist Index | Raw Score | Stop % | Bookmark % | Dunk % | Neg % |", "| :---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    ranked = rank_ab_arms(arms, max_dunk=max_dunk, max_neg=max_neg)
+    lines = [
+        "# Wind Tunnel Blind A/B Bake-Off",
+        "",
+        f"Ceilings: `p_quote_dunk <= {max_dunk:.2%}`, `p_negative <= {max_neg:.2%}`",
+        "",
+        "| Rank | Arm | File | Dist Index | Raw Score | Stop % | Bookmark % | Dunk % | Neg % | Ceiling |",
+        "| :---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+    ]
     for rnk, a in enumerate(ranked, start=1):
         m = a["metrics"]
-        lines.append(f"| {rnk} | {a['arm']} | `{Path(a['file']).name}` | **{m['distribution_index']:.1f}** | {m['raw_score']:.3f} | {m['stop_rate']*100:.1f}% | {m['p_bookmark']*100:.1f}% | {m['p_quote_dunk']*100:.1f}% | {m['p_negative']*100:.1f}% |")
+        ceil_lbl = "PASS" if a["ceiling_ok"] else "FLAGGED"
+        lines.append(
+            f"| {rnk} | {a['arm']} | `{Path(a['file']).name}` | **{m['distribution_index']:.1f}** | {m['raw_score']:.3f} | "
+            f"{m['stop_rate']*100:.1f}% | {m['p_bookmark']*100:.1f}% | {m['p_quote_dunk']*100:.1f}% | "
+            f"{m['p_negative']*100:.1f}% | {ceil_lbl} |"
+        )
     print("\n".join(lines))
-    payload = {"mode": "ab", "spend_usd": round(guard.spent_usd, 6), "winner": ranked[0]["file"] if ranked else None, "arms": arms}
+    payload = {
+        "mode": "ab",
+        "spend_usd": round(guard.spent_usd, 6),
+        "max_dunk": max_dunk,
+        "max_neg": max_neg,
+        "winner": ranked[0]["file"] if ranked else None,
+        "arms": arms,
+    }
     if args.out_json:
         Path(args.out_json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return payload
@@ -952,10 +1125,14 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
     guard = SpendGuard(args.budget_usd)
     caller = call_fn or default_openrouter_call
     panel = build_panel(args.panel_size, seed=args.seed)
+    strict_lint = bool(getattr(args, "strict_lint", False))
+    max_neg = float(getattr(args, "max_neg", 0.06))
 
-    cur_text = Path(args.draft).read_text(encoding="utf-8")[: args.max_chars]
+    cur_text, truncated, orig_chars = _read_draft_text(Path(args.draft), args.max_chars)
     stages = detect_stages(cur_text, args.stages)
     history: list[dict[str, Any]] = []
+    last_rt_res: dict[str, Any] = {"claims": [], "vulnerable_count": 0, "passed": True}
+    last_rt_text: str | None = None
 
     qtxt = _resolve_quoted_text(args)
     cur_eval = await evaluate_draft(
@@ -965,43 +1142,71 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
         quoted_text=qtxt,
         session_key=f"wt-hc-{args.seed}", call_fn=call_fn,
     )
+    cur_eval["truncated"] = truncated
+    cur_eval["orig_chars"] = orig_chars
 
     for stage in stages:
         for rnd in range(1, args.rounds + 1):
             if guard.cap_reached:
                 break
             m = cur_eval["metrics"]
-            lint_ok, lint_msg = (True, "") if not args.lint_cmd else run_lint_command(args.lint_cmd, cur_text)
+            lint_ok, lint_msg = (
+                (True, "")
+                if not args.lint_cmd
+                else run_lint_command(args.lint_cmd, cur_text, strict_lint=strict_lint)
+            )
             rt_res = {"passed": True, "vulnerable_count": 0, "claims": []}
             if args.red_team and stage in ("body", "full"):
                 rt_res = await red_team_audit(cur_text, api_key=api_key, guard=guard, model=args.model, caller=caller)
+                last_rt_res = rt_res
+                last_rt_text = cur_text
 
             passed_gate = (
                 m["stop_rate"] >= args.target_stop
                 and m["p_bookmark"] >= args.target_bm
                 and m["p_quote_dunk"] <= args.max_dunk
+                and m["p_negative"] <= max_neg
                 and lint_ok
                 and rt_res["passed"]
             )
-            history.append({"stage": stage, "round": rnd - 1, "raw_score": m["raw_score"], "stop_rate": m["stop_rate"], "p_bookmark": m["p_bookmark"], "p_quote_dunk": m["p_quote_dunk"], "lint_ok": lint_ok, "red_team_ok": rt_res["passed"], "gate_passed": passed_gate})
+            dropped_reasons: list[str] = []
+            hist_entry: dict[str, Any] = {
+                "stage": stage,
+                "round": rnd - 1,
+                "distribution_index": m["distribution_index"],
+                "raw_score": m["raw_score"],
+                "stop_rate": m["stop_rate"],
+                "p_bookmark": m["p_bookmark"],
+                "p_quote_dunk": m["p_quote_dunk"],
+                "p_negative": m["p_negative"],
+                "lint_ok": lint_ok,
+                "red_team_ok": rt_res["passed"],
+                "gate_passed": passed_gate,
+                "dropped_reasons": dropped_reasons,
+            }
+            history.append(hist_entry)
             if passed_gate:
                 break
 
             rt_fb = "" if rt_res["passed"] else json.dumps([c for c in rt_res["claims"] if c.get("verdict") != "BULLETPROOF"][:4])
             cands = await generate_rewrites(
                 stage, cur_text, cur_eval,
-                lint_feedback="" if lint_ok else lint_msg,
+                lint_feedback=lint_msg,
                 red_team_feedback=rt_fb,
-                api_key=api_key, guard=guard, model=args.model, caller=caller, n_candidates=2,
+                api_key=api_key, guard=guard, model=args.model, caller=caller,
+                n_candidates=2, is_article=bool(args.is_article), lint_cmd=str(args.lint_cmd or ""),
             )
             best_cand_text = cur_text
             best_cand_eval = cur_eval
-            for cand in cands:
+            for cand_idx, cand in enumerate(cands, start=1):
                 if guard.cap_reached:
                     break
                 if args.lint_cmd:
-                    c_lint_ok, _ = run_lint_command(args.lint_cmd, cand)
+                    c_lint_ok, c_lint_msg = run_lint_command(args.lint_cmd, cand, strict_lint=strict_lint)
                     if not c_lint_ok:
+                        reason = f"Stage {stage} round {rnd} candidate {cand_idx} dropped (lint): {c_lint_msg}"
+                        print(f"[hillclimb] {reason}", file=sys.stderr)
+                        dropped_reasons.append(reason)
                         continue
                 ce = await evaluate_draft(
                     cand, panel, api_key=api_key, guard=guard, model=args.model,
@@ -1010,10 +1215,22 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                     quoted_text=qtxt,
                     session_key=f"wt-hc-{args.seed}", call_fn=call_fn,
                 )
-                if ce["metrics"]["raw_score"] > best_cand_eval["metrics"]["raw_score"] and ce["metrics"]["p_quote_dunk"] <= max(args.max_dunk, best_cand_eval["metrics"]["p_quote_dunk"]):
+                ok_accept, rej_reason = accept_hillclimb_candidate(
+                    best_cand_eval["metrics"], ce["metrics"], max_dunk=args.max_dunk, max_neg=max_neg
+                )
+                if ok_accept:
                     best_cand_text = cand
                     best_cand_eval = ce
+                else:
+                    reason = f"Stage {stage} round {rnd} candidate {cand_idx} rejected ({rej_reason})"
+                    print(f"[hillclimb] {reason}", file=sys.stderr)
+                    dropped_reasons.append(reason)
             cur_text, cur_eval = best_cand_text, best_cand_eval
+            cur_eval["truncated"] = truncated
+            cur_eval["orig_chars"] = orig_chars
+
+    if args.red_team and last_rt_text != cur_text and not guard.cap_reached:
+        last_rt_res = await red_team_audit(cur_text, api_key=api_key, guard=guard, model=args.model, caller=caller)
 
     if args.out:
         Path(args.out).write_text(cur_text, encoding="utf-8")
@@ -1021,7 +1238,11 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
         "mode": "hillclimb",
         "stages": stages,
         "spend_usd": round(guard.spent_usd, 6),
+        "truncated": truncated,
+        "orig_chars": orig_chars,
         "final_metrics": cur_eval["metrics"],
+        "red_team_audit": last_rt_res,
+        "red_team_claims": last_rt_res["claims"],
         "history": history,
         "final_text": cur_text,
     }
@@ -1082,7 +1303,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--is-article", action="store_true")
         sp.add_argument("--quoted-text", default=None, help="Optional quoted post text shown in card.")
         sp.add_argument("--quoted-file", default=None, help="Optional file containing quoted post text.")
-        sp.add_argument("--max-chars", type=int, default=6000)
+        sp.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS, help=f"Maximum characters read from drafts (default: {DEFAULT_MAX_CHARS}).")
         sp.add_argument("--out-json", default=None)
 
     sp_diag = sub.add_parser("diagnose", help="Simulate audience panel and diagnose scroll-past/dunk triggers.")
@@ -1095,6 +1316,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ab.add_argument("variants", nargs="+", help="Paths to 2+ candidate draft files.")
     add_common(sp_ab)
     sp_ab.set_defaults(panel_size=50)
+    sp_ab.add_argument("--max-dunk", type=float, default=0.08, help="Max quote-dunk ceiling when selecting winner (default: 0.08).")
+    sp_ab.add_argument("--max-neg", type=float, default=0.08, help="Max negative-feedback ceiling when selecting winner (default: 0.08).")
 
     sp_hc = sub.add_parser("hillclimb", help="Staged Title -> Hook -> Body iterative optimizer.")
     sp_hc.add_argument("draft", help="Path to starting draft file.")
@@ -1103,10 +1326,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_hc.add_argument("--stages", default="auto", help="auto | title,hook,body | full")
     sp_hc.add_argument("--rounds", type=int, default=2)
     sp_hc.add_argument("--lint-cmd", default=None, help="Optional deterministic linter command receiving draft file path.")
+    sp_hc.add_argument("--strict-lint", action="store_true", help="Treat linter WARN lines as failures.")
     sp_hc.add_argument("--red-team", action="store_true", help="Run adversarial claim audit before passing Body/Full stage.")
     sp_hc.add_argument("--target-stop", type=float, default=0.70)
     sp_hc.add_argument("--target-bm", type=float, default=0.12)
     sp_hc.add_argument("--max-dunk", type=float, default=0.05)
+    sp_hc.add_argument("--max-neg", type=float, default=0.06, help="Max negative-feedback rate ceiling (default: 0.06).")
     sp_hc.add_argument("--out", default=None, help="Output file path for winning draft.")
 
     sp_cal = sub.add_parser("calibrate", help="Tune weights against past X posts CSV/JSONL.")

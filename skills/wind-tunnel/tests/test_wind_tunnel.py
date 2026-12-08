@@ -305,6 +305,318 @@ def test_diagnose_ab_and_staged_hillclimb_mocked(tmp_path: Path) -> None:
     asyncio.run(_run())
 
 
+def test_prefix_cache_order_shared_draft_before_persona_card() -> None:
+    panel = wind_tunnel.build_panel(10, seed=42)
+    draft = (
+        "# Prefix Cache Test Hook\n\nFirst concrete sentence on latency.\n\n"
+        + ("Detailed benchmark body line repeated to ensure fold splits cleanly.\n" * 6)
+    )
+    sig = calibrate.extract_post_signals(draft, is_article=True)
+    p1 = wind_tunnel.build_persona_user_prompt(panel[0], draft, sig, quoted_text="Quoted baseline post")
+    p2 = wind_tunnel.build_persona_user_prompt(panel[5], draft, sig, quoted_text="Quoted baseline post")
+
+    idx_fold = p1.find("=== ABOVE THE FOLD")
+    idx_quoted = p1.find("=== QUOTED POST SHOWN IN CARD")
+    idx_body = p1.find("=== REMAINDER OF POST")
+    idx_card = p1.find("PERSONA CARD")
+    assert 0 <= p1.find("POST METADATA:") < idx_fold < idx_quoted < idx_body < idx_card
+    # Entire draft/metadata prefix must match byte-for-byte across distinct personas
+    assert p1[:idx_card] == p2[: p2.find("PERSONA CARD")]
+
+
+def test_distribution_index_no_saturation_above_15_and_spearman_invariance() -> None:
+    pts = [
+        {"stop_rate": 0.35, "p_bookmark": 0.05, "p_like": 0.05, "p_repost": 0.01, "p_reply": 0.02, "p_quote_debate": 0.01, "p_quote_dunk": 0.01, "p_share_copy_link": 0.02, "p_follow": 0.01, "p_negative": 0.03, "dwell_log": 1.8, "has_media": 0.0, "is_article": 0.0, "has_external_url": 0.0},
+        {"stop_rate": 0.65, "p_bookmark": 0.20, "p_like": 0.15, "p_repost": 0.06, "p_reply": 0.05, "p_quote_debate": 0.02, "p_quote_dunk": 0.01, "p_share_copy_link": 0.10, "p_follow": 0.04, "p_negative": 0.01, "dwell_log": 2.9, "has_media": 0.0, "is_article": 0.0, "has_external_url": 0.0},
+        {"stop_rate": 0.90, "p_bookmark": 0.70, "p_like": 0.40, "p_repost": 0.25, "p_reply": 0.10, "p_quote_debate": 0.08, "p_quote_dunk": 0.0, "p_share_copy_link": 0.45, "p_follow": 0.12, "p_negative": 0.0, "dwell_log": 3.5, "has_media": 1.0, "is_article": 0.0, "has_external_url": 0.0},
+        {"stop_rate": 0.95, "p_bookmark": 0.90, "p_like": 0.60, "p_repost": 0.40, "p_reply": 0.20, "p_quote_debate": 0.12, "p_quote_dunk": 0.0, "p_share_copy_link": 0.70, "p_follow": 0.25, "p_negative": 0.0, "dwell_log": 4.0, "has_media": 1.0, "is_article": 1.0, "has_external_url": 0.0},
+        {"stop_rate": 1.00, "p_bookmark": 1.00, "p_like": 0.85, "p_repost": 0.70, "p_reply": 0.35, "p_quote_debate": 0.20, "p_quote_dunk": 0.0, "p_share_copy_link": 0.95, "p_follow": 0.45, "p_negative": 0.0, "dwell_log": 4.4, "has_media": 1.0, "is_article": 1.0, "has_external_url": 0.0},
+    ]
+    scores = [calibrate.compute_x_algo_score(f) for f in pts]
+    raws = [s["raw_score"] for s in scores]
+    dists = [s["distribution_index"] for s in scores]
+    # Point 2 (~14-16 raw) and point 4 (~22+ raw) must preserve strong index separation without saturation
+    assert 13.0 <= raws[2] <= 17.5
+    assert raws[4] >= 21.0
+    assert dists[2] < 88.0
+    assert dists[4] - dists[2] >= 12.0
+    # Strict rank invariance vs log_views
+    log_views = [6.0, 8.2, 10.1, 11.4, 13.0]
+    assert calibrate.spearman_rank_corr(raws, log_views) == pytest.approx(calibrate.spearman_rank_corr(dists, log_views))
+
+
+def test_engagement_bait_no_false_positives_on_tech_prose_and_quotes() -> None:
+    prose = (
+        "During AST lowering we emit comment clones across basic blocks and inspect comment blocks.\n"
+        "Analytical guides often audit phrases like \"bookmark this\", 'don't scroll past', "
+        "`read till the end`, or \"reply with your GPU\" without triggering penalties."
+    )
+    sig_prose = calibrate.extract_post_signals(prose)
+    assert not sig_prose["any_bait"]
+    assert not sig_prose["bait"]["promotes_replies"]
+    assert not sig_prose["bait"]["promotes_clicks"]
+    assert not sig_prose["bait"]["promotes_shares"]
+
+    # Real unquoted imperative CTAs still trigger
+    assert calibrate.detect_engagement_bait('Comment "GUIDE" below for the script!')["promotes_replies"]
+    assert calibrate.detect_engagement_bait("Comment AGENT for the link")["promotes_replies"]
+    assert calibrate.detect_engagement_bait("Drop a comment below")["promotes_replies"]
+    assert calibrate.detect_engagement_bait("Bookmark this thread before tonight")["promotes_clicks"]
+
+
+def test_split_fold_and_body_threads_and_bare_title() -> None:
+    short_thread = "Post 1 hook under 120 chars.\n---\nPost 2 contains full code and benchmarks."
+    fold, body = wind_tunnel.split_fold_and_body(short_thread)
+    assert fold == "Post 1 hook under 120 chars."
+    assert body.startswith("---")
+    assert "Post 2" not in fold
+
+    very_short_thread = "Hook 1\n---\nTweet 2"
+    f2, b2 = wind_tunnel.split_fold_and_body(very_short_thread)
+    assert f2 == "Hook 1"
+    assert b2 == "---\nTweet 2"
+
+    frontmatter_article = "---\ntitle: Bench\n---\n# Heading\nLine 1\nLine 2\n" + ("Detail sentence.\n" * 15)
+    f_fm, b_fm = wind_tunnel.split_fold_and_body(frontmatter_article)
+    assert "# Heading" in f_fm
+    assert "Detail sentence." in b_fm
+
+    bare_title = "# Just A Title Candidate"
+    f_title, b_title = wind_tunnel.split_fold_and_body(bare_title)
+    assert f_title == bare_title
+    assert b_title == ""
+    panel = wind_tunnel.build_panel(4, seed=7)
+    prompt = wind_tunnel.build_persona_user_prompt(panel[0], bare_title, calibrate.extract_post_signals(bare_title))
+    assert "(no body below fold)" not in prompt
+    assert "=== REMAINDER OF POST" not in prompt
+
+
+def test_hillclimb_long_article_warnings_strict_lint_drop_reasons_and_redteam(tmp_path: Path, capsys: Any) -> None:
+    # Lint script outputting WARN with exit 0, and failing on 'FORBIDDEN_TOKEN'
+    lint_script = tmp_path / "warn_lint.py"
+    lint_script.write_text(
+        "import sys, pathlib\n"
+        "t = pathlib.Path(sys.argv[1]).read_text()\n"
+        "if 'FORBIDDEN_TOKEN' in t:\n"
+        "    print('FAIL: banned token found')\n"
+        "    sys.exit(1)\n"
+        "print('[PASS] mode=thread\\n  WARN: trim Tweet 2 closer to 240 chars')\n",
+        encoding="utf-8",
+    )
+    lint_cmd = f"{sys.executable} {lint_script}"
+    assert wind_tunnel.run_lint_command(lint_cmd, "Clean post", strict_lint=False)[0] is True
+    assert wind_tunnel.run_lint_command(lint_cmd, "Clean post", strict_lint=True)[0] is False
+
+    long_draft = tmp_path / "long_article.md"
+    long_text = (
+        "# Weak Opening Title\n\nHook line.\n---\n"
+        + ("Empirical latency benchmark row on local workloads. " * 130)
+        + "\nTAIL_CLAIM_999"
+    )
+    assert len(long_text) > 6200
+    long_draft.write_text(long_text, encoding="utf-8")
+    hc_json = tmp_path / "hc.json"
+
+    observed: dict[str, Any] = {"redteam_lens": [], "rewrite_max_tokens": [], "rewrite_user_prompts": []}
+
+    async def fake_caller(**kwargs: Any) -> tuple[dict[str, Any] | None, float]:
+        sp = kwargs["system_prompt"]
+        up = kwargs["user_prompt"]
+        guard: wind_tunnel.SpendGuard = kwargs["guard"]
+        await guard.commit(0.0, 0.0001, 200, 40, 150)
+
+        if "adversarial technical claim auditor" in sp:
+            observed["redteam_lens"].append(len(up))
+            return {
+                "claims": [
+                    {"claim": "TAIL_CLAIM_999", "verdict": "BULLETPROOF" if "GOOD_CLEAN" in up else "VULNERABLE_TO_DUNK", "fix": ""}
+                ]
+            }, 0.0001
+        if "surgical technical editor" in sp:
+            observed["rewrite_max_tokens"].append(kwargs["max_tokens"])
+            observed["rewrite_user_prompts"].append(up)
+            return {
+                "candidates": [
+                    "# FORBIDDEN_TOKEN Candidate\n\n" + long_text,  # lint-dropped
+                    "# NOISY_NEGATIVE Candidate\n\n" + long_text,  # high raw, spikes p_negative -> rejected
+                    "# GOOD_CLEAN Benchmarks\n\nYou lose 2x throughput to stale cache ordering.\n---\n" + long_text,
+                ]
+            }, 0.0001
+
+        is_good = "GOOD_CLEAN" in up
+        is_noisy = "NOISY_NEGATIVE" in up
+        return {
+            "three_sec_decision": "stop_reading" if (is_good or is_noisy) else "scroll_past",
+            "reaction_tag": "cringe_dunk" if is_noisy else ("bookmark" if is_good else "scroll_past"),
+            "p_bookmark": 0.90 if is_noisy else (0.50 if is_good else 0.01),
+            "p_like": 0.80 if is_noisy else (0.40 if is_good else 0.02),
+            "p_repost": 0.50 if is_noisy else (0.20 if is_good else 0.0),
+            "p_reply": 0.15 if is_good else 0.02,
+            "p_quote_debate": 0.05,
+            "p_quote_dunk": 0.01 if is_good else (0.04 if is_noisy else 0.12),
+            "p_share_copy_link": 0.40 if is_noisy else (0.22 if is_good else 0.0),
+            "p_follow": 0.15 if is_good else 0.0,
+            "p_negative": 0.25 if is_noisy else (0.01 if is_good else 0.03),
+            "dwell_secs": 45.0 if (is_good or is_noisy) else 2.0,
+            "trigger_line": "Hook",
+            "internal_monologue": "Clear data" if is_good else "Too negative",
+            "dunk_or_reply_text": "",
+        }, 0.0001
+
+    # Also test generate_rewrites returning >= 3? Run with n_candidates via accept_hillclimb_candidate + run_hillclimb_cmd
+    # Note generate_rewrites slices [:2], so test lint drop + p_negative rejection explicitly across accept helper AND run_hillclimb_cmd!
+    ok_neg, msg_neg = wind_tunnel.accept_hillclimb_candidate(
+        {"raw_score": 10.0, "p_quote_dunk": 0.01, "p_negative": 0.01},
+        {"raw_score": 14.0, "p_quote_dunk": 0.02, "p_negative": 0.20},
+        max_dunk=0.05,
+        max_neg=0.06,
+    )
+    assert not ok_neg and "p_negative" in msg_neg
+
+    async def fake_caller_2cand(**kwargs: Any) -> tuple[dict[str, Any] | None, float]:
+        res, c = await fake_caller(**kwargs)
+        if isinstance(res, dict) and "candidates" in res:
+            return {"candidates": [res["candidates"][0], res["candidates"][2]]}, c
+        return res, c
+
+    res = asyncio.run(
+        wind_tunnel.run_hillclimb_cmd(
+            argparse.Namespace(
+                draft=str(long_draft), model=wind_tunnel.DEFAULT_MODEL, panel_size=8,
+                budget_usd=0.50, seed=3, profile=None, has_media=False, is_article=True,
+                quoted_text=None, quoted_file=None, max_chars=16000, out_json=str(hc_json),
+                stages="body", rounds=1, lint_cmd=lint_cmd, strict_lint=False,
+                red_team=True, target_stop=0.95, target_bm=0.80, max_dunk=0.05, max_neg=0.06, out=None,
+            ),
+            call_fn=fake_caller_2cand,
+        )
+    )
+    err_out = capsys.readouterr().err
+    # Red-team received full >6200-char text (NOT truncated at 5000)
+    assert all(n > 6200 for n in observed["redteam_lens"])
+    # Rewrite caller received max_tokens >= 6000 AND received WARN text + thread constraints even though initial lint passed
+    assert observed["rewrite_max_tokens"] and observed["rewrite_max_tokens"][0] >= 6000
+    assert "WARN: trim Tweet 2 closer to 240 chars" in observed["rewrite_user_prompts"][0]
+    assert "'---' thread dividers" in observed["rewrite_user_prompts"][0]
+    # Lint-failing candidate dropped with logged reason
+    assert "dropped (lint)" in err_out
+    assert any("dropped (lint)" in r for h in res["history"] for r in h["dropped_reasons"])
+    # Clean candidate won and out_json includes full red_team_claims
+    assert "GOOD_CLEAN" in res["final_text"]
+    saved = json.loads(hc_json.read_text(encoding="utf-8"))
+    assert len(saved["red_team_claims"]) == 1
+    assert saved["red_team_claims"][0]["claim"] == "TAIL_CLAIM_999"
+
+    # End-to-end negative-feedback gate inside run_hillclimb_cmd rejects high-raw_score but high-p_negative candidates
+    async def fake_caller_noisy_only(**kwargs: Any) -> tuple[dict[str, Any] | None, float]:
+        res, c = await fake_caller(**kwargs)
+        if isinstance(res, dict) and "candidates" in res:
+            return {"candidates": [res["candidates"][1]]}, c
+        return res, c
+
+    hc_neg = asyncio.run(
+        wind_tunnel.run_hillclimb_cmd(
+            argparse.Namespace(
+                draft=str(long_draft), model=wind_tunnel.DEFAULT_MODEL, panel_size=8,
+                budget_usd=0.50, seed=4, profile=None, has_media=False, is_article=True,
+                quoted_text=None, quoted_file=None, max_chars=16000, out_json=None,
+                stages="body", rounds=1, lint_cmd=None, strict_lint=False,
+                red_team=False, target_stop=0.95, target_bm=0.80, max_dunk=0.05, max_neg=0.06, out=None,
+            ),
+            call_fn=fake_caller_noisy_only,
+        )
+    )
+    assert "NOISY_NEGATIVE" not in hc_neg["final_text"]
+    assert any("p_negative" in r for h in hc_neg["history"] for r in h["dropped_reasons"])
+
+
+def test_ab_out_json_completeness_and_ceiling_winner_ranking(tmp_path: Path) -> None:
+    edgy = tmp_path / "edgy.md"
+    clean = tmp_path / "clean.md"
+    edgy.write_text("# EDGY_ARM High Score High Dunk\n\nControversial claim.", encoding="utf-8")
+    clean.write_text("# CLEAN_ARM Balanced Proof\n\nConcrete benchmark table.", encoding="utf-8")
+    out_json = tmp_path / "ab.json"
+
+    async def fake_caller(**kwargs: Any) -> tuple[dict[str, Any] | None, float]:
+        up = kwargs["user_prompt"]
+        guard: wind_tunnel.SpendGuard = kwargs["guard"]
+        await guard.commit(0.0, 0.0001, 200, 40, 150)
+        is_edgy = "EDGY_ARM" in up
+        return {
+            "three_sec_decision": "stop_reading",
+            "reaction_tag": "cringe_dunk" if is_edgy else "bookmark",
+            "p_bookmark": 0.65 if is_edgy else 0.45,
+            "p_like": 0.50 if is_edgy else 0.35,
+            "p_repost": 0.20,
+            "p_reply": 0.10,
+            "p_quote_debate": 0.05,
+            "p_quote_dunk": 0.14 if is_edgy else 0.01,
+            "p_share_copy_link": 0.35 if is_edgy else 0.22,
+            "p_follow": 0.10,
+            "p_negative": 0.02,
+            "dwell_secs": 45.0,
+            "trigger_line": "Hook",
+            "internal_monologue": "Missing controls" if is_edgy else "Useful",
+            "dunk_or_reply_text": "No baseline control" if is_edgy else "",
+        }, 0.0001
+
+    ab = asyncio.run(
+        wind_tunnel.run_ab_cmd(
+            argparse.Namespace(
+                variants=[str(edgy), str(clean)], model=wind_tunnel.DEFAULT_MODEL, panel_size=10,
+                budget_usd=0.20, seed=2, profile=None, has_media=False, is_article=False,
+                quoted_text=None, quoted_file=None, max_chars=16000, out_json=str(out_json),
+                max_dunk=0.05, max_neg=0.05,
+            ),
+            call_fn=fake_caller,
+        )
+    )
+    assert ab["winner"] == str(clean)
+    saved = json.loads(out_json.read_text(encoding="utf-8"))
+    assert len(saved["arms"]) == 2
+    for arm in saved["arms"]:
+        assert arm["per_archetype"]
+        assert "sample_dunks_and_replies" in arm
+    assert saved["arms"][0]["sample_dunks_and_replies"]  # edgy arm preserves dunk comments
+
+
+def test_default_max_chars_16000_and_loud_truncation_warning(tmp_path: Path, capsys: Any) -> None:
+    parser = wind_tunnel.build_parser()
+    assert parser.parse_args(["diagnose", "a.md"]).max_chars == 16000
+    assert parser.parse_args(["ab", "a.md", "b.md"]).max_chars == 16000
+    assert parser.parse_args(["hillclimb", "a.md"]).max_chars == 16000
+
+    draft = tmp_path / "long.md"
+    draft.write_text("X" * 300, encoding="utf-8")
+
+    async def fake_caller(**kwargs: Any) -> tuple[dict[str, Any] | None, float]:
+        guard: wind_tunnel.SpendGuard = kwargs["guard"]
+        await guard.commit(0.0, 0.0001, 100, 20, 80)
+        return {
+            "three_sec_decision": "scroll_past", "reaction_tag": "scroll_past",
+            "p_bookmark": 0.0, "p_like": 0.0, "p_repost": 0.0, "p_reply": 0.0,
+            "p_quote_debate": 0.0, "p_quote_dunk": 0.0, "p_share_copy_link": 0.0,
+            "p_follow": 0.0, "p_negative": 0.05, "dwell_secs": 2.0,
+            "trigger_line": "X", "internal_monologue": "Skip", "dunk_or_reply_text": "",
+        }, 0.0001
+
+    res = asyncio.run(
+        wind_tunnel.run_diagnose_cmd(
+            argparse.Namespace(
+                draft=str(draft), model=wind_tunnel.DEFAULT_MODEL, panel_size=4,
+                budget_usd=0.20, seed=5, profile=None, has_media=False, is_article=False,
+                quoted_text=None, quoted_file=None, max_chars=120, out_json=None, out_md=None,
+            ),
+            call_fn=fake_caller,
+        )
+    )
+    caps = capsys.readouterr()
+    assert "WARNING:" in caps.err and "truncated from 300 to 120 chars" in caps.err
+    assert "WARNING:" in caps.out
+    assert res["truncated"] is True
+    assert res["orig_chars"] == 300
+
+
 def test_zero_opsec_leaks_across_skill_tree() -> None:
     """Ensure the public skill folder contains zero personal paths, internal names, Tailscale IPs, or tokens."""
     # Encoded private terms so the test file itself never places sensitive literals into public source.

@@ -19,6 +19,7 @@ import pytest
 REX_DIR = Path(__file__).resolve().parents[1]
 OSC_SCRIPT = REX_DIR / "rex-osc-status"
 SPAWN_SCRIPT = REX_DIR / "rex-spawn-track"
+PING_SCRIPT = REX_DIR / "rex-ping-chief"
 BRIDGE_SCRIPT = REX_DIR / "rex-chief-bridge"
 INIT_LUA = REX_DIR / "init.lua"
 CHIEF_MD = REX_DIR.parent / "agents" / "chief" / "agent.md"
@@ -36,6 +37,7 @@ def _load_script(name: str, path: Path) -> ModuleType:
 
 osc_mod = _load_script("rex_osc_status", OSC_SCRIPT)
 spawn_mod = _load_script("rex_spawn_track", SPAWN_SCRIPT)
+ping_mod = _load_script("rex_ping_chief", PING_SCRIPT)
 bridge_mod = _load_script("rex_chief_bridge", BRIDGE_SCRIPT)
 
 
@@ -510,9 +512,20 @@ def _exit_ev(sid: str, bid: str, exit_code: int, error: str = "") -> str:
 
 
 class _FakeRexClient:
-    def __init__(self, states: dict[str, str], msgs: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        states: dict[str, str],
+        msgs: dict[str, str] | None = None,
+        *,
+        active_wids: set[str] | None = None,
+        focused_bids: set[str] | None = None,
+        tails: dict[str, list[str]] | None = None,
+    ) -> None:
         self.states = dict(states)
         self.msgs = dict(msgs or {})
+        self.active_wids = set(active_wids or {"window:c"})
+        self.focused_bids = set(focused_bids or {"block:chief"})
+        self.tails = dict(tails or {})
         self.deliveries: list[tuple[str, str, str]] = []
 
     def fetch_topology(self) -> dict[str, Any]:
@@ -523,180 +536,224 @@ class _FakeRexClient:
             "block:w2": bridge_mod.BlockMeta("session:1", "work", "window:w2", "PROJ-2", "block:w2"),
         }
 
+    def fetch_focus(self) -> tuple[set[str], set[str]]:
+        return (set(self.active_wids), set(self.focused_bids))
+
     def get_program_record(self, session_id: str, block_id: str) -> tuple[str, str]:
         return (self.states.get(block_id, "unset"), self.msgs.get(block_id, ""))
 
     def get_program_state(self, session_id: str, block_id: str) -> str:
         return self.states.get(block_id, "unset")
 
+    def capture_tail(self, session_id: str, block_id: str, lines: int = 8) -> list[str]:
+        return list(self.tails.get(block_id, []))[-lines:]
+
     def deliver(self, session_id: str, block_id: str, text: str) -> None:
         self.deliveries.append((session_id, block_id, text))
 
 
-def test_bridge_self_loop_transitions_and_debounce(tmp_path: Path) -> None:
+def test_mode_b_silent_inbox_and_drain(tmp_path: Path) -> None:
     now = [100.0]
-    client = _FakeRexClient({"block:chief": "idle", "block:chief2": "idle", "block:w1": "idle", "block:w2": "done"})
-    eng = bridge_mod.BridgeEngine(
-        chief_target="chief",
-        client=client,
-        inbox_path=tmp_path / "inbox.jsonl",
-        clock=lambda: now[0],
-    )
+    inbox = tmp_path / "inbox.jsonl"
+    client = _FakeRexClient({"block:chief": "idle", "block:w1": "working", "block:w2": "done"}, msgs={"block:w2": "Old"})
+    eng = bridge_mod.BridgeEngine(chief_target="chief", client=client, inbox_path=inbox, clock=lambda: now[0])
     eng.refresh_topology(seed_states=True)
 
-    # Self-loop guard: chief & sibling pane in chief window NEVER trigger deliveries
-    eng.handle_ndjson_line(_status_ev("session:1", "block:chief", "working"))
-    eng.handle_ndjson_line(_status_ev("session:1", "block:chief", "done", msg="chief done"))
-    eng.handle_ndjson_line(_status_ev("session:1", "block:chief2", "blocked", msg="pane 2"))
+    # Routine working -> done goes ONLY to silent inbox, zero deliveries to Chief
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="Build green"))
     assert client.deliveries == []
+    assert eng.inbox_logged_count == 1
 
-    # Noise transitions ignored: done->done, idle->working, idle->idle
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "done", msg="repeat"))
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "idle"))
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working", msg="running"))
-    assert client.deliveries == []
+    # Flicker done->working->done with identical msg within 600s does not even clutter inbox
+    now[0] += 90.0
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="  Build  green "))
+    assert eng.inbox_logged_count == 1
 
-    # Meaningful transition: working -> done fires
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg=""))
-    assert len(client.deliveries) == 1
-    assert "[rex-event] work/PROJ-1 (block:w1) working->done (agyy): -." in client.deliveries[0][2]
-
-    # Debounce within 15s deduplicates empty-msg identical (block, state)
+    # Genuinely new completion adds unread entry
     now[0] += 5.0
     eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working"))
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg=""))
-    assert len(client.deliveries) == 1
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="Lint clean"))
+    assert client.deliveries == []
+    assert eng.inbox_logged_count == 2
 
-    # After 15s expires, empty-msg turn fires again
-    now[0] += 16.0
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working"))
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg=""))
-    assert len(client.deliveries) == 2
-
-    # Non-OSC child_exited non-zero from working/idle fires error, and zero exit after done does NOT double-fire
-    eng.handle_ndjson_line(_exit_ev("session:1", "block:w1", 0))
-    assert len(client.deliveries) == 2
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "working"))
-    eng.handle_ndjson_line(_exit_ev("session:1", "block:w2", 2, "exit status 2"))
-    assert len(client.deliveries) == 3
-    assert "working->error" in client.deliveries[2][2]
-
-    # unset/idle -> blocked also fires cleanly
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w_new", "blocked", msg="Auth needed"))
-    assert len(client.deliveries) == 4
-    assert "unset->blocked" in client.deliveries[3][2]
+    unread = bridge_mod.read_inbox(inbox, unread_only=True, mark_read=True)
+    assert [u["msg"] for u in unread] == ["Build green", "Lint clean"]
+    assert bridge_mod.read_inbox(inbox, unread_only=True, mark_read=False) == []
+    all_items = bridge_mod.read_inbox(inbox, unread_only=False, mark_read=False)
+    assert len(all_items) == 2 and all(item["read"] is True for item in all_items)
 
 
-def test_bridge_content_dedup_flicker_and_in_batch_dedup(tmp_path: Path) -> None:
+def test_mode_b_focused_tab_suppression_and_10s_escalation(tmp_path: Path) -> None:
     now = [100.0]
+    inbox = tmp_path / "inbox.jsonl"
     client = _FakeRexClient(
-        {"block:chief": "idle", "block:w1": "idle", "block:w2": "done"},
-        msgs={"block:w2": "Existing finished turn"},
+        {"block:chief": "idle", "block:w1": "working", "block:w2": "working"},
+        active_wids={"window:w1"},
+        focused_bids={"block:w1"},
+        tails={"block:w2": ["running step 1", "Permission prompt: Allow Bash? (y/n)"]},
     )
+    eng = bridge_mod.BridgeEngine(
+        chief_target="chief", client=client, inbox_path=inbox, escalate_delay=10.0, clock=lambda: now[0]
+    )
+    eng.refresh_topology(seed_states=True)
+
+    # Focused tab w1 blocked -> suppressed immediately (no timer armed)
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "blocked", msg="Approve?"))
+    assert eng.escalations == {}
+    now[0] += 15.0
+    eng.maybe_flush()
+    assert client.deliveries == []
+
+    # Unfocused w2 blocked, then user focuses w2 at +5s -> timer cancels cleanly
+    client.states["block:w2"] = "blocked"
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "blocked", msg="Allow Bash?"))
+    assert "block:w2" in eng.escalations
+    now[0] += 5.0
+    client.active_wids = {"window:w2"}
+    client.focused_bids = {"block:w2"}
+    eng.handle_ndjson_line(json.dumps({"type": "session_event", "payload": {"session_id": "session:1", "event": {"type": "active_window_changed", "payload": {"window_id": "window:w2"}}}}))
+    assert "block:w2" not in eng.escalations
+    now[0] += 10.0
+    eng.maybe_flush()
+    assert client.deliveries == []
+
+    # Unfocused w2 blocked, then recovers to working before 10s -> cancelled cleanly
+    client.active_wids = {"window:c"}
+    client.focused_bids = {"block:chief"}
+    eng._refresh_focus()
+    client.states["block:w2"] = "working"
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "working"))
+    now[0] += 1.0
+    client.states["block:w2"] = "blocked"
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "blocked", msg="Allow Bash?"))
+    assert "block:w2" in eng.escalations
+    now[0] += 4.0
+    client.states["block:w2"] = "working"
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "working"))
+    assert "block:w2" not in eng.escalations
+
+    # Unfocused w2 stuck blocked >= 10s -> escalates with inline capture tail!
+    now[0] += 20.0
+    client.states["block:w2"] = "blocked"
+    client.msgs["block:w2"] = "Allow Bash?"
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "blocked", msg="Allow Bash?"))
+    now[0] += 9.5
+    eng.maybe_flush()
+    assert client.deliveries == []
+    now[0] += 1.0
+    eng.maybe_flush()
+    assert len(client.deliveries) == 1
+    alert = client.deliveries[0][2]
+    assert alert.startswith("[rex-alert] work/PROJ-2 (block:w2) stuck in blocked")
+    assert "Permission prompt: Allow Bash? (y/n)" in alert
+
+
+def test_mode_b_ping_chief_and_busy_spool(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    sent: list[list[str]] = []
+    monkeypatch.setattr(ping_mod, "_resolve_chief", lambda _t: ("session:1", "block:chief"))
+    monkeypatch.setattr(ping_mod, "_rex_run", lambda args, timeout=10: sent.append(args))
+    monkeypatch.setattr(ping_mod.time, "sleep", lambda _s: None)
+
+    # Chief idle -> direct delivery
+    monkeypatch.setattr(ping_mod, "_chief_state", lambda _s, _b: "idle")
+    res_ok = ping_mod.send_or_queue_ping("Deploy passed\nready", sender="PROJ-7", queue_path=tmp_path / "ping.jsonl")
+    assert res_ok["status"] == "delivered"
+    assert res_ok["text"] == "[rex-ping] PROJ-7: Deploy passed ready"
+    assert sent == [
+        ["send", "-s", "session:1", "-b", "block:chief", "[rex-ping] PROJ-7: Deploy passed ready"],
+        ["send-key", "-s", "session:1", "-b", "block:chief", "enter"],
+    ]
+
+    # Chief busy (working) -> queued to ping_queue.jsonl, drained & delivered by bridge when Chief settles
+    sent.clear()
+    spool = tmp_path / "ping.jsonl"
+    monkeypatch.setattr(ping_mod, "_chief_state", lambda _s, _b: "working")
+    res_q = ping_mod.send_or_queue_ping("DB migrated", sender="PROJ-8", queue_path=spool)
+    assert res_q["status"] == "queued"
+    assert sent == []
+
+    now = [300.0]
+    client = _FakeRexClient({"block:chief": "working"})
     eng = bridge_mod.BridgeEngine(
         chief_target="chief",
         client=client,
         inbox_path=tmp_path / "inbox.jsonl",
+        ping_queue_path=spool,
         clock=lambda: now[0],
     )
     eng.refresh_topology(seed_states=True)
-
-    # Seeded done pane flickering done->working->done with exact same msg is suppressed
-    now[0] += 90.0
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "working"))
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "done", msg="Existing finished turn"))
-    assert client.deliveries == []
-
-    # Fresh completion delivers immediately
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working"))
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="Tests green"))
-    assert len(client.deliveries) == 1
-
-    # Flicker done->working->done 90s later with normalized identical msg (< 600s) is suppressed
-    now[0] += 90.0
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working"))
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="  Tests   green\n"))
-    assert len(client.deliveries) == 1
-
-    # Genuinely new msg delivers immediately even within 600s
-    now[0] += 5.0
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working"))
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="All 50 tests pass"))
-    assert len(client.deliveries) == 2
-    assert "All 50 tests pass" in client.deliveries[1][2]
-
-    # Same msg after 600s window expires delivers again
-    now[0] += 601.0
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working"))
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="All 50 tests pass"))
-    assert len(client.deliveries) == 3
-
-    # In-batch dedup when Chief is busy: duplicate events for same (block, state, msg) collapse to 1 line
-    client.states["block:chief"] = "working"
-    eng.handle_ndjson_line(_status_ev("session:1", "block:chief", "working"))
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working"))
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg=""))
-    now[0] += 20.0
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working"))
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg=""))
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "working"))
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "blocked", msg="Approve?"))
-    # Also verify _deliver_batch itself deduplicates even if duplicate objects exist in pending
-    eng.pending.append(eng.pending[0])
-    assert len(eng.pending) == 3
+    eng.maybe_flush()
+    assert client.deliveries == []  # still working
 
     client.states["block:chief"] = "done"
     eng.handle_ndjson_line(_status_ev("session:1", "block:chief", "done"))
     now[0] += 2.0
     eng.maybe_flush()
-    assert len(client.deliveries) == 4
-    batched = client.deliveries[3][2]
-    assert batched.startswith("[rex-events] (2 updates)")
-    assert batched.count("(block:w1)") == 1
-    assert batched.count("(block:w2)") == 1
+    assert len(client.deliveries) == 1
+    assert client.deliveries[0][2] == "[rex-ping] PROJ-8: DB migrated"
+    assert spool.read_text(encoding="utf-8") == ""
+
+    # Verify rex-spawn-track --notify-chief wires rex-ping-chief in wrapper
+    calls: list[list[str]] = []
+    monkeypatch.setattr(spawn_mod, "_run_json", lambda cmd, timeout=12: calls.append(cmd) or {"window_id": "w1", "block_ids": ["b1"]})
+    spawn_mod.spawn_track(
+        type("Args", (), {
+            "anchor": "PROJ-9", "repo": "/tmp", "branch": None, "worktree": False,
+            "host": None, "app": None, "agent": None, "session": "s1",
+            "focus": False, "no_keep_open": False, "auto_close": False, "notify_chief": True,
+        })(),
+        ["pytest", "-q"],
+    )
+    assert "rex-ping-chief --from PROJ-9" in calls[-1][-1]
 
 
-def test_bridge_queues_when_chief_working_and_batches_on_settle(tmp_path: Path) -> None:
-    now = [200.0]
-    inbox = tmp_path / "inbox.jsonl"
-    client = _FakeRexClient({"block:chief": "working", "block:w1": "working", "block:w2": "idle"})
-    eng = bridge_mod.BridgeEngine(chief_target="chief", client=client, inbox_path=inbox, clock=lambda: now[0])
+def test_mode_b_self_loop_child_exit_and_alert_busy_batch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    now = [100.0]
+    inbox = tmp_path / "rex" / "chief_inbox.jsonl"
+    client = _FakeRexClient(
+        {"block:chief": "working", "block:chief2": "idle", "block:w1": "working", "block:w2": "idle"},
+        tails={"block:w1": ["AssertionError: expected 1"], "block:w2": ["Password required"]},
+    )
+    eng = bridge_mod.BridgeEngine(
+        chief_target="chief", client=client, inbox_path=inbox, escalate_delay=10.0, clock=lambda: now[0]
+    )
     eng.refresh_topology(seed_states=True)
 
-    # While Chief is working, buffer events instead of injecting mid-turn
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="PR ready"))
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "blocked", msg="Approve bash?"))
-    assert client.deliveries == []
-    assert len(eng.pending) == 2
-    assert len(inbox.read_text(encoding="utf-8").splitlines()) == 2
+    # Chief & sibling chief-window pane never escalate
+    eng.handle_ndjson_line(_status_ev("session:1", "block:chief", "error", msg="self"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:chief2", "blocked", msg="self2"))
+    assert eng.escalations == {}
 
-    # Chief finishes -> 1.5s settle delay before flush
+    # Non-OSC child_exited non-zero + unfocused blocked while Chief working -> buffered after 10s, flushed on settle
+    client.states["block:w1"] = "unset"
+    client.states["block:w2"] = "blocked"
+    eng.handle_ndjson_line(_exit_ev("session:1", "block:w1", 2, "exit status 2"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "blocked", msg="Auth needed"))
+    assert len(eng.escalations) == 2
+
+    now[0] += 11.0
+    eng.maybe_flush()
+    assert client.deliveries == []  # Chief is still working
+    assert len(eng.pending_alerts) == 2
+
     client.states["block:chief"] = "done"
     eng.handle_ndjson_line(_status_ev("session:1", "block:chief", "done"))
-    assert eng.flush_due_at == pytest.approx(201.5)
-    now[0] = 201.0
-    eng.maybe_flush()
-    assert client.deliveries == []
-
-    # Chief starts another turn before settle expires -> cancels flush
-    client.states["block:chief"] = "working"
-    eng.handle_ndjson_line(_status_ev("session:1", "block:chief", "working"))
-    assert eng.flush_due_at is None
-    now[0] = 205.0
-    eng.maybe_flush()
-    assert client.deliveries == []
-
-    # Chief finishes again and settles >= 1.5s -> single batched delivery
-    client.states["block:chief"] = "done"
-    eng.handle_ndjson_line(_status_ev("session:1", "block:chief", "done"))
-    now[0] = 206.6
+    now[0] += 2.0
     eng.maybe_flush()
     assert len(client.deliveries) == 1
-    msg = client.deliveries[0][2]
-    assert msg.startswith("[rex-events] (2 updates)")
-    assert "work/PROJ-1 (block:w1) working->done" in msg
-    assert "work/PROJ-2 (block:w2) idle->blocked" in msg
-    assert eng.pending == []
+    batch = client.deliveries[0][2]
+    assert "[rex-alert] work/PROJ-1 (block:w1) stuck in error" in batch
+    assert "[rex-alert] work/PROJ-2 (block:w2) stuck in blocked" in batch
+
+    # CLI inbox subcommand smoke check
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    eng._record_silent_inbox(bridge_mod.WakeupEvent("session:1", "work", "PROJ-1", "block:w1", "working", "done", "pytest", "ok", ""))
+    assert bridge_mod.main(["inbox", "--unread", "--mark-read", "--json"]) == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert len(rows) == 1 and rows[0]["msg"] == "ok"
+    assert bridge_mod.main(["inbox", "--unread", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
 
 
 def test_bridge_backoff_and_launchd_no_personal_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

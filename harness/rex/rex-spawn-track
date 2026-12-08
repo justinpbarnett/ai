@@ -98,6 +98,14 @@ def _remote_shell_path(raw: str) -> str:
     return shlex.quote(raw)
 
 
+def _ping_snippet(anchor: str, msg: str, *, shell_msg_expr: str | None = None) -> str:
+    arg = shell_msg_expr if shell_msg_expr else shlex.quote(msg)
+    return (
+        f"if command -v rex-ping-chief >/dev/null 2>&1; then "
+        f"rex-ping-chief --from {shlex.quote(anchor)} {arg} >/dev/null 2>&1 || true; fi"
+    )
+
+
 def build_wrapped_shell(
     cmd: list[str],
     *,
@@ -105,6 +113,7 @@ def build_wrapped_shell(
     app: str,
     remote_worktree: tuple[str, str, str] | None = None,
     auto_close: bool = False,
+    notify_chief: bool = False,
 ) -> str:
     """Build POSIX wrapper script that emits working/done/error OSC 7501 around CMD."""
     parts: list[str] = []
@@ -123,6 +132,9 @@ def build_wrapped_shell(
         parts.append(f"{shlex.join(cmd)}; rc=$?")
         done_cmd = _osc_snippet("done", app, anchor, "Completed (exit 0)")
         err_cmd = _osc_snippet("error", app, anchor, "Command failed", shell_msg_expr='"Failed (exit $rc)"')
+        if notify_chief:
+            done_cmd += "; " + _ping_snippet(anchor, "Completed (exit 0)")
+            err_cmd += "; " + _ping_snippet(anchor, "Failed", shell_msg_expr='"Failed (exit $rc)"')
         hold = ' && printf "\\n[glassbox] Failed (exit %s) — press Enter to close\\n" "$rc" && { read -r _ </dev/tty 2>/dev/null || sleep 86400; }' if auto_close else ""
         parts.append(f'if [ "$rc" -eq 0 ]; then {done_cmd}; else {err_cmd}{hold}; fi')
         parts.append('exit "$rc"')
@@ -173,11 +185,14 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
     if not args.focus:
         rex_args += ["--focus=false"]
     auto_close = bool(getattr(args, "auto_close", False))
+    notify_chief = bool(getattr(args, "notify_chief", False))
     if cmd and not args.no_keep_open and not auto_close:
         rex_args += ["--keep-open"]
     rex_args += ["--json"]
     if cmd or remote_wt:
-        wrapper = build_wrapped_shell(cmd, anchor=anchor, app=app, remote_worktree=remote_wt, auto_close=auto_close)
+        wrapper = build_wrapped_shell(
+            cmd, anchor=anchor, app=app, remote_worktree=remote_wt, auto_close=auto_close, notify_chief=notify_chief
+        )
         rex_args += ["--", "/bin/sh", "-c", wrapper]
 
     created = _run_json(rex_args, timeout=20)
@@ -456,6 +471,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--focus", action="store_true", help="Focus the newly opened window.")
     parser.add_argument("--no-keep-open", action="store_true", help="Close window when command exits.")
     parser.add_argument("--auto-close", action="store_true", help="Close window automatically on exit 0; keep open on non-zero error.")
+    parser.add_argument("--notify-chief", action="store_true", help="Explicitly ping Chief via rex-ping-chief when command exits.")
     parser.add_argument("--peek", metavar="BLOCK_OR_WINDOW", help="Summarize live pane output, status, and process.")
     parser.add_argument("--lines", type=int, default=35, help="Tail lines for --peek.")
     parser.add_argument("--steer", nargs=2, metavar=("TARGET", "MESSAGE"), help="Send turn-boundary-safe steering message.")

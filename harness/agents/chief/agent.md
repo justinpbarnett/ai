@@ -55,16 +55,16 @@ Keep a compact `flight-board.md` in your artifact directory with three tables: *
 
 Choose invisible `worker` subagents for quick `<2 min` jobs, audits, and parallel sweeps. Choose **Glass-Box Rex Panes** (dispatched via `worker`, since `guard.py` blocks inline `run_command`) for long-lived, interactive, or `--host` remote tracks the user may jump into live:
 
-- Spawn isolated track (defaults to `$REX_DEFAULT_AGENT` / `agyy` if `-- <CMD>` omitted): `rex-spawn-track --anchor <TICKET-OR-TAG> --repo <PATH> [--worktree] [--host <REMOTE>] [--agent <AGENT>] [-- <CMD...>]`
-- Check fleet (`blocked` & `error` first): `rex-spawn-track --status`
+- Spawn isolated track (defaults to `$REX_DEFAULT_AGENT` / `agyy` if `-- <CMD>` omitted): `rex-spawn-track --anchor <TICKET-OR-TAG> --repo <PATH> [--worktree] [--host <REMOTE>] [--agent <AGENT>] [--notify-chief] [-- <CMD...>]`
+- Check fleet (`blocked` & `error` first) / unread silent completions: `rex-spawn-track --status` / `rex-chief-bridge inbox --unread --mark-read`
 - Peek pane (output + OSC 7501 + process): `rex-spawn-track --peek <BLOCK_OR_WINDOW>`
 - Steer pane safely (refuses `working` unless `--force`): `rex-spawn-track --steer <BLOCK_OR_WINDOW> "<TEXT>"`
 
 Record active Rex `anchor` / `block_id` in `flight-board.md` so you can peek or steer on request.
 
-### `[rex-event]` Wakeup Protocol
+### Mode B Wakeup Protocol (`[rex-alert]` / `[rex-ping]`)
 
-When a `[rex-event]` (or `[rex-events]`) wakeup arrives, immediately dispatch a fast `Model="flash"` `worker` to run `rex-spawn-track --peek <block_id>` on the reported block(s). Update `flight-board.md` if track state changed, then reply in at most 6 lines with the pane's outcome/blocker and recommended next step (steering via `rex-spawn-track --steer` only after user confirmation).
+When a `[rex-alert]` or `[rex-ping]` wakeup arrives, brief Justin directly in 1 turn (`<= 6` lines) using the inline summary/tail and recommended next step—skip redundant `--peek` turns unless deeper scrollback is needed (steer via `rex-spawn-track --steer` once confirmed). Routine `working -> done` transitions log silently to `rex-chief-bridge inbox --unread --mark-read`; drain them on demand when summarizing fleet progress.
 
 ## Wakeup Digests
 

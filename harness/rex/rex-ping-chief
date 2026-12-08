@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Explicitly ping Chief from any Rex pane or script (`[rex-ping]`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+SEND_ENTER_DELAY = 0.15
+
+
+def _state_dir() -> Path:
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    path = Path(base) / "rex"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _rex_bin() -> str:
+    found = shutil.which("rex")
+    if found:
+        return found
+    mac_bundled = Path.home() / "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+    return str(mac_bundled) if mac_bundled.exists() else "rex"
+
+
+def _rex_json(args: list[str], *, timeout: int = 10) -> Any:
+    proc = subprocess.run([_rex_bin(), *args], text=True, capture_output=True, timeout=timeout, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"rex {' '.join(args)} failed")
+    return json.loads(proc.stdout) if proc.stdout.strip() else {}
+
+
+def _rex_run(args: list[str], *, timeout: int = 10) -> None:
+    proc = subprocess.run([_rex_bin(), *args], text=True, capture_output=True, timeout=timeout, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"rex {' '.join(args)} failed")
+
+
+def _resolve_chief(chief_target: str) -> tuple[str, str]:
+    want = chief_target.strip().lower() or "chief"
+    sessions = _rex_json(["ls", "--json"]).get("sessions") or []
+    partial: tuple[str, str] | None = None
+    for sess in sessions:
+        sid = str(sess["session_id"])
+        view = _rex_json(["session", "inspect", sid, "--json"])
+        for win in view.get("windows") or []:
+            wl = str(win.get("label") or "").lower()
+            blocks = [b for layer in (win.get("layers") or []) for b in (layer.get("blocks") or [])]
+            bid = str(win.get("focused_block_id") or (blocks[0]["block_id"] if blocks else ""))
+            if not bid:
+                continue
+            if want.startswith("block:") and any(str(b.get("block_id")) == chief_target for b in blocks):
+                return (sid, chief_target)
+            if wl == want:
+                return (sid, bid)
+            if want in wl and partial is None:
+                partial = (sid, bid)
+    if partial:
+        return partial
+    raise RuntimeError(f"Chief window not found: {chief_target}")
+
+
+def _chief_state(session_id: str, block_id: str) -> str:
+    ps = _rex_json(["block", "call", "-s", session_id, "-b", block_id, "program_status"])
+    records = ps.get("records") or []
+    if not records:
+        return "unset"
+    rank = {"blocked": 0, "error": 1, "done": 2, "working": 3, "idle": 4}
+    return str(min(records, key=lambda r: rank.get(str(r.get("state") or ""), 5)).get("state") or "idle")
+
+
+def _default_from_label() -> str:
+    env_from = os.environ.get("REX_PING_FROM", "").strip()
+    if env_from:
+        return env_from
+    caller = os.environ.get("REX_BLOCK", "")
+    if caller:
+        try:
+            sessions = _rex_json(["ls", "--json"]).get("sessions") or []
+            for sess in sessions:
+                view = _rex_json(["session", "inspect", str(sess["session_id"]), "--json"])
+                for win in view.get("windows") or []:
+                    for layer in win.get("layers") or []:
+                        if any(str(b.get("block_id")) == caller for b in (layer.get("blocks") or [])):
+                            return str(win.get("label") or Path.cwd().name or "track")
+        except Exception:
+            pass
+    return Path.cwd().name or "track"
+
+
+def send_or_queue_ping(
+    summary: str,
+    *,
+    sender: str | None = None,
+    chief_target: str | None = None,
+    force: bool = False,
+    queue_path: Path | None = None,
+) -> dict[str, Any]:
+    """Deliver `[rex-ping] <label>: <summary>` or queue safely if Chief is busy."""
+    clean_summary = " ".join(summary.split())
+    if not clean_summary:
+        raise ValueError("Summary must not be empty.")
+    label = " ".join((sender or _default_from_label()).split()) or "track"
+    target = (chief_target or os.environ.get("REX_CHIEF_WINDOW") or "chief").strip() or "chief"
+    text = f"[rex-ping] {label}: {clean_summary}"
+
+    sid, bid = _resolve_chief(target)
+    state = _chief_state(sid, bid)
+    if state == "working" and not force:
+        spool = queue_path or (_state_dir() / "ping_queue.jsonl")
+        spool.parent.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "label": label,
+            "summary": clean_summary,
+            "text": text,
+            "block_id": os.environ.get("REX_BLOCK", ""),
+        }
+        with spool.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\n")
+        return {"status": "queued", "chief_block_id": bid, "chief_state": state, "text": text, "queue_path": str(spool)}
+
+    _rex_run(["send", "-s", sid, "-b", bid, text])
+    time.sleep(SEND_ENTER_DELAY)
+    _rex_run(["send-key", "-s", sid, "-b", bid, "enter"])
+    return {"status": "delivered", "chief_block_id": bid, "chief_state": state, "text": text}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Send an explicit 1-line wakeup ping to Chief.")
+    parser.add_argument("summary", help="One-line summary to send to Chief.")
+    parser.add_argument("--from", dest="sender", help="Source label (defaults to window label or cwd).")
+    parser.add_argument("--chief", help="Chief window/block target (default $REX_CHIEF_WINDOW / chief).")
+    parser.add_argument("--force", action="store_true", help="Send immediately even if Chief is working.")
+    parser.add_argument("--json", action="store_true", help="Print JSON result.")
+    args = parser.parse_args(argv)
+
+    res = send_or_queue_ping(args.summary, sender=args.sender, chief_target=args.chief, force=args.force)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"[{res['status'].upper()}] -> {res['chief_block_id']}: {res['text']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

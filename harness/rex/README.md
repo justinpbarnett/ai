@@ -8,7 +8,8 @@ Zero-bloat, native Rex terminal orchestration for multi-track agent workflows. N
 | --- | --- | --- |
 | OSC 7501 emitter | `harness/rex/rex-osc-status` | `~/.local/bin/rex-osc-status` |
 | Track spawner / fleet CLI | `harness/rex/rex-spawn-track` | `~/.local/bin/rex-spawn-track` |
-| Event-driven Chief bridge | `harness/rex/rex-chief-bridge` | `~/.local/bin/rex-chief-bridge` |
+| Explicit Chief ping CLI | `harness/rex/rex-ping-chief` | `~/.local/bin/rex-ping-chief` |
+| Mode B Chief bridge | `harness/rex/rex-chief-bridge` | `~/.local/bin/rex-chief-bridge` |
 | Rex config + actions + binds | `harness/rex/init.lua` | `~/.config/rex/init.lua` |
 | Chief orchestration instructions | `harness/agents/chief/agent.md` | `~/.gemini/config/agents/chief/agent.md` |
 
@@ -78,15 +79,21 @@ rex-osc-status --clear
 - `REX_DEFAULT_AGENT`: default interactive agent for `rex-spawn-track` when no command follows `--` (default: `agyy` → `agy --dangerously-skip-permissions`).
 - `REX_REMOTE_HOSTS`: comma- or space-separated remote Rex host labels included by `rex-spawn-track --status`.
 
-### 5. Chief Auto-Wakeup Bridge (`rex-chief-bridge`)
+### 5. Mode B Bridge (`rex-chief-bridge`) & Explicit Pings (`rex-ping-chief`)
 
-Streams `rex events --all --json` and sends a compact `[rex-event]` wakeup into `$REX_CHIEF_WINDOW` whenever any non-chief pane transitions `working -> done|blocked|error` or `unset|idle -> blocked|error` (buffering in `~/.local/state/rex/chief_inbox.jsonl` if Chief is `working` and flushing in a single batch once Chief settles):
+Streams `rex events --all --json` with **Smart Escalation + Silent Inbox**:
+- **Routine `working -> done`**: logged silently to `~/.local/state/rex/chief_inbox.jsonl` (zero chat clutter).
+- **Focused tab**: never auto-escalated while you are viewing it.
+- **Unfocused `blocked` / `error` > 10s** (`--escalate-delay 10`): captures the last ~8 non-empty lines inline and sends one self-contained `[rex-alert]` to `$REX_CHIEF_WINDOW` (cancelled if resolved or focused within 10s; queued if Chief is `working`).
+- **Explicit opt-in (`rex-ping-chief` / `--notify-chief`)**: sends `[rex-ping] <label>: <summary>` straight to Chief (or queues safely when Chief is `working`).
 
 ```sh
-rex-chief-bridge start            # start detached daemon (PID/log in ~/.local/state/rex/)
-rex-chief-bridge status           # show live PID, chief block, tracked panes, delivered count
-rex-chief-bridge stop             # stop daemon cleanly
-rex-chief-bridge install-launchd  # write ~/Library/LaunchAgents/com.rex.chief-bridge.plist (--load to activate)
+rex-chief-bridge start                       # start Mode B daemon
+rex-chief-bridge status                      # live PID, mode, focus, escalations, unread inbox count
+rex-chief-bridge inbox --unread --mark-read  # drain silent completions on demand
+rex-ping-chief --from PROJ-123 "Tests green" # explicit 1-line wakeup to Chief
+rex-spawn-track --anchor PROJ-123 --notify-chief -- pytest -q
+rex-chief-bridge install-launchd --load      # persistent macOS LaunchAgent
 ```
 
 ### 6. Attention Log (`attention.jsonl`)

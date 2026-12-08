@@ -149,6 +149,126 @@ rex.bind("cmd+shift+r", "client.tab.rename")
 -- =============================================================================
 
 local GB_RANK = { blocked = 1, error = 2, done = 3, working = 4, idle = 5 }
+local GB_STATE_TAG = { blocked = "BLOCKED", error = "ERROR", done = "DONE", working = "WORK", idle = "IDLE" }
+local GB_GENERIC_LABELS = {
+  shell = true, zsh = true, ["-zsh"] = true, bash = true, ["-bash"] = true, sh = true,
+  fish = true, nu = true, login = true, cat = true, node = true, python = true, python3 = true,
+  antigravity = true, agy = true, agyy = true, claude = true, ["claude-code"] = true,
+  codex = true, gemini = true, opencode = true, pi = true, working = true, done = true,
+  idle = true, blocked = true, error = true, ok = true, ready = true, pane = true, terminal = true,
+}
+
+local function gb_trim(s)
+  return (tostring(s or "")):gsub("^%s+", ""):gsub("%s+$", "")
+end
+
+local function gb_clean_text(s)
+  local txt = tostring(s or ""):gsub("[\r\n\t]+", " ")
+  txt = txt:gsub("%[([^%]]+)%]%([^%)]+%)", "%1")
+  txt = txt:gsub("%*%*", ""):gsub("__", ""):gsub("`", "")
+  return gb_trim(txt:gsub("%s+", " "))
+end
+
+local function gb_truncate(s, max_chars)
+  local str = tostring(s or "")
+  if max_chars <= 0 then return "" end
+  local count, cut = 0, nil
+  for i = 1, #str do
+    local b = string.byte(str, i)
+    if b < 128 or b >= 192 then
+      count = count + 1
+      if count == max_chars then cut = i end
+      if count > max_chars then
+        return gb_trim(str:sub(1, math.max(0, (cut or i) - 1))) .. "…"
+      end
+    end
+  end
+  return str
+end
+
+local function gb_is_generic(s, tab_name, app)
+  local low = gb_trim(s):lower()
+  if low == "" or GB_GENERIC_LABELS[low] then return true end
+  if tab_name and tab_name ~= "" and low == gb_trim(tab_name):lower() then return true end
+  local prefix, rest = low:match("^([^:]+):%s*(.+)$")
+  if prefix and rest then
+    local app_low = gb_trim(app):lower()
+    if (GB_GENERIC_LABELS[prefix] or (app_low ~= "" and prefix == app_low))
+      and (GB_GENERIC_LABELS[rest] or rest == prefix) then
+      return true
+    end
+  end
+  return false
+end
+
+local function gb_short_cwd(raw, home)
+  local p = gb_trim(raw)
+  if p == "" then return "" end
+  if p:sub(1, 7) == "file://" then
+    p = p:gsub("^file://[^/]*", "")
+    p = p:gsub("%%20", " ")
+  end
+  p = p:gsub("/+$", "")
+  if p == "" then return "/" end
+  local wt = p:match("([^/]+%.worktrees/[^/]+)$")
+  if wt then return wt end
+  local h = gb_trim(home):gsub("/+$", "")
+  if h == "" then h = gb_trim(os.getenv("HOME")):gsub("/+$", "") end
+  if h ~= "" then
+    if p == h then return "~" end
+    if p:sub(1, #h + 1) == h .. "/" then p = "~" .. p:sub(#h + 1) end
+  end
+  local a, b = p:match("([^/]+)/([^/]+)$")
+  if a and b and a ~= "~" then return a .. "/" .. b end
+  return p
+end
+
+local function gb_last_terminal_line(session_id, block_id, tab_name, app)
+  local fmt = rex.call("block.method", {
+    session_id = session_id, block_id = block_id, method = "format",
+    args = { format = "text", trim = true, unwrap = true, max_bytes = 4096 },
+  })
+  local text = (type(fmt) == "table" and fmt.content) or ""
+  if type(fmt) == "table" and fmt.id ~= nil and type(fmt.total) == "number" and fmt.total > 4096 then
+    local blob = rex.call("block.method", {
+      session_id = session_id, block_id = block_id, method = "blob_read",
+      args = { id = fmt.id, offset = math.max(0, fmt.total - 4096), max_bytes = 4096 },
+    })
+    if type(blob) == "table" and type(blob.data) == "string" and blob.data ~= "" then text = blob.data end
+  end
+  local lines = {}
+  for ln in tostring(text):gmatch("[^\r\n]+") do table.insert(lines, ln) end
+  for i = #lines, 1, -1 do
+    local cleaned = gb_clean_text(lines[i]):gsub("^[•●○>%-%*]%s*", "")
+    if cleaned:match("%w") and not cleaned:lower():match("^%? for shortcuts")
+      and not gb_is_generic(cleaned, tab_name, app) then
+      return cleaned
+    end
+  end
+  return ""
+end
+
+local function gb_pick_subheading(p, tab_name, fetch_line)
+  local msg = gb_clean_text(p.msg)
+  if not gb_is_generic(msg, tab_name, p.app) then return msg end
+  for _, cand in ipairs({ p.status_title, p.term_title }) do
+    local cleaned = gb_clean_text(cand)
+    if not gb_is_generic(cleaned, tab_name, p.app) then return cleaned end
+  end
+  local short_dir = gb_short_cwd(p.cwd, p.home)
+  if short_dir ~= "" then
+    return p.kind ~= "" and (p.kind .. " · " .. short_dir) or short_dir
+  end
+  if fetch_line then
+    local line = gb_last_terminal_line(p.session_id, p.block_id, tab_name, p.app)
+    if line ~= "" then
+      return p.kind ~= "" and (p.kind .. " · " .. line) or line
+    end
+  end
+  if p.kind ~= "" then return p.kind end
+  if not gb_is_generic(p.app) then return p.app end
+  return p.state
+end
 
 local function gb_best_record(records)
   local best = nil
@@ -162,35 +282,72 @@ local function gb_best_record(records)
   return best, best_rank
 end
 
-local function gb_collect_panes()
+local function gb_collect_panes(opts)
+  local with_context = opts and opts.with_context
   local sl = rex.call("session.list")
   local panes = {}
   for _, s in ipairs((sl and sl.sessions) or {}) do
     local view = rex.call("session.view", { session_id = s.session_id })
     for _, w in ipairs((view and view.windows) or {}) do
+      local win_blocks = {}
       for _, layer in ipairs(w.layers or {}) do
         for _, b in ipairs(layer.blocks or {}) do
           if b.creator_name == "com.superlogical.terminal" then
-            local ps = rex.call("block.method", {
-              session_id = s.session_id, block_id = b.block_id, method = "program_status", args = {},
-            })
-            local rec, rank = gb_best_record(ps and ps.records)
-            table.insert(panes, {
-              session_id = s.session_id,
-              session_label = s.label or "",
-              window_id = w.window_id,
-              window_label = w.label or "",
-              block_id = b.block_id,
-              block_label = b.label or "",
-              state = (rec and rec.state) or "idle",
-              kind = (rec and rec.kind) or "",
-              app = (rec and (rec.effective_app or rec.app)) or "",
-              msg = (rec and rec.msg) or "",
-              updated_at = (rec and rec.updated_at) or "",
-              rank = rank,
-            })
+            table.insert(win_blocks, b)
           end
         end
+      end
+      for _, b in ipairs(win_blocks) do
+        local ps = rex.call("block.method", {
+          session_id = s.session_id, block_id = b.block_id, method = "program_status", args = {},
+        })
+        local rec, rank = gb_best_record(ps and ps.records)
+        local msg = (rec and rec.msg) or ""
+        local status_title = (rec and rec.title) or ""
+        local app = (rec and (rec.effective_app or rec.app)) or ""
+        local tab = gb_trim(w.label) ~= "" and gb_trim(w.label) or gb_trim(b.label)
+        local term_title, cwd, home = "", "", ""
+        if with_context and gb_is_generic(gb_clean_text(msg), tab, app) then
+          local tit = rex.call("block.method", {
+            session_id = s.session_id, block_id = b.block_id, method = "title", args = {},
+          })
+          term_title = (type(tit) == "table" and tit.title) or ""
+          if gb_is_generic(gb_clean_text(status_title), tab, app) and gb_is_generic(gb_clean_text(term_title), tab, app) then
+            local pwd = rex.call("block.method", {
+              session_id = s.session_id, block_id = b.block_id, method = "pwd", args = {},
+            })
+            cwd = (type(pwd) == "table" and pwd.pwd) or ""
+            local proc = rex.call("block.method", {
+              session_id = s.session_id, block_id = b.block_id, method = "process", args = {},
+            })
+            if type(proc) == "table" then
+              home = proc.home or ""
+              if cwd == "" then
+                cwd = (type(proc.foreground) == "table" and proc.foreground.cwd)
+                  or (type(proc.child) == "table" and proc.child.cwd) or ""
+              end
+            end
+          end
+        end
+        table.insert(panes, {
+          session_id = s.session_id,
+          session_label = s.label or "",
+          window_id = w.window_id,
+          window_label = w.label or "",
+          window_block_count = #win_blocks,
+          block_id = b.block_id,
+          block_label = b.label or "",
+          state = (rec and rec.state) or "idle",
+          kind = (rec and rec.kind) or "",
+          app = app,
+          msg = msg,
+          status_title = status_title,
+          term_title = term_title,
+          cwd = cwd,
+          home = home,
+          updated_at = (rec and rec.updated_at) or "",
+          rank = rank,
+        })
       end
     end
   end
@@ -202,6 +359,41 @@ local function gb_collect_panes()
     return a.block_id < b.block_id
   end)
   return panes
+end
+
+local function gb_build_attention_items(panes, fetch_line)
+  local sessions, session_count = {}, 0
+  for _, p in ipairs(panes) do
+    if p.session_id and not sessions[p.session_id] then
+      sessions[p.session_id] = true
+      session_count = session_count + 1
+    end
+  end
+  local items, by_id = {}, {}
+  for _, p in ipairs(panes) do
+    local id = p.session_id .. "|" .. p.window_id .. "|" .. p.block_id
+    by_id[id] = p
+    local tag = GB_STATE_TAG[p.state] or string.upper(tostring(p.state or "idle"))
+    local tab = gb_trim(p.window_label)
+    local bl = gb_trim(p.block_label)
+    if tab == "" then tab = (not gb_is_generic(bl)) and bl or "pane" end
+    if (p.window_block_count or 1) > 1 and not gb_is_generic(bl, tab, p.app) then
+      tab = tab .. " · " .. bl
+    end
+    local sess_suffix = (session_count > 1 and gb_trim(p.session_label) ~= "")
+      and (" (" .. gb_trim(p.session_label) .. ")") or ""
+    local sub = gb_pick_subheading(p, tab, fetch_line)
+    local detail = (p.kind ~= "" and gb_truncate(p.kind, 12))
+      or (p.updated_at ~= "" and p.updated_at:sub(12, 16) or nil)
+    table.insert(items, {
+      id = id,
+      title = gb_truncate(string.format("[%s] %s%s", tag, tab, sess_suffix), 48),
+      subtitle = gb_truncate(sub, 64),
+      detail = detail,
+      icon = "terminal",
+    })
+  end
+  return items, by_id
 end
 
 local function gb_focus(ctx, session_id, window_id, block_id)
@@ -267,23 +459,13 @@ rex.action{
   title = "Glass-Box: Attention Inbox…",
   category = "Glass-Box",
   keywords = "glassbox attention list pick status blocked error done",
-  run = function(ctx)
-    local panes = gb_collect_panes()
-    if #panes == 0 then return { count = 0 } end
-    local items, by_id = {}, {}
-    for _, p in ipairs(panes) do
-      local id = p.session_id .. "|" .. p.window_id .. "|" .. p.block_id
-      by_id[id] = p
-      local prefix = p.app ~= "" and (p.app .. ": ") or ""
-      table.insert(items, {
-        id = id,
-        title = string.format("[%s] %s / %s", p.state:upper(), p.session_label, p.window_label),
-        subtitle = prefix .. (p.msg ~= "" and p.msg or p.block_label),
-        detail = p.kind ~= "" and p.kind or (p.updated_at ~= "" and p.updated_at:sub(12, 19) or nil),
-        icon = "terminal",
-      })
-    end
-    local chosen = rex.ui.pick{ title = "Glass-Box Attention", placeholder = "Filter panes by state, anchor, or message…", items = items }
+  args = { dry_run = "boolean?" },
+  run = function(ctx, args)
+    local panes = gb_collect_panes({ with_context = true })
+    if #panes == 0 then return { count = 0, items = {} } end
+    local items, by_id = gb_build_attention_items(panes, true)
+    if args and args.dry_run then return { count = #items, items = items } end
+    local chosen = rex.ui.pick{ title = "Attention Inbox", placeholder = "Filter by state, tab, repo, or status…", items = items }
     if chosen and by_id[chosen] then
       local t = by_id[chosen]
       gb_focus(ctx, t.session_id, t.window_id, t.block_id)

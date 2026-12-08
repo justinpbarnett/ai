@@ -954,6 +954,167 @@ print("OK")
     assert proc.stdout.strip() == "OK"
 
 
+def test_init_lua_list_attention_formatting(tmp_path: Path) -> None:
+    lua_bin = shutil.which("lua") or shutil.which("luajit")
+    assert lua_bin is not None
+    harness = tmp_path / "test_attention.lua"
+    harness.write_text(
+        f"""
+local actions = {{}}
+local picked_opts = nil
+local focused = {{}}
+local sessions = {{}}
+local views = {{}}
+local block_meta = {{}}
+local format_calls = 0
+
+rex = {{
+  bind = function() end,
+  action = function(spec) actions[spec.name] = spec end,
+  exec = function() return {{ code = 0, stdout = "" }} end,
+  ui = {{
+    pick = function(opts)
+      picked_opts = opts
+      return opts.items[1] and opts.items[1].id or nil
+    end,
+  }},
+  client = {{ queue = function() end }},
+  call = function(name, params)
+    if name == "session.list" then return {{ sessions = sessions }} end
+    if name == "session.view" then return views[params.session_id] end
+    if name == "session.focus_block" then focused = params; return {{}} end
+    if name == "block.method" then
+      local m = block_meta[params.block_id] or {{}}
+      if params.method == "program_status" then return m.ps or {{ records = {{}} }} end
+      if params.method == "title" then return {{ title = m.title or "" }} end
+      if params.method == "pwd" then return {{ pwd = m.pwd or "" }} end
+      if params.method == "process" then return m.proc or {{}} end
+      if params.method == "format" then
+        format_calls = format_calls + 1
+        return m.format or {{ content = "" }}
+      end
+      if params.method == "blob_read" then return m.blob or {{ data = "" }} end
+    end
+    return {{}}
+  end,
+}}
+
+dofile({json.dumps(str(INIT_LUA))})
+local act = assert(actions["glassbox_list_attention"])
+
+-- Single-session fixture: generic labels suppressed, priority 1->2->3->4 verified
+sessions = {{ {{ session_id = "s1", label = "super-long-workspace-session" }} }}
+views["s1"] = {{
+  windows = {{
+    {{
+      window_id = "w1", label = "feat-auth",
+      layers = {{ {{ blocks = {{ {{ block_id = "b1", label = "shell", creator_name = "com.superlogical.terminal" }} }} }} }},
+    }},
+    {{
+      window_id = "w2", label = "api-fix",
+      layers = {{ {{ blocks = {{ {{ block_id = "b2", label = "shell", creator_name = "com.superlogical.terminal" }} }} }} }},
+    }},
+    {{
+      window_id = "w3", label = "pr-7",
+      layers = {{ {{ blocks = {{ {{ block_id = "b3", label = "shell", creator_name = "com.superlogical.terminal" }} }} }} }},
+    }},
+    {{
+      window_id = "w4", label = "wt-track",
+      layers = {{ {{ blocks = {{ {{ block_id = "b4", label = "shell", creator_name = "com.superlogical.terminal" }} }} }} }},
+    }},
+    {{
+      window_id = "w5", label = "term-tail",
+      layers = {{ {{ blocks = {{
+        {{ block_id = "b5", label = "shell", creator_name = "com.superlogical.terminal" }},
+        {{ block_id = "b6", label = "logs", creator_name = "com.superlogical.terminal" }},
+      }} }} }},
+    }},
+  }},
+}}
+
+block_meta["b1"] = {{
+  ps = {{ records = {{ {{ state = "blocked", kind = "permission", app = "antigravity", msg = "antigravity: shell", updated_at = "2026-12-08T10:00:00Z" }} }} }},
+  proc = {{ home = "/var/dev/u", foreground = {{ name = "antigravity", cwd = "/var/dev/u/dev/acme/Repo.worktrees/feat-auth" }} }},
+}}
+block_meta["b2"] = {{
+  ps = {{ records = {{ {{ state = "error", app = "claude-code", msg = "working", title = "Fixing OAuth callback", updated_at = "2026-12-08T10:01:00Z" }} }} }},
+}}
+block_meta["b3"] = {{
+  ps = {{ records = {{ {{ state = "done", app = "antigravity", msg = "**[acme/app#7](https://example.com/7)** (`sha1`) cuts spend by ~70% across multi-turn evaluations in prod", updated_at = "2026-12-08T10:02:00Z" }} }} }},
+}}
+block_meta["b4"] = {{
+  ps = {{ records = {{ {{ state = "working", app = "antigravity", msg = "shell", updated_at = "2026-12-08T10:03:00Z" }} }} }},
+  title = "wt-track",
+  proc = {{ home = "/var/dev/u", foreground = {{ name = "bash", cwd = "/var/dev/u/dev/acme/platform" }} }},
+}}
+block_meta["b5"] = {{
+  ps = {{ records = {{ {{ state = "working", app = "antigravity", msg = "antigravity", updated_at = "2026-12-08T10:04:00Z" }} }} }},
+  format = {{ id = 9, total = 9000, content = "OLD TOP LINE" }},
+  blob = {{ data = "Running pytest -q on PR #9\\n──────\\n? for shortcuts\\n" }},
+}}
+block_meta["b6"] = {{
+  ps = {{ records = {{ {{ state = "idle", app = "", msg = "", updated_at = "" }} }} }},
+  pwd = "file:///var/dev/u/dev/acme/app",
+  proc = {{ home = "/var/dev/u" }},
+}}
+
+local res = act.run({{}}, {{ dry_run = true }})
+assert(res.count == 6)
+assert(format_calls == 1, "format fallback should only run when msg/title/cwd are all empty")
+
+local by_title = {{}}
+for _, it in ipairs(res.items) do
+  by_title[it.title] = it
+  assert(not it.title:find("super%-long%-workspace%-session", 1, false), "single session must be omitted: " .. it.title)
+  assert(not it.subtitle:find("antigravity: shell", 1, true), "generic subtitle leaked: " .. it.subtitle)
+end
+
+-- 1. Blocked with generic msg falls through to kind + smart worktree pwd
+assert(by_title["[BLOCKED] feat-auth"])
+assert(by_title["[BLOCKED] feat-auth"].subtitle == "permission · Repo.worktrees/feat-auth")
+assert(by_title["[BLOCKED] feat-auth"].detail == "permission")
+
+-- 2. Error with generic msg falls back to non-generic OSC status title
+assert(by_title["[ERROR] api-fix"])
+assert(by_title["[ERROR] api-fix"].subtitle == "Fixing OAuth callback")
+
+-- 3. Done strips markdown link/backticks & truncates cleanly on UTF-8 boundary
+assert(by_title["[DONE] pr-7"])
+assert(by_title["[DONE] pr-7"].subtitle:find("^acme/app#7 %(sha1%) cuts spend"))
+assert(by_title["[DONE] pr-7"].subtitle:sub(-3) == "…")
+
+-- 4. Working skips title equal to tab name and shows short org/repo cwd
+assert(by_title["[WORK] wt-track"])
+assert(by_title["[WORK] wt-track"].subtitle == "acme/platform")
+
+-- 5. Multi-pane window suppresses generic 'shell' pane label but keeps named 'logs' pane
+assert(by_title["[WORK] term-tail"])
+assert(by_title["[WORK] term-tail"].subtitle == "Running pytest -q on PR #9")
+assert(by_title["[IDLE] term-tail · logs"])
+assert(by_title["[IDLE] term-tail · logs"].subtitle == "acme/app")
+
+-- 6. Multi-session appends session label ONLY at the end & rex.ui.pick selects top item
+sessions = {{ {{ session_id = "s1", label = "alpha" }}, {{ session_id = "s2", label = "beta" }} }}
+views["s2"] = {{
+  windows = {{ {{ window_id = "w9", label = "deploy", layers = {{ {{ blocks = {{ {{ block_id = "b9", label = "shell", creator_name = "com.superlogical.terminal" }} }} }} }} }} }},
+}}
+block_meta["b9"] = {{ ps = {{ records = {{ {{ state = "done", msg = "Deploy green", updated_at = "2026-12-08T10:05:00Z" }} }} }} }}
+act.run({{}})
+assert(picked_opts and picked_opts.items[1].title == "[BLOCKED] feat-auth (alpha)")
+local found_beta = false
+for _, it in ipairs(picked_opts.items) do
+  if it.title == "[DONE] deploy (beta)" then found_beta = true end
+end
+assert(found_beta)
+assert(focused.block_id == "b1")
+print("OK")
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run([lua_bin, str(harness)], text=True, capture_output=True, check=True)
+    assert proc.stdout.strip() == "OK"
+
+
 def test_opsec_hygiene_in_public_files() -> None:
     forbidden = (
         "pa" + "ssion",

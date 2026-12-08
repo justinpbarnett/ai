@@ -33,6 +33,7 @@ NOTIFY_TRANSITIONS: frozenset[tuple[str, str]] = frozenset(
     }
 )
 DEBOUNCE_SECONDS = 15.0
+CONTENT_DEDUP_SECONDS = 600.0
 SETTLE_SECONDS = 1.5
 SEND_ENTER_DELAY = 0.15
 LAUNCHD_LABEL = "com.rex.chief-bridge"
@@ -93,9 +94,26 @@ class WakeupEvent:
     ts: str
 
 
+def _norm_msg(raw: str) -> str:
+    return " ".join(raw.split())
+
+
 def _short_msg(raw: str, limit: int = 140) -> str:
-    clean = " ".join(raw.split())
+    clean = _norm_msg(raw)
     return (clean[: limit - 1] + "…") if len(clean) > limit else (clean or "-")
+
+
+def _dedup_batch(batch: list[WakeupEvent]) -> list[WakeupEvent]:
+    """Preserve order while dropping duplicate (block_id, new_state, normalized_msg) entries."""
+    seen: set[tuple[str, str, str]] = set()
+    unique: list[WakeupEvent] = []
+    for event in batch:
+        key = (event.block_id, event.new_state, _norm_msg(event.msg))
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(event)
+    return unique
 
 
 def format_wakeup_message(batch: list[WakeupEvent]) -> str:
@@ -139,14 +157,17 @@ class RexClient:
                             blocks[bid] = BlockMeta(sid, slabel, wid, wlabel, bid)
         return blocks
 
-    def get_program_state(self, session_id: str, block_id: str) -> str:
+    def get_program_record(self, session_id: str, block_id: str) -> tuple[str, str]:
         ps = _rex_json(["block", "call", "-s", session_id, "-b", block_id, "program_status"])
         records = ps.get("records") or []
         if not records:
-            return "unset"
+            return ("unset", "")
         rank = {"blocked": 0, "error": 1, "done": 2, "working": 3, "idle": 4}
         best = min(records, key=lambda r: rank.get(str(r.get("state") or ""), 5))
-        return str(best.get("state") or "idle")
+        return (str(best.get("state") or "idle"), str(best.get("msg") or ""))
+
+    def get_program_state(self, session_id: str, block_id: str) -> str:
+        return self.get_program_record(session_id, block_id)[0]
 
     def deliver(self, session_id: str, block_id: str, text: str) -> None:
         _rex_run(["send", "-s", session_id, "-b", block_id, text])
@@ -180,6 +201,7 @@ class BridgeEngine:
         self.chief_state: str = "unset"
         self.last_state: dict[str, str] = {}
         self.debounce: dict[tuple[str, str, str], float] = {}
+        self.last_delivered: dict[tuple[str, str], tuple[str, float]] = {}
         self.pending: list[WakeupEvent] = []
         self.flush_due_at: float | None = None
         self.delivered_count = 0
@@ -213,11 +235,20 @@ class BridgeEngine:
             self.chief_session_id = None
 
         if seed_states:
+            now = self.clock()
+            get_record = getattr(self.client, "get_program_record", None)
             for bid, meta in self.topology.items():
                 if self._is_chief(bid, meta):
                     continue
                 try:
-                    self.last_state[bid] = self.client.get_program_state(meta.session_id, bid)
+                    if callable(get_record):
+                        st, raw_msg = get_record(meta.session_id, bid)
+                    else:
+                        st, raw_msg = self.client.get_program_state(meta.session_id, bid), ""
+                    self.last_state[bid] = st
+                    norm = _norm_msg(raw_msg)
+                    if norm and st in {"done", "blocked", "error"}:
+                        self.last_delivered[(bid, st)] = (norm, now)
                 except Exception:
                     continue
 
@@ -323,6 +354,12 @@ class BridgeEngine:
         if (old_state, new_state) not in NOTIFY_TRANSITIONS:
             return
         now = self.clock()
+        norm = _norm_msg(msg)
+        if norm:
+            prev_content = self.last_delivered.get((bid, new_state))
+            if prev_content is not None and prev_content[0] == norm and (now - prev_content[1]) < CONTENT_DEDUP_SECONDS:
+                self.log.debug("Suppressed flicker duplicate (%s %s) within %.0fs", bid, new_state, CONTENT_DEDUP_SECONDS)
+                return
         short = _short_msg(msg)
         key = (bid, new_state, short)
         prev = self.debounce.get(key)
@@ -330,6 +367,9 @@ class BridgeEngine:
             return
         self.debounce[key] = now
         self.debounce = {k: t for k, t in self.debounce.items() if (now - t) < DEBOUNCE_SECONDS * 2}
+        self.last_delivered = {k: v for k, v in self.last_delivered.items() if (now - v[1]) < CONTENT_DEDUP_SECONDS * 2}
+        if norm:
+            self.last_delivered[(bid, new_state)] = (norm, now)
 
         event = WakeupEvent(
             session_id=sid,
@@ -360,16 +400,21 @@ class BridgeEngine:
         with self.inbox_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(dataclasses.asdict(event)) + "\n")
 
+    def _queue_pending(self, event: WakeupEvent) -> None:
+        ev_key = (event.block_id, event.new_state, _norm_msg(event.msg))
+        if any((e.block_id, e.new_state, _norm_msg(e.msg)) == ev_key for e in self.pending):
+            return
+        self.pending.append(event)
+        self._append_inbox(event)
+
     def _enqueue_or_deliver(self, event: WakeupEvent) -> None:
         state = self._refresh_chief_live()
         if not self.chief_block_id or not self.chief_session_id:
-            self.pending.append(event)
-            self._append_inbox(event)
+            self._queue_pending(event)
             self.log.warning("Chief window not found (%s); buffered event for %s", self.chief_target, event.block_id)
             return
         if state == "working":
-            self.pending.append(event)
-            self._append_inbox(event)
+            self._queue_pending(event)
             self.log.info("Chief busy (working); queued wakeup for %s (%s->%s)", event.block_id, event.old_state, event.new_state)
             return
         self._deliver_batch([*self.pending, event])
@@ -391,9 +436,15 @@ class BridgeEngine:
         self.flush_due_at = None
 
     def _deliver_batch(self, batch: list[WakeupEvent]) -> None:
-        if not batch or not self.chief_block_id or not self.chief_session_id:
+        unique = _dedup_batch(batch)
+        if not unique or not self.chief_block_id or not self.chief_session_id:
             return
-        text = format_wakeup_message(batch)
+        now = self.clock()
+        for event in unique:
+            norm = _norm_msg(event.msg)
+            if norm:
+                self.last_delivered[(event.block_id, event.new_state)] = (norm, now)
+        text = format_wakeup_message(unique)
         if self.dry_run:
             self.log.info("[DRY-RUN] -> %s: %s", self.chief_block_id, text)
             print(f"[DRY-RUN -> {self.chief_block_id}] {text}", flush=True)
@@ -402,7 +453,7 @@ class BridgeEngine:
         try:
             self.client.deliver(self.chief_session_id, self.chief_block_id, text)
             self.delivered_count += 1
-            self.log.info("Delivered wakeup (%d event(s)) to %s", len(batch), self.chief_block_id)
+            self.log.info("Delivered wakeup (%d event(s)) to %s", len(unique), self.chief_block_id)
         except Exception as exc:
             self.log.error("Failed delivery to %s: %s", self.chief_block_id, exc)
 

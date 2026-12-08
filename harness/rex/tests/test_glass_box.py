@@ -510,8 +510,9 @@ def _exit_ev(sid: str, bid: str, exit_code: int, error: str = "") -> str:
 
 
 class _FakeRexClient:
-    def __init__(self, states: dict[str, str]) -> None:
+    def __init__(self, states: dict[str, str], msgs: dict[str, str] | None = None) -> None:
         self.states = dict(states)
+        self.msgs = dict(msgs or {})
         self.deliveries: list[tuple[str, str, str]] = []
 
     def fetch_topology(self) -> dict[str, Any]:
@@ -521,6 +522,9 @@ class _FakeRexClient:
             "block:w1": bridge_mod.BlockMeta("session:1", "work", "window:w1", "PROJ-1", "block:w1"),
             "block:w2": bridge_mod.BlockMeta("session:1", "work", "window:w2", "PROJ-2", "block:w2"),
         }
+
+    def get_program_record(self, session_id: str, block_id: str) -> tuple[str, str]:
+        return (self.states.get(block_id, "unset"), self.msgs.get(block_id, ""))
 
     def get_program_state(self, session_id: str, block_id: str) -> str:
         return self.states.get(block_id, "unset")
@@ -553,20 +557,20 @@ def test_bridge_self_loop_transitions_and_debounce(tmp_path: Path) -> None:
     assert client.deliveries == []
 
     # Meaningful transition: working -> done fires
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="Tests green"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg=""))
     assert len(client.deliveries) == 1
-    assert "[rex-event] work/PROJ-1 (block:w1) working->done (agyy): Tests green." in client.deliveries[0][2]
+    assert "[rex-event] work/PROJ-1 (block:w1) working->done (agyy): -." in client.deliveries[0][2]
 
-    # Debounce within 15s deduplicates identical (block, state, msg) even if re-triggered via working
+    # Debounce within 15s deduplicates empty-msg identical (block, state)
     now[0] += 5.0
     eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working"))
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="Tests green"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg=""))
     assert len(client.deliveries) == 1
 
-    # After 15s expires, fires again
+    # After 15s expires, empty-msg turn fires again
     now[0] += 16.0
     eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working"))
-    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="Tests green"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg=""))
     assert len(client.deliveries) == 2
 
     # Non-OSC child_exited non-zero from working/idle fires error, and zero exit after done does NOT double-fire
@@ -581,6 +585,75 @@ def test_bridge_self_loop_transitions_and_debounce(tmp_path: Path) -> None:
     eng.handle_ndjson_line(_status_ev("session:1", "block:w_new", "blocked", msg="Auth needed"))
     assert len(client.deliveries) == 4
     assert "unset->blocked" in client.deliveries[3][2]
+
+
+def test_bridge_content_dedup_flicker_and_in_batch_dedup(tmp_path: Path) -> None:
+    now = [100.0]
+    client = _FakeRexClient(
+        {"block:chief": "idle", "block:w1": "idle", "block:w2": "done"},
+        msgs={"block:w2": "Existing finished turn"},
+    )
+    eng = bridge_mod.BridgeEngine(
+        chief_target="chief",
+        client=client,
+        inbox_path=tmp_path / "inbox.jsonl",
+        clock=lambda: now[0],
+    )
+    eng.refresh_topology(seed_states=True)
+
+    # Seeded done pane flickering done->working->done with exact same msg is suppressed
+    now[0] += 90.0
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "working"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "done", msg="Existing finished turn"))
+    assert client.deliveries == []
+
+    # Fresh completion delivers immediately
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="Tests green"))
+    assert len(client.deliveries) == 1
+
+    # Flicker done->working->done 90s later with normalized identical msg (< 600s) is suppressed
+    now[0] += 90.0
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="  Tests   green\n"))
+    assert len(client.deliveries) == 1
+
+    # Genuinely new msg delivers immediately even within 600s
+    now[0] += 5.0
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="All 50 tests pass"))
+    assert len(client.deliveries) == 2
+    assert "All 50 tests pass" in client.deliveries[1][2]
+
+    # Same msg after 600s window expires delivers again
+    now[0] += 601.0
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="All 50 tests pass"))
+    assert len(client.deliveries) == 3
+
+    # In-batch dedup when Chief is busy: duplicate events for same (block, state, msg) collapse to 1 line
+    client.states["block:chief"] = "working"
+    eng.handle_ndjson_line(_status_ev("session:1", "block:chief", "working"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg=""))
+    now[0] += 20.0
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg=""))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "working"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "blocked", msg="Approve?"))
+    # Also verify _deliver_batch itself deduplicates even if duplicate objects exist in pending
+    eng.pending.append(eng.pending[0])
+    assert len(eng.pending) == 3
+
+    client.states["block:chief"] = "done"
+    eng.handle_ndjson_line(_status_ev("session:1", "block:chief", "done"))
+    now[0] += 2.0
+    eng.maybe_flush()
+    assert len(client.deliveries) == 4
+    batched = client.deliveries[3][2]
+    assert batched.startswith("[rex-events] (2 updates)")
+    assert batched.count("(block:w1)") == 1
+    assert batched.count("(block:w2)") == 1
 
 
 def test_bridge_queues_when_chief_working_and_batches_on_settle(tmp_path: Path) -> None:

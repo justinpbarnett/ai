@@ -1,15 +1,15 @@
 ---
 name: fanout
-description: Run cheap, large external API LLM fan-out swarms (DeepSeek, OpenRouter, Gemini, OpenAI, Anthropic, local) with prefix-cache sharding, AIMD concurrency, SQLite WAL resume, and USD circuit breakers. Use for multi-file bug audits, heterogeneous multi-model scoring, best-of-N with cross-family blind judging, evolutionary hill-climbing, stateful multi-tick simulations, or auditing swarm trace DBs.
-argument-hint: "<map|best-of-n|evolve|sim|trace-audit> [options]"
+description: Run cheap, large external API LLM fan-out swarms (DeepSeek, OpenRouter, Gemini, OpenAI, Anthropic, local) with named model panels, prefix-cache sharding, AIMD concurrency, SQLite WAL resume, and USD circuit breakers. Use for multi-file bug audits with cross-family disproving, heterogeneous multi-model scoring, best-of-N with normalized blind judging and order-swapped pairwise finals, evolutionary hill-climbing, stateful multi-tick simulations, 4-stage grounded multi-source research sweeps, or auditing swarm trace DBs.
+argument-hint: "<map|best-of-n|evolve|sim|research|trace-audit> [options]"
 ---
 
 # Fanout
 
 Async engine and CLI for external-API LLM swarms (`10`–`1,000+` cheap calls) across single or heterogeneous model panels. Defaults to direct DeepSeek (`DEEPSEEK_API_KEY`) and auto-falls back to OpenRouter (`OPENROUTER_API_KEY`).
 
-- Read [`references/providers.md`](references/providers.md) when configuring multi-provider panels, weights, `--or-preset`, local endpoints, or prefix-cache rules.
-- Read [`references/api-and-sim.md`](references/api-and-sim.md) when embedding the Python API (`SwarmEngine`, `run_map`, `run_best_of_n`, `run_evolve`, `run_sim`) or authoring a custom simulation resolver.
+- Read [`references/providers.md`](references/providers.md) when configuring `--panel` presets (`--list-presets`, `$HOME/.config/fanout/presets.json`), custom weights, `--or-preset`, local endpoints, or prefix-cache rules.
+- Read [`references/api-and-sim.md`](references/api-and-sim.md) when embedding the Python API (`SwarmEngine`, `run_map`, `run_best_of_n`, `run_evolve`, `run_sim`, `run_research`) or authoring a custom simulation resolver.
 
 ## Guardrails
 
@@ -17,51 +17,50 @@ Async engine and CLI for external-API LLM swarms (`10`–`1,000+` cheap calls) a
 - Run `--dry-run` first on new prompts or `N >= 30` waves to verify token counts, prefix-cache eligibility (`>= 1,300` est shared prefix tokens clears the `1,024`-token cross-tokenizer cliff), and projected USD cost.
 - Pass `--budget-usd <cap>` on every live run; `SpendGuard` reserves estimated cost atomically before dispatch so parallel workers stop cleanly at the cap.
 - Put static rules/context in `--system-file` / `--context-file` (placed FIRST) and variable per-item/per-agent text LAST so each model shard hits sticky KV prefix caching after its 1-call warmup.
-- Pass `--or-preset speed_fp8` for fast FP8 routing on DeepSeek OpenRouter shards (automatically falls back and caches shard-level strips on HTTP 400/404).
-- Write `--out` and `--trace-db` files inside your working directory (`tmp/`), outside this skill directory.
+- Use `--panel diverse-3|diverse-4|cheap-fast|deepseek|local-hybrid` (or explicit `--models`) and `--or-preset speed_fp8` for fast FP8 routing on DeepSeek OpenRouter shards.
+- Write `--out`, `--report-md`, and `--trace-db` files inside your working directory (`tmp/`), outside this skill directory.
 
 ## 1. `map` — Parallel Audit, Bug-Hunting, Scoring, or Personas
 
-Fan out across files, JSON/JSONL items, personas, or replicated agents. Add `--all-models-per-item` to run every model in `--models` on every item and surface fuzzy symbol/Jaccard `consensus_findings` plus single-family `outlier_findings`:
+Fan out across files, JSON/JSONL items, personas, or replicated agents. Add `--all-models-per-item` for multi-model disagreement & fuzzy consensus/outlier clustering, and `--disprove-model auto|<model>` for Stage-2 cross-family falsification of false positives:
 
 ```bash
 uv run <skill-dir>/scripts/fanout.py map \
   --glob "src/**/*.py" --system-file rubric.txt --prompt "Audit for real bugs." \
-  --models "deepseek/deepseek-v4.1-flash-1017,qwen/qwen3.7-flash,google/gemini-2.5-flash-lite" \
-  --all-models-per-item --or-preset speed_fp8 --json --schema schema.json \
-  --max-tokens 1000 --budget-usd 0.15 --trace-db tmp/audit.db --out tmp/audit.json
+  --panel diverse-3 --all-models-per-item --disprove-model auto --or-preset speed_fp8 \
+  --json --schema schema.json --max-tokens 1000 --budget-usd 0.15 \
+  --trace-db tmp/audit.db --out tmp/audit.json
 ```
 
-**Done when:** `--out` holds per-item/per-model results plus `disagreement.consensus_findings` and `disagreement.outlier_findings`, and `trace-audit` confirms healthy parse, truncation, and cache rates.
+**Done when:** `--out` holds `disagreement.consensus_findings`, `disagreement.outlier_findings`, and (when `--disprove-model` is set) `disprover_report.confirmed_findings` vs `refuted_false_positives`, and `trace-audit` confirms healthy parse and cache rates.
 
-## 2. `best-of-n` — Diverse Generation + Cross-Family Blind Judging
+## 2. `best-of-n` — Diverse Generation + Normalized Blind Judging & Pairwise Finals
 
-Generate `N` candidates across weighted models and a `--temp-range` spread, anonymize and shuffle per judge, grade blindly with one or more comma-separated `--judge-model` families (surfacing `judge_disagreement` across judges), and optionally `--synthesize` the top 3:
+Generate `N` candidates across `--panel`/`--models` and `--temp-range`, anonymize and shuffle per judge, neutralize multi-judge leniency bias via per-judge z-score & Borda ranking (on by default; `--no-normalize-judges` disables), optionally run order-swapped `(A,B)/(B,A)` Top-K head-to-head finals (`--pairwise-top-k K`), and `--synthesize` the top 3:
 
 ```bash
 uv run <skill-dir>/scripts/fanout.py best-of-n \
   --prompt-file challenge.md --agents 24 --temp-range 0.2:0.9 \
-  --models "deepseek/deepseek-v4.1-flash-1017:50,qwen/qwen3.7-flash:25,mistralai/mistral-small-3.2-24b-instruct:25" \
-  --judge-model "anthropic/claude-haiku-5.5,google/gemini-2.5-flash-lite" \
-  --synthesize --or-preset speed_fp8 --max-tokens 1600 --budget-usd 0.20 \
+  --panel cheap-fast --judge-model "anthropic/claude-haiku-5.5,google/gemini-2.5-flash-lite" \
+  --pairwise-top-k 4 --synthesize --or-preset speed_fp8 --max-tokens 1600 --budget-usd 0.20 \
   --trace-db tmp/bon.db --out tmp/bon.json
 ```
 
-**Done when:** `winner`, `model_scoreboard`, `judge_disagreement`, `ranked_candidates`, and optional `synthesis` are written to `--out` with `summary.cross_family_judge == true`.
+**Done when:** `winner`, `model_scoreboard` (raw + Borda), `judge_disagreement`, optional `pairwise_finals` (with `position_bias_rate`), and optional `synthesis` are written to `--out` with `summary.cross_family_judge == true`.
 
 ## 3. `evolve` — Multi-Round Evolutionary Hill-Climb
 
-Run `R` generations of generate/mutate -> score (deterministic `--eval-cmd` shell verifier or `--judge-model`) -> keep `--top-k` elites with crossover:
+Run `R` generations of generate/mutate (`--mutation-mode full|diff`) -> score (`--eval-cmd` shell verifier receiving candidate safely via `$FANOUT_CANDIDATE_FILE`, `{candidate_file}`/`{file}`, AND `stdin`, or `--judge-model`) -> keep `--top-k` elites with crossover:
 
 ```bash
 uv run <skill-dir>/scripts/fanout.py evolve \
   --prompt-file task.md --rounds 4 --agents 8 --top-k 3 \
-  --models "deepseek/deepseek-v4.1-flash-1017:50,qwen/qwen3.7-flash:50" \
-  --eval-cmd "python3 verify.py {file}" --target-score 9.5 --budget-usd 0.20 \
+  --panel cheap-fast --mutation-mode diff \
+  --eval-cmd "python3 verify.py {candidate_file}" --target-score 9.5 --budget-usd 0.20 \
   --trace-db tmp/evolve.db --out tmp/evolve.json
 ```
 
-**Done when:** `history` shows score progression across rounds and `best` holds the highest-scoring verified candidate.
+**Done when:** `history` shows score progression (and `patches_applied` in `diff` mode) across rounds and `best` holds the highest-scoring verified candidate.
 
 ## 4. `sim` — Stateful Multi-Tick Simulation / Game
 
@@ -70,14 +69,26 @@ Run `N` stateful agents across `T` ticks with public world state (placed FIRST f
 ```bash
 uv run <skill-dir>/scripts/fanout.py sim \
   --resolver <skill-dir>/examples/faction_sim.py:resolve_tick \
-  --agents 12 --ticks 6 --temp 0.4 --or-preset speed_fp8 \
-  --models "deepseek/deepseek-v4.1-flash-1017,qwen/qwen3.7-flash,google/gemini-2.5-flash-lite" \
+  --agents 12 --ticks 6 --temp 0.4 --panel diverse-3 --or-preset speed_fp8 \
   --budget-usd 0.15 --trace-db tmp/sim.db --out tmp/sim_replay.json
 ```
 
 **Done when:** `ticks_completed == --ticks`, `final_world` and tick-by-tick `ticks` replay are written to `--out`, and `trace-audit` shows valid action parse rates.
 
-## 5. `trace-audit` & Crash-Safe Resume
+## 5. `research` — 4-Stage Grounded Multi-Source Evidence Sweep
+
+Politely gather & index `[S1]..[Sn]` from `--urls`/`--urls-file`/`--corpus-dir`/`--glob`/`--search-cmd` (gracefully skipping blocked/403/CAPTCHA pages), fan out heterogeneous claim extraction with a programmatic `[S#]` citation + verbatim-quote grounding gate, run Stage-3 cross-family adversarial fact-checking (`--audit-model auto|<model>`), and emit a cited Markdown report (`--report-md`) + JSON (`--out`):
+
+```bash
+uv run <skill-dir>/scripts/fanout.py research \
+  --query "Compare connection pooling and WAL durability trade-offs" \
+  --urls-file urls.txt --panel diverse-3 --audit-model auto --or-preset speed_fp8 \
+  --budget-usd 0.15 --trace-db tmp/research.db --out tmp/research.json --report-md tmp/report.md
+```
+
+**Done when:** `--report-md` contains clickable `[S#]` citations, verified consensus vs single-family outlier findings, disputed/weakly-supported claims, and explicit evidence gaps / quarantined claims.
+
+## 6. `trace-audit` & Crash-Safe Resume
 
 Inspect any SQLite WAL trace DB for per-model cache hit %, p50/p95 latency, accurate HTTP-completed JSON parse %, truncation count (`finish_reason == length`), retry rate, routed upstream providers, cost breakdown, and inter-model disagreement:
 

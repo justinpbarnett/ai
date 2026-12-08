@@ -24,14 +24,22 @@ from fanout_engine import (  # noqa: E402
     SwarmEngine,
     allocate_weighted_models,
     analyze_disagreement,
+    apply_mutation_patch,
     audit_traces,
+    check_quote_grounding,
+    compute_judge_normalized_scores,
     extract_json,
     format_audit_report,
+    html_to_clean_text,
+    load_panel_presets,
     parse_model_panel,
     parse_model_spec,
+    pick_cross_family_model,
+    resolve_panel_preset,
     run_best_of_n,
     run_evolve,
     run_map,
+    run_research,
     run_sim,
     validate_json_schema,
 )
@@ -703,6 +711,307 @@ def test_openrouter_404_provider_filter_strip_and_multi_judge_bon(tmp_path: Path
         assert r_dj["winner"]["score"] == pytest.approx(7.25)
     finally:
         e_dj.close()
+
+
+def test_panel_presets_overrides_and_cross_family_picker(tmp_path: Path) -> None:
+    user_presets = tmp_path / "presets.json"
+    user_presets.write_text(
+        json.dumps(
+            {
+                "custom-mix": {"models": "deepseek/deepseek-v4.1-flash-1017:60,qwen/qwen3.7-flash:40", "judge": "google/gemini-2.5-flash-lite"},
+                "cheap-fast": "qwen/qwen3.7-flash",
+            }
+        ),
+        encoding="utf-8",
+    )
+    all_p = load_panel_presets(presets_path=user_presets)
+    assert {"deepseek", "diverse-3", "diverse-4", "cheap-fast", "local-hybrid", "custom-mix"} <= set(all_p.keys())
+
+    env = {"OPENROUTER_API_KEY": "or-k"}
+    mods, j = resolve_panel_preset("diverse-3", env=env, presets_path=user_presets)
+    assert len(mods) == 3
+    assert j is not None and j.family == "anthropic"
+
+    c_mods, c_j = resolve_panel_preset("custom-mix", env=env, presets_path=user_presets)
+    assert [m.weight for m in c_mods] == [60.0, 40.0]
+    assert c_j is not None and c_j.family == "google"
+
+    # Cross-family picker avoids families already in generators
+    picked = pick_cross_family_model(mods, preferred="auto", env=env)
+    assert picked.family not in {m.family for m in mods}
+
+
+def test_map_stage2_cross_family_disprover(tmp_path: Path) -> None:
+    async def mock_map_disprove(*, spec: ModelSpec, user_prompt: str, **_: Any) -> CallResult:
+        if "STAGE-1 FINDING" in user_prompt:
+            verdict = "confirmed" if "SQL injection" in user_prompt else "refuted"
+            out = json.dumps({"verdict": verdict, "revised_severity": "high" if verdict == "confirmed" else "none", "evidence": "verified"})
+        else:
+            out = json.dumps(
+                {
+                    "verdict": "buggy",
+                    "score": 5.0,
+                    "findings": [
+                        {"location": "query", "severity": "high", "category": "INJECTION", "title": "SQL injection in query"},
+                        {"location": "noop", "severity": "low", "category": "LOGIC", "title": "False alarm on guarded path"},
+                    ],
+                }
+            )
+        return CallResult(status="ok", raw_output=out, prompt_tokens=300, completion_tokens=50, cost_usd=0.0001, latency_ms=10.0, http_status=200)
+
+    eng = SwarmEngine(budget_usd=0.5, trace_db=tmp_path / "map_disp.db", call_fn=mock_map_disprove, warmup=False)
+    try:
+        res = asyncio.run(
+            run_map(
+                eng,
+                models=[
+                    ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017"),
+                    ModelSpec("openrouter", "qwen/qwen3.7-flash"),
+                ],
+                prompt="Audit",
+                items=[{"id": "db.py", "content": "def query(x): return f'SELECT {x}'"}],
+                all_models_per_item=True,
+                disprove_model=ModelSpec("openrouter", "anthropic/claude-haiku-5.5"),
+                expect_json=True,
+            )
+        )
+    finally:
+        eng.close()
+
+    dr = res["disprover_report"]
+    assert dr["cross_family"] is True
+    assert dr["confirmed_count"] == 1
+    assert dr["refuted_count"] == 1
+    assert dr["false_positive_rate"] == pytest.approx(0.5)
+
+
+def test_judge_normalization_and_order_swapped_pairwise_finals(tmp_path: Path) -> None:
+    # Judge 1 is strict (2-5), Judge 2 is lenient (6-9); normalization must rank C2 > C1 > C3 cleanly
+    norm = compute_judge_normalized_scores(
+        {
+            "strict": {"C1": 3.5, "C2": 5.0, "C3": 2.0},
+            "lenient": {"C1": 7.5, "C2": 9.0, "C3": 6.0},
+        },
+        ["C1", "C2", "C3"],
+    )
+    assert norm["C2"]["borda_score"] == 10.0
+    assert norm["C1"]["borda_score"] == 5.0
+    assert norm["C3"]["borda_score"] == 0.0
+    assert norm["C2"]["z_score"] > norm["C1"]["z_score"] > norm["C3"]["z_score"]
+
+    # Order-swapped pairwise finals: judge always picks "A" on one pair (position bias -> tie!)
+    # and consistently picks "SUPERIOR" candidate regardless of A/B order on another pair.
+    async def mock_bon_pw(*, spec: ModelSpec, user_prompt: str, **_: Any) -> CallResult:
+        if "=== CANDIDATE A ===" in user_prompt:
+            part_a, part_b = user_prompt.split("=== CANDIDATE B ===", 1)
+            if "SUPERIOR" in part_a:
+                w = "A"
+            elif "SUPERIOR" in part_b:
+                w = "B"
+            else:
+                # Biased judge always prefers position A -> swapping flips -> recorded as tie!
+                w = "A"
+            out = json.dumps({"winner": w, "margin": "narrow", "reason": "test"})
+        elif "ANONYMOUS CANDIDATE" in user_prompt:
+            sc = 8.0 if "SUPERIOR" in user_prompt else 7.0
+            if spec.family == "google":
+                sc += 1.5  # lenient judge offset
+            out = json.dumps({"score": sc, "verdict": "strong"})
+        else:
+            out = "SUPERIOR solution" if spec.family == "qwen" else "Standard solution"
+        return CallResult(status="ok", raw_output=out, prompt_tokens=150, completion_tokens=40, cost_usd=0.0001, latency_ms=5.0, http_status=200)
+
+    eng = SwarmEngine(budget_usd=0.5, trace_db=tmp_path / "bon_pw.db", call_fn=mock_bon_pw, warmup=False)
+    try:
+        res = asyncio.run(
+            run_best_of_n(
+                eng,
+                models=[
+                    ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017"),
+                    ModelSpec("openrouter", "qwen/qwen3.7-flash"),
+                ],
+                judge_model=ModelSpec("openrouter", "anthropic/claude-haiku-5.5"),
+                judge_models=[
+                    ModelSpec("openrouter", "anthropic/claude-haiku-5.5"),
+                    ModelSpec("openrouter", "google/gemini-2.5-flash-lite"),
+                ],
+                prompt="Design rate limiter",
+                agents=4,
+                pairwise_top_k=3,
+            )
+        )
+    finally:
+        eng.close()
+
+    pw = res["pairwise_finals"]
+    assert res["summary"]["judges_normalized"] is True
+    assert pw["top_k"] == 3
+    assert pw["position_bias_flips"] >= 1
+    assert pw["position_bias_rate"] > 0
+    assert "SUPERIOR" in res["winner"]["output"]
+
+
+def test_evolve_safe_eval_handoff_and_diff_mutation_mode(tmp_path: Path) -> None:
+    """Permanent guard: quotes, backticks, $(), and newlines never break eval_cmd; diff patches apply cleanly."""
+    from fanout_engine.modes import _run_eval_cmd
+
+    pwn_marker = tmp_path / "should_not_exist"
+    nasty_candidate = f"def f():\n    x = \"double\" + 'single' + `backtick` + $(touch {pwn_marker})\n    return x\n"
+    checker = tmp_path / "check.py"
+    checker.write_text(
+        "import json, os, sys\n"
+        "from_stdin = sys.stdin.read()\n"
+        "from_env = open(os.environ['FANOUT_CANDIDATE_FILE'], encoding='utf-8').read()\n"
+        "from_arg = open(sys.argv[1], encoding='utf-8').read()\n"
+        "ok = (from_stdin == from_env == from_arg) and ('$(touch' in from_env) and ('`backtick`' in from_env)\n"
+        "print(json.dumps({'score': 9.5 if ok else 0.0, 'feedback': 'exact match' if ok else 'mismatch'}))\n",
+        encoding="utf-8",
+    )
+    score, fb = _run_eval_cmd(f"python3 {checker} {{candidate_file}}", nasty_candidate)
+    assert score == pytest.approx(9.5)
+    assert fb == "exact match"
+    assert not pwn_marker.exists()
+
+    # Patch applier: SEARCH/REPLACE + unified diff + fallback
+    parent = "def calc(x):\n    return x + 1\n"
+    sr_patch = "<<<<<<< SEARCH\n    return x + 1\n=======\n    return x * 2\n>>>>>>> REPLACE"
+    patched, ok_sr = apply_mutation_patch(parent, sr_patch)
+    assert ok_sr is True
+    assert "return x * 2" in patched
+
+    udiff = "--- a/x.py\n+++ b/x.py\n@@ -1,2 +1,2 @@\n def calc(x):\n-    return x + 1\n+    return x * 3\n"
+    patched_u, ok_u = apply_mutation_patch(parent, udiff)
+    assert ok_u is True
+    assert "return x * 3" in patched_u
+
+    # Regression (v4.1): fenced parent patches cleanly, and truncated SEARCH marker never corrupts parent!
+    fenced_parent = "```python\ndef calc(x):\n    return x + 1\n```"
+    patched_f, ok_f = apply_mutation_patch(fenced_parent, sr_patch)
+    assert ok_f is True
+    assert "return x * 2" in patched_f
+    trunc_patch = "<<<<<<< SEARCH\ndef calc(x):\n    return x + 1\n=======\ndef calc(x):"
+    safe_out, ok_t = apply_mutation_patch(fenced_parent, trunc_patch)
+    assert ok_t is False
+    assert "<<<<<<< SEARCH" not in safe_out
+    assert "return x + 1" in safe_out
+
+    # End-to-end run_evolve in diff mutation mode
+    async def mock_evo_diff(*, user_prompt: str, **_: Any) -> CallResult:
+        if "SEARCH/REPLACE" in user_prompt:
+            out = "<<<<<<< SEARCH\nVAL = 1\n=======\nVAL = 10\n>>>>>>> REPLACE"
+        else:
+            out = "VAL = 1\n"
+        return CallResult(status="ok", raw_output=out, prompt_tokens=80, completion_tokens=20, cost_usd=0.0001, latency_ms=5.0, http_status=200)
+
+    val_eval = tmp_path / "val_eval.py"
+    val_eval.write_text(
+        "import json, os\nns={}\nexec(open(os.environ['FANOUT_CANDIDATE_FILE']).read(), ns)\nprint(json.dumps({'score': float(ns.get('VAL', 0)), 'feedback': 'raise VAL'}))\n",
+        encoding="utf-8",
+    )
+    eng = SwarmEngine(budget_usd=0.5, trace_db=tmp_path / "evo_diff.db", call_fn=mock_evo_diff, warmup=False)
+    try:
+        res = asyncio.run(
+            run_evolve(
+                eng,
+                models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017")],
+                prompt="Optimize VAL",
+                rounds=2,
+                pop_size=2,
+                top_k=1,
+                mutation_mode="diff",
+                eval_cmd=f"python3 {val_eval}",
+            )
+        )
+    finally:
+        eng.close()
+
+    assert res["mutation_mode"] == "diff"
+    assert res["history"][0]["global_best"] == pytest.approx(1.0)
+    assert res["history"][1]["patches_applied"] == 2
+    assert res["best"]["score"] == pytest.approx(10.0)
+
+
+def test_research_mode_html_citation_quarantine_and_cross_family_audit(tmp_path: Path) -> None:
+    # Regression (v4.1): <svg><title> icon tooltips must NEVER pollute the HTML document <title>
+    title, clean = html_to_clean_text(
+        "<html><head><title>Spec Doc</title><style>body{}</style></head>"
+        "<body><nav>menu<svg><title>Toggle theme</title></svg></nav>"
+        "<main><h1>Intro</h1><p>Latency is 4.3 ms p50.</p></main></body></html>"
+    )
+    assert title == "Spec Doc"
+    assert "Latency is 4.3 ms p50." in clean
+    assert "menu" not in clean
+    assert "Toggle theme" not in title
+
+    assert check_quote_grounding("Latency is 4.3 ms p50 on FP8.", ["Measured latency is 4.3 ms p50 on FP8 endpoints."]) is True
+    assert check_quote_grounding("Completely fabricated quote not in text.", ["Real source text here."]) is False
+
+    corpus = tmp_path / "docs"
+    corpus.mkdir()
+    (corpus / "s1.md").write_text("# Engine Bench\nBenchmark shows 67.1% prefix cache hit rate and 4.34s p50 latency on FP8.\n", encoding="utf-8")
+    (corpus / "s2.md").write_text("# Concurrency Notes\nAIMD reduces concurrency by 0.75x on HTTP 429 and ignores transient 5xx errors.\n", encoding="utf-8")
+
+    async def mock_research(*, spec: ModelSpec, user_prompt: str, **_: Any) -> CallResult:
+        if "CLAIM TO AUDIT" in user_prompt:
+            verdict = "supported" if "67.1%" in user_prompt or "0.75x" in user_prompt else "contradicted"
+            out = json.dumps({"verdict": verdict, "confidence": "high", "evidence": "Matches excerpt.", "contradiction_note": ""})
+        else:
+            out = json.dumps(
+                {
+                    "claims": [
+                        {
+                            "claim": "Prefix caching achieved 67.1% hit rate and 4.34s p50 latency on FP8",
+                            "category": "metric",
+                            "source_ids": ["S1"],
+                            "verbatim_quote": "Benchmark shows 67.1% prefix cache hit rate and 4.34s p50 latency on FP8.",
+                            # Regression (v4.1): list-typed numbers_dates (as Qwen emits) must pass schema & normalize
+                            "numbers_dates": ["67.1%", "4.34s"] if spec.family == "qwen" else "67.1%, 4.34s",
+                            "confidence": "high",
+                        },
+                        {
+                            "claim": "Hallucinated claim citing nonexistent source S99",
+                            "category": "fact",
+                            "source_ids": ["S99"],
+                            "verbatim_quote": "nonexistent",
+                            "numbers_dates": "",
+                            "confidence": "low",
+                        },
+                    ],
+                    "evidence_gaps": ["No 10,000-agent memory profile provided"],
+                }
+            )
+        return CallResult(status="ok", raw_output=out, prompt_tokens=400, completion_tokens=80, cost_usd=0.0001, latency_ms=8.0, http_status=200)
+
+    rep_md = tmp_path / "report.md"
+    eng = SwarmEngine(budget_usd=0.5, trace_db=tmp_path / "res.db", call_fn=mock_research, warmup=False)
+    try:
+        res = asyncio.run(
+            run_research(
+                eng,
+                models=[
+                    ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017"),
+                    ModelSpec("openrouter", "qwen/qwen3.7-flash"),
+                ],
+                query="How fast is FP8 prefix caching?",
+                corpus_dir=corpus,
+                audit_model=ModelSpec("openrouter", "anthropic/claude-haiku-5.5"),
+                report_md=rep_md,
+            )
+        )
+    finally:
+        eng.close()
+
+    assert res["summary"]["sources_indexed"] == 2
+    assert res["summary"]["claims_quarantined"] == 2  # both models' S99 claims programmatically quarantined!
+    assert res["summary"]["cross_family_audit"] is True
+    assert len(res["audited_claims"]) == 1
+    assert res["audited_claims"][0]["audit_verdict"] == "supported"
+    assert res["audited_claims"][0]["quote_grounded"] is True
+    assert res["audited_claims"][0]["is_consensus"] is True
+    md_body = rep_md.read_text(encoding="utf-8")
+    assert "Verified Consensus Findings" in md_body
+    assert "Evidence Gaps" in md_body
+    assert "`[S1]`" in md_body
 
 
 def test_opsec_no_personal_paths_or_secrets_in_skill() -> None:

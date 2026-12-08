@@ -6,11 +6,12 @@
 """fanout CLI: cheap, large, single- or multi-provider LLM agent swarms.
 
 Subcommands:
-  map          Fan out over files/items/personas/agents with disagreement & outlier analysis.
-  best-of-n    Generate N diverse candidates + cross-family blind judging + optional synthesis.
-  evolve       Multi-round evolutionary hill-climb with shell evaluator or LLM judge.
+  map          Fan out over files/items/personas/agents + optional Stage-2 cross-family disprover.
+  best-of-n    Generate N diverse candidates + normalized blind judging + optional swapped-order pairwise finals.
+  evolve       Multi-round evolutionary hill-climb (full or diff-patch mutation + safe shell/LLM verifier).
   sim          Stateful multi-tick simulation/game with private memory & Python tick resolver.
-  trace-audit  Audit a SQLite WAL traces.db (cache %, p50/p95 latency, parse %, cost, disagreement).
+  research     4-stage grounded multi-source evidence sweep with citation gate & cross-family fact-check.
+  trace-audit  Audit a SQLite WAL traces.db (cache %, p50/p95 latency, parse %, truncations, cost, disagreement).
 """
 
 from __future__ import annotations
@@ -36,11 +37,15 @@ from fanout_engine import (  # noqa: E402
     audit_traces,
     format_audit_report,
     load_dotenv_candidates,
+    load_panel_presets,
     parse_model_panel,
     parse_model_spec,
+    pick_cross_family_model,
+    resolve_panel_preset,
     run_best_of_n,
     run_evolve,
     run_map,
+    run_research,
     run_sim,
 )
 
@@ -50,11 +55,14 @@ __all__ = [
     "SwarmEngine",
     "analyze_disagreement",
     "audit_traces",
+    "load_panel_presets",
     "parse_model_panel",
     "parse_model_spec",
+    "resolve_panel_preset",
     "run_best_of_n",
     "run_evolve",
     "run_map",
+    "run_research",
     "run_sim",
 ]
 
@@ -150,7 +158,8 @@ def _load_file_items(files: list[str] | None, globs: list[str] | None, max_file_
 
 
 def _add_common_flags(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--models", default=None, help="Comma-separated model specs with optional :weight (default: DeepSeek)")
+    p.add_argument("--models", default=None, help="Comma-separated model specs with optional :weight (overrides --panel)")
+    p.add_argument("--panel", default=None, help="Named model panel preset (see --list-presets; user overrides in ~/.config/fanout/presets.json)")
     p.add_argument("--budget-usd", type=float, default=0.25, help="Hard USD circuit breaker (default: 0.25)")
     p.add_argument("--concurrency", type=int, default=40, help="Max concurrency per model shard (AIMD auto-scales)")
     p.add_argument("--temp", type=float, default=0.2, help="Sampling temperature (default: 0.2)")
@@ -205,9 +214,23 @@ def _print_fallback_notes(models: list[ModelSpec]) -> None:
             print(f"[fanout] {m.fallback_note}", file=sys.stderr)
 
 
+def _resolve_models_and_preset_judge(args: argparse.Namespace) -> tuple[list[ModelSpec], ModelSpec | None]:
+    preset_judge: ModelSpec | None = None
+    if getattr(args, "models", None):
+        models = parse_model_panel(args.models)
+        if getattr(args, "panel", None):
+            _, preset_judge = resolve_panel_preset(args.panel)
+    elif getattr(args, "panel", None):
+        models, preset_judge = resolve_panel_preset(args.panel)
+    else:
+        models = parse_model_panel(None)
+    return models, preset_judge
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="fanout", description="Cheap, large, single- or multi-provider LLM agent swarms.")
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument("--list-presets", action="store_true", help="List built-in and ~/.config/fanout/presets.json panel presets and exit")
+    sub = parser.add_subparsers(dest="command")
 
     # 1. map
     p_map = sub.add_parser("map", help="Fan out over files/items/personas/agents")
@@ -223,12 +246,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_map.add_argument("--items", default=None, help="JSON/JSONL/text file of items")
     p_map.add_argument("--personas", default=None, help="JSON/JSONL/text file of personas")
     p_map.add_argument("--agents", type=int, default=1, help="Agents per item (or total agents when no items/personas)")
-    p_map.add_argument("--all-models-per-item", action="store_true", help="Run EVERY model in --models on every item (for multi-model audits)")
+    p_map.add_argument("--all-models-per-item", action="store_true", help="Run EVERY model in --models/--panel on every item")
+    p_map.add_argument("--disprove-model", default=None, help="Optional Stage-2 cross-family falsifier ('auto' or model spec)")
+    p_map.add_argument("--max-disprove", type=int, default=24, help="Max Stage-1 findings sent to Stage-2 disprover (default: 24)")
     p_map.add_argument("--json", action="store_true", dest="expect_json", help="Require & extract JSON output")
     p_map.add_argument("--schema", default=None, help="Path to JSON Schema file for structured validation")
 
     # 2. best-of-n
-    p_bon = sub.add_parser("best-of-n", help="Generate N candidates + cross-family blind judge + optional synthesis")
+    p_bon = sub.add_parser("best-of-n", help="Generate N candidates + cross-family blind judge + optional pairwise finals & synthesis")
     _add_common_flags(p_bon)
     p_bon.add_argument("--prompt", default="", help="Problem statement")
     p_bon.add_argument("--prompt-file", default=None, help="Problem statement file")
@@ -236,9 +261,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_bon.add_argument("--system-file", default=None, help="Generator system prompt file")
     p_bon.add_argument("--context-file", default=None, help="Shared context file")
     p_bon.add_argument("--agents", type=int, default=12, help="Number of candidates to generate")
-    p_bon.add_argument("--judge-model", required=True, help="Comma-separated blind judge model spec(s) (ideally different family)")
-    p_bon.add_argument("--synth-model", default=None, help="Optional synthesizer model spec (defaults to --judge-model)")
+    p_bon.add_argument("--judge-model", default=None, help="Comma-separated blind judge model spec(s) (defaults to --panel judge or cross-family auto)")
+    p_bon.add_argument("--synth-model", default=None, help="Optional synthesizer model spec (defaults to primary judge)")
     p_bon.add_argument("--synthesize", action="store_true", help="Synthesize top-3 candidates into one final answer")
+    p_bon.add_argument("--no-normalize-judges", action="store_true", help="Disable per-judge z-score & Borda normalization on multi-judge panels")
+    p_bon.add_argument("--pairwise-top-k", type=int, default=0, help="Run order-swapped head-to-head finals among Top-K candidates (e.g. 4)")
     p_bon.add_argument("--rubric", default="", help="Custom judging rubric")
     p_bon.add_argument("--rubric-file", default=None, help="Judging rubric file")
     p_bon.add_argument("--angles", default=None, help="Comma-separated diversity lenses")
@@ -256,7 +283,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_evo.add_argument("--rounds", type=int, default=3, help="Number of evolutionary rounds")
     p_evo.add_argument("--agents", type=int, default=8, help="Population size per round")
     p_evo.add_argument("--top-k", type=int, default=3, help="Elites retained each round")
-    p_evo.add_argument("--eval-cmd", default=None, help="Shell verifier command (receives candidate on stdin or {file})")
+    p_evo.add_argument("--mutation-mode", choices=["full", "diff"], default="full", help="Gen 1+ mutation mode: full rewrite or compact SEARCH/REPLACE diff")
+    p_evo.add_argument("--eval-cmd", default=None, help="Shell verifier (receives candidate via $FANOUT_CANDIDATE_FILE, {candidate_file}/{file}, AND stdin)")
     p_evo.add_argument("--judge-model", default=None, help="LLM judge model when --eval-cmd is not set")
     p_evo.add_argument("--rubric", default="", help="Rubric for LLM judge")
     p_evo.add_argument("--target-score", type=float, default=None, help="Early-stop score threshold")
@@ -271,7 +299,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_sim.add_argument("--system-file", default=None, help="Override simulation system prompt from file")
     p_sim.add_argument("--config-json", default=None, help="JSON string or file path passed as config to init_world")
 
-    # 5. trace-audit
+    # 5. research
+    p_res = sub.add_parser("research", help="4-stage grounded multi-source evidence sweep with cross-family fact-check")
+    _add_common_flags(p_res)
+    p_res.add_argument("--query", required=True, help="Research question to investigate")
+    p_res.add_argument("--urls", action="append", default=[], help="Comma-separated or repeatable URL(s) to fetch politely")
+    p_res.add_argument("--urls-file", default=None, help="File with one URL per line")
+    p_res.add_argument("--corpus-dir", default=None, help="Directory of local docs/code to index as sources")
+    p_res.add_argument("--glob", action="append", default=[], help="Glob pattern of local files to index (repeatable)")
+    p_res.add_argument("--search-cmd", default=None, help="Optional shell command printing URLs/JSONL/paths (receives {query} or stdin)")
+    p_res.add_argument("--audit-model", default="auto", help="Cross-family Stage-3 adversarial fact-checker ('auto' or model spec)")
+    p_res.add_argument("--sources-per-batch", type=int, default=3, help="Sources per Stage-2 extraction batch (default: 3)")
+    p_res.add_argument("--max-sources", type=int, default=16, help="Maximum sources to index (default: 16)")
+    p_res.add_argument("--max-source-chars", type=int, default=14000, help="Per-source truncation ceiling")
+    p_res.add_argument("--max-audit-claims", type=int, default=24, help="Maximum clustered claims sent to Stage-3 fact-check")
+    p_res.add_argument("--report-md", default=None, help="Write Stage-4 cited Markdown synthesis report to this file")
+
+    # 6. trace-audit
     p_aud = sub.add_parser("trace-audit", help="Audit a SQLite WAL traces.db")
     p_aud.add_argument("db_path", help="Path to SQLite trace DB")
     p_aud.add_argument("--run-id", default=None, help="Filter to a single run_id")
@@ -282,6 +326,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 async def _dispatch_async(args: argparse.Namespace) -> dict[str, Any]:
+    if args.list_presets:
+        presets = load_panel_presets()
+        print(json.dumps(presets, indent=2))
+        return presets
+
+    if not args.command:
+        raise SystemExit("Specify a subcommand (map, best-of-n, evolve, sim, research, trace-audit) or --list-presets.")
+
     if args.command == "trace-audit":
         report = audit_traces(args.db_path, run_id=args.run_id)
         text = json.dumps(report, indent=2) if args.as_json else format_audit_report(report)
@@ -294,7 +346,7 @@ async def _dispatch_async(args: argparse.Namespace) -> dict[str, Any]:
     extra_env = [Path(args.env_file)] if getattr(args, "env_file", None) else None
     load_dotenv_candidates(extra_paths=extra_env)
 
-    models = parse_model_panel(args.models)
+    models, preset_judge = _resolve_models_and_preset_judge(args)
     _print_fallback_notes(models)
     engine = _build_engine(args, args.command)
 
@@ -308,6 +360,10 @@ async def _dispatch_async(args: argparse.Namespace) -> dict[str, Any]:
                 items.extend(_load_structured_list(args.items))
             personas = _load_structured_list(args.personas) if args.personas else None
             schema = json.loads(Path(args.schema).expanduser().read_text(encoding="utf-8")) if args.schema else None
+            disprove_spec: ModelSpec | None = None
+            if args.disprove_model:
+                disprove_spec = pick_cross_family_model(models, preferred=args.disprove_model)
+                _print_fallback_notes([disprove_spec])
             res = await run_map(
                 engine,
                 models=models,
@@ -318,6 +374,8 @@ async def _dispatch_async(args: argparse.Namespace) -> dict[str, Any]:
                 personas=personas,
                 agents=args.agents,
                 all_models_per_item=args.all_models_per_item,
+                disprove_model=disprove_spec,
+                max_disprove=args.max_disprove,
                 max_tokens=args.max_tokens,
                 temperature=args.temp,
                 temp_range=_parse_temp_range(args.temp_range),
@@ -330,7 +388,12 @@ async def _dispatch_async(args: argparse.Namespace) -> dict[str, Any]:
             sys_prompt = _read_text_arg(args.system, args.system_file)
             shared_ctx = Path(args.context_file).expanduser().read_text(encoding="utf-8") if args.context_file else ""
             rubric = _read_text_arg(args.rubric, args.rubric_file)
-            judges = parse_model_panel(args.judge_model)
+            if args.judge_model:
+                judges = parse_model_panel(args.judge_model)
+            elif preset_judge is not None:
+                judges = [preset_judge]
+            else:
+                judges = [pick_cross_family_model(models)]
             synth = parse_model_spec(args.synth_model) if args.synth_model else None
             _print_fallback_notes([*judges, *([synth] if synth else [])])
             angles = [a.strip() for a in args.angles.split(",") if a.strip()] if args.angles else None
@@ -348,6 +411,8 @@ async def _dispatch_async(args: argparse.Namespace) -> dict[str, Any]:
                 temp_range=_parse_temp_range(args.temp_range) or (0.2, 0.9),
                 max_tokens=args.max_tokens,
                 judge_max_tokens=args.judge_max_tokens,
+                normalize_judges=not args.no_normalize_judges,
+                pairwise_top_k=args.pairwise_top_k,
                 synthesize=args.synthesize,
                 synth_model=synth,
                 seed=args.seed,
@@ -357,7 +422,7 @@ async def _dispatch_async(args: argparse.Namespace) -> dict[str, Any]:
             prompt = _read_text_arg(args.prompt, args.prompt_file)
             sys_prompt = _read_text_arg(args.system, args.system_file)
             shared_ctx = Path(args.context_file).expanduser().read_text(encoding="utf-8") if args.context_file else ""
-            judge = parse_model_spec(args.judge_model) if args.judge_model else None
+            judge = parse_model_spec(args.judge_model) if args.judge_model else (None if args.eval_cmd else preset_judge)
             if judge:
                 _print_fallback_notes([judge])
             res = await run_evolve(
@@ -369,6 +434,7 @@ async def _dispatch_async(args: argparse.Namespace) -> dict[str, Any]:
                 rounds=args.rounds,
                 pop_size=args.agents,
                 top_k=args.top_k,
+                mutation_mode=args.mutation_mode,
                 eval_cmd=args.eval_cmd,
                 judge_model=judge,
                 rubric=args.rubric,
@@ -395,6 +461,31 @@ async def _dispatch_async(args: argparse.Namespace) -> dict[str, Any]:
                 max_tokens=args.max_tokens,
                 dry_run=args.dry_run,
             )
+        elif args.command == "research":
+            flat_urls: list[str] = []
+            for u_arg in args.urls or []:
+                flat_urls.extend([u.strip() for u in u_arg.split(",") if u.strip()])
+            audit_spec = pick_cross_family_model(models, preferred=args.audit_model)
+            _print_fallback_notes([audit_spec])
+            res = await run_research(
+                engine,
+                models=models,
+                query=args.query,
+                urls=flat_urls or None,
+                urls_file=args.urls_file,
+                corpus_dir=args.corpus_dir,
+                globs=args.glob or None,
+                search_cmd=args.search_cmd,
+                audit_model=audit_spec,
+                sources_per_batch=args.sources_per_batch,
+                max_sources=args.max_sources,
+                max_source_chars=args.max_source_chars,
+                max_audit_claims=args.max_audit_claims,
+                max_tokens=args.max_tokens,
+                temperature=args.temp,
+                report_md=args.report_md,
+                dry_run=args.dry_run,
+            )
         else:
             raise ValueError(f"Unknown command: {args.command}")
     finally:
@@ -405,7 +496,6 @@ async def _dispatch_async(args: argparse.Namespace) -> dict[str, Any]:
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(res, indent=2, default=str) + "\n", encoding="utf-8")
 
-    # Compact stdout summary
     if res.get("dry_run"):
         print(json.dumps(res, indent=2))
     else:
@@ -416,16 +506,33 @@ async def _dispatch_async(args: argparse.Namespace) -> dict[str, Any]:
         }
         if "model_scoreboard" in res:
             brief["model_scoreboard"] = res["model_scoreboard"]
+        if "pairwise_finals" in res:
+            brief["pairwise_finals"] = {
+                "position_bias_rate": res["pairwise_finals"]["position_bias_rate"],
+                "standings": res["pairwise_finals"]["standings"],
+            }
         if "disagreement" in res and res["disagreement"].get("items_compared", 0) > 0:
             brief["disagreement_overview"] = {
                 "items_compared": res["disagreement"]["items_compared"],
                 "consensus_findings": len(res["disagreement"].get("consensus_findings") or []),
                 "outlier_findings": len(res["disagreement"].get("outlier_findings") or []),
             }
+        if "disprover_report" in res:
+            dr = res["disprover_report"]
+            brief["disprover_overview"] = {
+                "disprove_model": dr["disprove_model"],
+                "checked": dr["checked"],
+                "confirmed": dr["confirmed_count"],
+                "refuted_fp": dr["refuted_count"],
+                "uncertain": dr["uncertain_count"],
+                "false_positive_rate": dr["false_positive_rate"],
+            }
         if "history" in res:
             brief["history"] = res["history"]
         if args.out:
             brief["out_file"] = str(args.out)
+        if getattr(args, "report_md", None):
+            brief["report_md"] = str(args.report_md)
         print(json.dumps(brief, indent=2))
     return res
 

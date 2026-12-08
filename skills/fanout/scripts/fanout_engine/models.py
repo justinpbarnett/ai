@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 _NUMERIC_WEIGHT_RE = re.compile(r"^\d+(?:\.\d+)?$")
 
@@ -77,6 +79,43 @@ PRICING_PER_M: dict[str, tuple[float, float, float]] = {
 DEFAULT_FALLBACK_PRICING = (0.15, 0.60, 0.03)
 DEFAULT_DIRECT_DEEPSEEK_MODEL = "deepseek-chat"
 DEFAULT_OPENROUTER_DEEPSEEK_MODEL = "deepseek/deepseek-v4.1-flash-1017"
+
+BUILTIN_PANEL_PRESETS: dict[str, dict[str, str]] = {
+    "deepseek": {
+        "models": "deepseek:deepseek-chat",
+        "judge": "google/gemini-2.5-flash-lite",
+        "description": "Single-family DeepSeek default (direct API or auto-fallback to OpenRouter Flash).",
+    },
+    "diverse-3": {
+        "models": "deepseek/deepseek-v4.1-flash-1017,qwen/qwen3.7-flash,google/gemini-2.5-flash-lite",
+        "judge": "anthropic/claude-haiku-5.5",
+        "description": "3-family cheap OpenRouter panel (DeepSeek + Qwen + Gemini Flash-Lite) with Claude Haiku cross-family judge.",
+    },
+    "diverse-4": {
+        "models": "deepseek/deepseek-v4.1-flash-1017,qwen/qwen3.7-flash,google/gemini-2.5-flash-lite,mistralai/mistral-small-3.2-24b-instruct",
+        "judge": "anthropic/claude-haiku-5.5",
+        "description": "4-family cheap OpenRouter panel (+ Mistral Small 3.2) for broad disagreement/outlier coverage.",
+    },
+    "cheap-fast": {
+        "models": "deepseek/deepseek-v4.1-flash-1017:50,qwen/qwen3.7-flash:50",
+        "judge": "google/gemini-2.5-flash-lite",
+        "description": "Ultra-cheap, high-throughput 2-family panel ($0.02-$0.03/M input).",
+    },
+    "local-hybrid": {
+        "models": "local:qwen3-8b",
+        "judge": "google/gemini-2.5-flash-lite",
+        "description": "Zero-marginal-cost local bulk workers paired with a cheap cloud cross-family judge.",
+    },
+}
+
+# Candidate cheap cross-family auditors/disprovers ordered by reliability and cost
+_CROSS_FAMILY_CANDIDATES: tuple[tuple[str, str], ...] = (
+    ("anthropic", "anthropic/claude-haiku-5.5"),
+    ("google", "google/gemini-2.5-flash-lite"),
+    ("deepseek", "deepseek/deepseek-v4.1-flash-1017"),
+    ("qwen", "qwen/qwen3.7-flash"),
+    ("mistralai", "mistralai/mistral-small-3.2-24b-instruct"),
+)
 
 
 @dataclass(frozen=True)
@@ -380,3 +419,74 @@ def estimate_tokens(text: str) -> int:
     if not text:
         return 0
     return max(1, int(len(text) / 3.6) + 4)
+
+
+def default_presets_path() -> Path:
+    return Path.home() / ".config" / "fanout" / "presets.json"
+
+
+def load_panel_presets(presets_path: Path | None = None) -> dict[str, dict[str, str]]:
+    """Return built-in panel presets merged with optional ~/.config/fanout/presets.json overrides."""
+    merged: dict[str, dict[str, str]] = {k: dict(v) for k, v in BUILTIN_PANEL_PRESETS.items()}
+    path = presets_path or default_presets_path()
+    if not path.is_file():
+        return merged
+    try:
+        raw: Any = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return merged
+    if not isinstance(raw, dict):
+        return merged
+    for name, val in raw.items():
+        key = str(name).strip()
+        if not key:
+            continue
+        if isinstance(val, str):
+            merged[key] = {"models": val, "judge": "google/gemini-2.5-flash-lite", "description": "User preset"}
+        elif isinstance(val, dict) and val.get("models"):
+            entry = dict(merged.get(key, {}))
+            entry["models"] = str(val["models"])
+            if val.get("judge"):
+                entry["judge"] = str(val["judge"])
+            entry["description"] = str(val.get("description") or entry.get("description") or "User preset")
+            merged[key] = entry
+    return merged
+
+
+def resolve_panel_preset(
+    panel_name: str,
+    *,
+    env: dict[str, str] | None = None,
+    presets_path: Path | None = None,
+) -> tuple[list[ModelSpec], ModelSpec | None]:
+    """Resolve a named panel preset into (models, optional_default_judge)."""
+    presets = load_panel_presets(presets_path=presets_path)
+    key = panel_name.strip()
+    if key not in presets:
+        known = ", ".join(sorted(presets.keys()))
+        raise ValueError(f"Unknown panel preset '{panel_name}'. Available presets: {known}")
+    cfg = presets[key]
+    models_str = cfg["models"]
+    # For the 'deepseek' preset without DEEPSEEK_API_KEY, prefer the cheaper Flash slug on OpenRouter
+    if key == "deepseek" and models_str == "deepseek:deepseek-chat" and not get_api_key("deepseek", env):
+        models = [resolve_default_model(env)]
+    else:
+        models = parse_model_panel(models_str, env=env)
+    judge = parse_model_spec(cfg["judge"], env=env) if cfg.get("judge") else None
+    return models, judge
+
+
+def pick_cross_family_model(
+    existing_models: list[ModelSpec],
+    *,
+    preferred: str | None = None,
+    env: dict[str, str] | None = None,
+) -> ModelSpec:
+    """Pick a cheap live model from a DIFFERENT family than `existing_models` (or parse explicit `preferred`)."""
+    if preferred and preferred.strip().lower() != "auto":
+        return parse_model_spec(preferred, env=env)
+    used_families = {m.family for m in existing_models}
+    for fam, slug in _CROSS_FAMILY_CANDIDATES:
+        if fam not in used_families:
+            return parse_model_spec(slug, env=env)
+    return parse_model_spec(_CROSS_FAMILY_CANDIDATES[0][1], env=env)

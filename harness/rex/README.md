@@ -51,6 +51,9 @@ rex-spawn-track --status
 # Capture recent lines + OSC 7501 status + foreground/exit info
 rex-spawn-track --peek PROJ-123
 
+# Turn-boundary-safe steering (refuses actively `working` panes unless `--force`; prefixes `[chief-steer]`)
+rex-spawn-track --steer PROJ-123 "Use staging DB and re-run tests"
+
 # Preview and close finished `done` non-chief windows (never touches chief, active agents, working, blocked, or error)
 rex-spawn-track --cleanup --dry-run
 rex-spawn-track --cleanup

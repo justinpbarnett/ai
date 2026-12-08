@@ -58,7 +58,7 @@ Choose invisible `worker` subagents for quick `<2 min` jobs, audits, and paralle
 - Spawn isolated track: `rex-spawn-track --anchor <TICKET-OR-TAG> --repo <PATH> [--worktree] [--host <REMOTE>] -- <CMD...>`
 - Check fleet (`blocked` & `error` first): `rex-spawn-track --status`
 - Peek pane (output + OSC 7501 + process): `rex-spawn-track --peek <BLOCK_OR_WINDOW>`
-- Steer pane: `rex send -b <BLOCK_ID> '<TEXT>' && rex send-key -b <BLOCK_ID> enter`
+- Steer pane safely (refuses `working` unless `--force`): `rex-spawn-track --steer <BLOCK_OR_WINDOW> "<TEXT>"`
 
 Record active Rex `anchor` / `block_id` in `flight-board.md` so you can peek or steer on request.
 

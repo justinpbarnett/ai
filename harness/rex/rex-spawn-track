@@ -239,12 +239,12 @@ def collect_status(hosts: list[str | None]) -> list[dict[str, Any]]:
     return panes
 
 
-def peek_target(target: str, *, host: str | None, lines: int) -> dict[str, Any]:
-    """Capture recent output, program_status, and process info for a block or window."""
+def _resolve_target(target: str, *, host: str | None) -> tuple[str, str, str, str, str]:
+    """Resolve a block ID/label/suffix or window ID/label/suffix to (sid, slabel, wid, wlabel, bid)."""
     sessions = _run_json(_rex_cmd(host, "ls", "--json")).get("sessions") or []
-    match: tuple[str, str, str, str, str] | None = None
     for sess in sessions:
         sid = str(sess["session_id"])
+        slabel = str(sess.get("label") or "")
         view = _run_json(_rex_cmd(host, "session", "inspect", sid, "--json"))
         for win in view.get("windows") or []:
             wid = str(win.get("window_id") or "")
@@ -253,20 +253,17 @@ def peek_target(target: str, *, host: str | None, lines: int) -> dict[str, Any]:
             if target in {wid, wlabel} or wid.endswith(target):
                 bid = str(win.get("focused_block_id") or (wblocks[0]["block_id"] if wblocks else ""))
                 if bid:
-                    match = (sid, str(sess.get("label") or ""), wid, wlabel, bid)
-                    break
+                    return (sid, slabel, wid, wlabel, bid)
             for blk in wblocks:
                 bid = str(blk["block_id"])
                 if target in {bid, str(blk.get("label") or "")} or bid.endswith(target):
-                    match = (sid, str(sess.get("label") or ""), wid, wlabel, bid)
-                    break
-            if match:
-                break
-        if match:
-            break
-    if not match:
-        raise RuntimeError(f"Target not found: {target}")
-    sid, slabel, wid, wlabel, bid = match
+                    return (sid, slabel, wid, wlabel, bid)
+    raise RuntimeError(f"Target not found: {target}")
+
+
+def peek_target(target: str, *, host: str | None, lines: int) -> dict[str, Any]:
+    """Capture recent output, program_status, and process info for a block or window."""
+    sid, slabel, wid, wlabel, bid = _resolve_target(target, host=host)
     cap = _run_text(_rex_cmd(host, "capture", "-s", sid, "-b", bid, "--trim", "--unwrap"))
     ps = _run_json(_rex_cmd(host, "block", "call", "-s", sid, "-b", bid, "program_status"))
     proc = _run_json(_rex_cmd(host, "block", "call", "-s", sid, "-b", bid, "process"))
@@ -281,6 +278,57 @@ def peek_target(target: str, *, host: str | None, lines: int) -> dict[str, Any]:
         "program_status": ps.get("records") or [],
         "process": {"foreground": (proc.get("foreground") or {}).get("name"), "last_exit": proc.get("last_exit")},
         "tail": tail,
+    }
+
+
+def steer_target(
+    target: str,
+    message: str,
+    *,
+    host: str | None,
+    sender: str = "chief",
+    force: bool = False,
+    enter: bool = True,
+) -> dict[str, Any]:
+    """Send attributed steering text to a pane, refusing working targets unless --force."""
+    clean_msg = message.strip()
+    if not clean_msg:
+        raise ValueError("Steer message must not be empty.")
+    clean_sender = re.sub(r"[^A-Za-z0-9_.-]+", "-", sender.strip()).strip("-") or "chief"
+    sid, slabel, wid, wlabel, bid = _resolve_target(target, host=host)
+    ps = _run_json(_rex_cmd(host, "block", "call", "-s", sid, "-b", bid, "program_status"))
+    records = ps.get("records") or []
+    states = {str(r.get("state") or "") for r in records}
+    state = str(_pick_record(records).get("state") or "idle")
+    if "working" in states and "blocked" not in states and not force:
+        return {
+            "steered": False,
+            "reason": "target_working",
+            "host": host or "local",
+            "session_id": sid,
+            "session": slabel,
+            "window_id": wid,
+            "window": wlabel,
+            "block_id": bid,
+            "state": "working",
+            "hint": "Target is actively generating; pass --force to interrupt mid-turn.",
+        }
+    formatted = f"[{clean_sender}-steer] {clean_msg}"
+    _run_text(_rex_cmd(host, "send", "-s", sid, "-b", bid, formatted))
+    if enter:
+        _run_text(_rex_cmd(host, "send-key", "-s", sid, "-b", bid, "enter"))
+    return {
+        "steered": True,
+        "host": host or "local",
+        "session_id": sid,
+        "session": slabel,
+        "window_id": wid,
+        "window": wlabel,
+        "block_id": bid,
+        "state": state,
+        "forced": bool(force and "working" in states and "blocked" not in states),
+        "enter": enter,
+        "text": formatted,
     }
 
 
@@ -390,14 +438,30 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--auto-close", action="store_true", help="Close window automatically on exit 0; keep open on non-zero error.")
     parser.add_argument("--peek", metavar="BLOCK_OR_WINDOW", help="Summarize live pane output, status, and process.")
     parser.add_argument("--lines", type=int, default=35, help="Tail lines for --peek.")
+    parser.add_argument("--steer", nargs=2, metavar=("TARGET", "MESSAGE"), help="Send turn-boundary-safe steering message.")
+    parser.add_argument("--from", dest="from_label", default="chief", help="Attribution label prefix for --steer.")
+    parser.add_argument("--force", action="store_true", help="Override working turn-boundary guard on --steer.")
+    parser.add_argument("--no-enter", action="store_true", help="Do not press enter after --steer text.")
     parser.add_argument("--status", action="store_true", help="List live Rex panes across local + $REX_REMOTE_HOSTS.")
     parser.add_argument("--cleanup", action="store_true", help="Close finished done non-chief windows safely.")
     parser.add_argument("--dry-run", action="store_true", help="Preview --cleanup actions without closing windows.")
-    parser.add_argument("--json", action="store_true", help="Emit JSON for --status, --peek, or --cleanup.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON for --status, --peek, --steer, or --cleanup.")
     args = parser.parse_args(raw_argv)
 
     extra = [h for h in re.split(r"[\s,]+", os.environ.get("REX_REMOTE_HOSTS", "")) if h]
     hosts: list[str | None] = [args.host] if args.host else [None, *dict.fromkeys(extra)]
+
+    if args.steer:
+        res = steer_target(
+            args.steer[0], args.steer[1], host=args.host, sender=args.from_label, force=args.force, enter=not args.no_enter
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+        elif res["steered"]:
+            print(f"[STEERED] {res['host']} {res['session']}/{res['window']} ({res['block_id']}) state={res['state']}: {res['text']}")
+        else:
+            print(f"Refused: {res['window']} ({res['block_id']}) is actively {res['state']}; {res['hint']}", file=sys.stderr)
+        return 0 if res["steered"] else 1
 
     if args.cleanup:
         result = cleanup_done(hosts, dry_run=args.dry_run)

@@ -351,6 +351,78 @@ def test_cleanup_done_strict_safety_guards(monkeypatch: pytest.MonkeyPatch) -> N
     assert closed_cmds == [["rex", "window", "close", "-s", "session:1", "window:safe"]]
 
 
+def test_steer_turn_boundary_guard_and_attribution(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    sent_cmds: list[list[str]] = []
+    inspect_payload = {
+        "windows": [
+            {
+                "window_id": f"window:{st}",
+                "label": f"track-{st}",
+                "focused_block_id": f"block:{st}",
+                "layers": [{"blocks": [{"block_id": f"block:{st}", "label": "shell", "creator_name": "com.superlogical.terminal"}]}],
+            }
+            for st in ("working", "mixed", "blocked", "idle", "done", "error", "unset")
+        ]
+    }
+    records_by_block = {
+        "block:working": [{"state": "working"}],
+        "block:mixed": [{"state": "done"}, {"state": "working"}],
+        "block:blocked": [{"state": "blocked", "kind": "question"}],
+        "block:idle": [{"state": "idle"}],
+        "block:done": [{"state": "done"}],
+        "block:error": [{"state": "error"}],
+        "block:unset": [],
+    }
+
+    def fake_run_json(cmd: list[str], *, timeout: int = 12) -> Any:
+        if cmd[1:3] == ["ls", "--json"]:
+            return {"sessions": [{"session_id": "session:1", "label": "main"}]}
+        if "inspect" in cmd:
+            return inspect_payload
+        if "program_status" in cmd:
+            return {"records": records_by_block[cmd[cmd.index("-b") + 1]]}
+        return {}
+
+    def fake_run_text(cmd: list[str], *, timeout: int = 12) -> str:
+        sent_cmds.append(cmd)
+        return ""
+
+    monkeypatch.setattr(spawn_mod, "_run_json", fake_run_json)
+    monkeypatch.setattr(spawn_mod, "_run_text", fake_run_text)
+
+    for target in ("track-working", "track-mixed"):
+        rc = spawn_mod.main(["--steer", target, "switch to staging", "--json"])
+        assert rc == 1
+        out = json.loads(capsys.readouterr().out)
+        assert out["steered"] is False
+        assert out["reason"] == "target_working"
+        assert sent_cmds == []
+
+    rc_force = spawn_mod.main(["--steer", "track-working", "stop now", "--force", "--json"])
+    assert rc_force == 0
+    out_force = json.loads(capsys.readouterr().out)
+    assert out_force["steered"] is True
+    assert out_force["forced"] is True
+    assert out_force["text"] == "[chief-steer] stop now"
+    assert sent_cmds == [
+        ["rex", "send", "-s", "session:1", "-b", "block:working", "[chief-steer] stop now"],
+        ["rex", "send-key", "-s", "session:1", "-b", "block:working", "enter"],
+    ]
+
+    for st in ("blocked", "idle", "done", "error", "unset"):
+        sent_cmds.clear()
+        rc_ok = spawn_mod.main(["--steer", f"track-{st}", "proceed", "--from", "ops", "--no-enter", "--json"])
+        assert rc_ok == 0
+        out_ok = json.loads(capsys.readouterr().out)
+        assert out_ok["steered"] is True
+        assert out_ok["enter"] is False
+        assert out_ok["text"] == "[ops-steer] proceed"
+        assert sent_cmds == [["rex", "send", "-s", "session:1", "-b", f"block:{st}", "[ops-steer] proceed"]]
+
+    with pytest.raises(ValueError):
+        spawn_mod.steer_target("track-idle", "   ", host=None)
+
+
 def test_init_lua_syntax_and_definitions() -> None:
     text = INIT_LUA.read_text(encoding="utf-8")
     for required in (

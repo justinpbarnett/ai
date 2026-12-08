@@ -1,0 +1,10 @@
+[
+  {
+    "id": "rate_limiter",
+    "content": "def allow(tokens, rate, dt):\n    tokens = min(10, tokens + rate * dt)\n    if tokens > 1:\n        return True, tokens - 1\n    return False, tokens\n"
+  },
+  {
+    "id": "cache_key",
+    "content": "def make_key(user_id, role, path):\n    return f\"{user_id}:{path}\"\n"
+  }
+]

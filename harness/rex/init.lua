@@ -378,11 +378,75 @@ rex.action{
   end,
 }
 
+local function gb_is_agy_str(val)
+  if type(val) ~= "string" or val == "" then return false end
+  local lower = string.lower(val)
+  local base = lower:match("([^/]+)$") or lower
+  return base == "agy" or base == "agyy" or base == "antigravity" or string.find(lower, "antigravity", 1, true) ~= nil
+end
+
+local function gb_entry_is_agy(entry)
+  if type(entry) ~= "table" then return false end
+  return gb_is_agy_str(entry.name)
+    or gb_is_agy_str(entry.argv0)
+    or gb_is_agy_str(entry.invoked_path)
+    or gb_is_agy_str(entry.path)
+    or gb_is_agy_str(entry.script)
+end
+
+local function gb_block_is_agy(proc, ps)
+  if type(proc) == "table" and type(proc.foreground) == "table" then
+    return gb_entry_is_agy(proc.foreground)
+  end
+  for _, rec in ipairs((type(ps) == "table" and ps.records) or {}) do
+    if type(rec.owner) == "table" and gb_is_agy_str(rec.owner.name) then return true end
+    if rec.state ~= "done" and rec.state ~= "error"
+      and (gb_is_agy_str(rec.effective_app) or gb_is_agy_str(rec.app)) then
+      return true
+    end
+  end
+  return false
+end
+
+rex.action{
+  name = "glassbox_agy_rewind",
+  title = "Glass-Box: Rewind Agy Turn",
+  category = "Glass-Box",
+  keywords = "glassbox agy antigravity rewind undo",
+  run = function(ctx)
+    if not ctx or not ctx.session_id or ctx.session_id == "" or not ctx.block_id or ctx.block_id == "" then
+      return { sent = false, reason = "no_focused_block" }
+    end
+    local proc = rex.call("block.method", {
+      session_id = ctx.session_id, block_id = ctx.block_id, method = "process", args = {},
+    })
+    local ps = rex.call("block.method", {
+      session_id = ctx.session_id, block_id = ctx.block_id, method = "program_status", args = {},
+    })
+    if not gb_block_is_agy(proc, ps) then
+      local fg = (type(proc) == "table" and type(proc.foreground) == "table" and proc.foreground.name) or "unknown"
+      return { sent = false, reason = "not_agy", foreground = fg }
+    end
+    local _, werr = rex.call("block.method", {
+      session_id = ctx.session_id, block_id = ctx.block_id, method = "write", args = { data = "/rewind" },
+    })
+    if werr then return { sent = false, reason = werr } end
+    rex.exec({ "sleep", "0.1" })
+    local _, kerr = rex.call("block.method", {
+      session_id = ctx.session_id, block_id = ctx.block_id, method = "write", args = { data = "\r" },
+    })
+    if kerr then return { sent = false, reason = kerr } end
+    return { sent = true, block_id = ctx.block_id }
+  end,
+}
+
 rex.bind("ctrl+cmd+b", "glassbox_jump_next_blocked")
 rex.bind("ctrl+cmd+c", "glassbox_pop_to_chief")
 rex.bind("ctrl+cmd+a", "glassbox_list_attention")
 rex.bind("ctrl+cmd+t", "glassbox_spawn_track")
 rex.bind("ctrl+cmd+x", "glassbox_cleanup_done")
+rex.bind("ctrl+cmd+z", "glassbox_agy_rewind")
+rex.bind("ctrl+cmd+backspace", "glassbox_agy_rewind")
 
 -- Rex 1.0.1 runs rex.on handlers in `rex do ... --all`; guarding avoids config-load warnings.
 if rex.sleep ~= nil and type(rex.on) == "function" then

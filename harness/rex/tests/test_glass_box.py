@@ -859,6 +859,7 @@ def test_init_lua_syntax_and_definitions() -> None:
         'name = "glassbox_list_attention"',
         'name = "glassbox_spawn_track"',
         'name = "glassbox_cleanup_done"',
+        'name = "glassbox_agy_rewind"',
         'rex.on("terminal.program_status_changed"',
         "attention.jsonl",
         'rex.bind("ctrl+cmd+b"',
@@ -866,6 +867,8 @@ def test_init_lua_syntax_and_definitions() -> None:
         'rex.bind("ctrl+cmd+a"',
         'rex.bind("ctrl+cmd+t"',
         'rex.bind("ctrl+cmd+x"',
+        'rex.bind("ctrl+cmd+z"',
+        'rex.bind("ctrl+cmd+backspace"',
     ):
         assert required in text
     assert "osascript" not in text
@@ -876,6 +879,79 @@ def test_init_lua_syntax_and_definitions() -> None:
         proc = subprocess.run(["rex", "config", "check", str(INIT_LUA)], text=True, capture_output=True, check=True)
         assert "warning:" not in proc.stderr.lower()
         assert "warning:" not in proc.stdout.lower()
+
+
+def test_init_lua_agy_rewind_guard(tmp_path: Path) -> None:
+    lua_bin = shutil.which("lua") or shutil.which("luajit")
+    assert lua_bin is not None
+    harness = tmp_path / "test_rewind.lua"
+    harness.write_text(
+        f"""
+local actions = {{}}
+local bindings = {{}}
+local writes = {{}}
+local mock_proc, mock_ps = {{}}, {{}}
+
+rex = {{
+  bind = function(chord, act) bindings[chord] = act end,
+  action = function(spec) actions[spec.name] = spec end,
+  exec = function(cmd) table.insert(writes, "EXEC:" .. table.concat(cmd, " ")); return {{ code = 0, stdout = "" }} end,
+  call = function(name, params)
+    if name == "block.method" then
+      if params.method == "process" then return mock_proc end
+      if params.method == "program_status" then return mock_ps end
+      if params.method == "write" then table.insert(writes, params.args.data); return {{}} end
+    end
+    return {{}}
+  end,
+  client = {{ queue = function() end }},
+}}
+
+dofile({json.dumps(str(INIT_LUA))})
+assert(bindings["ctrl+cmd+z"] == "glassbox_agy_rewind")
+assert(bindings["ctrl+cmd+backspace"] == "glassbox_agy_rewind")
+local run = assert(actions["glassbox_agy_rewind"]).run
+local ctx = {{ session_id = "s1", block_id = "b1" }}
+
+-- Missing ctx/block -> safe no-op
+local r0 = run({{ session_id = "s1" }})
+assert(r0.sent == false and r0.reason == "no_focused_block" and #writes == 0)
+
+-- Non-agy processes must no-op even if program_status still says antigravity
+for _, case in ipairs({{
+  {{ fg = {{ name = "vim" }}, ps = {{ records = {{ {{ app = "antigravity", state = "done" }} }} }} }},
+  {{ fg = {{ name = "bash" }}, ps = {{ records = {{ {{ app = "antigravity", state = "working", owner = {{ name = "bash" }} }} }} }} }},
+  {{ fg = {{ name = "claude" }}, ps = {{ records = {{ {{ app = "claude", state = "idle" }} }} }} }},
+  {{ fg = {{ name = "legacy" }}, ps = {{ records = {{}} }} }},
+  {{ fg = nil, ps = {{ records = {{ {{ app = "antigravity", state = "done" }} }} }} }},
+}}) do
+  writes = {{}}
+  mock_proc = case.fg and {{ foreground = case.fg }} or {{}}
+  mock_ps = case.ps
+  local res = run(ctx)
+  assert(res.sent == false, "expected no-op for " .. ((case.fg and case.fg.name) or "stale_done"))
+  assert(#writes == 0, "unexpected write on non-agy foreground")
+end
+
+-- Real agy / antigravity variants must send /rewind + sleep + CR
+for _, case in ipairs({{
+  {{ fg = {{ name = "antigravity", argv0 = "/usr/local/bin/antigravity" }}, ps = {{ records = {{ {{ app = "antigravity", state = "done" }} }} }} }},
+  {{ fg = {{ name = "AGY" }}, ps = {{ records = {{}} }} }},
+  {{ fg = nil, ps = {{ records = {{ {{ app = "antigravity", state = "done", owner = {{ name = "antigravity" }} }} }} }} }},
+}}) do
+  writes = {{}}
+  mock_proc = case.fg and {{ foreground = case.fg }} or {{}}
+  mock_ps = case.ps
+  local res = run(ctx)
+  assert(res.sent == true, "expected rewind send for agy/antigravity")
+  assert(writes[1] == "/rewind" and writes[2] == "EXEC:sleep 0.1" and writes[3] == "\\r")
+end
+print("OK")
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run([lua_bin, str(harness)], text=True, capture_output=True, check=True)
+    assert proc.stdout.strip() == "OK"
 
 
 def test_opsec_hygiene_in_public_files() -> None:

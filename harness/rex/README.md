@@ -24,6 +24,7 @@ All existing `init.lua` bindings (`ctrl+b` splits, `shift+enter`, `cmd+k`/`cmd+n
 | `ctrl+cmd+a` | `glassbox_list_attention` | `Glass-Box: Attention Inbox…` | Pick any pane sorted `blocked → error → done → working → idle` |
 | `ctrl+cmd+t` | `glassbox_spawn_track` | `Glass-Box: Spawn Track…` | Prompt for an anchor (`TICKET-123`) and open a named window |
 | `ctrl+cmd+x` | `glassbox_cleanup_done` | `Glass-Box: Cleanup Done Windows` | Close finished `done` non-chief windows safely |
+| `ctrl+cmd+z` / `ctrl+cmd+backspace` | `glassbox_agy_rewind` | `Glass-Box: Rewind Agy Turn` | Send `/rewind` + Enter only when focused pane runs `agy`/`antigravity` (safe no-op otherwise) |
 
 > Note: `rex 1.0.1` reserves dotted names (`client.*`, `pane.*`) for built-in client/block actions, so custom `rex.action` names use underscores (`glassbox_*`).
 

@@ -30,17 +30,18 @@ All existing `init.lua` bindings (`ctrl+b` splits, `shift+enter`, `cmd+k`/`cmd+n
 ### 1. Spawn an isolated worktree track (local or remote)
 
 ```sh
-# Local isolated git worktree + named Rex window (non-focus-stealing by default)
-rex-spawn-track --anchor PROJ-123 --repo ~/dev/my-app --worktree -- claude
+# Local isolated git worktree + named Rex window (defaults to $REX_DEFAULT_AGENT / agyy; non-focus-stealing)
+rex-spawn-track --anchor PROJ-123 --repo ~/dev/my-app --worktree
 
-# Auto-close cleanly on exit 0, while still holding open on non-zero errors
-rex-spawn-track --anchor PROJ-124 --repo ~/dev/my-app --auto-close -- pytest -q
+# Explicit command / agent override (use --agent shell for a plain interactive shell)
+rex-spawn-track --anchor PROJ-124 --repo ~/dev/my-app --agent claude
+rex-spawn-track --anchor PROJ-125 --repo ~/dev/my-app --auto-close -- pytest -q
 
 # Remote Rex host (`rex hosts` label or ssh://user@host)
 rex-spawn-track --anchor PROJ-456 --repo ~/code/api --worktree --host devbox -- pytest -q
 ```
 
-Prints JSON with `anchor`, `worktree`, `window_id`, `block_id`, and `host`. Exit `0` emits `done`, non-zero emits `error`, and `--keep-open` preserves output and status until you close the pane (or omit with `--auto-close`).
+Prints JSON with `anchor`, `worktree`, `window_id`, `block_id`, and `host`. When no command follows `--`, it launches `$REX_DEFAULT_AGENT` (default `agyy` → `agy --dangerously-skip-permissions`, which natively emits OSC 7501; pass `--agent shell` for a bare shell). Exit `0` emits `done`, non-zero emits `error`, and `--keep-open` preserves output and status until you close the pane (or omit with `--auto-close`).
 
 ### 2. Inspect fleet status, peek, or clean up finished windows
 
@@ -73,6 +74,7 @@ rex-osc-status --clear
 
 - `REX_CHIEF_WINDOW`: window/session name `ctrl+cmd+c` jumps to (default: `chief`).
 - `REX_DEFAULT_WORKDIR`: default `--repo` / `glassbox_spawn_track` directory (default: `.` / `$HOME`).
+- `REX_DEFAULT_AGENT`: default interactive agent for `rex-spawn-track` when no command follows `--` (default: `agyy` → `agy --dangerously-skip-permissions`).
 - `REX_REMOTE_HOSTS`: comma- or space-separated remote Rex host labels included by `rex-spawn-track --status`.
 
 ### 5. Attention Log (`attention.jsonl`)

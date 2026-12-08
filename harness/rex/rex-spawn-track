@@ -17,6 +17,24 @@ from typing import Any
 
 STATE_PRIORITY = {"blocked": 0, "error": 1, "done": 2, "working": 3, "idle": 4, "": 5}
 SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+AGENT_ALIASES: dict[str, list[str]] = {
+    "agyy": ["agy", "--dangerously-skip-permissions"],
+}
+
+
+def _resolve_command(cmd: list[str], *, agent: str | None) -> list[str]:
+    """Resolve default agent ($REX_DEFAULT_AGENT, default agyy) and expand known aliases."""
+    if cmd:
+        if agent and agent not in {"shell", "none"}:
+            cmd = [*shlex.split(agent), *cmd]
+    else:
+        spec = (agent if agent is not None else os.environ.get("REX_DEFAULT_AGENT", "agyy")).strip()
+        if not spec or spec in {"shell", "none"}:
+            return []
+        cmd = shlex.split(spec)
+    if cmd and cmd[0] in AGENT_ALIASES:
+        return [*AGENT_ALIASES[cmd[0]], *cmd[1:]]
+    return cmd
 
 
 def _slug(text: str) -> str:
@@ -128,6 +146,7 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
     anchor = args.anchor
     host = args.host
     slug = _slug(anchor)
+    cmd = _resolve_command(cmd, agent=getattr(args, "agent", None))
     app = re.sub(r"[^A-Za-z0-9_.+-]+", "-", args.app or (Path(cmd[0]).name if cmd else "shell")).strip("-.")[:32] or "track"
     worktree: str | None = None
     remote_wt: tuple[str, str, str] | None = None
@@ -431,6 +450,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--branch", help="Git branch name for --worktree.")
     parser.add_argument("--worktree", action="store_true", help="Create an isolated git worktree named after --anchor.")
     parser.add_argument("--host", help="Remote Rex host label or ssh:// target.")
+    parser.add_argument("--agent", help="Agent command when no command follows -- (or prefix; default $REX_DEFAULT_AGENT / agyy; 'shell' for plain shell).")
     parser.add_argument("--app", help="App identifier for OSC 7501.")
     parser.add_argument("--session", help="Target Rex session ID or label.")
     parser.add_argument("--focus", action="store_true", help="Focus the newly opened window.")

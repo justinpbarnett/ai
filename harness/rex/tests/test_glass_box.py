@@ -423,6 +423,47 @@ def test_steer_turn_boundary_guard_and_attribution(monkeypatch: pytest.MonkeyPat
         spawn_mod.steer_target("track-idle", "   ", host=None)
 
 
+def test_default_agent_agyy_and_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run_json(cmd: list[str], *, timeout: int = 12) -> Any:
+        calls.append(cmd)
+        return {"window_id": "window:w9", "block_ids": ["block:b9"], "revision": 1}
+
+    monkeypatch.setattr(spawn_mod, "_run_json", fake_run_json)
+    monkeypatch.delenv("REX_DEFAULT_AGENT", raising=False)
+
+    base_args = {
+        "anchor": "PROJ-200",
+        "repo": "/tmp",
+        "branch": None,
+        "worktree": False,
+        "host": None,
+        "app": None,
+        "agent": None,
+        "session": "session:s1",
+        "focus": False,
+        "no_keep_open": False,
+        "auto_close": False,
+    }
+    spawn_mod.spawn_track(type("Args", (), base_args)(), [])
+    assert "agy --dangerously-skip-permissions" in calls[-1][-1]
+
+    monkeypatch.setenv("REX_DEFAULT_AGENT", "claude --model opus")
+    spawn_mod.spawn_track(type("Args", (), base_args)(), [])
+    assert "claude --model opus" in calls[-1][-1]
+
+    spawn_mod.spawn_track(type("Args", (), {**base_args, "agent": "shell"})(), [])
+    assert "--" not in calls[-1]
+
+    assert spawn_mod._resolve_command(["agyy", "-i", "fix bug"], agent=None) == [
+        "agy", "--dangerously-skip-permissions", "-i", "fix bug",
+    ]
+    assert spawn_mod._resolve_command(["-i", "fix bug"], agent="agyy") == [
+        "agy", "--dangerously-skip-permissions", "-i", "fix bug",
+    ]
+
+
 def test_init_lua_syntax_and_definitions() -> None:
     text = INIT_LUA.read_text(encoding="utf-8")
     for required in (

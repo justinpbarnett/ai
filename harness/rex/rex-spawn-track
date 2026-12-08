@@ -86,6 +86,7 @@ def build_wrapped_shell(
     anchor: str,
     app: str,
     remote_worktree: tuple[str, str, str] | None = None,
+    auto_close: bool = False,
 ) -> str:
     """Build POSIX wrapper script that emits working/done/error OSC 7501 around CMD."""
     parts: list[str] = []
@@ -104,7 +105,8 @@ def build_wrapped_shell(
         parts.append(f"{shlex.join(cmd)}; rc=$?")
         done_cmd = _osc_snippet("done", app, anchor, "Completed (exit 0)")
         err_cmd = _osc_snippet("error", app, anchor, "Command failed", shell_msg_expr='"Failed (exit $rc)"')
-        parts.append(f'if [ "$rc" -eq 0 ]; then {done_cmd}; else {err_cmd}; fi')
+        hold = ' && printf "\\n[glassbox] Failed (exit %s) — press Enter to close\\n" "$rc" && { read -r _ </dev/tty 2>/dev/null || sleep 86400; }' if auto_close else ""
+        parts.append(f'if [ "$rc" -eq 0 ]; then {done_cmd}; else {err_cmd}{hold}; fi')
         parts.append('exit "$rc"')
     return "; ".join(parts)
 
@@ -151,11 +153,12 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
         rex_args += ["-c", workdir]
     if not args.focus:
         rex_args += ["--focus=false"]
-    if cmd and not args.no_keep_open:
+    auto_close = bool(getattr(args, "auto_close", False))
+    if cmd and not args.no_keep_open and not auto_close:
         rex_args += ["--keep-open"]
     rex_args += ["--json"]
     if cmd or remote_wt:
-        wrapper = build_wrapped_shell(cmd, anchor=anchor, app=app, remote_worktree=remote_wt)
+        wrapper = build_wrapped_shell(cmd, anchor=anchor, app=app, remote_worktree=remote_wt, auto_close=auto_close)
         rex_args += ["--", "/bin/sh", "-c", wrapper]
 
     created = _run_json(rex_args, timeout=20)
@@ -281,6 +284,92 @@ def peek_target(target: str, *, host: str | None, lines: int) -> dict[str, Any]:
     }
 
 
+def _cleanup_skip_reason(
+    win: dict[str, Any],
+    *,
+    session_id: str,
+    sess_label: str,
+    active_wid: str,
+    chief_name: str,
+    caller_block: str,
+    host: str | None,
+) -> str | None:
+    wid = str(win.get("window_id") or "")
+    wlabel = str(win.get("label") or "").strip().lower()
+    slabel = sess_label.strip().lower()
+    if wlabel == chief_name or chief_name in wlabel or (slabel == chief_name and wid == active_wid):
+        return "chief"
+    blocks = [b for layer in (win.get("layers") or []) for b in (layer.get("blocks") or [])]
+    if not blocks:
+        return "no_blocks"
+    if any(str(b.get("block_id") or "") == caller_block for b in blocks if caller_block):
+        return "caller_window"
+    if any(b.get("creator_name") != "com.superlogical.terminal" for b in blocks):
+        return "non_terminal"
+
+    for blk in blocks:
+        bid = str(blk["block_id"])
+        ps = _run_json(_rex_cmd(host, "block", "call", "-s", session_id, "-b", bid, "program_status"))
+        proc = _run_json(_rex_cmd(host, "block", "call", "-s", session_id, "-b", bid, "process"))
+        records = ps.get("records") or []
+        if not records:
+            return "no_status"
+        states = {str(r.get("state") or "") for r in records}
+        for bad in ("blocked", "error", "working"):
+            if bad in states:
+                return bad
+        if states != {"done"}:
+            return "not_done"
+        last_exit = proc.get("last_exit")
+        exit_code = last_exit.get("exit_code") if isinstance(last_exit, dict) else last_exit
+        if isinstance(exit_code, int) and exit_code != 0:
+            return "nonzero_exit"
+        if (proc.get("foreground") or {}).get("name"):
+            return "live_process"
+    return None
+
+
+def cleanup_done(hosts: list[str | None], *, dry_run: bool = False) -> dict[str, Any]:
+    """Close only finished, non-chief Rex windows whose blocks report OSC 7501 done."""
+    chief_name = (os.environ.get("REX_CHIEF_WINDOW") or "chief").strip().lower() or "chief"
+    caller_block = os.environ.get("REX_BLOCK", "")
+    closed: list[dict[str, str]] = []
+    skipped: list[dict[str, str]] = []
+
+    for host in hosts:
+        hlabel = host or "local"
+        try:
+            sessions = _run_json(_rex_cmd(host, "ls", "--json")).get("sessions") or []
+        except Exception as exc:
+            skipped.append({"host": hlabel, "session": "-", "window": "-", "window_id": "-", "reason": str(exc)})
+            continue
+        for sess in sessions:
+            sid = str(sess["session_id"])
+            slabel = str(sess.get("label") or "")
+            view = _run_json(_rex_cmd(host, "session", "inspect", sid, "--json"))
+            active_wid = str(view.get("active_window_id") or "")
+            for win in view.get("windows") or []:
+                wid = str(win.get("window_id") or "")
+                wlabel = str(win.get("label") or "")
+                reason = _cleanup_skip_reason(
+                    win,
+                    session_id=sid,
+                    sess_label=slabel,
+                    active_wid=active_wid,
+                    chief_name=chief_name,
+                    caller_block=caller_block,
+                    host=host,
+                )
+                entry = {"host": hlabel, "session": slabel, "window": wlabel, "window_id": wid}
+                if reason:
+                    skipped.append({**entry, "reason": reason})
+                    continue
+                if not dry_run:
+                    _run_text(_rex_cmd(host, "window", "close", "-s", sid, wid))
+                closed.append(entry)
+    return {"dry_run": dry_run, "closed": closed, "skipped": skipped}
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     cmd: list[str] = []
@@ -288,7 +377,7 @@ def main(argv: list[str] | None = None) -> int:
         idx = raw_argv.index("--")
         raw_argv, cmd = raw_argv[:idx], raw_argv[idx + 1 :]
 
-    parser = argparse.ArgumentParser(description="Spawn, peek, and check Glass-Box Rex tracks.")
+    parser = argparse.ArgumentParser(description="Spawn, peek, check, and clean up Glass-Box Rex tracks.")
     parser.add_argument("--anchor", help="Window/worktree anchor label (e.g. PROJ-123).")
     parser.add_argument("--repo", default=os.environ.get("REX_DEFAULT_WORKDIR", "."), help="Repository or working directory.")
     parser.add_argument("--branch", help="Git branch name for --worktree.")
@@ -298,15 +387,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--session", help="Target Rex session ID or label.")
     parser.add_argument("--focus", action="store_true", help="Focus the newly opened window.")
     parser.add_argument("--no-keep-open", action="store_true", help="Close window when command exits.")
+    parser.add_argument("--auto-close", action="store_true", help="Close window automatically on exit 0; keep open on non-zero error.")
     parser.add_argument("--peek", metavar="BLOCK_OR_WINDOW", help="Summarize live pane output, status, and process.")
     parser.add_argument("--lines", type=int, default=35, help="Tail lines for --peek.")
     parser.add_argument("--status", action="store_true", help="List live Rex panes across local + $REX_REMOTE_HOSTS.")
-    parser.add_argument("--json", action="store_true", help="Emit JSON for --status or --peek.")
+    parser.add_argument("--cleanup", action="store_true", help="Close finished done non-chief windows safely.")
+    parser.add_argument("--dry-run", action="store_true", help="Preview --cleanup actions without closing windows.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON for --status, --peek, or --cleanup.")
     args = parser.parse_args(raw_argv)
 
+    extra = [h for h in re.split(r"[\s,]+", os.environ.get("REX_REMOTE_HOSTS", "")) if h]
+    hosts: list[str | None] = [args.host] if args.host else [None, *dict.fromkeys(extra)]
+
+    if args.cleanup:
+        result = cleanup_done(hosts, dry_run=args.dry_run)
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            verb = "WOULD CLOSE" if args.dry_run else "CLOSED"
+            for item in result["closed"]:
+                print(f"[{verb}] {item['host']} {item['session']}/{item['window']} ({item['window_id']})")
+            for item in result["skipped"]:
+                print(f"[SKIP:{item['reason']}] {item['host']} {item['session']}/{item['window']} ({item['window_id']})")
+            print(f"Summary: {len(result['closed'])} {'would close' if args.dry_run else 'closed'}, {len(result['skipped'])} skipped")
+        return 0
+
     if args.status:
-        extra = [h for h in re.split(r"[\s,]+", os.environ.get("REX_REMOTE_HOSTS", "")) if h]
-        hosts: list[str | None] = [args.host] if args.host else [None, *dict.fromkeys(extra)]
         panes = collect_status(hosts)
         if args.json:
             print(json.dumps(panes, indent=2))

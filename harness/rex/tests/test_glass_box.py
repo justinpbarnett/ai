@@ -249,6 +249,108 @@ def test_status_sorting_and_peek_formatting(monkeypatch: pytest.MonkeyPatch) -> 
     assert peek["tail"] == "line1\nline2"
 
 
+def test_spawn_track_auto_close_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run_json(cmd: list[str], *, timeout: int = 12) -> Any:
+        calls.append(cmd)
+        if cmd[1:3] == ["ls", "--json"]:
+            return {"sessions": [{"session_id": "session:s1", "label": "work"}]}
+        return {"window_id": "window:w2", "block_ids": ["block:b2"], "revision": 1}
+
+    monkeypatch.setattr(spawn_mod, "_run_json", fake_run_json)
+    spawn_mod.spawn_track(
+        type("Args", (), {
+            "anchor": "PROJ-100",
+            "repo": "/tmp",
+            "branch": None,
+            "worktree": False,
+            "host": None,
+            "app": None,
+            "session": "session:s1",
+            "focus": False,
+            "no_keep_open": False,
+            "auto_close": True,
+        })(),
+        ["pytest", "-q"],
+    )
+    spawn_cmd = calls[-1]
+    assert "--keep-open" not in spawn_cmd
+    wrapper = spawn_cmd[-1]
+    assert "Failed (exit" in wrapper
+    assert "read -r _" in wrapper
+
+
+def test_cleanup_done_strict_safety_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    windows = [
+        ("window:chief", "chief", "block:chief", [{"state": "done"}], {"foreground": None, "last_exit": {"exit_code": 0}}),
+        ("window:act_chief", "main", "block:act", [{"state": "done"}], {"foreground": None, "last_exit": {"exit_code": 0}}),
+        ("window:caller", "other-done", "block:caller", [{"state": "done"}], {"foreground": None, "last_exit": {"exit_code": 0}}),
+        ("window:work", "track-work", "block:work", [{"state": "working"}], {"foreground": {"name": "pytest"}, "last_exit": None}),
+        ("window:blk", "track-blocked", "block:blk", [{"state": "blocked", "kind": "permission"}], {"foreground": {"name": "claude"}, "last_exit": None}),
+        ("window:err", "track-err", "block:err", [{"state": "error"}], {"foreground": None, "last_exit": {"exit_code": 1}}),
+        ("window:nostat", "track-empty", "block:nostat", [], {"foreground": None, "last_exit": None}),
+        ("window:mixed", "track-mixed", "block:mixed", [{"state": "done"}, {"state": "working"}], {"foreground": None, "last_exit": None}),
+        ("window:live", "active-agent", "block:live", [{"state": "done"}], {"foreground": {"name": "antigravity"}, "last_exit": None}),
+        ("window:safe", "finished-track", "block:safe", [{"state": "done"}], {"foreground": None, "last_exit": {"exit_code": 0}}),
+    ]
+    inspect_payload = {
+        "active_window_id": "window:act_chief",
+        "windows": [
+            {
+                "window_id": wid,
+                "label": label,
+                "focused_block_id": bid,
+                "layers": [{"blocks": [{"block_id": bid, "label": "shell", "creator_name": "com.superlogical.terminal"}]}],
+            }
+            for wid, label, bid, _, _ in windows
+        ],
+    }
+    ps_map = {bid: {"records": recs} for _, _, bid, recs, _ in windows}
+    proc_map = {bid: proc for _, _, bid, _, proc in windows}
+    closed_cmds: list[list[str]] = []
+
+    def fake_run_json(cmd: list[str], *, timeout: int = 12) -> Any:
+        if cmd[1:3] == ["ls", "--json"]:
+            return {"sessions": [{"session_id": "session:1", "label": "chief"}]}
+        if "inspect" in cmd:
+            return inspect_payload
+        if "program_status" in cmd:
+            return ps_map[cmd[cmd.index("-b") + 1]]
+        if "process" in cmd:
+            return proc_map[cmd[cmd.index("-b") + 1]]
+        return {}
+
+    def fake_run_text(cmd: list[str], *, timeout: int = 12) -> str:
+        closed_cmds.append(cmd)
+        return ""
+
+    monkeypatch.setenv("REX_CHIEF_WINDOW", "chief")
+    monkeypatch.setenv("REX_BLOCK", "block:caller")
+    monkeypatch.setattr(spawn_mod, "_run_json", fake_run_json)
+    monkeypatch.setattr(spawn_mod, "_run_text", fake_run_text)
+
+    dry = spawn_mod.cleanup_done([None], dry_run=True)
+    assert [c["window_id"] for c in dry["closed"]] == ["window:safe"]
+    assert closed_cmds == []
+    reasons = {s["window_id"]: s["reason"] for s in dry["skipped"]}
+    assert reasons == {
+        "window:chief": "chief",
+        "window:act_chief": "chief",
+        "window:caller": "caller_window",
+        "window:work": "working",
+        "window:blk": "blocked",
+        "window:err": "error",
+        "window:nostat": "no_status",
+        "window:mixed": "working",
+        "window:live": "live_process",
+    }
+
+    real = spawn_mod.cleanup_done([None], dry_run=False)
+    assert [c["window_id"] for c in real["closed"]] == ["window:safe"]
+    assert closed_cmds == [["rex", "window", "close", "-s", "session:1", "window:safe"]]
+
+
 def test_init_lua_syntax_and_definitions() -> None:
     text = INIT_LUA.read_text(encoding="utf-8")
     for required in (
@@ -257,12 +359,14 @@ def test_init_lua_syntax_and_definitions() -> None:
         'name = "glassbox_pop_to_chief"',
         'name = "glassbox_list_attention"',
         'name = "glassbox_spawn_track"',
+        'name = "glassbox_cleanup_done"',
         'rex.on("terminal.program_status_changed"',
         "attention.jsonl",
         'rex.bind("ctrl+cmd+b"',
         'rex.bind("ctrl+cmd+c"',
         'rex.bind("ctrl+cmd+a"',
         'rex.bind("ctrl+cmd+t"',
+        'rex.bind("ctrl+cmd+x"',
     ):
         assert required in text
     assert "osascript" not in text

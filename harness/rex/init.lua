@@ -314,10 +314,75 @@ rex.action{
   end,
 }
 
+local function gb_window_done(session_id, window_id, wlabel, slabel, active_wid, chief_name, blocks)
+  local wl = (wlabel or ""):lower()
+  if wl == chief_name or wl:find(chief_name, 1, true) or ((slabel or ""):lower() == chief_name and window_id == active_wid) then
+    return false, "chief"
+  end
+  if #blocks == 0 then return false, "no_blocks" end
+  for _, b in ipairs(blocks) do
+    if b.creator_name ~= "com.superlogical.terminal" then return false, "non_terminal" end
+    local ps = rex.call("block.method", { session_id = session_id, block_id = b.block_id, method = "program_status", args = {} })
+    local proc = rex.call("block.method", { session_id = session_id, block_id = b.block_id, method = "process", args = {} })
+    local records = (ps and ps.records) or {}
+    if #records == 0 then return false, "no_status" end
+    for _, r in ipairs(records) do
+      if r.state ~= "done" then return false, r.state or "not_done" end
+    end
+    local le = proc and proc.last_exit
+    if type(le) == "table" and le.exit_code ~= nil and le.exit_code ~= 0 then return false, "nonzero_exit" end
+    if proc and type(proc.foreground) == "table" and proc.foreground.name then return false, "live_process" end
+  end
+  return true, nil
+end
+
+rex.action{
+  name = "glassbox_cleanup_done",
+  title = "Glass-Box: Cleanup Done Windows",
+  category = "Glass-Box",
+  keywords = "glassbox cleanup close done finished windows",
+  run = function(ctx)
+    local chief_name = (os.getenv("REX_CHIEF_WINDOW") or "chief"):lower()
+    if chief_name == "" then chief_name = "chief" end
+    local sl = rex.call("session.list")
+    local closed, skipped = {}, {}
+    for _, s in ipairs((sl and sl.sessions) or {}) do
+      local view = rex.call("session.view", { session_id = s.session_id })
+      local active_wid = view and view.active_window_id
+      for _, w in ipairs((view and view.windows) or {}) do
+        local blocks = {}
+        local has_caller = false
+        for _, layer in ipairs(w.layers or {}) do
+          for _, b in ipairs(layer.blocks or {}) do
+            table.insert(blocks, b)
+            if ctx and ctx.block_id and b.block_id == ctx.block_id then has_caller = true end
+          end
+        end
+        local ok, reason = false, "caller_window"
+        if not has_caller then
+          ok, reason = gb_window_done(s.session_id, w.window_id, w.label, s.label, active_wid, chief_name, blocks)
+        end
+        if ok then
+          local _, cerr = rex.call("session.close_window", { session_id = s.session_id, window_id = w.window_id, undoable = true })
+          if cerr then
+            table.insert(skipped, { window = w.label, window_id = w.window_id, reason = cerr })
+          else
+            table.insert(closed, { window = w.label, window_id = w.window_id })
+          end
+        else
+          table.insert(skipped, { window = w.label, window_id = w.window_id, reason = reason })
+        end
+      end
+    end
+    return { closed = closed, skipped = skipped }
+  end,
+}
+
 rex.bind("ctrl+cmd+b", "glassbox_jump_next_blocked")
 rex.bind("ctrl+cmd+c", "glassbox_pop_to_chief")
 rex.bind("ctrl+cmd+a", "glassbox_list_attention")
 rex.bind("ctrl+cmd+t", "glassbox_spawn_track")
+rex.bind("ctrl+cmd+x", "glassbox_cleanup_done")
 
 -- Rex 1.0.1 runs rex.on handlers in `rex do ... --all`; guarding avoids config-load warnings.
 if rex.sleep ~= nil and type(rex.on) == "function" then

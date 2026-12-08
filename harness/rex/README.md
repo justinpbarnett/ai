@@ -21,6 +21,7 @@ All existing `init.lua` bindings (`ctrl+b` splits, `shift+enter`, `cmd+k`/`cmd+n
 | `ctrl+cmd+c` | `glassbox_pop_to_chief` | `Glass-Box: Pop to Chief` | Warp focus back to `$REX_CHIEF_WINDOW` (default `chief`) |
 | `ctrl+cmd+a` | `glassbox_list_attention` | `Glass-Box: Attention Inbox…` | Pick any pane sorted `blocked → error → done → working → idle` |
 | `ctrl+cmd+t` | `glassbox_spawn_track` | `Glass-Box: Spawn Track…` | Prompt for an anchor (`TICKET-123`) and open a named window |
+| `ctrl+cmd+x` | `glassbox_cleanup_done` | `Glass-Box: Cleanup Done Windows` | Close finished `done` non-chief windows safely |
 
 > Note: `rex 1.0.1` reserves dotted names (`client.*`, `pane.*`) for built-in client/block actions, so custom `rex.action` names use underscores (`glassbox_*`).
 
@@ -32,13 +33,16 @@ All existing `init.lua` bindings (`ctrl+b` splits, `shift+enter`, `cmd+k`/`cmd+n
 # Local isolated git worktree + named Rex window (non-focus-stealing by default)
 rex-spawn-track --anchor PROJ-123 --repo ~/dev/my-app --worktree -- claude
 
+# Auto-close cleanly on exit 0, while still holding open on non-zero errors
+rex-spawn-track --anchor PROJ-124 --repo ~/dev/my-app --auto-close -- pytest -q
+
 # Remote Rex host (`rex hosts` label or ssh://user@host)
 rex-spawn-track --anchor PROJ-456 --repo ~/code/api --worktree --host devbox -- pytest -q
 ```
 
-Prints JSON with `anchor`, `worktree`, `window_id`, `block_id`, and `host`. Exit `0` emits `done`, non-zero emits `error`, and `--keep-open` preserves output and status until you close the pane.
+Prints JSON with `anchor`, `worktree`, `window_id`, `block_id`, and `host`. Exit `0` emits `done`, non-zero emits `error`, and `--keep-open` preserves output and status until you close the pane (or omit with `--auto-close`).
 
-### 2. Inspect fleet status or peek a pane
+### 2. Inspect fleet status, peek, or clean up finished windows
 
 ```sh
 # List all live panes across local + optional $REX_REMOTE_HOSTS (blocked & error first)
@@ -46,6 +50,10 @@ rex-spawn-track --status
 
 # Capture recent lines + OSC 7501 status + foreground/exit info
 rex-spawn-track --peek PROJ-123
+
+# Preview and close finished `done` non-chief windows (never touches chief, active agents, working, blocked, or error)
+rex-spawn-track --cleanup --dry-run
+rex-spawn-track --cleanup
 ```
 
 ### 3. Emit OSC 7501 manually or from scripts

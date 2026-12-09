@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
+import contextlib
 import importlib.machinery
 import importlib.util
 import json
@@ -14,6 +15,7 @@ import re
 import shlex
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -21,6 +23,13 @@ from typing import Any
 STATE_PRIORITY = {"blocked": 0, "error": 1, "done": 2, "working": 3, "idle": 4, "": 5}
 SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 STEER_INLINE_MAX = 180
+SUPPORTED_TIERS: tuple[str, ...] = ("local",)
+LOCAL_THINKING_LEVELS: tuple[str, ...] = ("low", "high", "xhigh")
+LOCAL_THINKING_SET: frozenset[str] = frozenset(LOCAL_THINKING_LEVELS)
+DEFAULT_LOCAL_THINKING = "low"
+DEFAULT_LOCAL_MODEL = "qwen4-35b-a3b"
+DEFAULT_LOCAL_SLOT_COUNT = 4
+DEFAULT_LOCAL_SLOT_TTL = 1800
 AGENT_ALIASES: dict[str, list[str]] = {
     "agyy": ["agy", "--dangerously-skip-permissions"],
 }
@@ -59,6 +68,126 @@ def _resolve_command(cmd: list[str], *, agent: str | None) -> list[str]:
     if cmd and cmd[0] in AGENT_ALIASES:
         return [*AGENT_ALIASES[cmd[0]], *cmd[1:]]
     return cmd
+
+
+def _validate_local_thinking(raw: str | None) -> str:
+    """Validate --thinking for --tier local, rejecting unsupported 'medium'."""
+    if raw is None or not str(raw).strip():
+        return DEFAULT_LOCAL_THINKING
+    level = str(raw).strip().lower()
+    if level == "medium":
+        raise ValueError(
+            "Unsupported --thinking 'medium' for local tier "
+            "(qwen4-35b-a3b template only supports: low, high, xhigh)."
+        )
+    if level not in LOCAL_THINKING_SET:
+        raise ValueError(
+            f"Unsupported --thinking {raw!r} for local tier "
+            f"(expected one of: {', '.join(LOCAL_THINKING_LEVELS)})."
+        )
+    return level
+
+
+def _resolve_local_target() -> tuple[str, str]:
+    """Resolve local Pi provider and model from env or Pi agent config."""
+    model = os.environ.get("REX_LOCAL_MODEL", "").strip() or DEFAULT_LOCAL_MODEL
+    provider = os.environ.get("REX_LOCAL_PROVIDER", "").strip()
+    if provider:
+        return (provider, model)
+
+    agent_dir = Path(os.environ.get("PI_CODING_AGENT_DIR") or "~/.pi/agent").expanduser()
+    models_path = agent_dir / "models.json"
+    if models_path.is_file():
+        with contextlib.suppress(OSError, json.JSONDecodeError, ValueError):
+            data = json.loads(models_path.read_text(encoding="utf-8"))
+            providers = data.get("providers") if isinstance(data, dict) else None
+            if isinstance(providers, dict):
+                for prov_name, prov_cfg in providers.items():
+                    if not isinstance(prov_cfg, dict):
+                        continue
+                    models = prov_cfg.get("models")
+                    if isinstance(models, list) and any(
+                        isinstance(m, dict) and str(m.get("id") or "").strip() == model
+                        for m in models
+                    ):
+                        clean_prov = str(prov_name).strip()
+                        if clean_prov:
+                            return (clean_prov, model)
+
+    settings_path = agent_dir / "settings.json"
+    if settings_path.is_file():
+        with contextlib.suppress(OSError, json.JSONDecodeError, ValueError):
+            settings = json.loads(settings_path.read_text(encoding="utf-8"))
+            if isinstance(settings, dict):
+                default_prov = str(settings.get("defaultProvider") or "").strip()
+                if default_prov:
+                    return (default_prov, model)
+
+    return ("local", model)
+
+
+def _local_slot_names(provider: str, count: int = DEFAULT_LOCAL_SLOT_COUNT) -> list[str]:
+    prefix = os.environ.get("REX_LOCAL_SLOT_PREFIX", "").strip() or provider
+    return [f"{prefix}-slot-{idx}" for idx in range(1, max(1, int(count)) + 1)]
+
+
+def _claim_local_slot(
+    provider: str,
+    *,
+    anchor: str,
+    ttl: int = DEFAULT_LOCAL_SLOT_TTL,
+    force: bool = False,
+    note: str = "",
+    bus_db_path: Path | None = None,
+) -> tuple[str | None, str, dict[str, Any] | None]:
+    """Claim one free `<provider>-slot-{1..4}` lease via rex-bus, failing fast when saturated unless forced."""
+    bus = _bus()
+    slot_names = _local_slot_names(provider)
+    active = {
+        c["resource"]: c
+        for c in bus.list_claims(db_path=bus_db_path)
+        if c["resource"] in slot_names
+    }
+    anchor_holds_slot = any(
+        str(c.get("owner") or "").lower() == anchor.lower() for c in active.values()
+    )
+    claim_owner = f"{anchor}:{uuid.uuid4().hex[:6]}" if anchor_holds_slot else anchor
+
+    ordered_candidates = [s for s in slot_names if s not in active] + [
+        s for s in slot_names if s in active
+    ]
+    for slot in ordered_candidates:
+        existing = active.get(slot)
+        if existing and str(existing.get("owner") or "").lower() == claim_owner.lower():
+            continue
+        ok, info = bus.claim_resource(
+            slot,
+            owner=claim_owner,
+            ttl=ttl,
+            note=note,
+            db_path=bus_db_path,
+        )
+        if ok:
+            return (slot, claim_owner, info)
+
+    if force:
+        return (None, claim_owner, None)
+
+    latest = {
+        c["resource"]: c
+        for c in bus.list_claims(db_path=bus_db_path)
+        if c["resource"] in slot_names
+    }
+    summary = ", ".join(
+        f"{s}={latest[s]['owner']} (expires {latest[s]['expires_at']})"
+        if s in latest
+        else f"{s}=busy"
+        for s in slot_names
+    )
+    raise RuntimeError(
+        f"All {len(slot_names)} local slots are claimed ({summary}). "
+        "Wait for a running worker to finish, run `rex-bus release <slot>`, or pass --force."
+    )
 
 
 def _slug(text: str) -> str:
@@ -164,6 +293,8 @@ def build_wrapped_shell(
     branch: str = "",
     auto_close: bool = False,
     notify_chief: bool = False,
+    local_slot: str | None = None,
+    local_slot_owner: str | None = None,
 ) -> str:
     """Build POSIX wrapper script that emits working/done/error OSC 7501 around CMD."""
     parts: list[str] = []
@@ -182,10 +313,18 @@ def build_wrapped_shell(
     if branch:
         parts.append(f"export REX_TRACK_BRANCH={shlex.quote(branch)}")
     parts.append(f"export REX_TRACK_NAME={shlex.quote(anchor)}")
+    if local_slot:
+        parts.append(f"export REX_LOCAL_SLOT={shlex.quote(local_slot)}")
     if cmd:
         preview = " ".join(cmd)[:80]
         parts.append(_osc_snippet("working", app, anchor, preview))
         parts.append(f"{shlex.join(cmd)}; rc=$?")
+        if local_slot:
+            owner_arg = shlex.quote(local_slot_owner or anchor)
+            parts.append(
+                f"if command -v rex-bus >/dev/null 2>&1; then "
+                f"rex-bus release {shlex.quote(local_slot)} --owner {owner_arg} >/dev/null 2>&1 || true; fi"
+            )
         done_cmd = _osc_snippet("done", app, anchor, "Completed (exit 0)")
         err_cmd = _osc_snippet("error", app, anchor, "Command failed", shell_msg_expr='"Failed (exit $rc)"')
         if notify_chief:
@@ -212,74 +351,144 @@ def _resolve_session(host: str | None, explicit_session: str | None, anchor: str
 def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
     """Create optional worktree, open named Rex window, and return structured metadata."""
     anchor = args.anchor
-    host = args.host
+    host = getattr(args, "host", None)
+    repo_arg = getattr(args, "repo", None) or os.environ.get("REX_DEFAULT_WORKDIR", ".")
+    use_worktree = bool(getattr(args, "worktree", False))
     slug = _slug(anchor)
-    cmd = _resolve_command(cmd, agent=getattr(args, "agent", None))
-    app = re.sub(r"[^A-Za-z0-9_.+-]+", "-", args.app or (Path(cmd[0]).name if cmd else "shell")).strip("-.")[:32] or "track"
+    tier = getattr(args, "tier", None)
+    thinking_raw = getattr(args, "thinking", None)
+    force = bool(getattr(args, "force", False))
+    slot_ttl = int(getattr(args, "slot_ttl", DEFAULT_LOCAL_SLOT_TTL) or DEFAULT_LOCAL_SLOT_TTL)
+    bus_db_path = getattr(args, "bus_db_path", None)
+
+    if tier is not None and tier not in SUPPORTED_TIERS:
+        raise ValueError(f"Unsupported --tier {tier!r} (expected one of: {', '.join(SUPPORTED_TIERS)}).")
+    if tier is None and thinking_raw is not None:
+        raise ValueError("--thinking requires --tier local.")
+
+    local_provider: str | None = None
+    local_model: str | None = None
+    local_thinking: str | None = None
+    claimed_slot: str | None = None
+    slot_owner: str | None = None
+    slot_info: dict[str, Any] | None = None
+    if tier == "local":
+        if getattr(args, "agent", None):
+            raise ValueError("--tier local cannot be combined with --agent.")
+        local_thinking = _validate_local_thinking(thinking_raw)
+        local_provider, local_model = _resolve_local_target()
+        cmd = [
+            "pi",
+            "-ns",
+            "-ne",
+            "--no-mcp",
+            "--provider",
+            local_provider,
+            "--model",
+            local_model,
+            "--thinking",
+            local_thinking,
+            *cmd,
+        ]
+        note = f"model={local_model} thinking={local_thinking} repo={repo_arg}"
+        claimed_slot, slot_owner, slot_info = _claim_local_slot(
+            local_provider,
+            anchor=anchor,
+            ttl=slot_ttl,
+            force=force,
+            note=note,
+            bus_db_path=bus_db_path,
+        )
+    else:
+        cmd = _resolve_command(cmd, agent=getattr(args, "agent", None))
+
+    app_override = getattr(args, "app", None)
+    app = re.sub(r"[^A-Za-z0-9_.+-]+", "-", app_override or (Path(cmd[0]).name if cmd else "shell")).strip("-.")[:32] or "track"
     worktree: str | None = None
     remote_wt: tuple[str, str, str] | None = None
     branch = str(getattr(args, "branch", None) or "")
-    target_dir = args.repo
+    target_dir = repo_arg
 
-    if args.worktree:
-        branch = branch or f"track/{slug}"
-        if host:
-            base = args.repo.rstrip("/") or "."
-            worktree = f"{base}.worktrees/{slug}"
-            target_dir = worktree
-            remote_wt = (args.repo, worktree, branch)
+    try:
+        if use_worktree:
+            branch = branch or f"track/{slug}"
+            if host:
+                base = repo_arg.rstrip("/") or "."
+                worktree = f"{base}.worktrees/{slug}"
+                target_dir = worktree
+                remote_wt = (repo_arg, worktree, branch)
+            else:
+                worktree = _ensure_local_worktree(repo_arg, anchor, getattr(args, "branch", None))
+                target_dir = worktree
+        elif not host:
+            target_dir = str(Path(repo_arg).expanduser())
+
+        explicit_cwd = getattr(args, "cwd", None)
+        env_trusted = os.environ.get("REX_TRUSTED_CWD", "").strip()
+        if explicit_cwd:
+            spawn_cwd = explicit_cwd if host else str(Path(explicit_cwd).expanduser())
+        elif tier != "local" and not host and env_trusted and Path(env_trusted).expanduser().is_dir():
+            spawn_cwd = str(Path(env_trusted).expanduser())
         else:
-            worktree = _ensure_local_worktree(args.repo, anchor, args.branch)
-            target_dir = worktree
-    elif not host:
-        target_dir = str(Path(args.repo).expanduser())
+            spawn_cwd = target_dir
 
-    explicit_cwd = getattr(args, "cwd", None)
-    env_trusted = os.environ.get("REX_TRUSTED_CWD", "").strip()
-    if explicit_cwd:
-        spawn_cwd = explicit_cwd if host else str(Path(explicit_cwd).expanduser())
-    elif not host and env_trusted and Path(env_trusted).expanduser().is_dir():
-        spawn_cwd = str(Path(env_trusted).expanduser())
-    else:
-        spawn_cwd = target_dir
+        cmd = _rewrite_interactive_prompt(cmd, target_dir=target_dir, spawn_cwd=spawn_cwd, branch=branch)
 
-    cmd = _rewrite_interactive_prompt(cmd, target_dir=target_dir, spawn_cwd=spawn_cwd, branch=branch)
+        session_id = _resolve_session(host, getattr(args, "session", None), anchor)
+        rex_args = _rex_cmd(host, "window", "new", anchor)
+        if session_id:
+            rex_args += ["-s", session_id]
+        if not host or not use_worktree or explicit_cwd:
+            rex_args += ["-c", spawn_cwd]
+        rex_args += ["--env", f"REX_TRACK_NAME={anchor}"]
+        if not remote_wt:
+            rex_args += ["--env", f"REX_TRACK_DIR={target_dir}"]
+            if branch:
+                rex_args += ["--env", f"REX_TRACK_BRANCH={branch}"]
 
-    session_id = _resolve_session(host, args.session, anchor)
-    rex_args = _rex_cmd(host, "window", "new", anchor)
-    if session_id:
-        rex_args += ["-s", session_id]
-    if not host or not args.worktree or explicit_cwd:
-        rex_args += ["-c", spawn_cwd]
-    rex_args += ["--env", f"REX_TRACK_NAME={anchor}"]
-    if not remote_wt:
-        rex_args += ["--env", f"REX_TRACK_DIR={target_dir}"]
-        if branch:
-            rex_args += ["--env", f"REX_TRACK_BRANCH={branch}"]
-    if not args.focus:
-        rex_args += ["--focus=false"]
-    auto_close = bool(getattr(args, "auto_close", False))
-    notify_chief = bool(getattr(args, "notify_chief", False))
-    if cmd and not args.no_keep_open and not auto_close:
-        rex_args += ["--keep-open"]
-    rex_args += ["--json"]
-    if cmd or remote_wt:
-        wrapper = build_wrapped_shell(
-            cmd,
-            anchor=anchor,
-            app=app,
-            remote_worktree=remote_wt,
-            target_dir=target_dir,
-            spawn_cwd=spawn_cwd,
-            branch=branch,
-            auto_close=auto_close,
-            notify_chief=notify_chief,
-        )
-        rex_args += ["--", "/bin/sh", "-c", wrapper]
+        if tier == "local":
+            assert local_provider is not None and local_model is not None and local_thinking is not None
+            rex_args += ["--env", f"REX_LOCAL_PROVIDER={local_provider}"]
+            rex_args += ["--env", f"REX_LOCAL_MODEL={local_model}"]
+            rex_args += ["--env", f"REX_LOCAL_THINKING={local_thinking}"]
+            if claimed_slot:
+                rex_args += ["--env", f"REX_LOCAL_SLOT={claimed_slot}"]
+            env_bus_db = os.environ.get("REX_BUS_DB", "").strip()
+            if env_bus_db:
+                rex_args += ["--env", f"REX_BUS_DB={env_bus_db}"]
 
-    created = _run_json(rex_args, timeout=20)
+        if not getattr(args, "focus", False):
+            rex_args += ["--focus=false"]
+        auto_close = bool(getattr(args, "auto_close", False))
+        notify_chief = bool(getattr(args, "notify_chief", False))
+        if cmd and not getattr(args, "no_keep_open", False) and not auto_close:
+            rex_args += ["--keep-open"]
+        rex_args += ["--json"]
+        if cmd or remote_wt:
+            wrapper = build_wrapped_shell(
+                cmd,
+                anchor=anchor,
+                app=app,
+                remote_worktree=remote_wt,
+                target_dir=target_dir,
+                spawn_cwd=spawn_cwd,
+                branch=branch,
+                auto_close=auto_close,
+                notify_chief=notify_chief,
+                local_slot=claimed_slot,
+                local_slot_owner=slot_owner,
+            )
+            rex_args += ["--", "/bin/sh", "-c", wrapper]
+
+        created = _run_json(rex_args, timeout=20)
+    except Exception:
+        if claimed_slot:
+            with contextlib.suppress(Exception):
+                _bus().release_resource(claimed_slot, owner=slot_owner, db_path=bus_db_path)
+        raise
+
     block_ids = created.get("block_ids") or []
-    return {
+    result: dict[str, Any] = {
         "anchor": anchor,
         "worktree": worktree,
         "cwd": spawn_cwd,
@@ -288,6 +497,18 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
         "block_id": block_ids[0] if block_ids else None,
         "host": host or "local",
     }
+    if tier == "local":
+        result["tier"] = "local"
+        result["provider"] = local_provider
+        result["model"] = local_model
+        result["thinking"] = local_thinking
+        result["slot"] = claimed_slot
+        if slot_info is not None:
+            result["slot_owner"] = slot_owner
+            result["slot_expires_at"] = slot_info["expires_at"]
+        elif force:
+            result["slot_forced"] = True
+    return result
 
 
 def _pick_record(records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -608,6 +829,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--worktree", action="store_true", help="Create an isolated git worktree named after --anchor.")
     parser.add_argument("--host", help="Remote Rex host label or ssh:// target.")
     parser.add_argument("--agent", help="Agent command when no command follows -- (or prefix; default $REX_DEFAULT_AGENT / agyy; 'shell' for plain shell).")
+    parser.add_argument("--tier", choices=SUPPORTED_TIERS, help="Execution tier ('local' launches clean-room pi with a 4-slot rex-bus lease).")
+    parser.add_argument("--thinking", metavar="{low,high,xhigh}", default=None, help="Thinking level for --tier local (default: low; 'medium' is unsupported).")
+    parser.add_argument("--slot-ttl", type=int, default=DEFAULT_LOCAL_SLOT_TTL, help=f"Lease TTL in seconds for --tier local slots (default: {DEFAULT_LOCAL_SLOT_TTL}).")
     parser.add_argument("--app", help="App identifier for OSC 7501.")
     parser.add_argument("--session", help="Target Rex session ID or label.")
     parser.add_argument("--focus", action="store_true", help="Focus the newly opened window.")
@@ -618,7 +842,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lines", type=int, default=35, help="Tail lines for --peek.")
     parser.add_argument("--steer", nargs=2, metavar=("TARGET", "MESSAGE"), help="Send turn-boundary-safe steering message.")
     parser.add_argument("--from", dest="from_label", default="chief", help="Attribution label prefix for --steer.")
-    parser.add_argument("--force", action="store_true", help="Override working turn-boundary guard on --steer.")
+    parser.add_argument("--force", action="store_true", help="Override working turn-boundary guard on --steer, or bypass 4-slot limit on --tier local.")
     parser.add_argument("--via-bus", action="store_true", help="Offload --steer prompt through rex-bus mailbox.")
     parser.add_argument("--enqueue", action="store_true", help="If target is working, queue in rex-bus (--policy enqueue) for auto-delivery on done.")
     parser.add_argument("--no-enter", action="store_true", help="Do not press enter after --steer text.")
@@ -692,9 +916,23 @@ def main(argv: list[str] | None = None) -> int:
                 print("---\n" + info["tail"])
         return 0
 
+    if args.thinking is not None and args.tier != "local":
+        parser.error("--thinking requires --tier local.")
+    if args.tier == "local":
+        if args.agent:
+            parser.error("--tier local cannot be combined with --agent.")
+        try:
+            _validate_local_thinking(args.thinking)
+        except ValueError as exc:
+            parser.error(str(exc))
+
     if not args.anchor:
         parser.error("Specify --anchor (to spawn), --peek, or --status.")
-    print(json.dumps(spawn_track(args, cmd), indent=2))
+    try:
+        print(json.dumps(spawn_track(args, cmd), indent=2))
+    except (ValueError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 

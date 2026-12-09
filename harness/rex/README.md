@@ -41,6 +41,10 @@ rex-spawn-track --anchor PROJ-123 --repo ~/dev/my-app --worktree
 rex-spawn-track --anchor PROJ-124 --repo ~/dev/my-app --agent claude
 rex-spawn-track --anchor PROJ-125 --repo ~/dev/my-app --auto-close -- pytest -q
 
+# Clean-room local B/C worker (pi -ns -ne --no-mcp --provider <resolved> --model qwen4-35b-a3b)
+# Enforces 4-slot rex-bus lease (<provider>-slot-{1..4}); thinking supports low|high|xhigh (default low)
+rex-spawn-track --anchor PROJ-126 --repo ~/dev/my-app --worktree --tier local --thinking high -- "Fix failing unit tests"
+
 # Remote Rex host (`rex hosts` label or ssh://user@host)
 rex-spawn-track --anchor PROJ-456 --repo ~/code/api --worktree --host devbox -- pytest -q
 ```
@@ -82,6 +86,7 @@ rex-osc-status --clear
 - `REX_DEFAULT_WORKDIR`: default `--repo` / `glassbox_spawn_track` directory (default: `.` / `$HOME`).
 - `REX_TRUSTED_CWD`: already-trusted workspace directory for starting `rex-spawn-track` panes without triggering per-worktree trust prompts (overridden by `--cwd`; target repo/worktree stays in `$REX_TRACK_DIR`).
 - `REX_DEFAULT_AGENT`: default interactive agent for `rex-spawn-track` when no command follows `--` (default: `agyy` → `agy --dangerously-skip-permissions`).
+- `REX_LOCAL_PROVIDER` / `REX_LOCAL_MODEL` / `REX_LOCAL_SLOT_PREFIX`: optional overrides for `--tier local` (defaults to the local `qwen4-35b-a3b` provider from `$PI_CODING_AGENT_DIR/models.json` or `settings.json`).
 - `REX_REMOTE_HOSTS`: comma- or space-separated remote Rex host labels included by `rex-spawn-track --status`.
 
 ### 5. Local Mailbox (`rex-bus`), Mode B Bridge (`rex-chief-bridge`) & Explicit Pings (`rex-ping-chief`)

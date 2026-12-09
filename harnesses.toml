@@ -6,8 +6,8 @@
 # Uninstall: ./uninstall.sh [harness|all]
 #
 # Minimal profile: skills + tiny per-harness config files are installed,
-# plus one global guidelines file for Claude Code (harness/claude/CLAUDE.md).
-# No rules, agents, or MCP servers. Executable code arrives from two places:
+# plus global guidelines (harness/claude/CLAUDE.md) and scoped subagents.
+# Executable code arrives from two places:
 # the hooks and plugins in harness/claude/settings.json, which the Claude
 # install links, and the TypeScript extensions in pi-config/extensions, which
 # the pi install links into ~/.pi/agent.
@@ -57,8 +57,21 @@ target = "~/.claude"
 
 [claude.symlinks]
 skills = "skills"
+agents = "harness/claude/agents"
 "settings.json" = "harness/claude/settings.json"
 "CLAUDE.md" = "harness/claude/CLAUDE.md"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Antigravity CLI
+# ─────────────────────────────────────────────────────────────────────────────
+[antigravity]
+target = "~/.gemini/config"
+
+[antigravity.symlinks]
+"AGENTS.md" = "harness/claude/CLAUDE.md"
+"agents/chief" = "harness/agents/chief"
+"agents/worker" = "harness/agents/worker"
+"agents/research" = "harness/agents/research"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # ForgeCode

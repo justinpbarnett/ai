@@ -22,14 +22,18 @@ from fanout_engine import (  # noqa: E402
     ModelSpec,
     SpendGuard,
     SwarmEngine,
+    TraceStore,
     allocate_weighted_models,
     analyze_disagreement,
     apply_mutation_patch,
     audit_traces,
+    build_wind_down_cue,
     check_quote_grounding,
     compute_judge_normalized_scores,
+    dedupe_blackboard_entries,
     extract_json,
     format_audit_report,
+    format_blackboard_block,
     html_to_clean_text,
     load_panel_presets,
     parse_model_panel,
@@ -1108,6 +1112,324 @@ def test_single_dimension_scorers_and_observer_ratchet(tmp_path: Path) -> None:
     # Missing disprover_report must raise so unverified findings never enter the ratchet
     with pytest.raises(ValueError, match="disprover_report"):
         ratchet.build_ratchet_proposals([{"results": []}])
+
+
+def test_best_of_n_baseline_check_and_two_brain_tax_warning(tmp_path: Path) -> None:
+    """v4.2: Beat-one-agent baseline check measures raw_lift, swarm_lift_per_dollar, and two_brain_tax_warning."""
+    models = [
+        ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017"),
+        ModelSpec("openrouter", "qwen/qwen3.7-flash"),
+    ]
+    judge = ModelSpec("openrouter", "google/gemini-2.5-flash-lite")
+    strong_base = ModelSpec("openrouter", "anthropic/claude-haiku-5.5")
+
+    async def mock_lift(*, spec: ModelSpec, user_prompt: str, **_: Any) -> CallResult:
+        if "ANONYMOUS CANDIDATE" in user_prompt:
+            sc = 9.2 if "SWARM_WINNER" in user_prompt else (6.5 if "BASE_SOL" in user_prompt else 7.0)
+            out = json.dumps({"score": sc, "verdict": "strong", "strengths": ["ok"], "weaknesses": []})
+        elif spec.family == "anthropic":
+            out = "BASE_SOL baseline answer"
+        elif spec.family == "qwen":
+            out = "SWARM_WINNER diverse answer"
+        else:
+            out = "NORMAL_SOL answer"
+        return CallResult(status="ok", raw_output=out, prompt_tokens=200, completion_tokens=50, cost_usd=0.001, http_status=200)
+
+    async def mock_tax(*, spec: ModelSpec, user_prompt: str, **_: Any) -> CallResult:
+        if "ANONYMOUS CANDIDATE" in user_prompt:
+            sc = 9.5 if "STRONG_BASE" in user_prompt else 7.0
+            out = json.dumps({"score": sc, "verdict": "strong", "strengths": ["ok"], "weaknesses": []})
+        elif spec.family == "anthropic":
+            out = "STRONG_BASE unbeatable single call"
+        else:
+            out = "WEAKER_SWARM candidate"
+        return CallResult(status="ok", raw_output=out, prompt_tokens=200, completion_tokens=50, cost_usd=0.001, http_status=200)
+
+    async def _run() -> None:
+        e1 = SwarmEngine(budget_usd=0.5, trace_db=tmp_path / "b1.db", call_fn=mock_lift, warmup=False)
+        try:
+            r1 = await run_best_of_n(
+                e1,
+                models=models,
+                judge_model=judge,
+                baseline_model=strong_base,
+                prompt="Solve X",
+                agents=4,
+            )
+            bc1 = r1["baseline_comparison"]
+            assert len(r1["ranked_candidates"]) == 4  # dedicated baseline kept separate from N swarm candidates
+            assert bc1["baseline_score"] == pytest.approx(6.5)
+            assert bc1["swarm_winner_score"] == pytest.approx(9.2)
+            assert bc1["raw_lift"] == pytest.approx(2.7)
+            assert bc1["swarm_lift_per_dollar"] > 0
+            assert bc1["beat_baseline"] is True
+            assert bc1["two_brain_tax_warning"] is False
+        finally:
+            e1.close()
+
+        e2 = SwarmEngine(budget_usd=0.5, trace_db=tmp_path / "b2.db", call_fn=mock_tax, warmup=False)
+        try:
+            r2 = await run_best_of_n(
+                e2,
+                models=models,
+                judge_model=judge,
+                baseline_model=strong_base,
+                prompt="Solve X",
+                agents=4,
+            )
+            bc2 = r2["baseline_comparison"]
+            assert bc2["raw_lift"] < 0
+            assert bc2["beat_baseline"] is False
+            assert bc2["two_brain_tax_warning"] is True
+            assert r2["summary"]["two_brain_tax_warning"] is True
+        finally:
+            e2.close()
+
+    asyncio.run(_run())
+
+
+def test_evolve_isolated_islands_migration_and_plateau_flush_and_fork(tmp_path: Path) -> None:
+    """v4.2: Isolated islands assign distinct families, migrate every M rounds, and flush-and-fork cross-family on plateau."""
+    models = [
+        ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017"),
+        ModelSpec("openrouter", "qwen/qwen3.7-flash"),
+        ModelSpec("openrouter", "google/gemini-2.5-flash-lite"),
+    ]
+    seen_calls: list[dict[str, Any]] = []
+
+    async def mock_evo(*, spec: ModelSpec, system_prompt: str, user_prompt: str, **_: Any) -> CallResult:
+        seen_calls.append({"family": spec.family, "model": spec.canonical, "sys": system_prompt, "user": user_prompt})
+        if "PLATEAU FLUSH-AND-FORK" in user_prompt:
+            # Cross-family fork breaks the plateau!
+            out = f"FORK_BREAKTHROUGH_{spec.family}_99"
+        else:
+            # Stagnate at fixed score 5.0 across rounds 0, 1, 2 to trigger plateau flush on round 3
+            out = f"STALLED_{spec.family}"
+        return CallResult(status="ok", raw_output=out, prompt_tokens=200, completion_tokens=40, cost_usd=0.0005, http_status=200)
+
+    eval_cmd = (
+        'python3 -c "import sys; s=sys.stdin.read(); '
+        'print(9.5 if \'FORK_BREAKTHROUGH\' in s else (5.0 if \'deepseek\' in s else 4.0))"'
+    )
+
+    eng = SwarmEngine(budget_usd=0.5, trace_db=tmp_path / "islands.db", call_fn=mock_evo, warmup=False)
+    try:
+        res = asyncio.run(
+            run_evolve(
+                eng,
+                models=models,
+                prompt="Optimize kernel",
+                rounds=5,
+                pop_size=6,
+                top_k=3,
+                islands=3,
+                migrate_every=2,
+                plateau_rounds=2,
+                plateau_eps=0.05,
+                eval_cmd=eval_cmd,
+            )
+        )
+    finally:
+        eng.close()
+
+    assert res["islands"] == 3
+    assert len(res["island_elites"]) == 3
+    hist = res["history"]
+    assert len(hist) == 5
+    # Migration runs on round 2 (r > 0 and r % 2 == 0)
+    assert hist[2]["migration_occurred"] is True
+    assert len(hist[2]["migrations"]) >= 1
+    # Plateau flush-and-fork triggers on intermediate round 3 (not colliding with final wind-down round 4!)
+    assert hist[3]["plateau_flush_triggered"] is True
+    assert hist[3]["fork_model"] is not None
+    assert "deepseek" not in hist[3]["fork_model"]  # switched away from stalled deepseek elite!
+    assert hist[3]["wind_down_cue_applied"] is False
+    assert hist[4]["wind_down_cue_applied"] is True
+    assert hist[4]["plateau_flush_triggered"] is False
+    assert res["best"]["score"] == pytest.approx(9.5)
+    assert res["summary"]["plateau_flushes"] == 1
+    assert res["baseline_comparison"]["beat_baseline"] is True
+    assert res["baseline_comparison"]["raw_lift"] == pytest.approx(4.5)
+    # Verify wind-down cue never mutated system_prompt (KV-cache safety)
+    assert all("[WIND-DOWN" not in c["sys"] for c in seen_calls)
+    assert any("[WIND-DOWN" in c["user"] for c in seen_calls)
+
+
+def test_map_auto_injects_json_schema_into_system_prompt(tmp_path: Path) -> None:
+    """Regression (v4.2.1): run_map with --schema auto-injects REQUIRED JSON SCHEMA into cached system_prompt."""
+    seen_sys: list[str] = []
+
+    async def mock_schema(*, system_prompt: str, **_: Any) -> CallResult:
+        seen_sys.append(system_prompt)
+        return CallResult(
+            status="ok",
+            raw_output=json.dumps({"verdict": "clean", "findings": []}),
+            prompt_tokens=200,
+            completion_tokens=20,
+            cost_usd=0.0001,
+            http_status=200,
+        )
+
+    schema = {
+        "type": "object",
+        "required": ["verdict", "findings"],
+        "properties": {"verdict": {"type": "string", "enum": ["clean", "buggy"]}, "findings": {"type": "array"}},
+    }
+    eng = SwarmEngine(budget_usd=0.2, trace_db=tmp_path / "schema_inj.db", call_fn=mock_schema, warmup=False)
+    try:
+        res = asyncio.run(
+            run_map(
+                eng,
+                models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017")],
+                prompt="Audit file",
+                system_prompt="Be strict.",
+                items=[{"id": "x.py", "content": "x = 1"}],
+                expect_json=True,
+                json_schema=schema,
+            )
+        )
+    finally:
+        eng.close()
+
+    assert res["summary"]["ok"] == 1
+    assert seen_sys and "REQUIRED JSON SCHEMA" in seen_sys[0]
+    assert '"enum":["clean","buggy"]' in seen_sys[0]
+
+
+def test_map_multi_wave_capped_blackboard_dedup_and_prefix_safety(tmp_path: Path) -> None:
+    """v4.2: Multi-wave map persists capped fuzzy-deduped blackboard in SQLite WAL and injects strictly in user suffix."""
+    db = tmp_path / "bb.db"
+    seen_prompts: list[dict[str, Any]] = []
+    shared_ctx = "STATIC_PREFIX_" * 100
+
+    async def mock_map(*, spec: ModelSpec, system_prompt: str, user_prompt: str, **_: Any) -> CallResult:
+        seen_prompts.append({"sys": system_prompt, "user": user_prompt, "model": spec.canonical})
+        if "SHARED BLACKBOARD" not in user_prompt:
+            # Wave 0 emits 4 findings (exceeding cap=2 so blackboard caps at 2)
+            out = json.dumps(
+                {
+                    "findings": [
+                        {"location": "parse_cfg", "title": "Divide by zero on empty weights"},
+                        {"location": "load_file", "title": "Unhandled FileNotFoundError on missing path"},
+                        {"location": "run_loop", "title": "Unbounded retry loop on 503"},
+                        {"location": "close_db", "title": "SQLite connection leak on error"},
+                    ]
+                }
+            )
+        else:
+            # Wave 1 repeats 1 reworded duplicate + discovers 1 genuinely novel bug
+            out = json.dumps(
+                {
+                    "findings": [
+                        {"location": "parse_cfg (line 42)", "title": "Empty weights cause zero division crash"},
+                        {"location": "verify_sig", "title": "Timing side-channel in token comparison"},
+                    ]
+                }
+            )
+        return CallResult(status="ok", raw_output=out, prompt_tokens=400, cached_tokens=300, completion_tokens=80, cost_usd=0.0002, http_status=200)
+
+    eng = SwarmEngine(run_id="run-bb", budget_usd=0.5, trace_db=db, call_fn=mock_map, warmup=False)
+    try:
+        res = asyncio.run(
+            run_map(
+                eng,
+                models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017")],
+                prompt="Audit file for bugs",
+                system_prompt="SYS_STATIC",
+                shared_context=shared_ctx,
+                items=[{"id": "app.py", "content": "def f(): pass"}],
+                waves=2,
+                blackboard_limit=2,
+                expect_json=True,
+            )
+        )
+    finally:
+        eng.close()
+
+    bb = res["blackboard"]
+    assert bb["limit"] == 2
+    assert len(bb["entries"]) == 2  # strictly capped at limit=2 per item!
+    wh = bb["wave_history"]
+    assert len(wh) == 2
+    assert wh[0]["novel_findings"] == 4
+    assert wh[1]["duplicate_findings"] == 1  # fuzzy dedup caught reworded parse_cfg duplicate
+    assert wh[1]["novel_findings"] == 1
+    assert wh[1]["novelty_rate"] == pytest.approx(0.5)
+
+    # Verify SQLite WAL persisted blackboard rows
+    with TraceStore(db) as store:
+        persisted = store.fetch_blackboard("run-bb", limit=10)
+        assert len(persisted) == 2
+
+    # Verify Wave 1 received blackboard in variable user_prompt AFTER shared_ctx, NEVER in system_prompt
+    w1_call = seen_prompts[1]
+    assert "SHARED BLACKBOARD" not in w1_call["sys"]
+    assert w1_call["user"].startswith(shared_ctx)
+    assert "SHARED BLACKBOARD" in w1_call["user"]
+
+    # Direct helper check
+    novel, n_cnt, d_cnt = dedupe_blackboard_entries(
+        [{"item_id": "a.py", "location": "foo", "summary": "foo zero division error"}],
+        [{"item_id": "a.py", "parsed": {"findings": [{"location": "foo", "title": "zero division crash in foo"}]}}],
+        limit=4,
+    )
+    assert novel == [] and n_cnt == 0 and d_cnt == 1
+    assert "ALREADY FOUND" in format_blackboard_block([{"item_id": "a.py", "summary": "bug 1"}], limit=2)
+
+
+def test_sim_wind_down_cue_preserves_shared_prefix_and_triggers_on_budget_or_final_tick(tmp_path: Path) -> None:
+    """v4.2: Append-only 90% wind-down cue fires on final tick or >=85% budget without mutating system or shared prefix."""
+    assert build_wind_down_cue(step=0, total_steps=4, spent_usd=0.01, budget_usd=0.20, label="tick") == ""
+    assert "final tick 4/4" in build_wind_down_cue(step=3, total_steps=4, spent_usd=0.01, budget_usd=0.20, label="tick")
+    assert "budget 90% used" in build_wind_down_cue(step=1, total_steps=6, spent_usd=0.18, budget_usd=0.20, label="tick")
+
+    captured: list[dict[str, Any]] = []
+
+    async def mock_sim(*, system_prompt: str, user_prompt: str, **_: Any) -> CallResult:
+        captured.append({"sys": system_prompt, "user": user_prompt})
+        return CallResult(
+            status="ok",
+            raw_output=json.dumps({"action": "harvest", "target": "Alpha", "rationale": "converge final yield"}),
+            prompt_tokens=500,
+            cached_tokens=400,
+            completion_tokens=40,
+            cost_usd=0.0002,
+            http_status=200,
+        )
+
+    def resolve_tick(world: dict[str, Any], actions: dict[str, Any], tick: int) -> tuple[dict[str, Any], dict[str, Any]]:
+        world["tick"] = tick + 1
+        return world, {"tick": tick, "actions": len(actions)}
+
+    def build_view(world: dict[str, Any], agent: dict[str, Any], tick: int) -> tuple[str, str]:
+        return ("STATIC_WORLD_RULES_SHARED", f"Agent {agent['agent_id']} tick {tick}")
+
+    eng = SwarmEngine(budget_usd=0.5, trace_db=tmp_path / "sim_wd.db", call_fn=mock_sim, warmup=False)
+    try:
+        res = asyncio.run(
+            run_sim(
+                eng,
+                models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017")],
+                resolver={"resolve_tick": resolve_tick, "build_agent_view": build_view},
+                agents=2,
+                ticks=3,
+                blackboard_limit=4,
+                wind_down_cue=True,
+            )
+        )
+    finally:
+        eng.close()
+
+    assert res["summary"]["wind_down_ticks"] == [2]
+    assert res["ticks"][0]["wind_down_cue_applied"] is False
+    assert res["ticks"][2]["wind_down_cue_applied"] is True
+    # Every call keeps exact byte-identical system_prompt and leading shared prefix (KV cache preserved!)
+    assert len({c["sys"] for c in captured}) == 1
+    assert all("[WIND-DOWN" not in c["sys"] for c in captured)
+    assert all(c["user"].startswith("STATIC_WORLD_RULES_SHARED\n\n") for c in captured)
+    # Final tick calls (indices 4, 5) carry [WIND-DOWN strictly in the trailing variable suffix
+    assert all("[WIND-DOWN" not in c["user"] for c in captured[:4])
+    assert all(c["user"].rstrip().endswith("do not start unfinished multi-step plans.]") for c in captured[4:])
 
 
 def test_opsec_no_personal_paths_or_secrets_in_skill() -> None:

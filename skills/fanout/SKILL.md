@@ -22,58 +22,59 @@ Async engine and CLI for external-API LLM swarms (`10`–`1,000+` cheap calls) a
 
 ## 1. `map` — Parallel Audit, Bug-Hunting, Scoring, or Personas
 
-Fan out across files, JSON/JSONL items, personas, or replicated agents. Add `--all-models-per-item` for multi-model disagreement & fuzzy consensus/outlier clustering, and `--disprove-model auto|<model>` for Stage-2 cross-family falsification of false positives:
+Fan out across files, JSON/JSONL items, personas, or replicated agents. Add `--all-models-per-item` for multi-model disagreement & fuzzy consensus/outlier clustering, `--waves W --blackboard-limit K` for multi-wave SQLite WAL capped blackboard dedup (auto-injected into the variable suffix so KV cache stays hot), and `--disprove-model auto|<model>` for Stage-2 cross-family falsification of false positives. Passing `--schema` auto-injects the compact JSON schema contract into the cached system prompt:
 
 ```bash
 uv run <skill-dir>/scripts/fanout.py map \
   --glob "src/**/*.py" --system-file rubric.txt --prompt "Audit for real bugs." \
-  --panel diverse-3 --all-models-per-item --disprove-model auto --or-preset speed_fp8 \
+  --panel diverse-3 --all-models-per-item --waves 2 --blackboard-limit 8 \
+  --disprove-model auto --or-preset speed_fp8 \
   --json --schema schema.json --max-tokens 1000 --budget-usd 0.15 \
   --trace-db tmp/audit.db --out tmp/audit.json
 ```
 
-**Done when:** `--out` holds `disagreement.consensus_findings`, `disagreement.outlier_findings`, and (when `--disprove-model` is set) `disprover_report.confirmed_findings` vs `refuted_false_positives`, and `trace-audit` confirms healthy parse and cache rates.
+**Done when:** `--out` holds `disagreement.consensus_findings`, `disagreement.outlier_findings`, optional `blackboard.wave_history` (Wave-2 novelty & dedup counts), and (when `--disprove-model` is set) `disprover_report.confirmed_findings` vs `refuted_false_positives`, and `trace-audit` confirms healthy parse and cache rates.
 
-## 2. `best-of-n` — Diverse Generation + Normalized Blind Judging & Pairwise Finals
+## 2. `best-of-n` — Diverse Generation + Normalized Blind Judging, Baseline Check & Pairwise Finals
 
-Generate `N` candidates across `--panel`/`--models` and `--temp-range`, anonymize and shuffle per judge, neutralize multi-judge leniency bias via per-judge z-score & Borda ranking (on by default; `--no-normalize-judges` disables), optionally run order-swapped `(A,B)/(B,A)` Top-K head-to-head finals (`--pairwise-top-k K`), and `--synthesize` the top 3:
+Generate `N` candidates across `--panel`/`--models` and `--temp-range`, anonymize and shuffle per judge, neutralize multi-judge leniency bias via per-judge z-score & Borda ranking (on by default; `--no-normalize-judges` disables), automatically measure the "two-brain tax" against a `1x` single-call baseline (`--baseline-check`, auto-on when `--agents >= 4`; or pass `--baseline-model`), optionally run order-swapped `(A,B)/(B,A)` Top-K head-to-head finals (`--pairwise-top-k K`), and `--synthesize` the top 3:
 
 ```bash
 uv run <skill-dir>/scripts/fanout.py best-of-n \
   --prompt-file challenge.md --agents 24 --temp-range 0.2:0.9 \
   --panel cheap-fast --judge-model "anthropic/claude-haiku-5.5,google/gemini-2.5-flash-lite" \
-  --pairwise-top-k 4 --synthesize --or-preset speed_fp8 --max-tokens 1600 --budget-usd 0.20 \
-  --trace-db tmp/bon.db --out tmp/bon.json
+  --baseline-check --pairwise-top-k 4 --synthesize --or-preset speed_fp8 \
+  --max-tokens 1600 --budget-usd 0.20 --trace-db tmp/bon.db --out tmp/bon.json
 ```
 
-**Done when:** `winner`, `model_scoreboard` (raw + Borda), `judge_disagreement`, optional `pairwise_finals` (with `position_bias_rate`), and optional `synthesis` are written to `--out` with `summary.cross_family_judge == true`.
+**Done when:** `winner`, `baseline_comparison` (`raw_lift`, `swarm_lift_per_dollar`, `two_brain_tax_warning`), `model_scoreboard` (raw + Borda), `judge_disagreement`, optional `pairwise_finals` (with `position_bias_rate`), and optional `synthesis` are written to `--out` with `summary.cross_family_judge == true`.
 
-## 3. `evolve` — Multi-Round Evolutionary Hill-Climb
+## 3. `evolve` — Isolated-Island Evolutionary Hill-Climb + Plateau Flush-and-Fork
 
-Run `R` generations of generate/mutate (`--mutation-mode full|diff`) -> score (`--eval-cmd` shell verifier receiving candidate safely via `$FANOUT_CANDIDATE_FILE`, `{candidate_file}`/`{file}`, AND `stdin`, or `--judge-model`) -> keep `--top-k` elites with crossover:
+Run `R` generations of generate/mutate (`--mutation-mode full|diff`) -> score (`--eval-cmd` shell verifier receiving candidate safely via `$FANOUT_CANDIDATE_FILE`, `{candidate_file}`/`{file}`, AND `stdin`, or `--judge-model`) -> keep `--top-k` elites. Prevent clone convergence with `--islands K` (contiguous model-family sub-populations + ring migration every `--migrate-every M` rounds) and automatic cross-family plateau flush-and-fork (`--plateau-rounds P`, `--plateau-eps E`, preserving partial elitism and yielding to the append-only final-round/90%-budget wind-down cue), plus automatic `1x` baseline lift reporting:
 
 ```bash
 uv run <skill-dir>/scripts/fanout.py evolve \
-  --prompt-file task.md --rounds 4 --agents 8 --top-k 3 \
-  --panel cheap-fast --mutation-mode diff \
+  --prompt-file task.md --rounds 5 --agents 6 --top-k 3 \
+  --panel diverse-3 --islands 3 --migrate-every 2 --plateau-rounds 2 \
   --eval-cmd "python3 verify.py {candidate_file}" --target-score 9.5 --budget-usd 0.20 \
   --trace-db tmp/evolve.db --out tmp/evolve.json
 ```
 
-**Done when:** `history` shows score progression (and `patches_applied` in `diff` mode) across rounds and `best` holds the highest-scoring verified candidate.
+**Done when:** `history` shows score progression (plus `island_bests`, `migration_occurred`, `plateau_flush_triggered`, and `wind_down_cue_applied`), `baseline_comparison` reports `swarm_lift_per_dollar`, and `best` holds the highest-scoring verified candidate.
 
 ## 4. `sim` — Stateful Multi-Tick Simulation / Game
 
-Run `N` stateful agents across `T` ticks with public world state (placed FIRST for cross-agent caching), per-agent private memory, simultaneous structured JSON actions, and a deterministic Python resolver (see [`examples/faction_sim.py`](examples/faction_sim.py)):
+Run `N` stateful agents across `T` ticks with public world state (placed FIRST for cross-agent caching), per-agent private memory, optional capped SQLite WAL blackboard (`--blackboard-limit K`), automatic append-only `90%`/final-tick wind-down cue (strictly in variable suffix so KV cache stays hot; `--no-wind-down-cue` disables), simultaneous structured JSON actions, and a deterministic Python resolver (see [`examples/faction_sim.py`](examples/faction_sim.py)):
 
 ```bash
 uv run <skill-dir>/scripts/fanout.py sim \
   --resolver <skill-dir>/examples/faction_sim.py:resolve_tick \
-  --agents 12 --ticks 6 --temp 0.4 --panel diverse-3 --or-preset speed_fp8 \
-  --budget-usd 0.15 --trace-db tmp/sim.db --out tmp/sim_replay.json
+  --agents 12 --ticks 6 --temp 0.4 --panel diverse-3 --blackboard-limit 6 \
+  --or-preset speed_fp8 --budget-usd 0.15 --trace-db tmp/sim.db --out tmp/sim_replay.json
 ```
 
-**Done when:** `ticks_completed == --ticks`, `final_world` and tick-by-tick `ticks` replay are written to `--out`, and `trace-audit` shows valid action parse rates.
+**Done when:** `ticks_completed == --ticks`, `summary.wind_down_ticks`, `final_world`, and tick-by-tick `ticks` replay are written to `--out`, and `trace-audit` confirms valid action parse and prefix-cache hit rates.
 
 ## 5. `research` — 4-Stage Grounded Multi-Source Evidence Sweep
 

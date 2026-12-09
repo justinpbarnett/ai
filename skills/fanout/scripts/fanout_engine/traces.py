@@ -53,6 +53,20 @@ CREATE TABLE IF NOT EXISTS traces (
 
 CREATE INDEX IF NOT EXISTS idx_traces_run_phase ON traces(run_id, phase);
 CREATE INDEX IF NOT EXISTS idx_traces_model ON traces(model);
+
+CREATE TABLE IF NOT EXISTS blackboard (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    wave INTEGER NOT NULL DEFAULT 0,
+    item_id TEXT NOT NULL DEFAULT '',
+    location TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL,
+    source_model TEXT NOT NULL DEFAULT '',
+    source_family TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_blackboard_run ON blackboard(run_id, wave);
 """
 
 
@@ -193,6 +207,58 @@ class TraceStore:
             ).fetchall()
         else:
             rows = self._conn.execute("SELECT * FROM traces ORDER BY id ASC").fetchall()
+        return [dict(r) for r in rows]
+
+    def append_blackboard(self, run_id: str, entries: list[dict[str, Any]]) -> int:
+        """Persist novel deduplicated blackboard entries into SQLite WAL."""
+        if not entries:
+            return 0
+        now = time.time()
+        inserted = 0
+        for ent in entries:
+            summary = str(ent.get("summary") or "").strip()
+            if not summary:
+                continue
+            self._conn.execute(
+                """
+                INSERT INTO blackboard (
+                    run_id, wave, item_id, location, summary, source_model, source_family, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    int(ent.get("wave", 0)),
+                    str(ent.get("item_id", "")),
+                    str(ent.get("location", "")),
+                    summary[:240],
+                    str(ent.get("source_model", "")),
+                    str(ent.get("source_family", "")),
+                    float(ent.get("created_at", now)),
+                ),
+            )
+            inserted += 1
+        self._conn.commit()
+        return inserted
+
+    def fetch_blackboard(
+        self,
+        run_id: str,
+        *,
+        item_id: str | None = None,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Read top-K blackboard entries for a run (optionally scoped to one item_id)."""
+        cap = max(1, int(limit))
+        if item_id is not None:
+            rows = self._conn.execute(
+                "SELECT * FROM blackboard WHERE run_id = ? AND item_id = ? ORDER BY id ASC LIMIT ?",
+                (run_id, item_id, cap),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM blackboard WHERE run_id = ? ORDER BY id ASC LIMIT ?",
+                (run_id, cap),
+            ).fetchall()
         return [dict(r) for r in rows]
 
 

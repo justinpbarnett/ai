@@ -1,6 +1,6 @@
 """fanout_engine: Composable async engine for cheap, large, single- or multi-provider LLM swarms."""
 
-from .analysis import analyze_disagreement
+from .analysis import analyze_disagreement, dedupe_blackboard_entries, format_blackboard_block
 from .engine import AgentTask, SwarmEngine, TaskOutcome
 from .models import (
     BUILTIN_PANEL_PRESETS,
@@ -16,6 +16,7 @@ from .models import (
 )
 from .modes import (
     apply_mutation_patch,
+    build_wind_down_cue,
     compute_judge_normalized_scores,
     load_resolver_hook,
     run_best_of_n,
@@ -48,11 +49,14 @@ __all__ = [
     "analyze_disagreement",
     "apply_mutation_patch",
     "audit_traces",
+    "build_wind_down_cue",
     "check_quote_grounding",
     "compute_judge_normalized_scores",
+    "dedupe_blackboard_entries",
     "estimate_call_cost",
     "extract_json",
     "format_audit_report",
+    "format_blackboard_block",
     "gather_sources",
     "html_to_clean_text",
     "load_dotenv_candidates",

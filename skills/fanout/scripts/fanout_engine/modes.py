@@ -17,9 +17,80 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from .analysis import analyze_disagreement
+from .analysis import analyze_disagreement, dedupe_blackboard_entries, format_blackboard_block
 from .engine import AgentTask, SwarmEngine, TaskOutcome
 from .models import ModelSpec, allocate_weighted_models, pick_cross_family_model
+
+
+def build_wind_down_cue(
+    *,
+    step: int,
+    total_steps: int,
+    spent_usd: float = 0.0,
+    budget_usd: float = 0.0,
+    label: str = "round",
+    budget_threshold: float = 0.85,
+) -> str:
+    """Return an append-only 1-line wind-down cue for the final step or >=85% budget exhaustion.
+
+    ALWAYS append strictly to the variable user_prompt suffix — NEVER mutate system_prompt or
+    shared_context — so upstream KV prefix caches remain hot.
+    """
+    is_final_step = total_steps >= 2 and step >= (total_steps - 1)
+    budget_ratio = (spent_usd / budget_usd) if budget_usd > 0 else 0.0
+    is_budget_high = budget_usd > 0 and budget_ratio >= budget_threshold
+    if not (is_final_step or is_budget_high):
+        return ""
+    reasons: list[str] = []
+    if is_final_step:
+        reasons.append(f"final {label} {step + 1}/{total_steps}")
+    if is_budget_high:
+        reasons.append(f"budget {min(100.0, budget_ratio * 100.0):.0f}% used")
+    reason_str = ", ".join(reasons)
+    return (
+        f"[WIND-DOWN ({reason_str}): finalize and converge now; "
+        "do not start unfinished multi-step plans.]"
+    )
+
+
+def _compute_baseline_comparison(
+    *,
+    baseline_model: str,
+    baseline_agent_id: str,
+    baseline_score: float,
+    swarm_winner_score: float,
+    baseline_cost_usd: float,
+    swarm_cost_usd: float,
+    baseline_primary_score: float | None = None,
+    swarm_winner_primary_score: float | None = None,
+) -> dict[str, Any]:
+    """Measure the 'two-brain tax': did the multi-agent swarm actually beat a single 1x call?"""
+    raw_lift = round(float(swarm_winner_score) - float(baseline_score), 4)
+    base_cost = max(0.0, float(baseline_cost_usd))
+    swarm_cost = max(0.0, float(swarm_cost_usd))
+    incremental_cost = max(0.0, swarm_cost - base_cost)
+    # Use incremental cost when positive, else total swarm cost (guarded against zero division)
+    denom = incremental_cost if incremental_cost > 1e-9 else (swarm_cost if swarm_cost > 1e-9 else 0.0)
+    lift_per_dollar = round(raw_lift / denom, 2) if denom > 0 else 0.0
+    beat_baseline = raw_lift > 1e-9
+    out: dict[str, Any] = {
+        "baseline_model": baseline_model,
+        "baseline_agent_id": baseline_agent_id,
+        "baseline_score": round(float(baseline_score), 4),
+        "swarm_winner_score": round(float(swarm_winner_score), 4),
+        "raw_lift": raw_lift,
+        "baseline_cost_usd": round(base_cost, 6),
+        "swarm_cost_usd": round(swarm_cost, 6),
+        "incremental_cost_usd": round(incremental_cost, 6),
+        "swarm_lift_per_dollar": lift_per_dollar,
+        "beat_baseline": beat_baseline,
+        "two_brain_tax_warning": not beat_baseline,
+    }
+    if baseline_primary_score is not None and swarm_winner_primary_score is not None:
+        out["baseline_normalized_score"] = round(float(baseline_primary_score), 4)
+        out["swarm_winner_normalized_score"] = round(float(swarm_winner_primary_score), 4)
+        out["normalized_lift"] = round(float(swarm_winner_primary_score) - float(baseline_primary_score), 4)
+    return out
 
 
 def compute_temp_schedule(n: int, temp: float = 0.2, temp_range: tuple[float, float] | None = None) -> list[float]:
@@ -147,6 +218,8 @@ async def run_map(
     personas: list[dict[str, Any]] | None = None,
     agents: int = 1,
     all_models_per_item: bool = False,
+    waves: int = 1,
+    blackboard_limit: int = 0,
     disprove_model: ModelSpec | str | None = None,
     max_disprove: int = 24,
     max_tokens: int = 1024,
@@ -156,99 +229,205 @@ async def run_map(
     json_schema: dict[str, Any] | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Fan out over (items x personas) or N replicated agents, with optional Stage-2 cross-family disprover."""
+    """Fan out over (items x personas) or N replicated agents, with optional multi-wave capped blackboard and Stage-2 disprover."""
     t0 = time.monotonic()
-    engine.register_run("map", {"models": [m.canonical for m in models], "agents": agents, "all_models_per_item": all_models_per_item})
+    total_waves = max(1, int(waves))
+    eff_bb_limit = int(blackboard_limit) if blackboard_limit > 0 else (8 if total_waves > 1 else 0)
+    engine.register_run(
+        "map",
+        {
+            "models": [m.canonical for m in models],
+            "agents": agents,
+            "all_models_per_item": all_models_per_item,
+            "waves": total_waves,
+            "blackboard_limit": eff_bb_limit,
+        },
+    )
 
     norm_items = items or [{"id": "item_0", "content": ""}]
     item_content_by_id = {str(it.get("id") or f"item_{i}"): str(it.get("content") or "") for i, it in enumerate(norm_items)}
     norm_personas = personas or []
-    tasks: list[AgentTask] = []
 
-    if all_models_per_item:
-        combos = (
-            [(it, per) for it in norm_items for per in norm_personas]
-            if norm_personas
-            else [(it, None) for it in norm_items]
+    # Auto-inject compact JSON schema contract into static system_prompt when --schema is supplied
+    # (stays inside cached system prefix and prevents models from inventing mismatched keys!)
+    effective_system = system_prompt
+    if json_schema is not None and "REQUIRED JSON SCHEMA" not in effective_system:
+        schema_compact = json.dumps(json_schema, separators=(",", ":"), sort_keys=True)
+        schema_note = (
+            "\n\n=== REQUIRED JSON SCHEMA ===\n"
+            "Return STRICT JSON ONLY matching this exact schema (put scalar keys like verdict/score FIRST; "
+            "keep each finding concise <=20 words and emit at most 6 findings so JSON never truncates):\n"
+            f"{schema_compact}"
         )
-        temps = compute_temp_schedule(len(models), temp=temperature, temp_range=temp_range)
-        for m_idx, spec in enumerate(models):
-            for c_idx, (it, per) in enumerate(combos):
-                it_id = str(it.get("id") or f"item_{c_idx}")
-                per_id = str(per.get("id") or f"p{c_idx}") if per else "default"
-                agent_id = f"{spec.family}_{m_idx}_{per_id}" if per else f"{spec.family}_{m_idx}"
-                parts = [prompt]
-                if it.get("content"):
-                    parts.append(f"=== ITEM ({it_id}) ===\n{it['content']}")
-                if per and per.get("content"):
-                    parts.append(f"=== PERSONA ({per_id}) ===\n{per['content']}")
-                tasks.append(
-                    AgentTask(
-                        item_key=f"map:{spec.canonical}:{it_id}:{per_id}",
-                        agent_id=agent_id,
-                        item_id=it_id,
-                        spec=spec,
-                        system_prompt=system_prompt,
-                        shared_context=shared_context,
-                        user_prompt="\n\n".join(p for p in parts if p),
-                        phase="map",
-                        max_tokens=max_tokens,
-                        temperature=temps[m_idx],
-                        expect_json=expect_json,
-                        json_schema=json_schema,
-                        metadata={"persona_id": per_id if per else None},
-                    )
-                )
-    else:
-        units: list[tuple[str, str, str, dict[str, Any]]] = []
-        if norm_personas:
-            for it_idx, it in enumerate(norm_items):
-                it_id = str(it.get("id") or f"item_{it_idx}")
-                for p_idx, per in enumerate(norm_personas):
-                    per_id = str(per.get("id") or f"p{p_idx}")
+        effective_system = (effective_system + schema_note).strip()
+
+    def _build_wave_tasks(wave_idx: int, bb_by_item: dict[str, list[dict[str, Any]]]) -> list[AgentTask]:
+        w_tasks: list[AgentTask] = []
+        w_suffix = f":w{wave_idx}" if wave_idx > 0 else ""
+        phase_name = "map" if wave_idx == 0 else f"map_w{wave_idx}"
+        if all_models_per_item:
+            combos = (
+                [(it, per) for it in norm_items for per in norm_personas]
+                if norm_personas
+                else [(it, None) for it in norm_items]
+            )
+            temps = compute_temp_schedule(len(models), temp=temperature, temp_range=temp_range)
+            for m_idx, spec in enumerate(models):
+                for c_idx, (it, per) in enumerate(combos):
+                    it_id = str(it.get("id") or f"item_{c_idx}")
+                    per_id = str(per.get("id") or f"p{c_idx}") if per else "default"
+                    agent_id = f"{spec.family}_{m_idx}_{per_id}" if per else f"{spec.family}_{m_idx}"
                     parts = [prompt]
                     if it.get("content"):
                         parts.append(f"=== ITEM ({it_id}) ===\n{it['content']}")
-                    if per.get("content"):
+                    if per and per.get("content"):
                         parts.append(f"=== PERSONA ({per_id}) ===\n{per['content']}")
-                    units.append((it_id, per_id, "\n\n".join(p for p in parts if p), {"persona_id": per_id}))
-        elif items:
-            reps = max(1, agents)
-            for it_idx, it in enumerate(norm_items):
-                it_id = str(it.get("id") or f"item_{it_idx}")
-                body = f"{prompt}\n\n=== ITEM ({it_id}) ===\n{it.get('content', '')}".strip()
-                for r_idx in range(reps):
-                    units.append((it_id, f"a{r_idx}", body, {"replica": r_idx}))
+                    if wave_idx > 0 and eff_bb_limit > 0:
+                        bb_block = format_blackboard_block(bb_by_item.get(it_id, []), limit=eff_bb_limit)
+                        if bb_block:
+                            parts.append(bb_block)
+                    w_tasks.append(
+                        AgentTask(
+                            item_key=f"map:{spec.canonical}:{it_id}:{per_id}{w_suffix}",
+                            agent_id=agent_id,
+                            item_id=it_id,
+                            spec=spec,
+                            system_prompt=effective_system,
+                            shared_context=shared_context,
+                            user_prompt="\n\n".join(p for p in parts if p),
+                            phase=phase_name,
+                            round_or_tick=wave_idx,
+                            max_tokens=max_tokens,
+                            temperature=temps[m_idx],
+                            expect_json=expect_json,
+                            json_schema=json_schema,
+                            metadata={"persona_id": per_id if per else None, "wave": wave_idx},
+                        )
+                    )
         else:
-            reps = max(1, agents)
-            for r_idx in range(reps):
-                units.append(("shared", f"agent_{r_idx:03d}", f"{prompt}\n\n(Agent #{r_idx + 1} of {reps})".strip(), {"replica": r_idx}))
-
-        allocated = allocate_weighted_models(models, len(units))
-        temps = compute_temp_schedule(len(units), temp=temperature, temp_range=temp_range)
-        for idx, ((it_id, ag_id, uprompt, meta), spec) in enumerate(zip(units, allocated, strict=True)):
-            tasks.append(
-                AgentTask(
-                    item_key=f"map:{idx:04d}:{spec.canonical}:{it_id}:{ag_id}",
-                    agent_id=ag_id,
-                    item_id=it_id,
-                    spec=spec,
-                    system_prompt=system_prompt,
-                    shared_context=shared_context,
-                    user_prompt=uprompt,
-                    phase="map",
-                    max_tokens=max_tokens,
-                    temperature=temps[idx],
-                    expect_json=expect_json,
-                    json_schema=json_schema,
-                    metadata=meta,
+            units: list[tuple[str, str, str, dict[str, Any]]] = []
+            if norm_personas:
+                for it_idx, it in enumerate(norm_items):
+                    it_id = str(it.get("id") or f"item_{it_idx}")
+                    for p_idx, per in enumerate(norm_personas):
+                        per_id = str(per.get("id") or f"p{p_idx}")
+                        parts = [prompt]
+                        if it.get("content"):
+                            parts.append(f"=== ITEM ({it_id}) ===\n{it['content']}")
+                        if per.get("content"):
+                            parts.append(f"=== PERSONA ({per_id}) ===\n{per['content']}")
+                        if wave_idx > 0 and eff_bb_limit > 0:
+                            bb_block = format_blackboard_block(bb_by_item.get(it_id, []), limit=eff_bb_limit)
+                            if bb_block:
+                                parts.append(bb_block)
+                        units.append((it_id, per_id, "\n\n".join(p for p in parts if p), {"persona_id": per_id, "wave": wave_idx}))
+            elif items:
+                reps = max(1, agents)
+                for it_idx, it in enumerate(norm_items):
+                    it_id = str(it.get("id") or f"item_{it_idx}")
+                    parts = [prompt, f"=== ITEM ({it_id}) ===\n{it.get('content', '')}"]
+                    if wave_idx > 0 and eff_bb_limit > 0:
+                        bb_block = format_blackboard_block(bb_by_item.get(it_id, []), limit=eff_bb_limit)
+                        if bb_block:
+                            parts.append(bb_block)
+                    body = "\n\n".join(p for p in parts if p).strip()
+                    for r_idx in range(reps):
+                        units.append((it_id, f"a{r_idx}", body, {"replica": r_idx, "wave": wave_idx}))
+            else:
+                reps = max(1, agents)
+                bb_block = (
+                    format_blackboard_block(bb_by_item.get("shared", []), limit=eff_bb_limit)
+                    if (wave_idx > 0 and eff_bb_limit > 0)
+                    else ""
                 )
-            )
+                for r_idx in range(reps):
+                    parts = [f"{prompt}\n\n(Agent #{r_idx + 1} of {reps})".strip()]
+                    if bb_block:
+                        parts.append(bb_block)
+                    units.append(("shared", f"agent_{r_idx:03d}", "\n\n".join(parts), {"replica": r_idx, "wave": wave_idx}))
+
+            allocated = allocate_weighted_models(models, len(units))
+            temps = compute_temp_schedule(len(units), temp=temperature, temp_range=temp_range)
+            for idx, ((it_id, ag_id, uprompt, meta), spec) in enumerate(zip(units, allocated, strict=True)):
+                w_tasks.append(
+                    AgentTask(
+                        item_key=f"map:{idx:04d}:{spec.canonical}:{it_id}:{ag_id}{w_suffix}",
+                        agent_id=ag_id,
+                        item_id=it_id,
+                        spec=spec,
+                        system_prompt=effective_system,
+                        shared_context=shared_context,
+                        user_prompt=uprompt,
+                        phase=phase_name,
+                        round_or_tick=wave_idx,
+                        max_tokens=max_tokens,
+                        temperature=temps[idx],
+                        expect_json=expect_json,
+                        json_schema=json_schema,
+                        metadata=meta,
+                    )
+                )
+        return w_tasks
 
     if dry_run:
-        return engine.dry_run_estimate(tasks)
+        dry_tasks: list[AgentTask] = []
+        for w in range(total_waves):
+            dry_tasks.extend(_build_wave_tasks(w, {}))
+        return engine.dry_run_estimate(dry_tasks)
 
-    outcomes = await engine.run_batch(tasks, session_scope="map")
+    outcomes: list[TaskOutcome] = []
+    bb_entries: list[dict[str, Any]] = []
+    if eff_bb_limit > 0 and engine.store is not None:
+        bb_entries = engine.store.fetch_blackboard(engine.run_id, limit=eff_bb_limit * max(1, len(norm_items)))
+    wave_history: list[dict[str, Any]] = []
+
+    for wave_idx in range(total_waves):
+        bb_by_item: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for ent in bb_entries:
+            bb_by_item[str(ent.get("item_id") or "")].append(ent)
+        wave_tasks = _build_wave_tasks(wave_idx, bb_by_item)
+        # Keep stable session_scope="map" across waves so system_prompt + shared_context stay hot in KV cache!
+        wave_outs = await engine.run_batch(wave_tasks, session_scope="map")
+        outcomes.extend(wave_outs)
+
+        if eff_bb_limit > 0:
+            wave_recs = [
+                {
+                    "item_id": o.task.item_id,
+                    "agent_id": o.task.agent_id,
+                    "model": o.task.spec.canonical,
+                    "model_family": o.task.spec.family,
+                    "parsed": o.parsed,
+                }
+                for o in wave_outs
+                if o.status == "ok" and o.parse_ok and o.parsed is not None
+            ]
+            novel_entries, novel_cnt, dup_cnt = dedupe_blackboard_entries(
+                bb_entries,
+                wave_recs,
+                wave=wave_idx,
+                limit=eff_bb_limit,
+                per_item=True,
+            )
+            if novel_entries:
+                bb_entries.extend(novel_entries)
+                if engine.store is not None:
+                    engine.store.append_blackboard(engine.run_id, novel_entries)
+            total_extracted = novel_cnt + dup_cnt
+            wave_history.append(
+                {
+                    "wave": wave_idx,
+                    "calls": len(wave_outs),
+                    "ok": sum(1 for o in wave_outs if o.status == "ok"),
+                    "novel_findings": novel_cnt,
+                    "duplicate_findings": dup_cnt,
+                    "novelty_rate": round(novel_cnt / total_extracted, 4) if total_extracted > 0 else 0.0,
+                    "blackboard_size": len(bb_entries),
+                }
+            )
+        if engine.guard.budget_usd > 0 and engine.guard.remaining_usd() <= 0.002:
+            break
+
     parsed_records = [
         {
             "item_id": o.task.item_id,
@@ -386,6 +565,13 @@ async def run_map(
     }
     if disprover_report is not None:
         result["disprover_report"] = disprover_report
+    if eff_bb_limit > 0:
+        result["blackboard"] = {
+            "limit": eff_bb_limit,
+            "waves_completed": len(wave_history),
+            "entries": bb_entries,
+            "wave_history": wave_history,
+        }
     engine.update_summary(summary)
     return result
 
@@ -488,14 +674,19 @@ async def run_best_of_n(
     judge_max_tokens: int = 650,
     normalize_judges: bool = True,
     pairwise_top_k: int = 0,
+    baseline_check: bool | None = None,
+    baseline_model: ModelSpec | None = None,
     synthesize: bool = False,
     synth_model: ModelSpec | None = None,
     seed: int = 42,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Generate N candidates across models/temperatures, blind-judge with z-score/Borda normalization + optional swapped-order pairwise finals."""
+    """Generate N candidates across models/temperatures, blind-judge with z-score/Borda normalization, baseline lift check, and optional swapped-order pairwise finals."""
     t0 = time.monotonic()
     judges = list(judge_models) if judge_models else [judge_model]
+    do_baseline = (agents >= 4) if baseline_check is None else bool(baseline_check)
+    if baseline_model is not None:
+        do_baseline = True
     engine.register_run(
         "best-of-n",
         {
@@ -504,6 +695,8 @@ async def run_best_of_n(
             "agents": agents,
             "normalize_judges": normalize_judges,
             "pairwise_top_k": pairwise_top_k,
+            "baseline_check": do_baseline,
+            "baseline_model": baseline_model.canonical if baseline_model else None,
         },
     )
 
@@ -518,9 +711,38 @@ async def run_best_of_n(
     )
     gen_shared = f"{shared_context}\n\n{prompt}".strip() if shared_context else prompt
     gen_tasks: list[AgentTask] = []
+    baseline_agent_id: str | None = None
+    dedicated_baseline = baseline_model is not None
+    if dedicated_baseline and baseline_model is not None:
+        baseline_agent_id = "baseline_000"
+        gen_tasks.append(
+            AgentTask(
+                item_key=f"bon:baseline:000:{baseline_model.canonical}",
+                agent_id=baseline_agent_id,
+                item_id="challenge",
+                spec=baseline_model,
+                system_prompt=gen_sys,
+                shared_context=gen_shared,
+                user_prompt="Produce your single best complete solution concisely without truncation.",
+                phase="baseline",
+                max_tokens=max_tokens,
+                temperature=0.2,
+                expect_json=False,
+                metadata={"is_baseline": True, "angle": "zero_context_baseline"},
+            )
+        )
+
     for idx, spec in enumerate(allocated):
-        angle = angle_pool[idx % len(angle_pool)]
-        up = f"Assigned design lens: {angle}. Finish ALL required sections concisely without truncation."
+        is_inline_base = do_baseline and (not dedicated_baseline) and idx == 0
+        if is_inline_base:
+            baseline_agent_id = f"cand_{idx:03d}"
+            angle = "zero_context_baseline"
+            up = "Produce your single best complete solution concisely without truncation."
+            t_val = 0.2
+        else:
+            angle = angle_pool[idx % len(angle_pool)]
+            up = f"Assigned design lens: {angle}. Finish ALL required sections concisely without truncation."
+            t_val = temps[idx]
         gen_tasks.append(
             AgentTask(
                 item_key=f"bon:gen:{idx:03d}:{spec.canonical}",
@@ -532,9 +754,9 @@ async def run_best_of_n(
                 user_prompt=up,
                 phase="generate",
                 max_tokens=max_tokens,
-                temperature=temps[idx],
+                temperature=t_val,
                 expect_json=False,
-                metadata={"candidate_idx": idx, "angle": angle},
+                metadata={"candidate_idx": idx, "angle": angle, "is_baseline": is_inline_base},
             )
         )
 
@@ -651,6 +873,8 @@ async def run_best_of_n(
     by_model_borda: dict[str, list[float]] = defaultdict(list)
     judge_disagreement_records: list[dict[str, Any]] = []
 
+    baseline_entry: dict[str, Any] | None = None
+    baseline_src_outcome: TaskOutcome | None = None
     for anon_id, src in anon_map.items():
         evals = by_anon_evals.get(anon_id, [])
         per_judge: dict[str, Any] = {}
@@ -667,26 +891,33 @@ async def run_best_of_n(
                     }
                 )
         ns = norm_scores.get(anon_id, {"raw_score": -1.0, "z_score": 0.0, "borda_score": -1.0})
+        is_base = bool(src.task.metadata.get("is_baseline"))
+        entry_obj = {
+            "anon_id": anon_id,
+            "agent_id": src.task.agent_id,
+            "model": src.task.spec.canonical,
+            "model_family": src.task.spec.family,
+            "temperature": src.task.temperature,
+            "angle": src.task.metadata.get("angle"),
+            "is_baseline": is_base,
+            "truncated": src.finish_reason.lower() == "length",
+            "score": ns["raw_score"],
+            "z_score": ns["z_score"],
+            "borda_score": ns["borda_score"],
+            "judge_eval": next(iter(per_judge.values()), None) if len(judges) == 1 else per_judge,
+            "judge_status": "ok" if per_judge else "parse_error",
+            "output": src.raw_output,
+        }
+        if is_base:
+            baseline_entry = entry_obj
+            baseline_src_outcome = src
+        # Keep dedicated --baseline-model separate from the N swarm candidates; inline cand_000 stays in ranked
+        if dedicated_baseline and is_base:
+            continue
         if ns["raw_score"] >= 0:
             by_model_scores[src.task.spec.canonical].append(ns["raw_score"])
             by_model_borda[src.task.spec.canonical].append(ns["borda_score"])
-        ranked.append(
-            {
-                "anon_id": anon_id,
-                "agent_id": src.task.agent_id,
-                "model": src.task.spec.canonical,
-                "model_family": src.task.spec.family,
-                "temperature": src.task.temperature,
-                "angle": src.task.metadata.get("angle"),
-                "truncated": src.finish_reason.lower() == "length",
-                "score": ns["raw_score"],
-                "z_score": ns["z_score"],
-                "borda_score": ns["borda_score"],
-                "judge_eval": next(iter(per_judge.values()), None) if len(judges) == 1 else per_judge,
-                "judge_status": "ok" if per_judge else "parse_error",
-                "output": src.raw_output,
-            }
-        )
+        ranked.append(entry_obj)
 
     if normalize_judges and len(judges) >= 2:
         ranked.sort(key=lambda r: (r["borda_score"], r["z_score"], r["score"]), reverse=True)
@@ -858,6 +1089,24 @@ async def run_best_of_n(
     summary = _summarize_outcomes(all_outcomes, time.monotonic() - t0)
     summary["cross_family_judge"] = all(j.family not in gen_families for j in judges)
     summary["judges_normalized"] = normalize_judges and len(judges) >= 2
+
+    baseline_comparison: dict[str, Any] | None = None
+    if do_baseline and baseline_entry is not None and ranked:
+        winner = ranked[0]
+        use_norm = normalize_judges and len(judges) >= 2
+        base_cost = baseline_src_outcome.cost_usd if baseline_src_outcome is not None else 0.0
+        baseline_comparison = _compute_baseline_comparison(
+            baseline_model=str(baseline_entry["model"]),
+            baseline_agent_id=str(baseline_entry["agent_id"]),
+            baseline_score=float(baseline_entry["score"]),
+            swarm_winner_score=float(winner["score"]),
+            baseline_cost_usd=base_cost,
+            swarm_cost_usd=float(summary["total_cost_usd"]),
+            baseline_primary_score=float(baseline_entry["borda_score"]) if use_norm else None,
+            swarm_winner_primary_score=float(winner["borda_score"]) if use_norm else None,
+        )
+        summary["two_brain_tax_warning"] = baseline_comparison["two_brain_tax_warning"]
+
     result: dict[str, Any] = {
         "mode": "best-of-n",
         "run_id": engine.run_id,
@@ -871,6 +1120,8 @@ async def run_best_of_n(
         "synthesis": synthesis_out,
         "shard_telemetry": engine.shard_telemetry,
     }
+    if baseline_comparison is not None:
+        result["baseline_comparison"] = baseline_comparison
     if pairwise_report is not None:
         result["pairwise_finals"] = pairwise_report
     engine.update_summary(summary)
@@ -1023,6 +1274,46 @@ def _run_eval_cmd(eval_cmd: str, candidate_text: str, timeout_s: float = 20.0) -
         tmp_path.unlink(missing_ok=True)
 
 
+def _assign_islands(models: list[ModelSpec], pop_size: int, num_islands: int) -> list[tuple[int, ModelSpec]]:
+    """Assign population contiguously across K isolated islands with distinct model families per island."""
+    k = max(1, min(int(num_islands), max(1, pop_size)))
+    if k == 1:
+        allocated = allocate_weighted_models(models, pop_size)
+        return [(0, spec) for spec in allocated]
+    base_sz = pop_size // k
+    rem = pop_size % k
+    assignments: list[tuple[int, ModelSpec]] = []
+    # Deduplicate model families first so islands get distinct model priors when available
+    ordered_models: list[ModelSpec] = []
+    seen_fams: set[str] = set()
+    for m in models:
+        if m.family not in seen_fams:
+            seen_fams.add(m.family)
+            ordered_models.append(m)
+    for m in models:
+        if m not in ordered_models:
+            ordered_models.append(m)
+    for island_id in range(k):
+        sz = base_sz + (1 if island_id < rem else 0)
+        spec = ordered_models[island_id % len(ordered_models)]
+        for _ in range(sz):
+            assignments.append((island_id, spec))
+    return assignments
+
+
+def _pick_fork_models(models: list[ModelSpec], avoid_family: str) -> list[ModelSpec]:
+    """Return distinct-family fork models avoiding `avoid_family` (falls back to cross-family auto)."""
+    alts: list[ModelSpec] = []
+    seen_fams: set[str] = set()
+    for m in models:
+        if m.family != avoid_family and m.family not in seen_fams:
+            seen_fams.add(m.family)
+            alts.append(m)
+    if alts:
+        return alts
+    return [pick_cross_family_model(models)]
+
+
 async def run_evolve(
     engine: SwarmEngine,
     *,
@@ -1034,6 +1325,13 @@ async def run_evolve(
     pop_size: int = 8,
     top_k: int = 3,
     mutation_mode: str = "full",
+    islands: int = 1,
+    migrate_every: int = 2,
+    plateau_rounds: int = 2,
+    plateau_eps: float = 0.05,
+    baseline_check: bool = True,
+    baseline_model: ModelSpec | None = None,
+    wind_down_cue: bool = True,
     eval_cmd: str | None = None,
     judge_model: ModelSpec | None = None,
     rubric: str = "",
@@ -1042,8 +1340,12 @@ async def run_evolve(
     max_tokens: int = 1000,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Run R rounds of generate/mutate (full or diff-patch) -> score (safe shell eval or LLM judge) -> select top-K elites."""
+    """Run R rounds of evolutionary hill-climbing with optional isolated islands, plateau flush-and-fork, wind-down cue, and 1x baseline check."""
     t0 = time.monotonic()
+    num_islands = max(1, min(int(islands), max(1, pop_size)))
+    mig_interval = max(0, int(migrate_every))
+    plat_rounds = max(0, int(plateau_rounds))
+    plat_eps = float(plateau_eps)
     engine.register_run(
         "evolve",
         {
@@ -1052,6 +1354,11 @@ async def run_evolve(
             "pop_size": pop_size,
             "top_k": top_k,
             "mutation_mode": mutation_mode,
+            "islands": num_islands,
+            "migrate_every": mig_interval,
+            "plateau_rounds": plat_rounds,
+            "plateau_eps": plat_eps,
+            "baseline_check": baseline_check,
         },
     )
     if not eval_cmd and not judge_model:
@@ -1068,11 +1375,12 @@ async def run_evolve(
     )
     judge_schema = {"type": "object", "required": ["score"], "properties": {"score": {"type": "number"}}}
 
+    island_assignments = _assign_islands(models, pop_size, num_islands)
+
     if dry_run:
-        allocated = allocate_weighted_models(models, pop_size)
         mock_tasks: list[AgentTask] = []
         for r in range(rounds):
-            for idx, spec in enumerate(allocated):
+            for idx, (isl_id, spec) in enumerate(island_assignments):
                 mock_tasks.append(
                     AgentTask(
                         item_key=f"evo:r{r}:gen:{idx}",
@@ -1085,6 +1393,7 @@ async def run_evolve(
                         phase=f"evolve_r{r}",
                         round_or_tick=r,
                         max_tokens=max_tokens,
+                        metadata={"island_id": isl_id},
                     )
                 )
             if judge_model and not eval_cmd:
@@ -1107,23 +1416,112 @@ async def run_evolve(
         return engine.dry_run_estimate(mock_tasks)
 
     elites: list[dict[str, Any]] = []
+    island_elites: dict[int, list[dict[str, Any]]] = {k: [] for k in range(num_islands)}
     history: list[dict[str, Any]] = []
     all_outcomes: list[TaskOutcome] = []
-    allocated = allocate_weighted_models(models, pop_size)
     temps = compute_temp_schedule(pop_size, temp_range=temp_range)
+    stagnant_rounds = 0
+    prev_global_best: float | None = None
+    baseline_rec: dict[str, Any] | None = None
+    baseline_cost_usd = 0.0
+    per_island_k = max(1, (top_k + num_islands - 1) // num_islands) if num_islands > 1 else max(1, top_k)
 
     for r in range(rounds):
+        migration_occurred = False
+        migrations_log: list[dict[str, Any]] = []
+        if num_islands > 1 and mig_interval > 0 and r > 0 and (r % mig_interval == 0):
+            # Ring migration: copy top-1 elite from island (k-1) % K into island k
+            migrants = {k: island_elites[k][0] for k in range(num_islands) if island_elites[k]}
+            for k in range(num_islands):
+                src_k = (k - 1) % num_islands
+                mig = migrants.get(src_k)
+                if mig is None:
+                    continue
+                existing_outputs = {e["output"] for e in island_elites[k]}
+                if mig["output"] not in existing_outputs:
+                    island_elites[k] = sorted([*island_elites[k], dict(mig)], key=lambda x: x["score"], reverse=True)[:per_island_k]
+                    migration_occurred = True
+                    migrations_log.append(
+                        {"from_island": src_k, "to_island": k, "score": mig["score"], "model": mig["model"]}
+                    )
+
+        cue = (
+            build_wind_down_cue(
+                step=r,
+                total_steps=rounds,
+                spent_usd=engine.guard.spent_usd,
+                budget_usd=engine.guard.budget_usd,
+                label="round",
+            )
+            if wind_down_cue
+            else ""
+        )
+
+        plateau_flush_triggered = False
+        fork_specs: list[ModelSpec] = []
+        # Trigger flush-and-fork on plateau, but yield to final-round wind-down convergence unless caller explicitly has only 2 rounds
+        allow_flush = (not cue) or (rounds <= 2)
+        if plat_rounds > 0 and r > 0 and stagnant_rounds >= plat_rounds and elites and allow_flush:
+            plateau_flush_triggered = True
+            best_fam = str(elites[0].get("model_family") or models[0].family)
+            fork_specs = _pick_fork_models(models, avoid_family=best_fam)
+            stagnant_rounds = 0
+
+        fork_model_spec: ModelSpec | None = fork_specs[0] if fork_specs else None
+
         gen_tasks: list[AgentTask] = []
         parent_by_agent: dict[str, str] = {}
-        for idx, spec in enumerate(allocated):
+
+        # Optional dedicated 1x single-call baseline on Round 0
+        if r == 0 and baseline_check and baseline_model is not None:
+            gen_tasks.append(
+                AgentTask(
+                    item_key=f"evo:baseline:000:{baseline_model.canonical}",
+                    agent_id="baseline_000",
+                    item_id="round_0",
+                    spec=baseline_model,
+                    system_prompt=gen_sys,
+                    shared_context=shared_context,
+                    user_prompt=f"{prompt}\n\nProduce your single best solution.",
+                    phase="evolve_baseline",
+                    round_or_tick=0,
+                    max_tokens=max_tokens,
+                    temperature=0.2,
+                    metadata={"is_baseline": True, "island_id": -1},
+                )
+            )
+
+        # Reserve >=50% of slots for fresh cross-family forks on plateau while keeping remaining slots refining elites!
+        fork_slots = max(1, (pop_size + 1) // 2) if plateau_flush_triggered else 0
+        fork_alloc = allocate_weighted_models(fork_specs, fork_slots) if (plateau_flush_triggered and fork_specs) else []
+
+        for idx, (isl_id, base_spec) in enumerate(island_assignments):
             ag_id = f"r{r}_cand_{idx:03d}"
+            is_fork_slot = plateau_flush_triggered and idx < fork_slots and idx < len(fork_alloc)
+            spec = fork_alloc[idx] if is_fork_slot else base_spec
+            local_elites = island_elites[isl_id] if (num_islands > 1 and island_elites[isl_id]) else elites
             task_shared = shared_context
-            if r == 0 or not elites:
-                up = f"{prompt}\n\nProduce distinct candidate #{idx + 1}."
+            is_inline_base = (r == 0 and idx == 0 and baseline_check and baseline_model is None)
+            t_val = 0.2 if is_inline_base else temps[idx]
+
+            if r == 0 or not local_elites:
+                up = (
+                    f"{prompt}\n\nProduce your single best solution."
+                    if is_inline_base
+                    else f"{prompt}\n\nProduce distinct candidate #{idx + 1}" + (f" (island {isl_id})." if num_islands > 1 else ".")
+                )
+            elif is_fork_slot:
+                # Flush stale parent trajectory history & fork fresh exploration from cross-family model(s)
+                up = (
+                    f"{prompt}\n\n"
+                    f"[PLATEAU FLUSH-AND-FORK: prior lineage stalled at score {elites[0]['score']:.2f}. "
+                    "Discard prior trajectory history and invent a fundamentally different, stronger approach from scratch.]\n"
+                    f"Produce fresh fork candidate #{idx + 1}."
+                )
             else:
-                parent = elites[idx % len(elites)]
+                parent = local_elites[idx % len(local_elites)]
                 parent_by_agent[ag_id] = parent["output"]
-                other = elites[(idx + 1) % len(elites)] if len(elites) > 1 else None
+                other = local_elites[(idx + 1) % len(local_elites)] if len(local_elites) > 1 else None
                 crossover = (
                     f"\n\nSecondary elite for optional crossover (score {other['score']:.2f}):\n{other['output']}"
                     if other and idx % 2 == 1
@@ -1132,7 +1530,6 @@ async def run_evolve(
                 if mutation_mode == "diff":
                     clean_parent = _strip_outer_fence(parent["output"])
                     parent_by_agent[ag_id] = clean_parent
-                    # Put shared prompt + clean parent elite FIRST in shared_context for high KV cache reuse across offspring!
                     task_shared = (
                         f"{shared_context}\n\n{prompt}\n\n=== PARENT ELITE (score {parent['score']:.2f}) ===\n{clean_parent}"
                     ).strip()
@@ -1148,6 +1545,10 @@ async def run_evolve(
                         f"=== EVALUATOR FEEDBACK ===\n{parent['feedback']}{crossover}\n\n"
                         "Mutate and improve the parent to fix every weakness and raise the score."
                     )
+
+            if cue:
+                up = f"{up}\n\n{cue}"
+
             gen_tasks.append(
                 AgentTask(
                     item_key=f"evo:r{r}:gen:{idx:03d}:{spec.canonical}",
@@ -1160,14 +1561,18 @@ async def run_evolve(
                     phase=f"evolve_r{r}",
                     round_or_tick=r,
                     max_tokens=max_tokens,
-                    temperature=temps[idx],
+                    temperature=t_val,
+                    metadata={
+                        "island_id": isl_id,
+                        "is_baseline": is_inline_base,
+                        "plateau_fork": plateau_flush_triggered,
+                    },
                 )
             )
 
         gen_outs = await engine.run_batch(gen_tasks, session_scope=f"evo-r{r}")
         all_outcomes.extend(gen_outs)
 
-        # Materialize candidate texts (applying diff patches in Gen 1+ when mutation_mode == 'diff')
         materialized: list[tuple[TaskOutcome, str, bool]] = []
         patches_applied = 0
         for o in gen_outs:
@@ -1185,17 +1590,23 @@ async def run_evolve(
         if eval_cmd:
             for o, cand_text, was_patched in materialized:
                 sc, fb = await asyncio.to_thread(_run_eval_cmd, eval_cmd, cand_text)
-                scored_round.append(
-                    {
-                        "round": r,
-                        "agent_id": o.task.agent_id,
-                        "model": o.task.spec.canonical,
-                        "patched": was_patched,
-                        "score": sc,
-                        "feedback": fb,
-                        "output": cand_text,
-                    }
-                )
+                entry = {
+                    "round": r,
+                    "agent_id": o.task.agent_id,
+                    "island_id": int(o.task.metadata.get("island_id", 0)),
+                    "model": o.task.spec.canonical,
+                    "model_family": o.task.spec.family,
+                    "patched": was_patched,
+                    "is_baseline": bool(o.task.metadata.get("is_baseline")),
+                    "score": sc,
+                    "feedback": fb,
+                    "output": cand_text,
+                }
+                if entry["is_baseline"] and baseline_rec is None:
+                    baseline_rec = entry
+                    baseline_cost_usd = o.cost_usd
+                if entry["island_id"] >= 0:
+                    scored_round.append(entry)
         elif judge_model:
             j_tasks = [
                 AgentTask(
@@ -1220,42 +1631,93 @@ async def run_evolve(
             for (cand_o, cand_text, was_patched), jo in zip(materialized, j_outs, strict=True):
                 sc = float(jo.parsed["score"]) if (jo.status == "ok" and jo.parse_ok and isinstance(jo.parsed, dict)) else 0.0
                 fb = str(jo.parsed.get("feedback", "")) if isinstance(jo.parsed, dict) else jo.error
-                scored_round.append(
-                    {
-                        "round": r,
-                        "agent_id": cand_o.task.agent_id,
-                        "model": cand_o.task.spec.canonical,
-                        "patched": was_patched,
-                        "score": sc,
-                        "feedback": fb,
-                        "output": cand_text,
-                    }
-                )
+                entry = {
+                    "round": r,
+                    "agent_id": cand_o.task.agent_id,
+                    "island_id": int(cand_o.task.metadata.get("island_id", 0)),
+                    "model": cand_o.task.spec.canonical,
+                    "model_family": cand_o.task.spec.family,
+                    "patched": was_patched,
+                    "is_baseline": bool(cand_o.task.metadata.get("is_baseline")),
+                    "score": sc,
+                    "feedback": fb,
+                    "output": cand_text,
+                }
+                if entry["is_baseline"] and baseline_rec is None:
+                    baseline_rec = entry
+                    baseline_cost_usd = cand_o.cost_usd + jo.cost_usd
+                if entry["island_id"] >= 0:
+                    scored_round.append(entry)
+
+        # Update per-island elites and global elites
+        if num_islands > 1:
+            for k in range(num_islands):
+                k_scored = [x for x in scored_round if x["island_id"] == k]
+                if k_scored:
+                    k_pool = [*island_elites[k], *k_scored]
+                    k_pool.sort(key=lambda x: x["score"], reverse=True)
+                    island_elites[k] = k_pool[:per_island_k]
 
         pool = [*elites, *scored_round]
         pool.sort(key=lambda x: x["score"], reverse=True)
         elites = pool[: max(1, top_k)]
         round_scores = [x["score"] for x in scored_round]
-        history.append(
-            {
-                "round": r,
-                "evaluated": len(scored_round),
-                "patches_applied": patches_applied,
-                "round_best": round(max(round_scores), 4) if round_scores else 0.0,
-                "round_mean": round(sum(round_scores) / len(round_scores), 4) if round_scores else 0.0,
-                "global_best": round(elites[0]["score"], 4) if elites else 0.0,
+        cur_global_best = round(elites[0]["score"], 4) if elites else 0.0
+        if prev_global_best is not None:
+            if (cur_global_best - prev_global_best) < plat_eps:
+                stagnant_rounds += 1
+            else:
+                stagnant_rounds = 0
+        prev_global_best = cur_global_best
+
+        hist_row: dict[str, Any] = {
+            "round": r,
+            "evaluated": len(scored_round),
+            "patches_applied": patches_applied,
+            "round_best": round(max(round_scores), 4) if round_scores else 0.0,
+            "round_mean": round(sum(round_scores) / len(round_scores), 4) if round_scores else 0.0,
+            "global_best": cur_global_best,
+            "plateau_flush_triggered": plateau_flush_triggered,
+            "fork_model": fork_model_spec.canonical if fork_model_spec is not None else None,
+            "wind_down_cue_applied": bool(cue),
+        }
+        if num_islands > 1:
+            hist_row["migration_occurred"] = migration_occurred
+            if migrations_log:
+                hist_row["migrations"] = migrations_log
+            hist_row["island_bests"] = {
+                f"island_{k}": round(island_elites[k][0]["score"], 4) if island_elites[k] else 0.0
+                for k in range(num_islands)
             }
-        )
+        history.append(hist_row)
+
         if target_score is not None and elites and elites[0]["score"] >= target_score:
             break
         if engine.guard.budget_usd > 0 and engine.guard.remaining_usd() <= 0.002:
             break
 
     summary = _summarize_outcomes(all_outcomes, time.monotonic() - t0)
-    result = {
+    summary["islands"] = num_islands
+    summary["plateau_flushes"] = sum(1 for h in history if h.get("plateau_flush_triggered"))
+    summary["wind_down_rounds"] = [h["round"] for h in history if h.get("wind_down_cue_applied")]
+
+    baseline_comparison: dict[str, Any] | None = None
+    if baseline_check and baseline_rec is not None and elites:
+        baseline_comparison = _compute_baseline_comparison(
+            baseline_model=str(baseline_rec["model"]),
+            baseline_agent_id=str(baseline_rec["agent_id"]),
+            baseline_score=float(baseline_rec["score"]),
+            swarm_winner_score=float(elites[0]["score"]),
+            baseline_cost_usd=baseline_cost_usd,
+            swarm_cost_usd=float(summary["total_cost_usd"]),
+        )
+        summary["two_brain_tax_warning"] = baseline_comparison["two_brain_tax_warning"]
+
+    result: dict[str, Any] = {
         "mode": "evolve",
         "run_id": engine.run_id,
         "mutation_mode": mutation_mode,
+        "islands": num_islands,
         "summary": summary,
         "rounds_completed": len(history),
         "history": history,
@@ -1263,6 +1725,10 @@ async def run_evolve(
         "elites": elites,
         "shard_telemetry": engine.shard_telemetry,
     }
+    if baseline_comparison is not None:
+        result["baseline_comparison"] = baseline_comparison
+    if num_islands > 1:
+        result["island_elites"] = {f"island_{k}": v for k, v in island_elites.items()}
     engine.update_summary(summary)
     return result
 
@@ -1317,18 +1783,30 @@ async def run_sim(
     ticks: int = 6,
     system_prompt: str = "",
     sim_config: dict[str, Any] | None = None,
+    blackboard_limit: int = 0,
+    wind_down_cue: bool = True,
     temperature: float = 0.4,
     max_tokens: int = 400,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Run N stateful agents across T ticks with public world state, private memory, and deterministic resolver."""
+    """Run N stateful agents across T ticks with public world state, private memory, optional capped blackboard, append-only wind-down cue, and deterministic resolver."""
     t0 = time.monotonic()
     hooks = load_resolver_hook(resolver) if isinstance(resolver, str) else resolver
     cfg = dict(sim_config or {})
     cfg.setdefault("ticks", ticks)
     cfg.setdefault("agents", agents)
+    eff_bb_limit = max(0, int(blackboard_limit))
 
-    engine.register_run("sim", {"models": [m.canonical for m in models], "agents": agents, "ticks": ticks})
+    engine.register_run(
+        "sim",
+        {
+            "models": [m.canonical for m in models],
+            "agents": agents,
+            "ticks": ticks,
+            "blackboard_limit": eff_bb_limit,
+            "wind_down_cue": wind_down_cue,
+        },
+    )
 
     allocated = allocate_weighted_models(models, agents)
     agent_roster: list[dict[str, Any]] = []
@@ -1363,9 +1841,15 @@ async def run_sim(
     view_fn = hooks.get("build_agent_view")
     resolve_fn = hooks["resolve_tick"]
 
-    def _build_tick_tasks(cur_world: dict[str, Any], tick: int) -> list[AgentTask]:
+    def _build_tick_tasks(
+        cur_world: dict[str, Any],
+        tick: int,
+        bb_entries: list[dict[str, Any]] | None = None,
+        cue: str = "",
+    ) -> list[AgentTask]:
         tick_tasks: list[AgentTask] = []
         default_public = f"=== PUBLIC WORLD STATE (TICK {tick}) ===\n{json.dumps(cur_world.get('public', cur_world), default=str)}"
+        bb_block = format_blackboard_block(bb_entries or [], limit=eff_bb_limit) if eff_bb_limit > 0 else ""
         for ag in agent_roster:
             ag_clean = {k: v for k, v in ag.items() if k != "spec"}
             if callable(view_fn):
@@ -1381,6 +1865,12 @@ async def run_sim(
                 priv_mem = (cur_world.get("private") or {}).get(ag["agent_id"], [])
                 shared_pub = default_public
                 priv = f"=== YOUR AGENT ({ag['agent_id']} | {ag['model_family']}) ===\nPrivate memory: {json.dumps(priv_mem, default=str)}\nReturn your JSON action."
+
+            # Append capped blackboard & wind-down cue STRICTLY to variable suffix `priv` (never `shared_pub` or `resolved_sys`)!
+            if bb_block:
+                priv = f"{priv}\n\n{bb_block}"
+            if cue:
+                priv = f"{priv}\n\n{cue}"
 
             tick_tasks.append(
                 AgentTask(
@@ -1417,15 +1907,30 @@ async def run_sim(
 
     replay_ticks: list[dict[str, Any]] = []
     all_outcomes: list[TaskOutcome] = []
+    bb_entries: list[dict[str, Any]] = []
+    if eff_bb_limit > 0 and engine.store is not None:
+        bb_entries = engine.store.fetch_blackboard(engine.run_id, limit=eff_bb_limit)
 
     for tick in range(ticks):
-        tick_tasks = _build_tick_tasks(world, tick)
+        cue = (
+            build_wind_down_cue(
+                step=tick,
+                total_steps=ticks,
+                spent_usd=engine.guard.spent_usd,
+                budget_usd=engine.guard.budget_usd,
+                label="tick",
+            )
+            if wind_down_cue
+            else ""
+        )
+        tick_tasks = _build_tick_tasks(world, tick, bb_entries=bb_entries, cue=cue)
         # Reuse a stable session_scope across ticks so identical system_prompt + rules stay hot in KV cache!
         tick_outcomes = await engine.run_batch(tick_tasks, session_scope="sim-world")
         all_outcomes.extend(tick_outcomes)
 
         actions: dict[str, Any] = {}
         action_meta: dict[str, dict[str, Any]] = {}
+        bb_recs: list[dict[str, Any]] = []
         for o in tick_outcomes:
             actions[o.task.agent_id] = o.parsed if (o.status == "ok" and o.parse_ok) else None
             action_meta[o.task.agent_id] = {
@@ -1436,11 +1941,35 @@ async def run_sim(
                 "action": actions[o.task.agent_id],
                 "error": o.error,
             }
+            if eff_bb_limit > 0 and o.status == "ok" and o.parse_ok and o.parsed is not None:
+                bb_recs.append(
+                    {
+                        "item_id": f"t{tick:02d}",
+                        "agent_id": o.task.agent_id,
+                        "model": o.task.spec.canonical,
+                        "model_family": o.task.spec.family,
+                        "parsed": o.parsed,
+                    }
+                )
+
+        if eff_bb_limit > 0 and bb_recs:
+            novel_bb, _, _ = dedupe_blackboard_entries(
+                bb_entries,
+                bb_recs,
+                wave=tick,
+                limit=eff_bb_limit,
+                per_item=False,
+            )
+            if novel_bb:
+                bb_entries.extend(novel_bb)
+                if engine.store is not None:
+                    engine.store.append_blackboard(engine.run_id, novel_bb)
 
         world, tick_summary = resolve_fn(world, actions, tick)
         replay_ticks.append(
             {
                 "tick": tick,
+                "wind_down_cue_applied": bool(cue),
                 "actions": action_meta,
                 "summary": tick_summary,
             }
@@ -1452,7 +1981,8 @@ async def run_sim(
 
     summary = _summarize_outcomes(all_outcomes, time.monotonic() - t0)
     summary["ticks_completed"] = len(replay_ticks)
-    result = {
+    summary["wind_down_ticks"] = [t["tick"] for t in replay_ticks if t.get("wind_down_cue_applied")]
+    result: dict[str, Any] = {
         "mode": "sim",
         "run_id": engine.run_id,
         "summary": summary,
@@ -1461,5 +1991,7 @@ async def run_sim(
         "final_world": world,
         "shard_telemetry": engine.shard_telemetry,
     }
+    if eff_bb_limit > 0:
+        result["blackboard"] = {"limit": eff_bb_limit, "entries": bb_entries}
     engine.update_summary(summary)
     return result

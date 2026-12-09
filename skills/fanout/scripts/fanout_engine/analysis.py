@@ -146,7 +146,9 @@ def analyze_disagreement(records: list[dict[str, Any]]) -> dict[str, Any]:
                 if isinstance(parsed, dict) and field in parsed and parsed[field] is not None:
                     val = str(parsed[field]).strip().lower()
                     if val:
-                        votes[f"{r['model_family']}:{r['agent_id']}"] = val
+                        fam_lbl = str(r.get("model_family") or "unknown")
+                        ag_lbl = str(r.get("agent_id") or f"a{len(votes)}")
+                        votes[f"{fam_lbl}:{ag_lbl}"] = val
             if len(votes) < 2:
                 continue
             counts = Counter(votes.values())
@@ -185,8 +187,9 @@ def analyze_disagreement(records: list[dict[str, Any]]) -> dict[str, Any]:
                     raw_v = parsed[field]
                     if isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool):
                         fv = float(raw_v)
-                        vals.append((str(r["model"]), fv))
-                        per_model_vals[str(r["model"])].append(fv)
+                        mod_lbl = str(r.get("model") or "unknown")
+                        vals.append((mod_lbl, fv))
+                        per_model_vals[mod_lbl].append(fv)
             if len(vals) < 2:
                 continue
             nums = [v for _, v in vals]
@@ -288,3 +291,105 @@ def analyze_disagreement(records: list[dict[str, Any]]) -> dict[str, Any]:
         "consensus_findings": consensus_findings,
         "outlier_findings": outlier_findings,
     }
+
+
+_BLACKBOARD_EXTRA_LIST_FIELDS = ("hypotheses", "insights", "observations", "proposals", "evidence")
+_BLACKBOARD_SCALAR_FIELDS = ("hypothesis", "insight", "rationale", "private_note", "proposal", "summary")
+
+
+def dedupe_blackboard_entries(
+    existing: list[dict[str, Any]],
+    new_records: list[dict[str, Any]],
+    *,
+    wave: int = 0,
+    limit: int = 8,
+    per_item: bool = True,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Extract and deduplicate novel findings/hypotheses against prior blackboard entries.
+
+    Uses the same fuzzy symbol-anchor + Jaccard matcher as `analyze_disagreement` so
+    reworded duplicates across waves are rejected instead of polluting the blackboard.
+    Returns `(novel_entries_to_persist, novel_count, duplicate_count)`.
+    """
+    cap = max(1, int(limit))
+    existing_feats: list[tuple[str, dict[str, Any]]] = []
+    counts_by_scope: Counter[str] = Counter()
+    for ent in existing:
+        iid = str(ent.get("item_id") or "")
+        scope = iid if per_item else "__global__"
+        counts_by_scope[scope] += 1
+        feat = {
+            "loc": _normalize_location(str(ent.get("location") or "")),
+            "cat": "",
+            "tokens": _tokenize(str(ent.get("summary") or "")),
+            "summary": str(ent.get("summary") or ""),
+        }
+        existing_feats.append((scope, feat))
+
+    novel_out: list[dict[str, Any]] = []
+    novel_count = 0
+    dup_count = 0
+
+    for rec in new_records:
+        parsed = rec.get("parsed")
+        iid = str(rec.get("item_id") or "")
+        scope = iid if per_item else "__global__"
+        src_model = str(rec.get("model") or "")
+        src_family = str(rec.get("model_family") or "")
+
+        raw_entries: list[Any] = []
+        if isinstance(parsed, dict):
+            for lf in (*_LIST_FIELDS, *_BLACKBOARD_EXTRA_LIST_FIELDS):
+                val = parsed.get(lf)
+                if isinstance(val, list):
+                    raw_entries.extend(val)
+            if not raw_entries:
+                for sf in _BLACKBOARD_SCALAR_FIELDS:
+                    val = parsed.get(sf)
+                    if isinstance(val, str) and val.strip():
+                        raw_entries.append(val.strip())
+                        break
+        elif isinstance(parsed, list):
+            raw_entries.extend(parsed)
+
+        for raw_ent in raw_entries:
+            feat = _extract_finding_features(raw_ent)
+            if not feat["summary"]:
+                continue
+            is_dup = False
+            for ex_scope, ex_feat in existing_feats:
+                if ex_scope == scope and _findings_match(ex_feat, feat):
+                    is_dup = True
+                    break
+            if is_dup:
+                dup_count += 1
+                continue
+            novel_count += 1
+            existing_feats.append((scope, feat))
+            if counts_by_scope[scope] < cap:
+                counts_by_scope[scope] += 1
+                novel_out.append(
+                    {
+                        "wave": wave,
+                        "item_id": iid,
+                        "location": feat["loc"],
+                        "summary": feat["summary"],
+                        "source_model": src_model,
+                        "source_family": src_family,
+                    }
+                )
+
+    return novel_out, novel_count, dup_count
+
+
+def format_blackboard_block(entries: list[dict[str, Any]], *, limit: int = 8) -> str:
+    """Render a compact read-only suffix block for prior-wave findings (append strictly to variable user_prompt)."""
+    if not entries:
+        return ""
+    capped = entries[: max(1, int(limit))]
+    lines = ["=== SHARED BLACKBOARD — ALREADY FOUND (DO NOT REPEAT; FIND NEW ISSUES ONLY) ==="]
+    for idx, ent in enumerate(capped, start=1):
+        iid = str(ent.get("item_id") or "").strip()
+        prefix = f"[{iid}] " if iid else ""
+        lines.append(f"{idx}. {prefix}{str(ent.get('summary') or '').strip()[:180]}")
+    return "\n".join(lines)

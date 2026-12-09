@@ -247,6 +247,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_map.add_argument("--personas", default=None, help="JSON/JSONL/text file of personas")
     p_map.add_argument("--agents", type=int, default=1, help="Agents per item (or total agents when no items/personas)")
     p_map.add_argument("--all-models-per-item", action="store_true", help="Run EVERY model in --models/--panel on every item")
+    p_map.add_argument("--waves", type=int, default=1, help="Number of map waves (waves > 1 auto-enable capped SQLite WAL blackboard)")
+    p_map.add_argument("--blackboard-limit", type=int, default=0, help="Max deduped prior-wave findings injected per item (default: 8 when --waves > 1)")
     p_map.add_argument("--disprove-model", default=None, help="Optional Stage-2 cross-family falsifier ('auto' or model spec)")
     p_map.add_argument("--max-disprove", type=int, default=24, help="Max Stage-1 findings sent to Stage-2 disprover (default: 24)")
     p_map.add_argument("--json", action="store_true", dest="expect_json", help="Require & extract JSON output")
@@ -266,6 +268,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_bon.add_argument("--synthesize", action="store_true", help="Synthesize top-3 candidates into one final answer")
     p_bon.add_argument("--no-normalize-judges", action="store_true", help="Disable per-judge z-score & Borda normalization on multi-judge panels")
     p_bon.add_argument("--pairwise-top-k", type=int, default=0, help="Run order-swapped head-to-head finals among Top-K candidates (e.g. 4)")
+    p_bon.add_argument("--baseline-check", action="store_true", default=None, help="Measure 1x baseline vs swarm lift (default: auto-on when --agents >= 4)")
+    p_bon.add_argument("--no-baseline-check", action="store_false", dest="baseline_check", help="Disable 1x baseline comparison check")
+    p_bon.add_argument("--baseline-model", default=None, help="Optional dedicated single-call baseline model spec for two-brain tax check")
     p_bon.add_argument("--rubric", default="", help="Custom judging rubric")
     p_bon.add_argument("--rubric-file", default=None, help="Judging rubric file")
     p_bon.add_argument("--angles", default=None, help="Comma-separated diversity lenses")
@@ -284,6 +289,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_evo.add_argument("--agents", type=int, default=8, help="Population size per round")
     p_evo.add_argument("--top-k", type=int, default=3, help="Elites retained each round")
     p_evo.add_argument("--mutation-mode", choices=["full", "diff"], default="full", help="Gen 1+ mutation mode: full rewrite or compact SEARCH/REPLACE diff")
+    p_evo.add_argument("--islands", type=int, default=1, help="Partition population into K isolated model-family islands (default: 1)")
+    p_evo.add_argument("--migrate-every", type=int, default=2, help="Migrate top-1 elite across islands every M rounds (default: 2)")
+    p_evo.add_argument("--plateau-rounds", type=int, default=2, help="Flush trajectory & fork cross-family after P stagnant rounds (default: 2; 0 disables)")
+    p_evo.add_argument("--plateau-eps", type=float, default=0.05, help="Minimum global_best gain to reset plateau counter (default: 0.05)")
+    p_evo.add_argument("--baseline-model", default=None, help="Optional dedicated 1x single-call baseline model spec")
+    p_evo.add_argument("--no-baseline-check", action="store_true", help="Disable 1x baseline vs swarm lift check")
+    p_evo.add_argument("--no-wind-down-cue", action="store_true", help="Disable append-only final-round/90%-budget wind-down cue")
     p_evo.add_argument("--eval-cmd", default=None, help="Shell verifier (receives candidate via $FANOUT_CANDIDATE_FILE, {candidate_file}/{file}, AND stdin)")
     p_evo.add_argument("--judge-model", default=None, help="LLM judge model when --eval-cmd is not set")
     p_evo.add_argument("--rubric", default="", help="Rubric for LLM judge")
@@ -298,6 +310,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_sim.add_argument("--system", default="", help="Override simulation system prompt")
     p_sim.add_argument("--system-file", default=None, help="Override simulation system prompt from file")
     p_sim.add_argument("--config-json", default=None, help="JSON string or file path passed as config to init_world")
+    p_sim.add_argument("--blackboard-limit", type=int, default=0, help="Optional capped SQLite WAL blackboard entries shared across ticks")
+    p_sim.add_argument("--no-wind-down-cue", action="store_true", help="Disable append-only final-tick/90%-budget wind-down cue")
 
     # 5. research
     p_res = sub.add_parser("research", help="4-stage grounded multi-source evidence sweep with cross-family fact-check")
@@ -374,6 +388,8 @@ async def _dispatch_async(args: argparse.Namespace) -> dict[str, Any]:
                 personas=personas,
                 agents=args.agents,
                 all_models_per_item=args.all_models_per_item,
+                waves=args.waves,
+                blackboard_limit=args.blackboard_limit,
                 disprove_model=disprove_spec,
                 max_disprove=args.max_disprove,
                 max_tokens=args.max_tokens,
@@ -395,7 +411,8 @@ async def _dispatch_async(args: argparse.Namespace) -> dict[str, Any]:
             else:
                 judges = [pick_cross_family_model(models)]
             synth = parse_model_spec(args.synth_model) if args.synth_model else None
-            _print_fallback_notes([*judges, *([synth] if synth else [])])
+            base_m = parse_model_spec(args.baseline_model) if args.baseline_model else None
+            _print_fallback_notes([*judges, *([synth] if synth else []), *([base_m] if base_m else [])])
             angles = [a.strip() for a in args.angles.split(",") if a.strip()] if args.angles else None
             res = await run_best_of_n(
                 engine,
@@ -413,6 +430,8 @@ async def _dispatch_async(args: argparse.Namespace) -> dict[str, Any]:
                 judge_max_tokens=args.judge_max_tokens,
                 normalize_judges=not args.no_normalize_judges,
                 pairwise_top_k=args.pairwise_top_k,
+                baseline_check=args.baseline_check,
+                baseline_model=base_m,
                 synthesize=args.synthesize,
                 synth_model=synth,
                 seed=args.seed,
@@ -423,8 +442,9 @@ async def _dispatch_async(args: argparse.Namespace) -> dict[str, Any]:
             sys_prompt = _read_text_arg(args.system, args.system_file)
             shared_ctx = Path(args.context_file).expanduser().read_text(encoding="utf-8") if args.context_file else ""
             judge = parse_model_spec(args.judge_model) if args.judge_model else (None if args.eval_cmd else preset_judge)
-            if judge:
-                _print_fallback_notes([judge])
+            base_m = parse_model_spec(args.baseline_model) if args.baseline_model else None
+            if judge or base_m:
+                _print_fallback_notes([*([judge] if judge else []), *([base_m] if base_m else [])])
             res = await run_evolve(
                 engine,
                 models=models,
@@ -435,6 +455,13 @@ async def _dispatch_async(args: argparse.Namespace) -> dict[str, Any]:
                 pop_size=args.agents,
                 top_k=args.top_k,
                 mutation_mode=args.mutation_mode,
+                islands=args.islands,
+                migrate_every=args.migrate_every,
+                plateau_rounds=args.plateau_rounds,
+                plateau_eps=args.plateau_eps,
+                baseline_check=not args.no_baseline_check,
+                baseline_model=base_m,
+                wind_down_cue=not args.no_wind_down_cue,
                 eval_cmd=args.eval_cmd,
                 judge_model=judge,
                 rubric=args.rubric,
@@ -457,6 +484,8 @@ async def _dispatch_async(args: argparse.Namespace) -> dict[str, Any]:
                 ticks=args.ticks,
                 system_prompt=sys_prompt,
                 sim_config=sim_cfg,
+                blackboard_limit=args.blackboard_limit,
+                wind_down_cue=not args.no_wind_down_cue,
                 temperature=args.temp,
                 max_tokens=args.max_tokens,
                 dry_run=args.dry_run,
@@ -526,6 +555,15 @@ async def _dispatch_async(args: argparse.Namespace) -> dict[str, Any]:
                 "refuted_fp": dr["refuted_count"],
                 "uncertain": dr["uncertain_count"],
                 "false_positive_rate": dr["false_positive_rate"],
+            }
+        if "baseline_comparison" in res:
+            brief["baseline_comparison"] = res["baseline_comparison"]
+        if "blackboard" in res:
+            bb = res["blackboard"]
+            brief["blackboard_overview"] = {
+                "limit": bb.get("limit"),
+                "entries": len(bb.get("entries") or []),
+                "wave_history": bb.get("wave_history"),
             }
         if "history" in res:
             brief["history"] = res["history"]

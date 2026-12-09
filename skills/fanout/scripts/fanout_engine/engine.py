@@ -18,7 +18,7 @@ from typing import Any
 from .models import ModelSpec, estimate_call_cost, estimate_tokens
 from .parsing import coerce_array_to_schema_object, extract_json, validate_json_schema
 from .traces import TraceStore
-from .transport import AIMDLimiter, CallResult, SpendGuard, aiohttp, execute_llm_call
+from .transport import AIMDLimiter, CallResult, SpendGuard, aiohttp, build_provider_request, execute_llm_call
 
 CallFn = Callable[..., Awaitable[CallResult]]
 
@@ -135,12 +135,31 @@ class SwarmEngine:
 
         for mkey, shard_tasks in by_shard.items():
             spec = shard_tasks[0].spec
+            is_sys_one = spec.is_system_one
+            if is_sys_one:
+                validated_keys: set[tuple[str, str, str, int]] = set()
+                for task in shard_tasks:
+                    vkey = (task.system_prompt, task.shared_context, task.user_prompt, id(task.json_schema))
+                    if vkey not in validated_keys:
+                        validated_keys.add(vkey)
+                        build_provider_request(
+                            spec=spec,
+                            api_key="",
+                            system_prompt=task.system_prompt,
+                            user_prompt=task.user_prompt,
+                            shared_context=task.shared_context,
+                            max_tokens=task.max_tokens,
+                            temperature=task.temperature,
+                            session_key="dry-run",
+                            expect_json=task.expect_json,
+                            json_schema=task.json_schema,
+                        )
             # Detect shared prefix length across shard (system + common shared_context)
             sys_tokens = estimate_tokens(shard_tasks[0].system_prompt)
             ctx_tokens = estimate_tokens(shard_tasks[0].shared_context)
             prefix_tokens = sys_tokens + ctx_tokens
-            # Cache eligibility requires >= 1,024 prefix tokens on most providers
-            cache_eligible = prefix_tokens >= 1024 and len(shard_tasks) > 1
+            # Cache eligibility requires >= 1,024 prefix tokens on providers with KV prefix caching
+            cache_eligible = prefix_tokens >= 1024 and len(shard_tasks) > 1 and not is_sys_one
             shard_prompt = 0
             shard_cached = 0
             shard_comp = 0
@@ -148,8 +167,8 @@ class SwarmEngine:
 
             for idx, task in enumerate(shard_tasks):
                 pt = estimate_tokens(task.system_prompt) + estimate_tokens(task.rendered_user_prompt()) + 24
-                # Assume realistic ~55% of max_tokens used for completion in estimates
-                ct_out = max(32, int(task.max_tokens * 0.55))
+                # System One classifiers emit zero-billed structured decisions; chat models ~55% of max_tokens
+                ct_out = 0 if is_sys_one else max(32, int(task.max_tokens * 0.55))
                 # First warmup call pays uncached; subsequent calls hit ~90% of shared prefix if eligible
                 cached = int(prefix_tokens * 0.90) if (cache_eligible and idx > 0) else 0
                 cost = estimate_call_cost(spec, pt, ct_out, cached_tokens=cached)
@@ -159,7 +178,7 @@ class SwarmEngine:
                 shard_cost += cost
 
             cache_warning: str | None = None
-            if len(shard_tasks) > 1 and 750 <= prefix_tokens < 1250:
+            if len(shard_tasks) > 1 and not is_sys_one and 750 <= prefix_tokens < 1250:
                 cache_warning = (
                     f"Shared prefix (~{prefix_tokens} est tokens) is near the 1,024-token cross-tokenizer cache cliff; "
                     "aim for >=1,300 tokens for reliable multi-provider KV caching."
@@ -226,7 +245,7 @@ class SwarmEngine:
         parse_ok = True
         status = res.status
         error = res.error
-        if res.status == "ok" and (task.expect_json or task.json_schema is not None):
+        if res.status == "ok" and (task.expect_json or task.json_schema is not None or task.spec.is_system_one):
             try:
                 expect_t = (dict, list) if (task.json_schema and task.json_schema.get("type") == "object") else None
                 parsed = extract_json(res.raw_output, expect_type=expect_t)
@@ -306,7 +325,7 @@ class SwarmEngine:
         if not tasks:
             return []
 
-        require_parse = any(t.expect_json or t.json_schema is not None for t in tasks)
+        require_parse = any(t.expect_json or t.json_schema is not None or t.spec.is_system_one for t in tasks)
         completed_map: dict[str, dict[str, Any]] = {}
         if self.store:
             completed_map = self.store.get_completed(self.run_id, require_parse_ok=require_parse)
@@ -338,6 +357,7 @@ class SwarmEngine:
                 extra_kwargs["openrouter_preset"] = self.openrouter_preset
                 extra_kwargs["shared_context"] = task.shared_context
                 extra_kwargs["shard_strip_fields"] = shard_strip_fields
+                extra_kwargs["json_schema"] = task.json_schema
                 call_user_prompt = task.user_prompt
             res = await caller(
                 session=session,
@@ -423,9 +443,9 @@ class SwarmEngine:
                 outcomes[task.item_key] = out
                 return out
 
-            # 1-call prefix warmup before launching the wave for this model shard
+            # 1-call prefix warmup before launching the wave for this model shard (skip on System One without KV prefix caching)
             rest = shard_tasks
-            if self.warmup and len(shard_tasks) > 1:
+            if self.warmup and len(shard_tasks) > 1 and not shard_tasks[0].spec.is_system_one:
                 await _dispatch_task(shard_tasks[0])
                 rest = shard_tasks[1:]
 

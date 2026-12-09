@@ -251,7 +251,11 @@ async def run_map(
     # Auto-inject compact JSON schema contract into static system_prompt when --schema is supplied
     # (preserve exact property insertion order so scalar-first verdict/score keys are never reordered!)
     effective_system = system_prompt
-    if json_schema is not None and "REQUIRED JSON SCHEMA" not in effective_system:
+    if (
+        json_schema is not None
+        and "REQUIRED JSON SCHEMA" not in effective_system
+        and not all(m.is_system_one for m in models)
+    ):
         schema_compact = json.dumps(json_schema, separators=(",", ":"))
         schema_note = (
             "\n\n=== REQUIRED JSON SCHEMA ===\n"
@@ -292,7 +296,7 @@ async def run_map(
                             agent_id=agent_id,
                             item_id=it_id,
                             spec=spec,
-                            system_prompt=effective_system,
+                            system_prompt=system_prompt if spec.is_system_one else effective_system,
                             shared_context=shared_context,
                             user_prompt="\n\n".join(p for p in parts if p),
                             phase=phase_name,
@@ -355,7 +359,7 @@ async def run_map(
                         agent_id=ag_id,
                         item_id=it_id,
                         spec=spec,
-                        system_prompt=effective_system,
+                        system_prompt=system_prompt if spec.is_system_one else effective_system,
                         shared_context=shared_context,
                         user_prompt=uprompt,
                         phase=phase_name,
@@ -684,6 +688,20 @@ async def run_best_of_n(
     """Generate N candidates across models/temperatures, blind-judge with z-score/Borda normalization, baseline lift check, and optional swapped-order pairwise finals."""
     t0 = time.monotonic()
     judges = list(judge_models) if judge_models else [judge_model]
+    sys_one_gens = [m.canonical for m in models if m.is_system_one]
+    if sys_one_gens:
+        raise ValueError(
+            f"best-of-n requires generative text/code models; System One classifier(s) {sys_one_gens} only support `map` classification"
+        )
+    sys_one_judges = [j.canonical for j in judges if j.is_system_one]
+    if sys_one_judges:
+        raise ValueError(
+            f"best-of-n judges require freeform JSON critique fields; System One classifier(s) {sys_one_judges} cannot be used as best-of-n judges"
+        )
+    if synth_model is not None and synth_model.is_system_one:
+        raise ValueError(
+            f"best-of-n synth_model requires generative text output; System One classifier '{synth_model.canonical}' cannot synthesize"
+        )
     do_baseline = (agents >= 4) if baseline_check is None else bool(baseline_check)
     if baseline_model is not None:
         do_baseline = True
@@ -1342,6 +1360,11 @@ async def run_evolve(
 ) -> dict[str, Any]:
     """Run R rounds of evolutionary hill-climbing with optional isolated islands, plateau flush-and-fork, wind-down cue, and 1x baseline check."""
     t0 = time.monotonic()
+    sys_one_gens = [m.canonical for m in models if m.is_system_one]
+    if sys_one_gens:
+        raise ValueError(
+            f"evolve requires generative text/code models; System One classifier(s) {sys_one_gens} only support `map` classification"
+        )
     num_islands = max(1, min(int(islands), max(1, pop_size)))
     mig_interval = max(0, int(migrate_every))
     plat_rounds = max(0, int(plateau_rounds))

@@ -11,7 +11,7 @@ from typing import Any
 
 _NUMERIC_WEIGHT_RE = re.compile(r"^\d+(?:\.\d+)?$")
 
-KNOWN_PROVIDERS = frozenset({"deepseek", "openrouter", "gemini", "openai", "anthropic", "local"})
+KNOWN_PROVIDERS = frozenset({"deepseek", "openrouter", "gemini", "openai", "anthropic", "local", "jev"})
 
 PROVIDER_ENV_KEYS: dict[str, tuple[str, ...]] = {
     "deepseek": ("DEEPSEEK_API_KEY",),
@@ -20,6 +20,7 @@ PROVIDER_ENV_KEYS: dict[str, tuple[str, ...]] = {
     "openai": ("OPENAI_API_KEY",),
     "anthropic": ("ANTHROPIC_API_KEY",),
     "local": (),
+    "jev": ("OPENROUTER_API_KEY",),
 }
 
 PROVIDER_URLS: dict[str, str] = {
@@ -29,6 +30,39 @@ PROVIDER_URLS: dict[str, str] = {
     "openai": "https://api.openai.com/v1/chat/completions",
     "anthropic": "https://api.anthropic.com/v1/messages",
     "local": "http://localhost:11434/v1/chat/completions",
+    "jev": "https://openrouter.ai/api/v1/systemone",
+}
+
+DEFAULT_JEV_MODEL = "typesafe/jev-1.14"
+
+SYSTEM_ONE_MODELS = frozenset({
+    "typesafe/jev-1.14",
+    "typesafe/jev-1.13",
+    "~typesafe/jev-latest",
+    "~liquid/d1-latest",
+    "~liquid/d1-ultra-latest",
+    "~perplexity/pplx-decider-flash-latest",
+    "~perplexity/pplx-decider-flash-latest:free",
+    "~perplexity/pplx-decider-latest",
+    "~perplexity/pplx-decider-latest:free",
+    "antdigital/lingdt-decision-fast-1.0:free",
+    "baseten/bison-1",
+    "baseten/elephant-1",
+    "baseten/groundhog-1",
+    "upstage/solar-decide",
+    "upstage/solar-decide-flash",
+})
+
+_JEV_PREFIX_ALIASES: dict[str, str] = {
+    "jev": DEFAULT_JEV_MODEL,
+    "jev-1.14": "typesafe/jev-1.14",
+    "jev-1.13": "typesafe/jev-1.13",
+    "jev-latest": "~typesafe/jev-latest",
+    "latest": "~typesafe/jev-latest",
+}
+
+_BARE_JEV_ALIASES: dict[str, str] = {
+    k: v for k, v in _JEV_PREFIX_ALIASES.items() if k != "latest"
 }
 
 # Approximate USD per 1M tokens: (input_per_m, output_per_m, cache_read_per_m).
@@ -74,6 +108,16 @@ PRICING_PER_M: dict[str, tuple[float, float, float]] = {
     # GLM / MiniMax
     "z-ai/glm-5.3-flash": (0.105, 0.340, 0.020),
     "minimax/minimax-m3.1-flash": (0.075, 0.300, 0.015),
+    # TypeSafe System One / OpenRouter decision classifiers (input_per_m, output_per_m=0, no cache discount)
+    "typesafe/jev-1.14": (0.042, 0.0, 0.042),
+    "typesafe/jev-1.13": (0.042, 0.0, 0.042),
+    "~typesafe/jev-latest": (0.042, 0.0, 0.042),
+    "~liquid/d1-latest": (0.020, 0.0, 0.020),
+    "~liquid/d1-ultra-latest": (0.042, 0.0, 0.042),
+    "~perplexity/pplx-decider-flash-latest": (0.010, 0.0, 0.010),
+    "~perplexity/pplx-decider-latest": (0.020, 0.0, 0.020),
+    "upstage/solar-decide": (0.050, 0.0, 0.050),
+    "upstage/solar-decide-flash": (0.050, 0.0, 0.050),
 }
 
 DEFAULT_FALLBACK_PRICING = (0.15, 0.60, 0.03)
@@ -85,6 +129,11 @@ BUILTIN_PANEL_PRESETS: dict[str, dict[str, str]] = {
         "models": "deepseek:deepseek-chat",
         "judge": "google/gemini-2.5-flash-lite",
         "description": "Single-family DeepSeek default (direct API or auto-fallback to OpenRouter Flash).",
+    },
+    "jev": {
+        "models": f"jev:{DEFAULT_JEV_MODEL}",
+        "judge": "google/gemini-2.5-flash-lite",
+        "description": "TypeSafe Jev 1.14 System One classifier via OpenRouter ($0.042/M input, $0 output) for bulk yes/no, choice, and score classification.",
     },
     "diverse-3": {
         "models": "deepseek/deepseek-v4.1-flash-1017,qwen/qwen3.7-flash,google/gemini-2.5-flash-lite",
@@ -118,6 +167,15 @@ _CROSS_FAMILY_CANDIDATES: tuple[tuple[str, str], ...] = (
 )
 
 
+def _resolve_system_one_url(raw_url: str) -> str:
+    url = raw_url.rstrip("/")
+    if url.endswith(("/systemone", "/decisions")):
+        return url
+    if url.endswith("/api"):
+        return f"{url}/v1/systemone"
+    return f"{url}/systemone"
+
+
 @dataclass(frozen=True)
 class ModelSpec:
     """Normalized provider + model + panel weight specification."""
@@ -133,12 +191,28 @@ class ModelSpec:
         return f"{self.provider}:{self.model}"
 
     @property
+    def is_system_one(self) -> bool:
+        base_model = self.model.split(":", 1)[0]
+        clean_base = base_model.lstrip("~")
+        if clean_base == "typesafe/jev-router":
+            return False
+        if self.provider == "jev":
+            return True
+        return (
+            self.model in SYSTEM_ONE_MODELS
+            or base_model in SYSTEM_ONE_MODELS
+            or clean_base.startswith("typesafe/jev-")
+        )
+
+    @property
     def family(self) -> str:
         if self.provider == "local":
             return "local"
         if "/" in self.model:
-            return self.model.split("/", 1)[0].lower()
+            return self.model.split("/", 1)[0].lstrip("~").lower()
         low = self.model.lower()
+        if self.provider == "jev" or low.startswith("jev"):
+            return "typesafe"
         for fam in ("deepseek", "gemini", "gemma", "qwen", "mistral", "llama", "claude", "gpt", "glm", "minimax"):
             if fam in low:
                 return "google" if fam in ("gemini", "gemma") else ("anthropic" if fam == "claude" else ("openai" if fam == "gpt" else fam))
@@ -147,6 +221,8 @@ class ModelSpec:
     def endpoint_url(self) -> str:
         if self.base_url:
             url = self.base_url.rstrip("/")
+            if self.is_system_one:
+                return _resolve_system_one_url(url)
             if url.endswith("/chat/completions") or url.endswith("/messages"):
                 return url
             return f"{url}/chat/completions"
@@ -155,6 +231,13 @@ class ModelSpec:
             if env_url:
                 url = env_url.rstrip("/")
                 return url if url.endswith("/chat/completions") else f"{url}/chat/completions"
+        if self.is_system_one:
+            env_url = os.environ.get("JEV_BASE_URL", "").strip()
+            if env_url:
+                return _resolve_system_one_url(env_url)
+            return PROVIDER_URLS["jev"]
+        if self.provider == "jev":
+            return PROVIDER_URLS["openrouter"]
         return PROVIDER_URLS[self.provider]
 
 
@@ -204,7 +287,7 @@ def get_api_key(provider: str, env: dict[str, str] | None = None) -> str:
 
 def get_pricing(spec: ModelSpec) -> tuple[float, float, float]:
     """Return (input_per_m, output_per_m, cache_read_per_m) USD rates."""
-    if spec.provider == "local":
+    if spec.provider == "local" or spec.model.endswith(":free"):
         return (0.0, 0.0, 0.0)
     if spec.model in PRICING_PER_M:
         return PRICING_PER_M[spec.model]
@@ -216,6 +299,10 @@ def get_pricing(spec: ModelSpec) -> tuple[float, float, float]:
         tail = base_model.split("/", 1)[1]
         if tail in PRICING_PER_M:
             return PRICING_PER_M[tail]
+    if spec.is_system_one:
+        if spec.family == "typesafe":
+            return (0.042, 0.0, 0.042)
+        return (DEFAULT_FALLBACK_PRICING[0], 0.0, DEFAULT_FALLBACK_PRICING[0])
     return DEFAULT_FALLBACK_PRICING
 
 
@@ -286,12 +373,14 @@ def parse_model_spec(raw: str, env: dict[str, str] | None = None, *, allow_fallb
       - gemini:gemini-2.5-flash-lite[:weight]
       - openai:gpt-4.1-mini[:weight]
       - anthropic:claude-haiku-4-5[:weight]
+      - jev[:weight] or jev:typesafe/jev-1.14[:weight]
       - local:qwen3-8b[:weight] or local:http://localhost:8080/v1|my-model[:weight]
     """
     token = raw.strip()
     if not token:
         raise ValueError("Empty model spec")
     body, weight = _split_trailing_weight(token)
+    source_env = env if env is not None else os.environ
 
     provider: str | None = None
     model: str = body
@@ -303,8 +392,12 @@ def parse_model_spec(raw: str, env: dict[str, str] | None = None, *, allow_fallb
         if prefix.lower() in KNOWN_PROVIDERS:
             provider = prefix.lower()
             model = rest.strip()
-            if provider == "local" and "|" in model:
+            if provider in ("local", "jev") and "|" in model:
                 base_url, model = [p.strip() for p in model.split("|", 1)]
+                if not base_url:
+                    raise ValueError(f"Missing base URL before '|' in '{raw}'")
+            if provider == "jev":
+                model = _JEV_PREFIX_ALIASES.get(model.lower(), model)
 
     # Handle explicit "provider/rest"
     if provider is None and "/" in body:
@@ -323,9 +416,11 @@ def parse_model_spec(raw: str, env: dict[str, str] | None = None, *, allow_fallb
             else:
                 provider = "deepseek"
                 model = rest
-        elif low_first in ("gemini", "openai", "anthropic", "local"):
+        elif low_first in ("gemini", "openai", "anthropic", "local", "jev"):
             provider = low_first
             model = rest.strip()
+            if provider == "jev":
+                model = _JEV_PREFIX_ALIASES.get(model.lower(), model)
         else:
             # Standard OpenRouter org/model syntax (e.g. qwen/qwen3.7-flash, google/gemini-2.5-flash-lite)
             provider = "openrouter"
@@ -334,25 +429,39 @@ def parse_model_spec(raw: str, env: dict[str, str] | None = None, *, allow_fallb
     if provider is None:
         # Bare model name heuristic
         low = body.lower()
-        if low.startswith("deepseek"):
+        if low == "jev":
+            provider = "jev"
+            env_model = source_env.get("JEV_MODEL", "").strip() or DEFAULT_JEV_MODEL
+            model = _JEV_PREFIX_ALIASES.get(env_model.lower(), env_model)
+        elif low in _BARE_JEV_ALIASES:
+            provider = "jev"
+            model = _BARE_JEV_ALIASES[low]
+        elif low.startswith("deepseek"):
             provider = "deepseek"
+            model = body
         elif low.startswith("gemini"):
             provider = "gemini"
+            model = body
         elif low.startswith(("gpt-", "o1", "o3", "o4")):
             provider = "openai"
+            model = body
         elif low.startswith("claude"):
             provider = "anthropic"
+            model = body
         else:
             provider = "openrouter"
-        model = body
+            model = body
 
     if not model:
         raise ValueError(f"Missing model identifier in '{raw}'")
 
+    if provider == "jev" and model.split(":", 1)[0].lstrip("~") == "typesafe/jev-router":
+        provider = "openrouter"
+
     fallback_note: str | None = None
     if (
         allow_fallback
-        and provider not in ("openrouter", "local")
+        and provider not in ("openrouter", "local", "jev")
         and not get_api_key(provider, env)
         and get_api_key("openrouter", env)
     ):

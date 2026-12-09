@@ -6,7 +6,7 @@ argument-hint: "<map|best-of-n|evolve|sim|research|trace-audit> [options]"
 
 # Fanout
 
-Async CLI & Python engine for cheap external-API LLM swarms (`10`–`1,000+` calls). Defaults to DeepSeek (`DEEPSEEK_API_KEY`) with OpenRouter (`OPENROUTER_API_KEY`) fallback. See [`references/providers.md`](references/providers.md) for `--panel` presets (`--list-presets`) and [`references/api-and-sim.md`](references/api-and-sim.md) for Python API / sim resolvers.
+Async CLI & Python engine for cheap external-API LLM swarms (`10`–`1,000+` calls). Defaults to DeepSeek (`DEEPSEEK_API_KEY`) with OpenRouter (`OPENROUTER_API_KEY`) fallback; use `--model jev` / `--panel jev` for ultra-cheap (`$0.042/M` input, `$0` output) TypeSafe Jev 1.14 System One classification via OpenRouter. See [`references/providers.md`](references/providers.md) for `--panel` presets (`--list-presets`) and [`references/api-and-sim.md`](references/api-and-sim.md) for Python API / sim resolvers.
 
 ## Guardrails
 

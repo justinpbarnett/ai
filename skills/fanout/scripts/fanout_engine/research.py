@@ -30,6 +30,12 @@ from .engine import AgentTask, SwarmEngine, TaskOutcome
 from .models import ModelSpec, pick_cross_family_model
 from .transport import aiohttp
 
+_TRANSIENT_FETCH_EXCS: tuple[type[BaseException], ...] = (
+    (OSError, TimeoutError, ValueError, aiohttp.ClientError)
+    if aiohttp is not None
+    else (OSError, TimeoutError, ValueError)
+)
+
 _DEFAULT_USER_AGENT = "fanout-research/1.0 (polite-http-fetcher)"
 _WS_RE = re.compile(r"[ \t]+")
 _NL_RE = re.compile(r"\n{3,}")
@@ -182,7 +188,7 @@ async def _fetch_single_url(
         if len(text) > max_chars:
             text = text[:max_chars] + f"\n[...TRUNCATED at {max_chars} chars...]"
         return {"title": title or url, "uri": url, "kind": "url", "text": text}, None
-    except (OSError, TimeoutError, ValueError) as exc:
+    except _TRANSIENT_FETCH_EXCS as exc:
         return None, f"{type(exc).__name__}: {str(exc)[:160]}"
 
 
@@ -713,11 +719,20 @@ async def run_research(
 ) -> dict[str, Any]:
     """Execute the 4-stage grounded multi-model research sweep."""
     t0 = time.monotonic()
+    sys_one_models = [m.canonical for m in models if m.is_system_one]
+    if sys_one_models:
+        raise ValueError(
+            f"research requires generative claim-extraction models; System One classifier(s) {sys_one_models} only support `map` classification"
+        )
     resolved_audit = (
         audit_model
         if isinstance(audit_model, ModelSpec)
         else pick_cross_family_model(models, preferred=audit_model)
     )
+    if resolved_audit.is_system_one:
+        raise ValueError(
+            f"research audit requires freeform JSON evidence; System One classifier '{resolved_audit.canonical}' cannot be used as audit_model"
+        )
     engine.register_run(
         "research",
         {

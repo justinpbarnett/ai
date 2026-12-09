@@ -4,19 +4,27 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import random
+import re
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
-from .models import ModelSpec, estimate_call_cost, estimate_tokens, get_api_key
+from .models import PROVIDER_ENV_KEYS, ModelSpec, estimate_call_cost, estimate_tokens, get_api_key
 
 try:
     import aiohttp  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover
     aiohttp = None  # type: ignore[assignment]
+
+_TRANSIENT_HTTP_EXCS: tuple[type[BaseException], ...] = (
+    (OSError, TimeoutError, json.JSONDecodeError, ValueError, aiohttp.ClientError)
+    if aiohttp is not None
+    else (OSError, TimeoutError, json.JSONDecodeError, ValueError)
+)
 
 
 class AIMDLimiter:
@@ -209,6 +217,373 @@ async def _http_post_json(
     return await asyncio.to_thread(_sync_req)
 
 
+_JSON_SCHEMA_MARKER = "=== REQUIRED JSON SCHEMA ==="
+_INLINE_CHOICES_RE = re.compile(r"(?im)^(?:choices|options)\s*:\s*(.+)$")
+_ITEM_OR_PERSONA_SPLIT_RE = re.compile(r"(?:\A|\n\n)(===\s*(?:ITEM|PERSONA)\s*\()")
+_SYSTEM_ONE_MAX_CRITERIA = 255
+
+
+def _strip_schema_boilerplate(system_prompt: str) -> str:
+    if _JSON_SCHEMA_MARKER in system_prompt:
+        return system_prompt.split(_JSON_SCHEMA_MARKER, 1)[0].strip()
+    return system_prompt.strip()
+
+
+def _primary_schema_type(prop_schema: dict[str, Any] | None) -> Any:
+    if not isinstance(prop_schema, dict):
+        return None
+    raw_t = prop_schema.get("type")
+    if isinstance(raw_t, list) and raw_t:
+        return next((t for t in raw_t if t != "null"), raw_t[0])
+    return raw_t
+
+
+def _is_auto_confidence_prop(name: str, prop_schema: dict[str, Any] | None) -> bool:
+    if name != "confidence" or not isinstance(prop_schema, dict):
+        return False
+    if _primary_schema_type(prop_schema) != "number":
+        return False
+    if any(k in prop_schema for k in ("enum", "x-anchors", "anchors", "criteria")):
+        return False
+    lo = prop_schema.get("minimum", 0.0)
+    hi = prop_schema.get("maximum", 1.0)
+    return isinstance(lo, (int, float)) and isinstance(hi, (int, float)) and lo <= 0.0 and hi >= 1.0
+
+
+def _is_auto_probabilities_prop(name: str, prop_schema: dict[str, Any] | None) -> bool:
+    if name != "probabilities" or not isinstance(prop_schema, dict):
+        return False
+    return _primary_schema_type(prop_schema) == "object" and not prop_schema.get("required")
+
+
+def _split_user_prompt_sections(user_prompt: str) -> tuple[str, str]:
+    match = _ITEM_OR_PERSONA_SPLIT_RE.search(user_prompt)
+    if match:
+        return user_prompt[: match.start()].strip(), user_prompt[match.start(1) :].strip()
+    return user_prompt.strip(), ""
+
+
+def _split_system_one_inputs(
+    system_prompt: str,
+    shared_context: str,
+    user_prompt: str,
+    *,
+    explicit_state: Any = None,
+    has_explicit_questions: bool = False,
+) -> tuple[str, str, Any]:
+    """Separate (instructions, prompt_part, state) cleanly for TypeSafe System One."""
+    clean_sys = _strip_schema_boilerplate(system_prompt)
+    prompt_part, item_block = _split_user_prompt_sections(user_prompt)
+    shared_clean = shared_context.strip()
+
+    state_parts: list[str] = []
+    if has_explicit_questions:
+        instructions = ""
+        if clean_sys:
+            state_parts.append(clean_sys)
+    elif len(clean_sys) > 600 and prompt_part:
+        state_parts.append(clean_sys)
+        instructions = prompt_part
+    else:
+        instructions = "\n\n".join(p for p in (clean_sys, prompt_part) if p).strip()
+
+    if shared_clean:
+        state_parts.append(shared_clean)
+
+    if explicit_state is not None and explicit_state != "":
+        if isinstance(explicit_state, (dict, list)) and not state_parts and not item_block:
+            return instructions, prompt_part, explicit_state
+        state_parts.append(explicit_state if isinstance(explicit_state, str) else json.dumps(explicit_state))
+
+    if item_block:
+        state_parts.append(item_block)
+
+    state = "\n\n".join(state_parts).strip()
+    if not state:
+        state = prompt_part or clean_sys
+    return instructions, prompt_part, state
+
+
+def _parse_explicit_questions(task_prompt: str) -> tuple[dict[str, dict[str, Any]], Any] | None:
+    text = task_prompt.strip()
+    if not text.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("questions"), dict) or not parsed["questions"]:
+        return None
+    out: dict[str, dict[str, Any]] = {}
+    for qid, q in parsed["questions"].items():
+        if not isinstance(q, dict):
+            continue
+        q_norm = dict(q)
+        if q_norm.get("type") in ("bool", "boolean"):
+            q_norm["type"] = "noul"
+        out[str(qid)] = q_norm
+    if not out:
+        return None
+    return out, parsed.get("state")
+
+
+def _try_parse_explicit_questions(task_prompt: str) -> dict[str, dict[str, Any]] | None:
+    parsed = _parse_explicit_questions(task_prompt)
+    return parsed[0] if parsed is not None else None
+
+
+def _score_bounds_and_anchors(prop_schema: dict[str, Any]) -> tuple[list[str], float, float]:
+    ptype = _primary_schema_type(prop_schema)
+    has_min = "minimum" in prop_schema
+    has_max = "maximum" in prop_schema
+    if has_min and not isinstance(prop_schema["minimum"], (int, float)):
+        raise ValueError("System One (jev) score 'minimum' must be numeric")
+    if has_max and not isinstance(prop_schema["maximum"], (int, float)):
+        raise ValueError("System One (jev) score 'maximum' must be numeric")
+
+    explicit = prop_schema.get("x-anchors")
+    if explicit is None:
+        explicit = prop_schema.get("anchors")
+    if explicit is None and isinstance(prop_schema.get("criteria"), list):
+        explicit = prop_schema["criteria"]
+
+    if explicit is not None:
+        if not isinstance(explicit, list) or len(explicit) < 2 or len(explicit) > _SYSTEM_ONE_MAX_CRITERIA:
+            raise ValueError(
+                f"System One (jev) score anchors/criteria must be a list of 2..{_SYSTEM_ONE_MAX_CRITERIA} items"
+            )
+        anchors = [str(a) for a in explicit]
+        if has_min and has_max:
+            lo = float(prop_schema["minimum"])
+            hi = float(prop_schema["maximum"])
+        elif has_min:
+            lo = float(prop_schema["minimum"])
+            hi = lo + float(len(anchors) - 1)
+        elif has_max:
+            hi = float(prop_schema["maximum"])
+            lo = min(0.0, hi - float(len(anchors) - 1))
+        else:
+            lo, hi = 0.0, float(len(anchors) - 1)
+        if lo >= hi:
+            raise ValueError(f"System One (jev) score requires minimum < maximum, got {lo} >= {hi}")
+        return anchors, lo, hi
+
+    if has_min or has_max:
+        if has_min and has_max:
+            lo = float(prop_schema["minimum"])
+            hi = float(prop_schema["maximum"])
+        elif has_min:
+            lo = float(prop_schema["minimum"])
+            hi = lo + 10.0
+        else:
+            hi = float(prop_schema["maximum"])
+            lo = 0.0 if hi > 0.0 else (hi - 10.0)
+        if lo >= hi:
+            raise ValueError(f"System One (jev) score requires minimum < maximum, got {lo} >= {hi}")
+        if ptype == "integer" and 1 <= (hi - lo) <= 10 and lo.is_integer() and hi.is_integer():
+            anchors = [str(v) for v in range(int(lo), int(hi) + 1)]
+        else:
+            anchors = ["very low", "low", "medium", "high", "very high"]
+        return anchors, lo, hi
+
+    return ["very low", "low", "medium", "high", "very high"], 0.0, 10.0
+
+
+def _schema_to_system_one_questions(
+    json_schema: dict[str, Any],
+    base_instructions: str,
+) -> dict[str, dict[str, Any]]:
+    """Translate a scalar-classification JSON Schema into System One questions."""
+    if json_schema.get("type") not in (None, "object"):
+        raise ValueError(f"System One (jev) requires an object schema, got type={json_schema.get('type')!r}")
+    props = json_schema.get("properties")
+    if not isinstance(props, dict) or not props:
+        raise ValueError("System One (jev) requires non-empty schema 'properties' when --schema is supplied")
+
+    required = set(json_schema.get("required") or [])
+    questions: dict[str, dict[str, Any]] = {}
+    unsupported: list[tuple[str, str]] = []
+
+    for name, sub in props.items():
+        if not isinstance(sub, dict):
+            unsupported.append((str(name), type(sub).__name__))
+            continue
+        ptype = _primary_schema_type(sub)
+        if len(props) > 1 and (_is_auto_confidence_prop(name, sub) or _is_auto_probabilities_prop(name, sub)):
+            continue
+
+        desc = str(sub.get("description") or "").strip()
+        q_instr = (
+            f"{base_instructions}\n\nField '{name}': {desc}".strip()
+            if (base_instructions and desc)
+            else (desc or base_instructions or f"Classify '{name}'.")
+        )
+
+        if ptype == "boolean":
+            questions[name] = {"type": "noul", "instructions": q_instr}
+        elif "enum" in sub and isinstance(sub["enum"], list) and len(sub["enum"]) >= 2:
+            if len(sub["enum"]) > _SYSTEM_ONE_MAX_CRITERIA:
+                raise ValueError(
+                    f"System One (jev) choice field '{name}' exceeds {_SYSTEM_ONE_MAX_CRITERIA} enum values"
+                )
+            raw_crit = sub.get("x-criteria") or sub.get("criteria")
+            if isinstance(raw_crit, dict):
+                criteria = {str(v): str(raw_crit.get(str(v), v)) for v in sub["enum"] if str(v)}
+            else:
+                criteria = {str(v): str(v) for v in sub["enum"] if str(v)}
+            if len(criteria) < 2:
+                raise ValueError(f"System One (jev) choice field '{name}' requires at least 2 distinct non-empty enum values")
+            questions[name] = {"type": "choice", "instructions": q_instr, "criteria": criteria}
+        elif ptype in ("integer", "number"):
+            anchors, _, _ = _score_bounds_and_anchors(sub)
+            questions[name] = {"type": "score", "instructions": q_instr, "criteria": anchors}
+        else:
+            unsupported.append((name, str(ptype)))
+
+    req_unsupported = [(n, t) for n, t in unsupported if n in required]
+    if req_unsupported:
+        bad_name, bad_type = req_unsupported[0]
+        raise ValueError(
+            f"System One (jev) only supports boolean, enum choice, and bounded numeric score fields — "
+            f"cannot generate freeform/array field '{bad_name}' (type={bad_type!r})."
+        )
+    if not questions:
+        if unsupported:
+            bad_name, bad_type = unsupported[0]
+            raise ValueError(
+                f"System One (jev) only supports boolean, enum choice, and bounded numeric score fields — "
+                f"cannot generate freeform/array field '{bad_name}' (type={bad_type!r})."
+            )
+        raise ValueError(
+            "System One (jev) requires at least one boolean, enum choice, or bounded numeric score property in --schema"
+        )
+    return questions
+
+
+def _plain_prompt_to_system_one_questions(instructions: str) -> dict[str, dict[str, Any]]:
+    match = _INLINE_CHOICES_RE.search(instructions)
+    if match:
+        raw_opts = list(dict.fromkeys(opt.strip() for opt in re.split(r"[,|]+", match.group(1)) if opt.strip()))
+        if 2 <= len(raw_opts) <= 12:
+            return {
+                "decision": {
+                    "type": "choice",
+                    "instructions": instructions,
+                    "criteria": {opt: opt for opt in raw_opts},
+                }
+            }
+    return {
+        "decision": {
+            "type": "noul",
+            "instructions": instructions or "Does this item satisfy the prompt criteria?",
+        }
+    }
+
+
+def _require_finite_float(raw_val: Any, label: str) -> float:
+    if raw_val is None or isinstance(raw_val, bool):
+        raise ValueError(f"System One answer missing numeric '{label}'")
+    try:
+        val = float(raw_val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"System One answer has invalid numeric '{label}': {raw_val!r}") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"System One answer has non-finite '{label}': {raw_val!r}")
+    return val
+
+
+def _infer_system_one_answer_type(ans: dict[str, Any]) -> str | None:
+    atype = ans.get("type")
+    if isinstance(atype, str) and atype:
+        return atype
+    if "noul" in ans:
+        return "noul"
+    if "choice" in ans or "selected" in ans:
+        return "choice"
+    if "score" in ans:
+        return "score"
+    return None
+
+
+def _extract_choice_value(ans: dict[str, Any]) -> str:
+    val = ans.get("choice")
+    if val is None:
+        val = ans.get("selected")
+    if val is None:
+        raise ValueError("System One 'choice' answer missing 'choice'/'selected'")
+    return str(val)
+
+
+def _extract_system_one_confidence(ans: dict[str, Any]) -> float:
+    atype = _infer_system_one_answer_type(ans)
+    if atype == "noul":
+        raw_conf = ans.get("confidence")
+        if raw_conf is not None and not isinstance(raw_conf, bool):
+            return round(_require_finite_float(raw_conf, "confidence"), 4)
+        p = _require_finite_float(ans.get("noul") if ans.get("noul") is not None else 0.0, "noul")
+        return round(abs(2.0 * p - 1.0), 4)
+    raw_conf = ans.get("confidence")
+    if raw_conf is None:
+        return 0.0
+    return round(_require_finite_float(raw_conf, "confidence"), 4)
+
+
+def _extract_system_one_probabilities(ans: dict[str, Any]) -> dict[str, float]:
+    atype = _infer_system_one_answer_type(ans)
+    if atype == "noul":
+        p = _require_finite_float(ans.get("noul") if ans.get("noul") is not None else 0.0, "noul")
+        return {"yes": round(p, 4), "no": round(1.0 - p, 4)}
+    probs = ans.get("probabilities")
+    if isinstance(probs, dict):
+        out: dict[str, float] = {}
+        for k, v in probs.items():
+            out[str(k)] = _require_finite_float(v, f"probabilities[{k!r}]")
+        return out
+    return {}
+
+
+def _convert_system_one_answer(
+    ans: dict[str, Any],
+    prop_schema: dict[str, Any] | None = None,
+) -> Any:
+    atype = _infer_system_one_answer_type(ans)
+    ptype = _primary_schema_type(prop_schema)
+
+    if atype == "noul":
+        p = _require_finite_float(ans.get("noul"), "noul")
+        if prop_schema is not None and ptype not in (None, "boolean"):
+            return "yes" if p >= 0.5 else "no"
+        return p >= 0.5
+
+    if atype == "choice":
+        raw_choice = _extract_choice_value(ans)
+        if prop_schema and isinstance(prop_schema.get("enum"), list):
+            for item in prop_schema["enum"]:
+                if str(item) == raw_choice:
+                    return item
+        if ptype == "integer":
+            try:
+                return int(raw_choice)
+            except ValueError as exc:
+                raise ValueError(f"System One choice {raw_choice!r} is not a valid integer") from exc
+        if ptype == "number":
+            return _require_finite_float(raw_choice, "choice")
+        return raw_choice
+
+    if atype == "score":
+        raw_score = _require_finite_float(ans.get("score"), "score")
+        if prop_schema:
+            anchors, lo, hi = _score_bounds_and_anchors(prop_schema)
+            span = max(1, len(anchors) - 1)
+            scaled = lo + (max(0.0, min(float(span), raw_score)) / span) * (hi - lo)
+            if ptype == "integer":
+                return int(round(scaled))
+            return round(scaled, 4)
+        return raw_score
+
+    raise ValueError(f"Unknown System One answer type: {atype!r}")
+
+
 def build_provider_request(
     *,
     spec: ModelSpec,
@@ -224,10 +599,38 @@ def build_provider_request(
     seed: int | None = None,
     openrouter_provider: dict[str, Any] | None = None,
     strip_fields: set[str] | None = None,
+    json_schema: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
     """Build (url, headers, payload) tailored to the target provider."""
     stripped = strip_fields or set()
     url = spec.endpoint_url()
+
+    if spec.is_system_one:
+        headers = {"Content-Type": "application/json", "X-Title": "fanout"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        prompt_head, _ = _split_user_prompt_sections(user_prompt)
+        explicit = _parse_explicit_questions(prompt_head)
+        instructions, _, state = _split_system_one_inputs(
+            system_prompt,
+            shared_context,
+            user_prompt,
+            explicit_state=explicit[1] if explicit is not None else None,
+            has_explicit_questions=explicit is not None,
+        )
+        if explicit is not None:
+            questions = explicit[0]
+        elif json_schema is not None:
+            questions = _schema_to_system_one_questions(json_schema, instructions)
+        else:
+            questions = _plain_prompt_to_system_one_questions(instructions)
+        payload: dict[str, Any] = {
+            "model": spec.model,
+            "state": state,
+            "questions": questions,
+        }
+        return url, headers, payload
+
     full_user = f"{shared_context}\n\n{user_prompt}".strip() if (shared_context and user_prompt) else (shared_context or user_prompt)
 
     if spec.provider == "anthropic":
@@ -242,7 +645,7 @@ def build_provider_request(
                 {"type": "text", "text": shared_context, "cache_control": {"type": "ephemeral"}},
                 {"type": "text", "text": user_prompt},
             ]
-        payload: dict[str, Any] = {
+        payload = {
             "model": spec.model,
             "max_tokens": max_tokens,
             "temperature": temperature,
@@ -327,8 +730,95 @@ def build_provider_request(
     return url, headers, payload
 
 
-def parse_provider_response(spec: ModelSpec, data: dict[str, Any]) -> tuple[str, int, int, int, float, str, str]:
+def parse_provider_response(
+    spec: ModelSpec,
+    data: dict[str, Any],
+    *,
+    json_schema: dict[str, Any] | None = None,
+) -> tuple[str, int, int, int, float, str, str]:
     """Extract (content, prompt_tokens, cached_tokens, completion_tokens, cost_usd, routed_provider, finish_reason)."""
+    if spec.is_system_one:
+        answers = data.get("answers")
+        if not isinstance(answers, dict) or not answers:
+            raise ValueError("System One response missing 'answers'")
+        raw_usage = data.get("usage")
+        usage = raw_usage if isinstance(raw_usage, dict) else {}
+        try:
+            prompt_tokens = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+            completion_tokens = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+            reported_cost = usage.get("cost")
+            cost = (
+                float(reported_cost)
+                if reported_cost is not None
+                else estimate_call_cost(spec, prompt_tokens, completion_tokens, 0)
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"System One response has invalid usage metrics: {usage!r}") from exc
+        routed_provider = str(data.get("provider") or "TypeSafe")
+
+        if json_schema is not None and isinstance(json_schema.get("properties"), dict):
+            out_obj: dict[str, Any] = {}
+            answered_items: list[tuple[str, dict[str, Any]]] = []
+            for key, sub in json_schema["properties"].items():
+                ans = answers.get(key)
+                if isinstance(ans, dict):
+                    answered_items.append((key, ans))
+                    out_obj[key] = _convert_system_one_answer(ans, sub if isinstance(sub, dict) else None)
+            if (
+                "confidence" not in out_obj
+                and answered_items
+                and _is_auto_confidence_prop("confidence", json_schema["properties"].get("confidence"))
+            ):
+                out_obj["confidence"] = min(_extract_system_one_confidence(a) for _, a in answered_items)
+            if (
+                "probabilities" not in out_obj
+                and answered_items
+                and _is_auto_probabilities_prop("probabilities", json_schema["properties"].get("probabilities"))
+            ):
+                if len(answered_items) == 1:
+                    out_obj["probabilities"] = _extract_system_one_probabilities(answered_items[0][1])
+                else:
+                    out_obj["probabilities"] = {k: _extract_system_one_probabilities(a) for k, a in answered_items}
+            content = json.dumps(out_obj)
+        elif len(answers) == 1 and isinstance(answers.get("decision"), dict):
+            ans = answers["decision"]
+            atype = _infer_system_one_answer_type(ans)
+            if atype == "noul":
+                p = _require_finite_float(ans.get("noul"), "noul")
+                content = json.dumps(
+                    {
+                        "answer": p >= 0.5,
+                        "verdict": "yes" if p >= 0.5 else "no",
+                        "probability_yes": p,
+                        "confidence": _extract_system_one_confidence(ans),
+                    }
+                )
+            elif atype == "choice":
+                choice = _extract_choice_value(ans)
+                content = json.dumps(
+                    {
+                        "answer": choice,
+                        "verdict": choice,
+                        "confidence": _extract_system_one_confidence(ans),
+                        "probabilities": _extract_system_one_probabilities(ans),
+                    }
+                )
+            else:
+                content = json.dumps(
+                    {
+                        "score": _convert_system_one_answer(ans),
+                        "confidence": _extract_system_one_confidence(ans),
+                        "probabilities": _extract_system_one_probabilities(ans),
+                        "legend": ans.get("legend") or {},
+                    }
+                )
+        else:
+            out_obj = {k: _convert_system_one_answer(v) for k, v in answers.items() if isinstance(v, dict)}
+            out_obj["answers"] = answers
+            content = json.dumps(out_obj)
+
+        return content, prompt_tokens, 0, completion_tokens, cost, routed_provider, "stop"
+
     if spec.provider == "anthropic":
         blocks = data.get("content") or []
         parts = [str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
@@ -397,22 +887,50 @@ async def execute_llm_call(
     openrouter_preset: str = "default",
     shard_strip_fields: set[str] | None = None,
     api_key_override: str | None = None,
+    json_schema: dict[str, Any] | None = None,
 ) -> CallResult:
     """Execute one LLM request with atomic SpendGuard, AIMD backoff, 402/429 handling, and 400/404 field-strip fallback."""
     api_key = api_key_override if api_key_override is not None else get_api_key(spec.provider)
     if spec.provider != "local" and not api_key:
+        env_hint = "/".join(PROVIDER_ENV_KEYS.get(spec.provider, ())) or "API key"
         return CallResult(
             status="error",
-            error=f"Missing API key for provider '{spec.provider}' (model '{spec.model}')",
+            error=f"Missing API key ({env_hint}) for provider '{spec.provider}' (model '{spec.model}')",
         )
 
     eff_or_provider = resolve_openrouter_provider(spec, preset=openrouter_preset, custom_provider=openrouter_provider)
     est_in = estimate_tokens(system_prompt) + estimate_tokens(shared_context) + estimate_tokens(user_prompt) + 32
-    est_cost = estimate_call_cost(spec, est_in, max_tokens, cached_tokens=0)
+    est_cost = estimate_call_cost(spec, est_in, 0 if spec.is_system_one else max_tokens, cached_tokens=0)
     strip_fields: set[str] = shard_strip_fields if shard_strip_fields is not None else set()
     last_error = ""
     last_http = 0
     t0 = time.monotonic()
+
+    try:
+        build_provider_request(
+            spec=spec,
+            api_key=api_key,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            shared_context=shared_context,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            session_key=session_key,
+            expect_json=expect_json,
+            reasoning_effort=reasoning_effort,
+            seed=seed,
+            openrouter_provider=eff_or_provider,
+            strip_fields=strip_fields,
+            json_schema=json_schema,
+        )
+    except ValueError as exc:
+        async with guard._lock:
+            guard.calls_failed += 1
+        return CallResult(
+            status="error",
+            latency_ms=(time.monotonic() - t0) * 1000.0,
+            error=str(exc)[:240],
+        )
 
     for attempt in range(max_retries + 1):
         await limiter.acquire()
@@ -427,6 +945,7 @@ async def execute_llm_call(
 
         throttle = False
         ok_call = False
+        reserved = True
         backoff = 0.0
         try:
             url, headers, payload = build_provider_request(
@@ -443,6 +962,7 @@ async def execute_llm_call(
                 seed=seed,
                 openrouter_provider=eff_or_provider,
                 strip_fields=strip_fields,
+                json_schema=json_schema,
             )
             call_t0 = time.monotonic()
             status, raw, hdrs = await _http_post_json(session, url, payload, headers, timeout_s=timeout_s)
@@ -451,16 +971,24 @@ async def execute_llm_call(
 
             if status == 200:
                 data = json.loads(raw)
+                if not isinstance(data, dict):
+                    raise ValueError(f"Provider returned non-object JSON payload: {type(data).__name__}")
                 # OpenRouter occasionally returns HTTP 200 with an embedded {"error": {...}}
-                if "error" in data and not data.get("choices") and not data.get("content"):
+                if "error" in data and not data.get("choices") and not data.get("content") and not data.get("answers"):
                     err_obj = data["error"]
                     err_msg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
                     last_error = f"Provider 200-error: {err_msg[:240]}"
                     await guard.release(est_cost, failed=False)
+                    reserved = False
                     backoff = min(6.0, 0.5 * (2**attempt) + random.uniform(0.05, 0.35))
                 else:
-                    content, pt, ct, out_t, cost, routed, finish_reason = parse_provider_response(spec, data)
+                    content, pt, ct, out_t, cost, routed, finish_reason = parse_provider_response(
+                        spec,
+                        data,
+                        json_schema=json_schema,
+                    )
                     await guard.commit(est_cost, cost, pt, out_t, ct, ok=True)
+                    reserved = False
                     ok_call = True
                     return CallResult(
                         status="ok",
@@ -477,6 +1005,7 @@ async def execute_llm_call(
                     )
             elif status in (429, 402, 500, 502, 503, 504):
                 await guard.release(est_cost, failed=False)
+                reserved = False
                 last_error = f"HTTP {status}: {raw[:240]}"
                 if status == 402 and "in_flight" not in raw.lower() and "retry-after" not in hdrs:
                     await guard.release(0.0, failed=True)
@@ -495,8 +1024,13 @@ async def execute_llm_call(
                     backoff = min(10.0, 0.5 * (2**attempt) + random.uniform(0.05, 0.4))
             elif status == 400:
                 await guard.release(est_cost, failed=False)
+                reserved = False
                 last_error = f"HTTP 400: {raw[:240]}"
-                newly_stripped = _detect_unsupported_fields(raw) - strip_fields
+                if spec.is_system_one:
+                    newly_stripped: set[str] = set()
+                else:
+                    sent_fields = set(payload.keys()) | {"cache_control"}
+                    newly_stripped = (_detect_unsupported_fields(raw) & sent_fields) - strip_fields
                 if newly_stripped and attempt < max_retries:
                     strip_fields.update(newly_stripped)
                     backoff = 0.05
@@ -515,6 +1049,7 @@ async def execute_llm_call(
             ):
                 # Retired or unknown model slug: fail fast immediately with actionable hint
                 await guard.release(est_cost, failed=True)
+                reserved = False
                 return CallResult(
                     status="error",
                     latency_ms=(time.monotonic() - t0) * 1000.0,
@@ -531,11 +1066,13 @@ async def execute_llm_call(
             ):
                 # OpenRouter returned 404 because routing/quantization filter matched 0 endpoints; drop filter & retry
                 await guard.release(est_cost, failed=False)
+                reserved = False
                 last_error = f"HTTP 404 (provider filter): {raw[:200]}"
                 strip_fields.add("provider")
                 backoff = 0.05
             elif status in (401, 403):
                 await guard.release(est_cost, failed=True)
+                reserved = False
                 return CallResult(
                     status="error",
                     latency_ms=(time.monotonic() - t0) * 1000.0,
@@ -545,6 +1082,7 @@ async def execute_llm_call(
                 )
             else:
                 await guard.release(est_cost, failed=True)
+                reserved = False
                 return CallResult(
                     status="error",
                     latency_ms=(time.monotonic() - t0) * 1000.0,
@@ -552,10 +1090,17 @@ async def execute_llm_call(
                     retries=attempt,
                     error=f"HTTP {status}: {raw[:240]}",
                 )
-        except (OSError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
-            await guard.release(est_cost, failed=False)
+        except _TRANSIENT_HTTP_EXCS as exc:
+            if reserved:
+                await guard.release(est_cost, failed=False)
+                reserved = False
             last_error = f"{type(exc).__name__}: {str(exc)[:220]}"
             backoff = min(6.0, 0.4 * (2**attempt) + random.uniform(0.05, 0.3))
+        except BaseException:
+            if reserved:
+                await guard.release(est_cost, failed=False)
+                reserved = False
+            raise
         finally:
             await limiter.release(throttle=throttle, ok=ok_call)
 

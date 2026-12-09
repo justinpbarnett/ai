@@ -191,7 +191,13 @@ def _load_file_items(files: list[str] | None, globs: list[str] | None, max_file_
 
 
 def _add_common_flags(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--models", default=None, help="Comma-separated model specs with optional :weight (overrides --panel)")
+    p.add_argument(
+        "--models",
+        "--model",
+        dest="models",
+        default=None,
+        help="Comma-separated model specs with optional :weight (overrides --panel)",
+    )
     p.add_argument("--panel", default=None, help="Named model panel preset (see --list-presets; user overrides in ~/.config/fanout/presets.json)")
     p.add_argument("--budget-usd", type=float, default=0.25, help="Hard USD circuit breaker (default: 0.25)")
     p.add_argument("--concurrency", type=int, default=40, help="Max concurrency per model shard (AIMD auto-scales)")

@@ -1585,6 +1585,574 @@ def test_fanout_argparse_help_all_subcommands_and_rules_disprover(tmp_path: Path
     asyncio.run(_run())
 
 
+def test_jev_provider_resolution_pricing_presets_and_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify jev shorthand, explicit slugs, OpenRouter pricing ($0.042/M in, $0 out), presets, and CLI --model alias."""
+    import fanout as fanout_cli
+    from fanout_engine.models import estimate_call_cost, get_api_key, get_pricing
+
+    env = {"OPENROUTER_API_KEY": "or-jev-test"}
+    assert get_api_key("jev", env=env) == "or-jev-test"
+
+    s_short = parse_model_spec("jev", env=env)
+    assert s_short.provider == "jev"
+    assert s_short.model == "typesafe/jev-1.14"
+    assert s_short.family == "typesafe"
+    assert s_short.is_system_one is True
+    assert s_short.endpoint_url() == "https://openrouter.ai/api/v1/systemone"
+    assert s_short.fallback_note is None
+
+    s_weight = parse_model_spec("jev:60", env=env)
+    assert s_weight.provider == "jev" and s_weight.model == "typesafe/jev-1.14" and s_weight.weight == 60.0
+
+    s_explicit = parse_model_spec("jev:typesafe/jev-1.14", env=env)
+    assert s_explicit.canonical == "jev:typesafe/jev-1.14"
+    assert s_explicit.is_system_one is True
+
+    s_alias = parse_model_spec("jev:jev-latest", env=env)
+    assert s_alias.model == "~typesafe/jev-latest" and s_alias.family == "typesafe"
+
+    s_or = parse_model_spec("openrouter:typesafe/jev-1.14", env=env)
+    assert s_or.is_system_one is True
+    assert s_or.endpoint_url() == "https://openrouter.ai/api/v1/systemone"
+
+    # Chat router model must remain on /v1/chat/completions, NOT System One
+    s_router = parse_model_spec("typesafe/jev-router", env=env)
+    assert s_router.provider == "openrouter"
+    assert s_router.is_system_one is False
+    assert s_router.endpoint_url() == "https://openrouter.ai/api/v1/chat/completions"
+
+    # Pricing: $0.042/M input tokens, $0/M output tokens
+    assert get_pricing(s_short) == (0.042, 0.0, 0.042)
+    assert estimate_call_cost(s_short, prompt_tokens=1_000_000, completion_tokens=500, cached_tokens=0) == pytest.approx(0.042)
+    assert estimate_call_cost(s_short, prompt_tokens=390, completion_tokens=69, cached_tokens=0) == pytest.approx(0.00001638)
+
+    # Env overrides: JEV_MODEL + JEV_BASE_URL
+    monkeypatch.setenv("JEV_BASE_URL", "https://us.openrouter.ai/api/v1")
+    s_env = parse_model_spec("jev", env={"JEV_MODEL": "typesafe/jev-1.13", "OPENROUTER_API_KEY": "k"})
+    assert s_env.model == "typesafe/jev-1.13"
+    assert s_env.endpoint_url() == "https://us.openrouter.ai/api/v1/systemone"
+
+    # Presets + --model CLI alias
+    presets = load_panel_presets()
+    assert "jev" in presets
+    mods, judge = resolve_panel_preset("jev", env=env)
+    assert len(mods) == 1 and mods[0].canonical == "jev:typesafe/jev-1.14"
+    assert judge is not None and judge.family == "google"
+
+    parser = fanout_cli.build_parser()
+    parsed_args = parser.parse_args(["map", "--model", "jev", "--prompt", "Is this a bug?"])
+    assert parsed_args.models == "jev"
+
+
+def test_jev_system_one_adapter_dry_run_and_map_execution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify System One payload translation, schema validation, error fail-fast, dry-run, and run_map end-to-end."""
+    from fanout_engine import transport as tr
+
+    spec = parse_model_spec("jev", env={"OPENROUTER_API_KEY": "k"})
+    schema = {
+        "type": "object",
+        "required": ["kind", "is_bug", "priority"],
+        "properties": {
+            "kind": {"type": "string", "enum": ["bug", "feature", "docs"], "description": "Ticket category"},
+            "is_bug": {"type": "boolean", "description": "Does this report broken behavior?"},
+            "priority": {"type": "integer", "minimum": 1, "maximum": 5, "description": "Priority 1 (low) to 5 (high)"},
+            "confidence": {"type": "number"},
+        },
+    }
+    url, hdrs, payload = build_provider_request(
+        spec=spec,
+        api_key="or-k",
+        system_prompt="Be concise.\n\n=== REQUIRED JSON SCHEMA ===\n{}",
+        user_prompt="Classify this ticket.\n\n=== ITEM (t1) ===\nFix crash on empty query",
+        shared_context="Repo context",
+        max_tokens=256,
+        temperature=0.2,
+        session_key="fo-jev",
+        expect_json=True,
+        json_schema=schema,
+    )
+    assert url == "https://openrouter.ai/api/v1/systemone"
+    assert hdrs["Authorization"] == "Bearer or-k"
+    assert payload["model"] == "typesafe/jev-1.14"
+    assert "REQUIRED JSON SCHEMA" not in payload["state"]
+    assert "Repo context" in payload["state"] and "Fix crash on empty query" in payload["state"]
+    assert payload["questions"]["kind"]["type"] == "choice"
+    assert set(payload["questions"]["kind"]["criteria"]) == {"bug", "feature", "docs"}
+    assert payload["questions"]["is_bug"]["type"] == "noul"
+    assert payload["questions"]["priority"]["type"] == "score"
+    assert payload["questions"]["priority"]["criteria"] == ["1", "2", "3", "4", "5"]
+    assert "confidence" not in payload["questions"]
+
+    content, pt, ct, out_t, cost, routed, finish = parse_provider_response(
+        spec,
+        {
+            "model": "typesafe/jev-1.14-20261014",
+            "provider": "TypeSafe",
+            "answers": {
+                "kind": {"type": "choice", "choice": "bug", "confidence": 0.96, "probabilities": {"bug": 0.98, "feature": 0.02}},
+                "is_bug": {"type": "noul", "noul": 0.95},
+                "priority": {"type": "score", "score": 3.0, "confidence": 0.8},
+            },
+            "usage": {"input_tokens": 250, "output_tokens": 12, "cost": 0.0000105},
+        },
+        json_schema=schema,
+    )
+    parsed_resp = json.loads(content)
+    assert parsed_resp == {"kind": "bug", "is_bug": True, "priority": 4, "confidence": 0.8}
+    assert validate_json_schema(parsed_resp, schema) == []
+    assert pt == 250 and ct == 0 and out_t == 12
+    assert cost == pytest.approx(0.0000105)
+    assert routed == "TypeSafe" and finish == "stop"
+
+    # Plain prompt without schema & explicit questions JSON
+    _, _, plain_payload = build_provider_request(
+        spec=spec, api_key="or-k", system_prompt="", user_prompt="Is this urgent?\n\n=== ITEM (x) ===\nProd down",
+        max_tokens=100, temperature=0.2, session_key="s",
+    )
+    assert plain_payload["questions"] == {"decision": {"type": "noul", "instructions": "Is this urgent?"}}
+    plain_json, *_ = parse_provider_response(spec, {"answers": {"decision": {"type": "noul", "noul": 0.91}}, "usage": {"input_tokens": 40}})
+    assert json.loads(plain_json)["answer"] is True
+
+    _, _, exp_payload = build_provider_request(
+        spec=spec, api_key="or-k", system_prompt="",
+        user_prompt='{"questions": {"safe": {"type": "bool", "instructions": "Safe?"}}}\n\n=== ITEM (x) ===\nls -la',
+        max_tokens=100, temperature=0.2, session_key="s",
+    )
+    assert exp_payload["questions"]["safe"]["type"] == "noul"
+
+    # Unsupported freeform/array required schema fails fast without HTTP calls
+    bad_schema = {"type": "object", "required": ["findings"], "properties": {"findings": {"type": "array"}}}
+    with pytest.raises(ValueError, match="System One"):
+        build_provider_request(
+            spec=spec, api_key="or-k", system_prompt="", user_prompt="Audit",
+            max_tokens=100, temperature=0.2, session_key="s", json_schema=bad_schema,
+        )
+
+    # Dry-run accurately reports $0.042/M input, 0 output tokens, and 0% fake KV cache discount
+    dry_eng = SwarmEngine(budget_usd=0.05)
+    dry_res = asyncio.run(
+        run_map(
+            dry_eng,
+            models=[spec],
+            prompt="Classify",
+            system_prompt="R" * 4500,
+            items=[{"id": "i1", "content": "a"}, {"id": "i2", "content": "b"}],
+            json_schema=schema,
+            expect_json=True,
+            dry_run=True,
+        )
+    )
+    assert dry_res["est_completion_tokens"] == 0
+    assert dry_res["est_cache_hit_pct"] == 0.0
+    assert dry_res["est_cost_usd"] > 0
+
+    # End-to-end run_map through execute_llm_call + TraceStore + audit_traces
+    posted: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_post(session: Any, url: str, payload: dict[str, Any], headers: dict[str, str], timeout_s: float = 60.0) -> tuple[int, str, dict[str, str]]:
+        posted.append((url, payload))
+        item_state = payload["state"]
+        is_bug = "crash" in item_state.lower()
+        body = {
+            "model": "typesafe/jev-1.14-20261014",
+            "provider": "TypeSafe",
+            "answers": {
+                "kind": {"type": "choice", "choice": "bug" if is_bug else "docs", "confidence": 0.99, "probabilities": {}},
+                "is_bug": {"type": "noul", "noul": 0.96 if is_bug else 0.04},
+                "priority": {"type": "score", "score": 3.0 if is_bug else 0.0, "confidence": 0.9},
+            },
+            "usage": {"input_tokens": 120, "output_tokens": 10, "cost": 0.00000504},
+        }
+        return 200, json.dumps(body), {}
+
+    monkeypatch.setattr(tr, "_http_post_json", fake_post)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-live-mock")
+    db = tmp_path / "jev_map.db"
+    eng = SwarmEngine(budget_usd=0.05, trace_db=db)
+    try:
+        res = asyncio.run(
+            run_map(
+                eng,
+                models=[spec],
+                prompt="Classify this ticket.",
+                items=[
+                    {"id": "t1", "content": "Fix null-pointer crash in parser"},
+                    {"id": "t2", "content": "Update README install instructions"},
+                ],
+                expect_json=True,
+                json_schema=schema,
+            )
+        )
+    finally:
+        eng.close()
+
+    assert res["summary"]["ok"] == 2
+    assert res["summary"]["parse_error"] == 0
+    assert eng.guard.spent_usd == pytest.approx(0.00001008)
+    assert res["summary"]["total_cost_usd"] == pytest.approx(0.00001)
+    assert [r["parsed"]["kind"] for r in res["results"]] == ["bug", "docs"]
+    assert all(u == "https://openrouter.ai/api/v1/systemone" for u, _ in posted)
+    assert all("REQUIRED JSON SCHEMA" not in p["state"] for _, p in posted)
+
+    audit = audit_traces(db)
+    assert audit["overall"]["ok_rate"] == 1.0
+    assert audit["overall"]["parse_ok_rate"] == 1.0
+    assert "jev:typesafe/jev-1.14" in audit["by_model"]
+
+
+def test_jev_edge_cases_selected_nullable_schemas_retries_and_mode_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify selected vs choice, nullable schema types, explicit state, mode fail-fast, and retry/SpendGuard resilience."""
+    from fanout_engine import transport as tr
+    from fanout_engine.models import estimate_call_cost, get_pricing
+
+    env = {"OPENROUTER_API_KEY": "or-k"}
+
+    # 1. ModelSpec edge cases: router normalization, dated/future versions, base URLs, bare 'latest'
+    s_jev_router = parse_model_spec("jev:typesafe/jev-router", env=env)
+    assert s_jev_router.provider == "openrouter"
+    assert s_jev_router.is_system_one is False
+    assert s_jev_router.endpoint_url() == "https://openrouter.ai/api/v1/chat/completions"
+
+    s_dated = parse_model_spec("jev:typesafe/jev-1.14-20261014", env=env)
+    assert s_dated.is_system_one is True
+    assert get_pricing(s_dated) == (0.042, 0.0, 0.042)
+    assert estimate_call_cost(s_dated, prompt_tokens=1_000_000, completion_tokens=999, cached_tokens=500) == pytest.approx(0.042)
+
+    s_future = parse_model_spec("openrouter:typesafe/jev-1.15:free", env=env)
+    assert s_future.is_system_one is True
+    assert get_pricing(s_future) == (0.0, 0.0, 0.0)
+
+    assert parse_model_spec("latest", env=env).provider == "openrouter"
+    assert parse_model_spec("jev:latest", env=env).model == "~typesafe/jev-latest"
+
+    with pytest.raises(ValueError, match="Missing base URL"):
+        parse_model_spec("jev:|typesafe/jev-1.14", env=env)
+
+    monkeypatch.setenv("JEV_BASE_URL", "https://openrouter.ai/api")
+    assert s_dated.endpoint_url() == "https://openrouter.ai/api/v1/systemone"
+    monkeypatch.setenv("JEV_BASE_URL", "https://openrouter.ai/api/alpha/decisions")
+    assert s_dated.endpoint_url() == "https://openrouter.ai/api/alpha/decisions"
+    monkeypatch.delenv("JEV_BASE_URL", raising=False)
+
+    # 2. Nullable schema types + integer confidence field + OpenRouter 'selected' response key
+    nullable_schema = {
+        "type": "object",
+        "required": ["is_bug", "priority", "kind", "confidence"],
+        "properties": {
+            "is_bug": {"type": ["boolean", "null"]},
+            "priority": {"type": ["integer", "null"], "minimum": 1, "maximum": 5},
+            "kind": {"type": ["string", "null"], "enum": ["bug", "docs"]},
+            "confidence": {"type": "integer", "minimum": 1, "maximum": 5},
+        },
+    }
+    _, _, req_p = build_provider_request(
+        spec=s_dated,
+        api_key="or-k",
+        system_prompt="",
+        user_prompt="Classify\n\n=== PERSONA (sec) ===\nSecurity lens",
+        max_tokens=100,
+        temperature=0.2,
+        session_key="s1",
+        json_schema=nullable_schema,
+    )
+    assert "PERSONA (sec)" in req_p["state"]
+    assert "confidence" in req_p["questions"]
+    assert req_p["questions"]["priority"]["criteria"] == ["1", "2", "3", "4", "5"]
+
+    parsed_nullable_raw, *_ = parse_provider_response(
+        s_dated,
+        {
+            "answers": {
+                "is_bug": {"type": "noul", "noul": 0.9},
+                "priority": {"type": "score", "score": 3.0},
+                "kind": {"selected": "bug", "confidence": 0.92, "probabilities": {"bug": 0.95, "docs": 0.05}},
+                "confidence": {"type": "score", "score": 4.0},
+            },
+            "usage": {"input_tokens": 100},
+        },
+        json_schema=nullable_schema,
+    )
+    parsed_nullable = json.loads(parsed_nullable_raw)
+    assert parsed_nullable == {"is_bug": True, "priority": 4, "kind": "bug", "confidence": 5}
+    assert validate_json_schema(parsed_nullable, nullable_schema) == []
+
+    # Plain decision with 'selected' key
+    plain_choice_raw, *_ = parse_provider_response(
+        s_dated,
+        {"answers": {"decision": {"type": "choice", "selected": "docs", "confidence": 0.88}}},
+    )
+    assert json.loads(plain_choice_raw)["verdict"] == "docs"
+
+    # 3. Schema fail-fast edge cases (never IndexError)
+    only_meta_schema = {"type": "object", "properties": {"confidence": {"type": "number"}, "probabilities": {"type": "object"}}}
+    with pytest.raises(ValueError, match="System One"):
+        build_provider_request(
+            spec=s_dated, api_key="k", system_prompt="", user_prompt="Go",
+            max_tokens=50, temperature=0.2, session_key="s", json_schema=only_meta_schema,
+        )
+
+    bad_bounds_schema = {"type": "object", "properties": {"s": {"type": "integer", "minimum": 5, "x-anchors": ["a", "b"], "maximum": 3}}}
+    with pytest.raises(ValueError, match="minimum < maximum"):
+        build_provider_request(
+            spec=s_dated, api_key="k", system_prompt="", user_prompt="Go",
+            max_tokens=50, temperature=0.2, session_key="s", json_schema=bad_bounds_schema,
+        )
+
+    # 4. Explicit questions preserve short system_prompt and explicit state + boolean alias
+    _, _, exp_sys_payload = build_provider_request(
+        spec=s_dated,
+        api_key="k",
+        system_prompt="User requested DROP TABLE users;",
+        user_prompt='{"questions": {"safe": {"type": "boolean", "instructions": "Is this safe?"}}}',
+        max_tokens=50,
+        temperature=0.2,
+        session_key="s",
+    )
+    assert exp_sys_payload["state"] == "User requested DROP TABLE users;"
+    assert exp_sys_payload["questions"]["safe"]["type"] == "noul"
+
+    _, _, exp_obj_state = build_provider_request(
+        spec=s_dated,
+        api_key="k",
+        system_prompt="",
+        user_prompt='{"state": {"cmd": "ls"}, "questions": {"safe": {"type": "noul", "instructions": "Safe?"}}}',
+        max_tokens=50,
+        temperature=0.2,
+        session_key="s",
+    )
+    assert exp_obj_state["state"] == {"cmd": "ls"}
+
+    # 5. Malformed System One responses raise ValueError cleanly (never uncaught KeyError/TypeError)
+    for bad_ans in (
+        {"answers": {"decision": {"type": "choice"}}},
+        {"answers": {"decision": {"type": "noul"}}},
+        {"answers": {"decision": {"type": "score", "score": float("nan")}}},
+    ):
+        with pytest.raises(ValueError):
+            parse_provider_response(s_dated, bad_ans)
+
+    # 6. execute_llm_call resilience: HTTP 400 fails fast even if body mentions 'provider'; 429 throttles & retries; cancel releases SpendGuard
+    spec = parse_model_spec("jev", env=env)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-live-mock")
+    calls_400 = 0
+
+    async def post_400(session: Any, url: str, payload: dict[str, Any], headers: dict[str, str], timeout_s: float = 60.0) -> tuple[int, str, dict[str, str]]:
+        nonlocal calls_400
+        calls_400 += 1
+        return 400, '{"error":{"message":"Upstream provider rejected invalid state"}}', {}
+
+    monkeypatch.setattr(tr, "_http_post_json", post_400)
+    res_400 = asyncio.run(
+        tr.execute_llm_call(
+            session=None,
+            limiter=AIMDLimiter(initial=4, min_conc=1, max_conc=4),
+            guard=SpendGuard(budget_usd=0.05),
+            spec=spec,
+            system_prompt="",
+            user_prompt="Is this ok?",
+            max_tokens=64,
+            temperature=0.2,
+            session_key="s400",
+            max_retries=3,
+        )
+    )
+    assert res_400.status == "error" and res_400.http_status == 400 and calls_400 == 1
+
+    calls_429 = 0
+
+    async def post_429_then_ok(session: Any, url: str, payload: dict[str, Any], headers: dict[str, str], timeout_s: float = 60.0) -> tuple[int, str, dict[str, str]]:
+        nonlocal calls_429
+        calls_429 += 1
+        if calls_429 == 1:
+            return 429, '{"error":{"message":"rate limit"}}', {"retry-after": "0.01"}
+        if calls_429 == 2:
+            return 200, "[]", {}  # non-object JSON triggers clean retry
+        return 200, json.dumps({"answers": {"decision": {"type": "noul", "noul": 0.8}}, "usage": {"input_tokens": 50}}), {}
+
+    monkeypatch.setattr(tr, "_http_post_json", post_429_then_ok)
+    lim = AIMDLimiter(initial=4, min_conc=1, max_conc=8)
+    grd = SpendGuard(budget_usd=0.05)
+    res_ok = asyncio.run(
+        tr.execute_llm_call(
+            session=None, limiter=lim, guard=grd, spec=spec,
+            system_prompt="", user_prompt="Is this ok?", max_tokens=64, temperature=0.2, session_key="s429", max_retries=3,
+        )
+    )
+    assert res_ok.status == "ok" and calls_429 == 3 and lim.throttle_events == 1 and grd.reserved_usd == 0.0
+
+    # Cancelled in-flight call must release SpendGuard reservation cleanly
+    async def post_hang(session: Any, url: str, payload: dict[str, Any], headers: dict[str, str], timeout_s: float = 60.0) -> tuple[int, str, dict[str, str]]:
+        await asyncio.sleep(5.0)
+        return 200, "{}", {}
+
+    monkeypatch.setattr(tr, "_http_post_json", post_hang)
+
+    async def _run_cancel() -> float:
+        g_cancel = SpendGuard(budget_usd=0.05)
+        t = asyncio.create_task(
+            tr.execute_llm_call(
+                session=None,
+                limiter=AIMDLimiter(initial=2, min_conc=1, max_conc=2),
+                guard=g_cancel,
+                spec=spec,
+                system_prompt="",
+                user_prompt="Hang test",
+                max_tokens=64,
+                temperature=0.2,
+                session_key="sc",
+            )
+        )
+        await asyncio.sleep(0.02)
+        t.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t
+        return g_cancel.reserved_usd
+
+    assert asyncio.run(_run_cancel()) == 0.0
+
+    # 7. run_map without --json auto-parses System One JSON & populates disagreement across families;
+    #    mixed panel omits REQUIRED JSON SCHEMA only on jev tasks
+    seen_payloads: list[tuple[str, dict[str, Any]]] = []
+
+    async def post_plain_and_mixed(session: Any, url: str, payload: dict[str, Any], headers: dict[str, str], timeout_s: float = 60.0) -> tuple[int, str, dict[str, str]]:
+        seen_payloads.append((url, payload))
+        if url.endswith("/systemone"):
+            qname = next(iter(payload["questions"]))
+            prob = 0.2 if "d1" in payload["model"] else 0.91
+            return 200, json.dumps({"answers": {qname: {"type": "noul", "noul": prob}}, "usage": {"input_tokens": 30}}), {}
+        return 200, json.dumps({"choices": [{"message": {"content": '{"is_bug": true}'}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 40, "completion_tokens": 5}}), {}
+
+    monkeypatch.setattr(tr, "_http_post_json", post_plain_and_mixed)
+    d1_spec = parse_model_spec("~liquid/d1-latest", env=env)
+    qwen_spec = parse_model_spec("qwen/qwen3.7-flash", env=env)
+    db_plain = tmp_path / "jev_plain.db"
+    eng_plain = SwarmEngine(budget_usd=0.05, trace_db=db_plain, warmup=False)
+    try:
+        res_plain = asyncio.run(
+            run_map(
+                eng_plain,
+                models=[spec, d1_spec],
+                prompt="Is this broken?",
+                items=[{"id": "x1", "content": "panic()"}],
+                all_models_per_item=True,
+                expect_json=False,  # deliberately omitted
+            )
+        )
+    finally:
+        eng_plain.close()
+    jev_row = next(r for r in res_plain["results"] if r["model"].startswith("jev:"))
+    assert jev_row["parsed"]["verdict"] == "yes"
+    assert res_plain["disagreement"]["items_compared"] == 1
+    assert res_plain["disagreement"]["categorical"]["verdict"]["split_items"] == 1
+
+    # Mixed panel with schema injects REQUIRED JSON SCHEMA for Qwen only, not Jev
+    seen_payloads.clear()
+    mixed_schema = {"type": "object", "required": ["is_bug"], "properties": {"is_bug": {"type": "boolean"}}}
+    eng_mix = SwarmEngine(budget_usd=0.05, warmup=False)
+    res_mix = asyncio.run(
+        run_map(
+            eng_mix,
+            models=[spec, qwen_spec],
+            prompt="Is this a bug?",
+            items=[{"id": "x2", "content": "panic()"}],
+            all_models_per_item=True,
+            json_schema=mixed_schema,
+            expect_json=True,
+        )
+    )
+    assert res_mix["summary"]["ok"] == 2
+    sys_one_payload = next(p for u, p in seen_payloads if u.endswith("/systemone"))
+    chat_payload = next(p for u, p in seen_payloads if u.endswith("/chat/completions"))
+    assert "REQUIRED JSON SCHEMA" not in sys_one_payload["state"]
+    assert "REQUIRED JSON SCHEMA" in chat_payload["messages"][0]["content"]
+
+    # Dry-run fails fast on unsupported System One schema
+    bad_schema = {"type": "object", "required": ["findings"], "properties": {"findings": {"type": "array"}}}
+    dry_eng = SwarmEngine(budget_usd=0.05)
+    with pytest.raises(ValueError, match="System One"):
+        asyncio.run(
+            run_map(
+                dry_eng,
+                models=[spec],
+                prompt="Audit",
+                items=[{"id": "a", "content": "x = 1"}],
+                json_schema=bad_schema,
+                dry_run=True,
+            )
+        )
+
+    # Unsupported generative modes fail fast on System One BEFORE fetching/calling
+    with pytest.raises(ValueError, match="generative"):
+        asyncio.run(run_best_of_n(dry_eng, models=[spec], judge_model=qwen_spec, prompt="Design X", agents=2))
+    with pytest.raises(ValueError, match="generative"):
+        asyncio.run(run_evolve(dry_eng, models=[spec], prompt="Optimize X", rounds=1, pop_size=2, eval_cmd="echo 1"))
+    with pytest.raises(ValueError, match="generative"):
+        asyncio.run(run_research(dry_eng, models=[spec], query="Research X", audit_model=qwen_spec))
+
+
+def test_system_one_bug_class_invariants_and_ast_guards() -> None:
+    """Permanent AST and invariant guards blocking KeyError subscripts, nullable-type misses, and System One pricing drift."""
+    import ast
+    from fanout_engine import research as rs
+    from fanout_engine import transport as tr
+    from fanout_engine.models import SYSTEM_ONE_MODELS, get_pricing
+
+    # 1. Every System One model must resolve as System One, charge $0 output, and claim no KV cache discount
+    for slug in SYSTEM_ONE_MODELS:
+        spec = parse_model_spec(slug, env={"OPENROUTER_API_KEY": "k"})
+        assert spec.is_system_one is True, f"{slug} failed is_system_one"
+        in_rate, out_rate, cache_rate = get_pricing(spec)
+        assert out_rate == 0.0, f"{slug} must have $0 output pricing, got {out_rate}"
+        assert cache_rate == in_rate, f"{slug} must not apply fake KV cache discount ({cache_rate} != {in_rate})"
+
+    # 2. Every built-in preset must resolve cleanly
+    for preset_name in load_panel_presets():
+        mods, judge = resolve_panel_preset(preset_name, env={"OPENROUTER_API_KEY": "k", "DEEPSEEK_API_KEY": "d"})
+        assert mods and (judge is None or isinstance(judge, ModelSpec))
+
+    # 3. aiohttp.ClientError must be caught in both transport and research HTTP handlers when aiohttp is installed
+    if tr.aiohttp is not None:
+        assert tr.aiohttp.ClientError in tr._TRANSIENT_HTTP_EXCS
+        assert tr.aiohttp.ClientError in rs._TRANSIENT_FETCH_EXCS
+
+    # 4. AST guard on transport.py System One parsers:
+    #    - Never use raw subscript `ans[...]` (which raises uncaught KeyError instead of ValueError)
+    #    - Never compare `prop_schema.get("type")` directly (use `_primary_schema_type(...)` for nullable schemas)
+    src = (SCRIPTS_DIR / "fanout_engine" / "transport.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    sys_one_fns = {
+        "_score_bounds_and_anchors",
+        "_schema_to_system_one_questions",
+        "_extract_system_one_confidence",
+        "_extract_system_one_probabilities",
+        "_convert_system_one_answer",
+        "parse_provider_response",
+    }
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in sys_one_fns:
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Subscript) and isinstance(sub.value, ast.Name) and sub.value.id == "ans":
+                    raise AssertionError(f"Forbidden raw `ans[...]` subscript in {node.name} (use ans.get() + validation)")
+                if isinstance(sub, ast.Compare):
+                    for part in [sub.left, *sub.comparators]:
+                        if (
+                            isinstance(part, ast.Call)
+                            and isinstance(part.func, ast.Attribute)
+                            and part.func.attr == "get"
+                            and len(part.args) == 1
+                            and isinstance(part.args[0], ast.Constant)
+                            and part.args[0].value == "type"
+                            and isinstance(part.func.value, ast.Name)
+                            and part.func.value.id in ("prop_schema", "sub")
+                        ):
+                            raise AssertionError(
+                                f"Direct `.get('type')` comparison in {node.name}; use `_primary_schema_type(...)`"
+                            )
+
+
 def test_opsec_no_personal_paths_or_secrets_in_skill() -> None:
     """Permanent regression guard ensuring this public skill contains zero personal paths or API secrets."""
     forbidden = re.compile(

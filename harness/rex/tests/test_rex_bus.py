@@ -91,6 +91,14 @@ def _status_ev(
     })
 
 
+_EMPTY_AGY_PROMPT = [
+    "────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────",
+    "? for shortcuts                                      auto · chief",
+]
+
+
 class _FakeRexClient:
     def __init__(
         self,
@@ -99,12 +107,15 @@ class _FakeRexClient:
         active_wids: set[str] | None = None,
         focused_bids: set[str] | None = None,
         tails: dict[str, list[str]] | None = None,
+        prompts: dict[str, list[str] | None] | None = None,
     ) -> None:
         self.states = dict(states)
         self.active_wids = set(active_wids or {"window:c"})
         self.focused_bids = set(focused_bids or {"block:chief"})
         self.tails = dict(tails or {})
+        self.prompts: dict[str, list[str] | None] = dict(prompts or {})
         self.deliveries: list[tuple[str, str, str]] = []
+        self.defer_notices: list[tuple[str, str]] = []
 
     def fetch_topology(self) -> dict[str, Any]:
         return {
@@ -125,8 +136,17 @@ class _FakeRexClient:
     def capture_tail(self, session_id: str, block_id: str, lines: int = 20) -> list[str]:
         return list(self.tails.get(block_id, []))[-lines:]
 
+    def capture_prompt_lines(self, session_id: str, block_id: str, lines: int = 15) -> list[str] | None:
+        if block_id in self.prompts:
+            val = self.prompts[block_id]
+            return None if val is None else list(val)[-lines:]
+        return list(_EMPTY_AGY_PROMPT)
+
     def deliver(self, session_id: str, block_id: str, text: str) -> None:
         self.deliveries.append((session_id, block_id, text))
+
+    def notify_deferred(self, title: str, message: str) -> None:
+        self.defer_notices.append((title, message))
 
 
 def test_rex_bus_wal_mode_and_concurrent_writes(tmp_path: Path) -> None:
@@ -438,6 +458,8 @@ def test_ping_chief_to_bus_to_bridge_1line_doorbell_and_no_tail_dump(
     eng.handle_ndjson_line(_status_ev("session:1", "block:chief", "done"))
     now[0] += 2.0
     eng.maybe_flush()
+    now[0] += 1.6
+    eng.maybe_flush()
     assert len(client.deliveries) == 1
     doorbell = client.deliveries[0][2]
     assert doorbell == "[rex-bus #1 track-api:done] All 84 integration tests passed on staging (run: rex-bus read 1)"
@@ -449,6 +471,8 @@ def test_ping_chief_to_bus_to_bridge_1line_doorbell_and_no_tail_dump(
     client.states["block:w2"] = "blocked"
     eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "blocked", kind="permission", msg="Approve deploy?"))
     now[0] += 11.0
+    eng.maybe_flush()
+    now[0] += 1.6
     eng.maybe_flush()
     assert len(client.deliveries) == 1
     esc_doorbell = client.deliveries[0][2]
@@ -469,6 +493,7 @@ def test_ping_chief_direct_delivery_dedups_against_bridge_osc(
     sent: list[list[str]] = []
     monkeypatch.setattr(ping_mod, "_resolve_chief", lambda _t: ("session:1", "block:chief"))
     monkeypatch.setattr(ping_mod, "_chief_state", lambda _s, _b: "idle")
+    monkeypatch.setattr(ping_mod, "_capture_prompt_lines", lambda _s, _b, lines=15: list(_EMPTY_AGY_PROMPT))
     monkeypatch.setattr(ping_mod, "_rex_run", lambda args, timeout=10: sent.append(args))
     monkeypatch.setattr(ping_mod.time, "sleep", lambda _s: None)
 
@@ -766,21 +791,31 @@ def test_enqueue_auto_deliver_on_done_and_spawn_track_enqueue(
         clock=lambda: now[0],
     )
     eng.refresh_topology(seed_states=True)
+    client.states["block:w1"] = "done"
     eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="Batch complete"))
+    now[0] += 1.6
+    eng.maybe_flush()
     assert len(client.deliveries) == 1
     assert client.deliveries[0] == ("session:1", "block:w1", "[chief-steer rex-bus #1] Run: rex-bus read 1 --mark-read")
     assert (bus_mod.read_message(1, db_path=db_path) or {})["delivered_at"] is not None
     assert (bus_mod.read_message(2, db_path=db_path) or {})["delivered_at"] is None
 
     # Next done -> idle delivers #2 (never double-rings #1!)
+    client.states["block:w1"] = "idle"
     eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "idle"))
+    now[0] += 1.6
+    eng.maybe_flush()
     assert len(client.deliveries) == 2
     assert client.deliveries[1] == ("session:1", "block:w1", "[chief-steer rex-bus #2] Run: rex-bus read 2 --mark-read")
 
     # Subsequent working -> done has nothing left -> zero extra deliveries!
     now[0] += 30.0
+    client.states["block:w1"] = "working"
     eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working"))
+    client.states["block:w1"] = "done"
     eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="All done"))
+    now[0] += 1.6
+    eng.maybe_flush()
     assert len(client.deliveries) == 2
 
 
@@ -807,8 +842,12 @@ def test_rex_bus_pause_resume_global_and_per_tab_blocks_bridge_deliveries(tmp_pa
 
     # Pause ONLY track-api -> track-api auto-delivery is blocked, while track-ui delivers normally!
     bus_mod.set_pause("track-api", paused=True, reason="maintenance", db_path=db_path)
+    client.states["block:w1"] = "done"
+    client.states["block:w2"] = "done"
     eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="API done"))
     eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "done", msg="UI done"))
+    now[0] += 1.6
+    eng.maybe_flush()
     assert len(client.deliveries) == 1
     assert client.deliveries[0][1] == "block:w2"
     assert (bus_mod.read_message(1, db_path=db_path) or {})["delivered_at"] is None
@@ -833,8 +872,12 @@ def test_rex_bus_pause_resume_global_and_per_tab_blocks_bridge_deliveries(tmp_pa
 
     # Resume global 'all' -> next track-api working -> done delivers queued steer #1 cleanly!
     bus_mod.set_pause("all", paused=False, db_path=db_path)
+    client.states["block:w1"] = "working"
     eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working"))
+    client.states["block:w1"] = "done"
     eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="API done 2"))
+    now[0] += 1.6
+    eng.maybe_flush()
     assert len(client.deliveries) == 1
     assert client.deliveries[0] == ("session:1", "block:w1", "[chief-steer rex-bus #1] Run: rex-bus read 1 --mark-read")
 
@@ -846,6 +889,226 @@ def test_rex_bus_pause_resume_global_and_per_tab_blocks_bridge_deliveries(tmp_pa
     assert json.loads(st.stdout)["control"]["global_paused"] is True
     p2 = subprocess.run([sys.executable, str(BUS_SCRIPT), "resume", "all", "--json"], text=True, capture_output=True, env=env, check=True)
     assert json.loads(p2.stdout)["paused"] is False
+
+
+def test_prompt_guard_antigravity_claude_multiline_and_fail_closed() -> None:
+    # 1. Clean empty Antigravity prompt box (even with ticking subagent status below) -> SAFE
+    ok1, reason1, fp1 = bridge_mod.analyze_prompt_lines([
+        "────────────────────────────────────────────────────",
+        "> ",
+        "────────────────────────────────────────────────────",
+        "  ● Agent(worker: Sync)  Running command · 12s",
+        "────────────────────────────────────────────────────",
+        "? for shortcuts                          auto · chief",
+    ])
+    ok2, _, fp2 = bridge_mod.analyze_prompt_lines([
+        "────────────────────────────────────────────────────",
+        "> ",
+        "────────────────────────────────────────────────────",
+        "  ● Agent(worker: Sync)  Running command · 14s",
+        "────────────────────────────────────────────────────",
+        "? for shortcuts                          auto · chief",
+    ])
+    assert ok1 is True and reason1 == "empty_prompt"
+    assert ok2 is True and fp1 == fp2  # ticking subagent timer below box does not starve settle!
+
+    # 2. User typing in Antigravity prompt box -> UNSAFE
+    ok_typing, r_typing, _ = bridge_mod.analyze_prompt_lines([
+        "────────────────────────────────────────────────────",
+        "> add tickets to jira for each of the scroll bugs. assign to me",
+        "────────────────────────────────────────────────────",
+        "? for shortcuts                          auto · chief",
+    ])
+    assert ok_typing is False and r_typing == "prompt_has_text"
+
+    # 3. Multiline draft in prompt box (both text on line 1+2 and blank line 1 + text on line 2) -> UNSAFE
+    for multi in (
+        ["────────────────────────", "> first line", "  second line", "────────────────────────"],
+        ["────────────────────────", ">", "  second line", "────────────────────────"],
+    ):
+        ok_m, r_m, _ = bridge_mod.analyze_prompt_lines(multi)
+        assert ok_m is False and r_m in {"prompt_has_text", "prompt_multiline_draft"}
+
+    # 4. Antigravity 'esc to cancel' active footer -> UNSAFE even if prompt box is empty
+    ok_wk, r_wk, _ = bridge_mod.analyze_prompt_lines([
+        "────────────────────────",
+        ">",
+        "────────────────────────",
+        "esc to cancel                            auto · chief",
+    ])
+    assert ok_wk is False and r_wk == "tui_working"
+
+    # 5. Claude Code ❯ prompt (empty vs typed)
+    assert bridge_mod.analyze_prompt_lines(["────────────────────", "❯ ", "────────────────────"])[0] is True
+    assert bridge_mod.analyze_prompt_lines(["some output", "❯ "])[0] is True
+    assert bridge_mod.analyze_prompt_lines(["────────────────────", "❯ refactor auth", "────────────────────"])[0] is False
+    assert bridge_mod.analyze_prompt_lines(["some output", "❯ refactor auth"])[0] is False
+
+    # 6. Capture failure / empty / modal with no prompt -> FAIL CLOSED
+    assert bridge_mod.analyze_prompt_lines(None)[0] is False
+    assert bridge_mod.analyze_prompt_lines([])[0] is False
+    assert bridge_mod.analyze_prompt_lines(["Allow Bash? (y/n)", "  1. Allow once", "  2. Deny"])[0] is False
+
+
+def test_bridge_defers_while_chief_typing_notifies_once_and_delivers_when_empty(tmp_path: Path) -> None:
+    db_path = tmp_path / "bus.db"
+    now = [100.0]
+    typing_prompt = [
+        "────────────────────────────────────────────────────",
+        "> add tickets to jira for each of the scroll bugs. assign to me",
+        "────────────────────────────────────────────────────",
+        "? for shortcuts                          auto · chief",
+    ]
+    client = _FakeRexClient(
+        {"block:chief": "idle", "block:w1": "working"},
+        prompts={"block:chief": typing_prompt},
+    )
+    eng = bridge_mod.BridgeEngine(
+        chief_target="chief",
+        client=client,
+        inbox_path=tmp_path / "inbox.jsonl",
+        bus_db_path=db_path,
+        prompt_settle_seconds=1.5,
+        defer_notify_after=30.0,
+        clock=lambda: now[0],
+    )
+    eng.refresh_topology(seed_states=True)
+
+    # Explicit ping arrives while user is actively typing in Chief -> MUST defer!
+    env = bus_mod.send_message(to_agent="chief", from_agent="track-api", state="done", summary="Sprint finished", db_path=db_path)
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", app="rex-ping", msg=f"[rex-ping] bus#{env['id']} Sprint finished", record_id="ping"))
+    assert client.deliveries == []
+    assert bus_mod.is_doorbell_sent(env["id"], db_path=db_path) is False
+    assert len(eng.pending_alerts) == 1
+    assert client.defer_notices == []
+
+    # User leaves draft untouched for 25s -> still deferred, no defer notice yet
+    now[0] += 25.0
+    eng.maybe_flush()
+    assert client.deliveries == []
+    assert client.defer_notices == []
+
+    # Crosses 30s threshold -> fires EXACTLY ONE out-of-band defer notification, still 0 PTY injections!
+    now[0] += 10.0
+    eng.maybe_flush()
+    assert client.deliveries == []
+    assert len(client.defer_notices) == 1
+    assert "1 rex-bus ping waiting" in client.defer_notices[0][1]
+
+    # Repeated polls at +60s and +90s NEVER spam a second notification for the same message!
+    for _ in range(3):
+        now[0] += 30.0
+        eng.maybe_flush()
+    assert client.deliveries == []
+    assert len(client.defer_notices) == 1
+    assert bus_mod.is_doorbell_sent(env["id"], db_path=db_path) is False
+
+    # Capture failure fails closed too -> still deferred!
+    client.prompts["block:chief"] = None
+    now[0] += 2.0
+    eng.maybe_flush()
+    assert client.deliveries == []
+
+    # User clears/submits draft -> prompt becomes clean empty `>` -> 1st clean capture settles, 2nd after 1.5s delivers ONCE!
+    client.prompts["block:chief"] = list(_EMPTY_AGY_PROMPT)
+    now[0] += 2.0
+    eng.maybe_flush()
+    assert client.deliveries == []  # 1st clean capture (settling)
+    now[0] += 1.6
+    eng.maybe_flush()
+    assert len(client.deliveries) == 1
+    assert client.deliveries[0][2] == "[rex-bus #1 track-api:done] Sprint finished (run: rex-bus read 1)"
+    assert bus_mod.is_doorbell_sent(env["id"], db_path=db_path) is True
+    assert eng.pending_alerts == []
+
+
+def test_bridge_worker_enqueue_defers_while_typing_or_capture_fails(tmp_path: Path) -> None:
+    db_path = tmp_path / "bus.db"
+    now = [200.0]
+    worker_draft = [
+        "────────────────────────────────────────────────────",
+        "> wait let me check this test first",
+        "────────────────────────────────────────────────────",
+        "? for shortcuts                          auto · track-api",
+    ]
+    client = _FakeRexClient(
+        {"block:chief": "idle", "block:w1": "working"},
+        prompts={"block:w1": worker_draft},
+    )
+    eng = bridge_mod.BridgeEngine(
+        chief_target="chief",
+        client=client,
+        inbox_path=tmp_path / "inbox.jsonl",
+        bus_db_path=db_path,
+        prompt_settle_seconds=1.5,
+        clock=lambda: now[0],
+    )
+    eng.refresh_topology(seed_states=True)
+    m = bus_mod.send_message(
+        to_agent="track-api", from_agent="chief", state="steer", delivery_policy="enqueue", summary="Run follow-up", db_path=db_path
+    )
+
+    # Worker finishes while user has unsent text in worker prompt -> MUST defer (delivered_at remains None!)
+    client.states["block:w1"] = "done"
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="Step 1 complete"))
+    now[0] += 5.0
+    eng.maybe_flush()
+    assert client.deliveries == []
+    assert (bus_mod.read_message(m["id"], db_path=db_path) or {})["delivered_at"] is None
+
+    # Capture failure -> fail closed, still deferred!
+    client.prompts["block:w1"] = None
+    now[0] += 2.0
+    eng.maybe_flush()
+    assert client.deliveries == []
+    assert (bus_mod.read_message(m["id"], db_path=db_path) or {})["delivered_at"] is None
+
+    # Worker prompt clears -> settles across 2 captures -> delivers ONCE and marks delivered_at!
+    client.prompts["block:w1"] = list(_EMPTY_AGY_PROMPT)
+    now[0] += 2.0
+    eng.maybe_flush()
+    assert client.deliveries == []
+    now[0] += 1.6
+    eng.maybe_flush()
+    assert len(client.deliveries) == 1
+    assert client.deliveries[0] == ("session:1", "block:w1", f"[chief-steer rex-bus #{m['id']}] Run: rex-bus read {m['id']} --mark-read")
+    assert (bus_mod.read_message(m["id"], db_path=db_path) or {})["delivered_at"] is not None
+
+
+def test_ping_chief_defers_to_spool_when_user_typing_or_capture_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sent: list[list[str]] = []
+    spool = tmp_path / "ping_queue.jsonl"
+    db_path = tmp_path / "bus.db"
+    monkeypatch.setattr(ping_mod, "_resolve_chief", lambda _t: ("session:1", "block:chief"))
+    monkeypatch.setattr(ping_mod, "_chief_state", lambda _s, _b: "idle")
+    monkeypatch.setattr(ping_mod, "_rex_run", lambda args, timeout=10: sent.append(args))
+    monkeypatch.setattr(ping_mod.time, "sleep", lambda _s: None)
+
+    # 1. User typing in Chief while Chief OSC state is idle -> MUST spool, zero rex send calls!
+    monkeypatch.setattr(
+        ping_mod,
+        "_capture_prompt_lines",
+        lambda _s, _b, lines=15: ["────────────────────", "> drafting a long message", "────────────────────"],
+    )
+    res_typing = ping_mod.send_or_queue_ping(
+        "Sprint complete", sender="track-api", state="done", queue_path=spool, bus_db_path=db_path, osc_tty="/nonexistent/tty"
+    )
+    assert res_typing["status"] == "queued"
+    assert res_typing["defer_reason"] == "prompt_has_text"
+    assert sent == []
+    assert bus_mod.is_doorbell_sent(res_typing["bus_id"], db_path=db_path) is False
+
+    # 2. Capture fails -> fail closed, MUST spool!
+    monkeypatch.setattr(ping_mod, "_capture_prompt_lines", lambda _s, _b, lines=15: None)
+    res_fail = ping_mod.send_or_queue_ping(
+        "Second ping", sender="track-api", state="info", queue_path=spool, bus_db_path=db_path, osc_tty="/nonexistent/tty"
+    )
+    assert res_fail["status"] == "queued"
+    assert res_fail["defer_reason"] == "capture_empty"
+    assert sent == []
+
 
 
 def test_send_and_read_write_plain_text_markdown_mirror(tmp_path: Path) -> None:

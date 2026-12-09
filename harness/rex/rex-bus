@@ -679,6 +679,33 @@ def clear_delivered(msg_id: int, *, db_path: Path | None = None) -> None:
             conn.execute("UPDATE messages SET delivered_at = NULL WHERE id = ?", (int(msg_id),))
 
 
+def peek_next_queued_for_agent(agent: str, *, db_path: Path | None = None) -> dict[str, Any] | None:
+    """Return the oldest unread, undelivered steer/enqueue message for `agent` without marking delivered."""
+    clean_agent = _norm_line(agent)
+    if not clean_agent:
+        return None
+    with contextlib.closing(_connect(db_path)) as conn:
+        paused_row = conn.execute(
+            "SELECT 1 FROM control WHERE paused = 1 AND LOWER(scope) IN ('all', LOWER(?)) LIMIT 1",
+            (clean_agent,),
+        ).fetchone()
+        if paused_row is not None:
+            return None
+        row = conn.execute(
+            """
+            SELECT * FROM messages
+            WHERE LOWER(to_agent) = LOWER(?)
+              AND read_at IS NULL
+              AND delivered_at IS NULL
+              AND (state = 'steer' OR delivery_policy = 'enqueue')
+            ORDER BY id ASC
+            LIMIT 1
+            """,
+            (clean_agent,),
+        ).fetchone()
+        return _row_to_dict(row) if row is not None else None
+
+
 def claim_next_queued_for_agent(agent: str, *, db_path: Path | None = None) -> dict[str, Any] | None:
     """Atomically claim the oldest unread, undelivered steer/enqueue message for `agent` if unpaused."""
     clean_agent = _norm_line(agent)

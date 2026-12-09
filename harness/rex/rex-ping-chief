@@ -49,6 +49,45 @@ def _osc() -> ModuleType:
     return _load_sibling("rex_osc_status", "rex-osc-status")
 
 
+def _bridge() -> ModuleType:
+    return _load_sibling("rex_chief_bridge", "rex-chief-bridge")
+
+
+def _capture_prompt_lines(session_id: str, block_id: str, lines: int = 15) -> list[str] | None:
+    try:
+        proc = subprocess.run(
+            [_rex_bin(), "capture", "-s", session_id, "-b", block_id, "--trim", "--unwrap"],
+            text=True,
+            capture_output=True,
+            timeout=8,
+            check=False,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.splitlines()[-lines:]
+
+
+def _chief_prompt_safe(session_id: str, block_id: str) -> tuple[bool, str]:
+    """Fail-closed check: Chief prompt must be empty and unchanged across 2 captures."""
+    bridge = _bridge()
+    cap1 = _capture_prompt_lines(session_id, block_id, 15)
+    ok1, reason1, fp1 = bridge.analyze_prompt_lines(cap1)
+    if not ok1:
+        return (False, reason1)
+    time.sleep(bridge.PROMPT_SETTLE_SECONDS)
+    if _chief_state(session_id, block_id) in {"working", "blocked"}:
+        return (False, "chief_busy")
+    cap2 = _capture_prompt_lines(session_id, block_id, 15)
+    ok2, reason2, fp2 = bridge.analyze_prompt_lines(cap2)
+    if not ok2:
+        return (False, reason2)
+    if fp2 != fp1:
+        return (False, "prompt_changed")
+    return (True, "safe")
+
+
 def _state_dir() -> Path:
     base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
     path = Path(base) / "rex"
@@ -215,7 +254,18 @@ def send_or_queue_ping(
 
     sid, bid = _resolve_chief(target)
     chief_st = _chief_state(sid, bid)
-    if chief_st == "working" and not force:
+    defer_reason = ""
+    if not force:
+        if chief_st in {"working", "blocked"}:
+            defer_reason = f"state_{chief_st}"
+        elif bus.is_paused("chief", db_path=db_path)[0] or bus.is_paused(label, db_path=db_path)[0]:
+            defer_reason = "paused"
+        else:
+            safe, prompt_reason = _chief_prompt_safe(sid, bid)
+            if not safe:
+                defer_reason = prompt_reason
+
+    if defer_reason:
         spool = queue_path or (_state_dir() / "ping_queue.jsonl")
         spool.parent.mkdir(parents=True, exist_ok=True)
         entry = {
@@ -239,6 +289,7 @@ def send_or_queue_ping(
         )
         return {
             "status": "queued",
+            "defer_reason": defer_reason,
             "bus_id": bus_id,
             "chief_block_id": bid,
             "chief_state": chief_st,

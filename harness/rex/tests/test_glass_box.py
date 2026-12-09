@@ -598,6 +598,14 @@ def _exit_ev(sid: str, bid: str, exit_code: int, error: str = "") -> str:
     })
 
 
+_EMPTY_AGY_PROMPT = [
+    "────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────",
+    "? for shortcuts                                      auto · chief",
+]
+
+
 class _FakeRexClient:
     def __init__(
         self,
@@ -607,13 +615,16 @@ class _FakeRexClient:
         active_wids: set[str] | None = None,
         focused_bids: set[str] | None = None,
         tails: dict[str, list[str]] | None = None,
+        prompts: dict[str, list[str] | None] | None = None,
     ) -> None:
         self.states = dict(states)
         self.msgs = dict(msgs or {})
         self.active_wids = set(active_wids or {"window:c"})
         self.focused_bids = set(focused_bids or {"block:chief"})
         self.tails = dict(tails or {})
+        self.prompts: dict[str, list[str] | None] = dict(prompts or {})
         self.deliveries: list[tuple[str, str, str]] = []
+        self.defer_notices: list[tuple[str, str]] = []
 
     def fetch_topology(self) -> dict[str, Any]:
         return {
@@ -635,8 +646,17 @@ class _FakeRexClient:
     def capture_tail(self, session_id: str, block_id: str, lines: int = 8) -> list[str]:
         return list(self.tails.get(block_id, []))[-lines:]
 
+    def capture_prompt_lines(self, session_id: str, block_id: str, lines: int = 15) -> list[str] | None:
+        if block_id in self.prompts:
+            val = self.prompts[block_id]
+            return None if val is None else list(val)[-lines:]
+        return list(_EMPTY_AGY_PROMPT)
+
     def deliver(self, session_id: str, block_id: str, text: str) -> None:
         self.deliveries.append((session_id, block_id, text))
+
+    def notify_deferred(self, title: str, message: str) -> None:
+        self.defer_notices.append((title, message))
 
 
 def test_mode_b_silent_inbox_and_drain(tmp_path: Path) -> None:
@@ -730,6 +750,9 @@ def test_mode_b_focused_tab_suppression_and_10s_escalation(tmp_path: Path) -> No
     assert client.deliveries == []
     now[0] += 1.0
     eng.maybe_flush()
+    assert client.deliveries == []  # 1st clean prompt capture starts 1.5s typing-idle settle
+    now[0] += 1.6
+    eng.maybe_flush()
     assert len(client.deliveries) == 1
     alert = client.deliveries[0][2]
     assert alert == "[rex-bus #1 PROJ-2:blocked] Allow Bash? (run: rex-bus read 1)"
@@ -748,8 +771,9 @@ def test_mode_b_ping_chief_and_busy_spool(monkeypatch: pytest.MonkeyPatch, tmp_p
     monkeypatch.setattr(ping_mod, "_rex_run", lambda args, timeout=10: sent.append(args))
     monkeypatch.setattr(ping_mod.time, "sleep", lambda _s: None)
 
-    # Chief idle -> writes to bus.db and delivers 1-line doorbell directly
+    # Chief idle + clean empty prompt -> writes to bus.db and delivers 1-line doorbell directly
     monkeypatch.setattr(ping_mod, "_chief_state", lambda _s, _b: "idle")
+    monkeypatch.setattr(ping_mod, "_capture_prompt_lines", lambda _s, _b, lines=15: list(_EMPTY_AGY_PROMPT))
     spool = tmp_path / "ping.jsonl"
     res_ok = ping_mod.send_or_queue_ping("Deploy passed\nready", sender="PROJ-7", queue_path=spool, osc_tty="/nonexistent/tty")
     assert res_ok["status"] == "delivered"
@@ -788,6 +812,8 @@ def test_mode_b_ping_chief_and_busy_spool(monkeypatch: pytest.MonkeyPatch, tmp_p
     client.states["block:chief"] = "done"
     eng.handle_ndjson_line(_status_ev("session:1", "block:chief", "done"))
     now[0] += 2.0
+    eng.maybe_flush()
+    now[0] += 1.6
     eng.maybe_flush()
     assert len(client.deliveries) == 1
     assert client.deliveries[0][2] == "[rex-bus #2 PROJ-8:done] DB migrated (run: rex-bus read 2)"
@@ -840,6 +866,8 @@ def test_mode_b_self_loop_child_exit_and_alert_busy_batch(monkeypatch: pytest.Mo
     client.states["block:chief"] = "done"
     eng.handle_ndjson_line(_status_ev("session:1", "block:chief", "done"))
     now[0] += 2.0
+    eng.maybe_flush()
+    now[0] += 1.6
     eng.maybe_flush()
     assert len(client.deliveries) == 1
     batch = client.deliveries[0][2]

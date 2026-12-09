@@ -21,6 +21,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import calibrate  # noqa: E402
+import multi_provider as mp  # noqa: E402
 import wind_tunnel  # noqa: E402
 
 
@@ -1180,3 +1181,257 @@ def test_zero_opsec_leaks_across_skill_tree() -> None:
             if m:
                 hits.append(f"{p.relative_to(SKILL_DIR)}:{label}:{m.group(0)}")
     assert not hits, f"OPSEC findings detected in public skill tree: {hits}"
+
+
+def test_multi_provider_panel_sharding_warmup_and_disagreement(tmp_path: Path) -> None:
+    """Verify --panel diverse-3 sharding, 1-call warmup per model family, distinct session keys, and disagreement block."""
+    specs = mp.parse_model_panel(panel_name="diverse-3")
+    assert [s.family for s in specs] == ["deepseek", "qwen", "google"]
+
+    weighted = mp.parse_model_panel(
+        models_arg="deepseek/deepseek-v4.1-flash-1017:50,qwen/qwen3.7-flash:25,google/gemini-2.5-flash-lite:25"
+    )
+    panel = wind_tunnel.build_panel(12, seed=42)
+    shards = mp.allocate_personas_by_model(panel, weighted)
+    assert [len(p_list) for _, p_list in shards] == [6, 3, 3]
+
+    in_flight_per_model: dict[str, int] = {}
+    warmup_parallel_bug: list[str] = []
+    seen_calls: list[tuple[str, str]] = []
+
+    async def mock_multi(*, model: str, session_key: str, **_: object) -> tuple[dict[str, object], float]:
+        cur = in_flight_per_model.get(model, 0) + 1
+        in_flight_per_model[model] = cur
+        prior_for_model = sum(1 for m, _ in seen_calls if m == model)
+        if prior_for_model == 0 and cur > 1:
+            warmup_parallel_bug.append(model)
+        seen_calls.append((model, session_key))
+        await asyncio.sleep(0.005)
+        in_flight_per_model[model] -= 1
+        # Simulate strict deepseek vs lenient google vs mid qwen
+        p_bm = 0.30 if "deepseek" in model else (0.90 if "gemini" in model else 0.60)
+        return {
+            "three_sec_decision": "stop_reading",
+            "reaction_tag": "bookmark",
+            "p_bookmark": p_bm,
+            "p_like": 0.5,
+            "p_repost": 0.2,
+            "p_reply": 0.1,
+            "p_quote_debate": 0.1,
+            "p_quote_dunk": 0.01,
+            "p_share_copy_link": p_bm * 0.6,
+            "p_follow": 0.1,
+            "p_negative": 0.01,
+            "dwell_secs": 30.0,
+            "trigger_line": "line 1",
+            "internal_monologue": "solid",
+            "dunk_or_reply_text": "",
+        }, 0.0001
+
+    draft = tmp_path / "draft.md"
+    draft.write_text("We measured 67.1% prefix cache hit across 250 agents.\n\nExact config table below.", encoding="utf-8")
+    out_json = tmp_path / "diag.json"
+    args = wind_tunnel.build_parser().parse_args([
+        "diagnose", str(draft), "--panel", "diverse-3", "--panel-size", "9", "--out-json", str(out_json),
+    ])
+    res = asyncio.run(wind_tunnel.run_diagnose_cmd(args, call_fn=mock_multi))
+    assert not warmup_parallel_bug
+    keys_by_model = {m: {sk for mm, sk in seen_calls if mm == m} for m, _ in seen_calls}
+    assert len(keys_by_model) == 3
+    assert all(len(v) == 1 for v in keys_by_model.values())
+    assert len({next(iter(v)) for v in keys_by_model.values()}) == 3
+
+    dis = res["inter_model_disagreement"]
+    assert dis["distinct_families"] == 3
+    assert set(dis["family_means"].keys()) == {"deepseek", "qwen", "google"}
+    assert dis["raw_score_spread"] > 0
+    assert dis["max_disagreement_metric"] in ("p_bookmark", "p_share_copy_link")
+
+
+def test_multipart_cache_control_and_404_provider_filter_strip(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify multipart cache_control for Google/Anthropic, HTTP 404 provider-filter strip + shard cache, and 5xx AIMD stability."""
+    msgs = mp.build_cache_aware_messages(
+        "S" * 4000,
+        "D" * 1000,
+        "PERSONA CARD (P001)",
+        family="google",
+    )
+    assert isinstance(msgs[0]["content"], list)
+    assert msgs[0]["content"][0]["cache_control"] == {"type": "ephemeral"}
+    assert isinstance(msgs[1]["content"], list)
+    assert msgs[1]["content"][0]["cache_control"] == {"type": "ephemeral"}
+
+    # Simulate HTTP 404 quantization filter error on attempt 0 -> strips provider & caches in shard_strip_fields
+    sent_payloads: list[dict[str, object]] = []
+
+    async def fake_post(session: object, url: str, payload: dict[str, object], headers: dict[str, str], timeout_s: float = 45.0) -> tuple[int, str, dict[str, str]]:
+        sent_payloads.append(payload)
+        if "provider" in payload:
+            return 404, '{"error":{"message":"No endpoints found for the request with quantization: fp8"}}', {}
+        return (
+            200,
+            json.dumps({
+                "choices": [{"finish_reason": "stop", "message": {"content": '{"ok": true}'}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20, "cost": 0.0001},
+            }),
+            {},
+        )
+
+    monkeypatch.setattr(wind_tunnel, "_http_post_json", fake_post)
+    shard_strip: set[str] = set()
+    guard = wind_tunnel.SpendGuard(1.0)
+    lim = wind_tunnel.AIMDLimiter(initial=8, min_conc=2, max_conc=16)
+
+    async def _run() -> None:
+        r1, _ = await wind_tunnel.default_openrouter_call(
+            session=None, limiter=lim, guard=guard, api_key="k",
+            model="deepseek/deepseek-v4.1-flash-1017",
+            system_prompt="sys", user_prompt="u1", max_tokens=100, session_key="s",
+            or_preset="speed_fp8", shard_strip_fields=shard_strip,
+        )
+        assert r1 == {"ok": True}
+        assert "provider" in shard_strip
+        r2, _ = await wind_tunnel.default_openrouter_call(
+            session=None, limiter=lim, guard=guard, api_key="k",
+            model="deepseek/deepseek-v4.1-flash-1017",
+            system_prompt="sys", user_prompt="u2", max_tokens=100, session_key="s",
+            or_preset="speed_fp8", shard_strip_fields=shard_strip,
+        )
+        assert r2 == {"ok": True}
+
+    asyncio.run(_run())
+    assert len(sent_payloads) == 3  # 1st 404, 1st retry ok, 2nd call ok without provider!
+    assert "provider" not in sent_payloads[-1]
+
+
+def test_json_repair_length_truncation_retry_and_honest_parse_rate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify regex-escape & backtick-quote JSON repair, truncated-root guard, 1.65x length retry, and honest parse rate."""
+    # 1. Stray regex escapes (\s, \d) + inline backtick quotes + <think> tags
+    messy = r'<think>thinking {bad}</think>{"trigger_line": "Regex (?<=\s)--(?=\s) and `metric["kind"]`", "ok": true}'
+    parsed = wind_tunnel.extract_json_obj(messy)
+    assert parsed["ok"] is True
+    assert r"\s" in parsed["trigger_line"]
+    assert 'metric["kind"]' in parsed["trigger_line"]
+
+    # 2. Truncated root object must NOT return nested child dict!
+    truncated = '{"verdict": "ok", "nested": {"a": 1}, "cut_off": "unterminated'
+    with pytest.raises(ValueError, match="Truncated JSON"):
+        wind_tunnel.extract_json_obj(truncated)
+
+    # 3. finish_reason='length' triggers automatic 1.65x max_tokens retry; unrecoverable parse error lowers parse_ok_rate
+    seen_max_tokens: list[int] = []
+
+    async def fake_post_trunc(session: object, url: str, payload: dict[str, object], headers: dict[str, str], timeout_s: float = 45.0) -> tuple[int, str, dict[str, str]]:
+        mt = int(payload["max_tokens"])  # type: ignore[arg-type]
+        seen_max_tokens.append(mt)
+        user_txt = str(payload["messages"][-1]["content"])  # type: ignore[index]
+        if "unrecoverable" in user_txt:
+            return (
+                200,
+                json.dumps({
+                    "choices": [{"finish_reason": "stop", "message": {"content": "not json at all"}}],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 10, "cost": 0.0001},
+                }),
+                {},
+            )
+        if mt <= 200:
+            return (
+                200,
+                json.dumps({
+                    "choices": [{"finish_reason": "length", "message": {"content": '{"score": 8, "tag": "book'}}],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 200, "cost": 0.0001},
+                }),
+                {},
+            )
+        return (
+            200,
+            json.dumps({
+                "choices": [{"finish_reason": "stop", "message": {"content": '{"score": 8, "tag": "bookmark"}'}}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 120, "cost": 0.0001},
+            }),
+            {},
+        )
+
+    monkeypatch.setattr(wind_tunnel, "_http_post_json", fake_post_trunc)
+    guard = wind_tunnel.SpendGuard(1.0)
+    lim = wind_tunnel.AIMDLimiter(initial=4, min_conc=1, max_conc=4)
+
+    async def _run() -> None:
+        ok_res, _ = await wind_tunnel.default_openrouter_call(
+            session=None, limiter=lim, guard=guard, api_key="k",
+            model=wind_tunnel.DEFAULT_MODEL, system_prompt="sys", user_prompt="recover",
+            max_tokens=200, session_key="s",
+        )
+        assert ok_res == {"score": 8, "tag": "bookmark"}
+
+        bad_res, _ = await wind_tunnel.default_openrouter_call(
+            session=None, limiter=lim, guard=guard, api_key="k",
+            model=wind_tunnel.DEFAULT_MODEL, system_prompt="sys", user_prompt="unrecoverable",
+            max_tokens=200, session_key="s",
+        )
+        assert bad_res is None
+
+    asyncio.run(_run())
+    assert any(mt > 200 for mt in seen_max_tokens)
+    assert guard.http_completed == 2
+    assert guard.parse_ok == 1
+    assert guard.parse_failed == 1
+    assert guard.parse_ok_rate == pytest.approx(0.5)
+
+
+def test_family_z_score_normalization_and_order_swapped_pairwise(tmp_path: Path) -> None:
+    """Verify within-family z-score/Borda normalization in ab + order-swapped (A,B)/(B,A) flip detection."""
+    a_file = tmp_path / "arm_a.md"
+    b_file = tmp_path / "arm_b.md"
+    c_file = tmp_path / "arm_c.md"
+    a_file.write_text("ALPHA_SUPERIOR concrete benchmark post with exact commands and table.", encoding="utf-8")
+    b_file.write_text("BETA_MID decent post about engineering lessons.", encoding="utf-8")
+    c_file.write_text("GAMMA_MID another decent post about engineering lessons.", encoding="utf-8")
+
+    async def mock_ab_pw(*, model: str, user_prompt: str, **_: object) -> tuple[dict[str, object], float]:
+        if "=== DRAFT A ===" in user_prompt:
+            part_a, part_b = user_prompt.split("=== DRAFT B ===", 1)
+            if "ALPHA_SUPERIOR" in part_a:
+                w = "A"
+            elif "ALPHA_SUPERIOR" in part_b:
+                w = "B"
+            else:
+                # Biased judge always picks Draft A on BETA vs GAMMA -> order swap flips -> position_flip_tie!
+                w = "A"
+            return {"winner": w, "margin": "narrow", "reason": "mock"}, 0.0001
+
+        # Multi-family persona grading: google is +0.35 more lenient than deepseek across the board
+        base_bm = 0.85 if "ALPHA_SUPERIOR" in user_prompt else (0.55 if "BETA_MID" in user_prompt else 0.50)
+        if "gemini" in model:
+            base_bm = min(1.0, base_bm + 0.14)
+        return {
+            "three_sec_decision": "stop_reading",
+            "reaction_tag": "bookmark",
+            "p_bookmark": base_bm,
+            "p_like": 0.5,
+            "p_repost": 0.25,
+            "p_reply": 0.1,
+            "p_quote_debate": 0.1,
+            "p_quote_dunk": 0.01,
+            "p_share_copy_link": base_bm * 0.5,
+            "p_follow": 0.1,
+            "p_negative": 0.01,
+            "dwell_secs": 35.0,
+            "trigger_line": "line 1",
+            "internal_monologue": "useful",
+            "dunk_or_reply_text": "",
+        }, 0.0001
+
+    out_json = tmp_path / "ab_pw.json"
+    args = wind_tunnel.build_parser().parse_args([
+        "ab", str(a_file), str(b_file), str(c_file),
+        "--panel", "diverse-3", "--panel-size", "9", "--pairwise", "--out-json", str(out_json),
+    ])
+    res = asyncio.run(wind_tunnel.run_ab_cmd(args, call_fn=mock_ab_pw))
+    assert res["family_normalization"]["normalized"] is True
+    assert res["winner"] == str(a_file)
+    pf = res["pairwise_finals"]
+    assert pf["consistent_wins"] >= 2
+    assert pf["position_flip_ties"] >= 1
+    assert pf["position_flip_rate"] > 0
+    assert pf["winner_id"] == "Arm_1"

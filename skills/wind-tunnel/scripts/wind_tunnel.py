@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import random
@@ -50,6 +51,19 @@ from calibrate import (  # noqa: E402
     extract_post_signals,
     fit_calibration_profile,
     load_posts_file,
+)
+from multi_provider import (  # noqa: E402
+    PANEL_PRESETS,
+    ModelSpec,
+    allocate_personas_by_model,
+    build_cache_aware_messages,
+    compute_family_disagreement,
+    detect_unsupported_fields,
+    extract_json_obj_robust,
+    normalize_arms_across_families,
+    parse_model_panel,
+    parse_model_spec,
+    resolve_openrouter_provider,
 )
 
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1017"
@@ -302,7 +316,7 @@ def build_panel(panel_size: int = 100, seed: int = 20261208) -> list[Persona]:
 
 
 class SpendGuard:
-    """Thread/async-safe atomic USD budget circuit breaker."""
+    """Thread/async-safe atomic USD budget circuit breaker with honest parse & truncation telemetry."""
 
     def __init__(self, max_usd: float) -> None:
         self.max_usd = float(max_usd)
@@ -313,8 +327,18 @@ class SpendGuard:
         self.cached_tokens = 0
         self.calls_ok = 0
         self.calls_failed = 0
+        self.http_completed = 0
+        self.parse_ok = 0
+        self.parse_failed = 0
+        self.truncated_calls = 0
         self.cap_reached = False
         self._lock = asyncio.Lock()
+
+    @property
+    def parse_ok_rate(self) -> float:
+        if self.http_completed <= 0:
+            return 1.0
+        return round(self.parse_ok / self.http_completed, 4)
 
     def estimate_cost(self, est_in_tokens: int, max_out_tokens: int) -> float:
         return ((est_in_tokens * 0.14 + max_out_tokens * 0.45) / 1_000_000.0) * 1.25
@@ -340,6 +364,17 @@ class SpendGuard:
             if self.spent_usd >= self.max_usd - 1e-9:
                 self.cap_reached = True
 
+    async def record_parse(self, *, ok: bool, truncated: bool = False) -> None:
+        """Track honest HTTP-completed parse success rate (counting parse errors in the denominator)."""
+        async with self._lock:
+            self.http_completed += 1
+            if ok:
+                self.parse_ok += 1
+            else:
+                self.parse_failed += 1
+            if truncated:
+                self.truncated_calls += 1
+
     async def release(self, est: float, *, failed: bool = True) -> None:
         async with self._lock:
             self.reserved_usd = max(0.0, self.reserved_usd - est)
@@ -348,13 +383,18 @@ class SpendGuard:
 
 
 class AIMDLimiter:
-    """Adaptive concurrency limiter (Inspect-style AIMD, capped <= 40)."""
+    """Adaptive concurrency limiter (Inspect-style AIMD, capped <= 40).
+
+    Cuts concurrency on 429/402-in-flight throttles and ignores transient 5xx.
+    """
 
     def __init__(self, initial: int = 24, min_conc: int = 4, max_conc: int = 38) -> None:
         self.min_conc = max(1, min_conc)
         self.max_conc = min(MAX_CONCURRENCY_CEILING, max(self.min_conc, max_conc))
         self.limit = min(self.max_conc, max(self.min_conc, initial))
         self.in_flight = 0
+        self.peak_in_flight = 0
+        self.throttle_events = 0
         self.streak = 0
         self._cond = asyncio.Condition()
         self._last_shrink = 0.0
@@ -364,15 +404,19 @@ class AIMDLimiter:
             while self.in_flight >= self.limit:
                 await self._cond.wait()
             self.in_flight += 1
+            if self.in_flight > self.peak_in_flight:
+                self.peak_in_flight = self.in_flight
 
     async def release(self, *, throttle: bool = False, ok: bool = False) -> None:
         async with self._cond:
             self.in_flight = max(0, self.in_flight - 1)
             now = time.monotonic()
-            if throttle and now - self._last_shrink > 2.0:
-                self.limit = max(self.min_conc, int(self.limit * 0.7))
-                self._last_shrink = now
+            if throttle:
+                self.throttle_events += 1
                 self.streak = 0
+                if now - self._last_shrink > 2.0:
+                    self.limit = max(self.min_conc, int(self.limit * 0.7))
+                    self._last_shrink = now
             elif ok:
                 self.streak += 1
                 if self.streak >= 20 and self.limit < self.max_conc:
@@ -401,29 +445,8 @@ def load_openrouter_key() -> str:
 
 
 def extract_json_obj(raw: str) -> dict[str, Any]:
-    """Parse JSON object from model output, tolerating outer markdown fences."""
-    text = raw.strip()
-    try:
-        obj = json.loads(text)
-        if isinstance(obj, dict):
-            return obj
-    except json.JSONDecodeError:
-        pass
-    if text.startswith("```"):
-        first_nl = text.find("\n")
-        last_fence = text.rfind("```")
-        if first_nl != -1 and last_fence > first_nl:
-            text = text[first_nl + 1 : last_fence].strip()
-    try:
-        obj = json.loads(text)
-    except json.JSONDecodeError:
-        s, e = text.find("{"), text.rfind("}")
-        if s != -1 and e > s:
-            text = text[s : e + 1]
-        obj = json.loads(text)
-    if not isinstance(obj, dict):
-        raise ValueError("Expected JSON object")
-    return obj
+    """Parse JSON object tolerating <think> tags, outer fences, stray regex escapes, and backtick quotes."""
+    return extract_json_obj_robust(raw)
 
 
 def split_fold_and_body(text: str) -> tuple[str, str]:
@@ -599,15 +622,15 @@ def simulator_system_prompt() -> str:
     )
 
 
-def build_persona_user_prompt(
+def build_persona_prompt_parts(
     persona: Persona,
     text: str,
     signals: dict[str, Any],
     *,
     quoted_text: str = "",
     title_only: bool = False,
-) -> str:
-    """Build user prompt with shared post content FIRST for prefix-cache reuse across personas."""
+) -> tuple[str, str]:
+    """Return (shared_draft_prefix, variable_persona_card) for prefix-cache & multipart cache_control reuse."""
     fold, body = split_fold_and_body(text)
     if title_only:
         fmt = "Article Title Preview"
@@ -621,22 +644,22 @@ def build_persona_user_prompt(
         f"Format: {fmt} | Attached Media: {'Yes' if signals.get('has_media') else 'No'} | "
         f"External Link: {'Yes' if signals.get('has_external_url') else 'No'}"
     )
-    parts = [
+    shared_parts = [
         f"POST METADATA: {meta}",
         "",
         f"=== ABOVE THE FOLD (FIRST 240 CHARS VISIBLE WHILE SCROLLING) ===\n{fold}",
     ]
     if quoted_text:
-        parts.append(f"\n=== QUOTED POST SHOWN IN CARD ===\n{quoted_text[:500]}")
+        shared_parts.append(f"\n=== QUOTED POST SHOWN IN CARD ===\n{quoted_text[:500]}")
     if title_only:
-        parts.append(
+        shared_parts.append(
             "\n=== TITLE-ONLY EVALUATION (JUDGE HEADLINE STOP & CLICK APPEAL ONLY) ===\n"
             "(No body text shown in this title-stage preview; judge purely whether this headline stops your scroll and earns a click.)"
         )
     elif body:
-        parts.append(f"\n=== REMAINDER OF POST (ONLY READ IF YOU STOPPED) ===\n{body}")
-    parts.extend([
-        "",
+        shared_parts.append(f"\n=== REMAINDER OF POST (ONLY READ IF YOU STOPPED) ===\n{body}")
+
+    persona_parts = [
         f"PERSONA CARD ({persona.persona_id} | {persona.archetype}):",
         f"Context: {persona.platform_context} | Role: {persona.role} ({persona.years_exp} yrs exp)",
         f'Self-Report: "{persona.self_report}"',
@@ -644,8 +667,23 @@ def build_persona_user_prompt(
         f"Temperament: {persona.action_temperament}",
         f"Pet Peeve: {persona.pet_peeve}",
         f"Conversion Bar: {persona.conversion_bar}",
-    ])
-    return "\n".join(parts)
+    ]
+    return "\n".join(shared_parts), "\n".join(persona_parts)
+
+
+def build_persona_user_prompt(
+    persona: Persona,
+    text: str,
+    signals: dict[str, Any],
+    *,
+    quoted_text: str = "",
+    title_only: bool = False,
+) -> str:
+    """Build user prompt with shared post content FIRST for prefix-cache reuse across personas."""
+    shared, card = build_persona_prompt_parts(
+        persona, text, signals, quoted_text=quoted_text, title_only=title_only
+    )
+    return f"{shared}\n\n{card}"
 
 
 CallFn = Callable[..., Awaitable[tuple[dict[str, Any] | None, float]]]
@@ -699,77 +737,149 @@ async def default_openrouter_call(
     session_key: str,
     temperature: float = DEFAULT_TEMPERATURE,
     seed: int | None = None,
+    shared_prefix: str = "",
+    or_preset: str = "speed_fp8",
+    shard_strip_fields: set[str] | None = None,
+    retry_on_truncation: bool = True,
 ) -> tuple[dict[str, Any] | None, float]:
-    """Execute one OpenRouter call with SpendGuard reservation, AIMD backoff, and 402/429 retry."""
-    est_in = int((len(system_prompt) + len(user_prompt)) / 3.2) + 80
-    for attempt in range(5):
-        await limiter.acquire()
-        est = guard.estimate_cost(est_in, max_tokens)
-        if not await guard.try_reserve(est):
-            await limiter.release(throttle=False, ok=False)
-            return None, 0.0
-        throttle = False
-        ok_call = False
-        backoff = 0.5
-        try:
-            payload: dict[str, Any] = {
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                "temperature": temperature,
-                "max_tokens": max_tokens,
-                "reasoning": {"effort": "none"},
-                "response_format": {"type": "json_object"},
-                "session_id": session_key,
-                "prompt_cache_key": session_key,
-                "provider": {"quantizations": ["fp8"], "max_price": {"prompt": 0.14, "completion": 0.40}, "allow_fallbacks": True},
-            }
-            if seed is not None:
-                payload["seed"] = int(seed)
-            headers = {
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            }
-            status, raw, hdrs = await _http_post_json(session, OPENROUTER_URL, payload, headers)
-            if status in (429, 402, 500, 502, 503, 504):
-                await guard.release(est, failed=False)
-                if status == 402 and "in_flight" not in raw and "retry-after" not in hdrs:
-                    await guard.release(0.0, failed=True)
-                    return None, 0.0
-                throttle = status in (429, 402)
-                ra = hdrs.get("retry-after", "")
-                backoff = float(ra) if ra.replace(".", "", 1).isdigit() else min(8.0, 0.45 * (2**attempt) + random.uniform(0.05, 0.35))
-            elif status != 200:
-                await guard.release(est, failed=True)
-                return None, 0.0
-            else:
-                data = json.loads(raw)
-                usage = data.get("usage") or {}
-                cost = float(usage.get("cost") or 0.0)
-                pt_det = usage.get("prompt_tokens_details") or {}
-                await guard.commit(
-                    est,
-                    cost,
-                    int(usage.get("prompt_tokens") or 0),
-                    int(usage.get("completion_tokens") or 0),
-                    int(pt_det.get("cached_tokens") or 0),
-                )
-                content = str((((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or "")
-                parsed = extract_json_obj(content)
-                ok_call = True
-                return parsed, cost
-        except (OSError, TimeoutError, json.JSONDecodeError, ValueError):
-            await guard.release(est, failed=False)
-            backoff = min(5.0, 0.35 * (2**attempt) + random.uniform(0.05, 0.25))
-        finally:
-            await limiter.release(throttle=throttle, ok=ok_call)
-        await asyncio.sleep(backoff)
+    """Execute one OpenRouter call with SpendGuard, AIMD backoff, 400/404 shard strip, multipart cache_control, and length-truncation auto-retry."""
+    spec = parse_model_spec(model)
+    strip_fields: set[str] = shard_strip_fields if shard_strip_fields is not None else set()
+    eff_provider = resolve_openrouter_provider(spec.model, spec.family, preset=or_preset)
 
-    async with guard._lock:
-        guard.calls_failed += 1
-    return None, 0.0
+    async def _attempt_once(cur_max_tokens: int) -> tuple[dict[str, Any] | None, float, str, bool]:
+        """Returns (parsed_obj, cost, finish_reason, http_ok)."""
+        est_in = int((len(system_prompt) + len(shared_prefix) + len(user_prompt)) / 3.2) + 80
+        for attempt in range(5):
+            await limiter.acquire()
+            est = guard.estimate_cost(est_in, cur_max_tokens)
+            if not await guard.try_reserve(est):
+                await limiter.release(throttle=False, ok=False)
+                return None, 0.0, "", False
+            throttle = False
+            ok_call = False
+            backoff = 0.5
+            try:
+                messages = build_cache_aware_messages(
+                    system_prompt,
+                    shared_prefix,
+                    user_prompt,
+                    family=spec.family,
+                    strip_fields=strip_fields,
+                )
+                payload: dict[str, Any] = {
+                    "model": spec.model,
+                    "messages": messages,
+                    "temperature": temperature,
+                    "max_tokens": cur_max_tokens,
+                }
+                if "reasoning" not in strip_fields:
+                    payload["reasoning"] = {"effort": "none"}
+                if "response_format" not in strip_fields:
+                    payload["response_format"] = {"type": "json_object"}
+                if session_key and "session_id" not in strip_fields:
+                    payload["session_id"] = session_key
+                if session_key and "prompt_cache_key" not in strip_fields:
+                    payload["prompt_cache_key"] = session_key
+                if eff_provider and "provider" not in strip_fields:
+                    payload["provider"] = eff_provider
+                if seed is not None and "seed" not in strip_fields:
+                    payload["seed"] = int(seed)
+                headers = {
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                    "X-Title": "wind-tunnel",
+                }
+                status, raw, hdrs = await _http_post_json(session, OPENROUTER_URL, payload, headers)
+                if status in (429, 402, 500, 502, 503, 504):
+                    await guard.release(est, failed=False)
+                    if status == 402 and "in_flight" not in raw.lower() and "retry-after" not in hdrs:
+                        await guard.release(0.0, failed=True)
+                        return None, 0.0, "", False
+                    throttle = status in (429, 402)
+                    ra = hdrs.get("retry-after", "")
+                    backoff = float(ra) if ra.replace(".", "", 1).isdigit() else min(8.0, 0.45 * (2**attempt) + random.uniform(0.05, 0.35))
+                elif status == 400:
+                    await guard.release(est, failed=False)
+                    newly = detect_unsupported_fields(raw) - strip_fields
+                    if newly and attempt < 4:
+                        strip_fields.update(newly)
+                        backoff = 0.05
+                    else:
+                        await guard.release(0.0, failed=True)
+                        return None, 0.0, "", False
+                elif (
+                    status == 404
+                    and "provider" in payload
+                    and "provider" not in strip_fields
+                    and any(tok in raw.lower() for tok in ("no endpoints found", "quantization", "provider routing"))
+                    and attempt < 4
+                ):
+                    # OpenRouter 404 from quantization/provider routing filter -> strip provider & cache per shard
+                    await guard.release(est, failed=False)
+                    strip_fields.add("provider")
+                    backoff = 0.05
+                elif status != 200:
+                    await guard.release(est, failed=True)
+                    return None, 0.0, "", False
+                else:
+                    data = json.loads(raw)
+                    if "error" in data and not data.get("choices"):
+                        await guard.release(est, failed=False)
+                        backoff = min(6.0, 0.45 * (2**attempt) + random.uniform(0.05, 0.35))
+                    else:
+                        usage = data.get("usage") or {}
+                        cost = float(usage.get("cost") or 0.0)
+                        pt_det = usage.get("prompt_tokens_details") or {}
+                        await guard.commit(
+                            est,
+                            cost,
+                            int(usage.get("prompt_tokens") or 0),
+                            int(usage.get("completion_tokens") or 0),
+                            int(pt_det.get("cached_tokens") or 0),
+                        )
+                        first = (data.get("choices") or [{}])[0] or {}
+                        finish_reason = str(first.get("finish_reason") or "")
+                        content = str((first.get("message") or {}).get("content") or "")
+                        ok_call = True
+                        try:
+                            parsed = extract_json_obj(content)
+                            return parsed, cost, finish_reason, True
+                        except ValueError:
+                            return None, cost, finish_reason, True
+            except (OSError, TimeoutError, json.JSONDecodeError, ValueError):
+                await guard.release(est, failed=False)
+                backoff = min(5.0, 0.35 * (2**attempt) + random.uniform(0.05, 0.25))
+            finally:
+                await limiter.release(throttle=throttle, ok=ok_call)
+            await asyncio.sleep(backoff)
+
+        async with guard._lock:
+            guard.calls_failed += 1
+        return None, 0.0, "", False
+
+    parsed, cost, finish_reason, http_ok = await _attempt_once(max_tokens)
+    total_cost = cost
+    if (
+        parsed is None
+        and http_ok
+        and retry_on_truncation
+        and finish_reason.lower() == "length"
+        and not guard.cap_reached
+    ):
+        expanded = min(4096, max(max_tokens + 256, int(max_tokens * 1.65)))
+        if expanded > max_tokens:
+            parsed2, cost2, finish2, http_ok2 = await _attempt_once(expanded)
+            total_cost += cost2
+            if parsed2 is not None:
+                await guard.record_parse(ok=True, truncated=False)
+                return parsed2, total_cost
+            finish_reason = finish2
+            http_ok = http_ok or http_ok2
+
+    if http_ok:
+        await guard.record_parse(ok=(parsed is not None), truncated=(finish_reason.lower() == "length"))
+    return parsed, total_cost
 
 
 def load_profile(profile_path: Path | None) -> tuple[dict[str, float], dict[str, float]]:
@@ -788,6 +898,8 @@ async def evaluate_draft(
     api_key: str,
     guard: SpendGuard,
     model: str = DEFAULT_MODEL,
+    models: list[ModelSpec] | None = None,
+    or_preset: str = "speed_fp8",
     archetype_weights: dict[str, float] | None = None,
     algo_weights: dict[str, float] | None = None,
     has_media: bool = False,
@@ -800,47 +912,87 @@ async def evaluate_draft(
     title_only: bool = False,
     call_fn: CallFn | None = None,
 ) -> dict[str, Any]:
-    """Run 1-call prefix warmup + concurrent stratified persona evaluation on one draft."""
+    """Run model-family-sharded 1-call prefix warmup + concurrent stratified persona evaluation on one draft."""
     signals = extract_post_signals(text, has_media=has_media, is_article=is_article)
     sys_prompt = simulator_system_prompt()
-    limiter = AIMDLimiter(initial=min(24, max_conc), min_conc=4, max_conc=min(MAX_CONCURRENCY_CEILING, max_conc))
     caller = call_fn or default_openrouter_call
+    model_specs = list(models) if models else [parse_model_spec(model)]
+    shards = allocate_personas_by_model(panel, model_specs)
 
     async def run_with_session(session: Any) -> list[dict[str, Any]]:
-        async def eval_p(p: Persona) -> dict[str, Any]:
-            up = build_persona_user_prompt(p, text, signals, quoted_text=quoted_text, title_only=title_only)
-            extra = {"seed": seed} if (seed is not None and caller is default_openrouter_call) else {}
-            raw_parsed, cost = await caller(
-                session=session,
-                limiter=limiter,
-                guard=guard,
-                api_key=api_key,
-                model=model,
-                system_prompt=sys_prompt,
-                user_prompt=up,
-                max_tokens=480,
-                session_key=session_key,
-                temperature=temperature,
-                **extra,
-            )
-            if raw_parsed is None:
-                return {"persona_id": p.persona_id, "archetype": p.archetype, "ok": False, "reaction": None, "cost": cost}
-            return {
-                "persona_id": p.persona_id,
-                "archetype": p.archetype,
-                "ok": True,
-                "reaction": validate_reaction(raw_parsed),
-                "cost": cost,
-            }
-
-        if not panel:
+        if not shards:
             return []
-        first = await eval_p(panel[0])
-        rest = await asyncio.gather(*(eval_p(p) for p in panel[1:]))
-        return [first, *rest]
+
+        async def _run_shard(spec: ModelSpec, shard_personas: list[Persona]) -> list[dict[str, Any]]:
+            shard_lim = AIMDLimiter(
+                initial=min(24, max_conc, max(1, len(shard_personas))),
+                min_conc=min(4, max(1, len(shard_personas))),
+                max_conc=min(MAX_CONCURRENCY_CEILING, max_conc),
+            )
+            shard_strip: set[str] = set()
+            shard_hash = hashlib.sha1(f"{session_key}:{spec.model}".encode()).hexdigest()[:10]
+            shard_session_key = session_key if len(shards) == 1 else f"{session_key}-{shard_hash}"
+
+            async def eval_p(p: Persona) -> dict[str, Any]:
+                shared_part, card_part = build_persona_prompt_parts(
+                    p, text, signals, quoted_text=quoted_text, title_only=title_only
+                )
+                extra: dict[str, Any] = {}
+                if caller is default_openrouter_call:
+                    if seed is not None:
+                        extra["seed"] = seed
+                    extra["shared_prefix"] = shared_part
+                    extra["or_preset"] = or_preset
+                    extra["shard_strip_fields"] = shard_strip
+                    call_user = card_part
+                else:
+                    call_user = f"{shared_part}\n\n{card_part}"
+                raw_parsed, cost = await caller(
+                    session=session,
+                    limiter=shard_lim,
+                    guard=guard,
+                    api_key=api_key,
+                    model=spec.model,
+                    system_prompt=sys_prompt,
+                    user_prompt=call_user,
+                    max_tokens=480,
+                    session_key=shard_session_key,
+                    temperature=temperature,
+                    **extra,
+                )
+                if raw_parsed is None:
+                    return {
+                        "persona_id": p.persona_id,
+                        "archetype": p.archetype,
+                        "model": spec.model,
+                        "model_family": spec.family,
+                        "ok": False,
+                        "reaction": None,
+                        "cost": cost,
+                    }
+                return {
+                    "persona_id": p.persona_id,
+                    "archetype": p.archetype,
+                    "model": spec.model,
+                    "model_family": spec.family,
+                    "ok": True,
+                    "reaction": validate_reaction(raw_parsed),
+                    "cost": cost,
+                }
+
+            # 1-call prefix warmup per model family shard before releasing the remaining wave
+            first = await eval_p(shard_personas[0])
+            rest = await asyncio.gather(*(eval_p(p) for p in shard_personas[1:]))
+            return [first, *rest]
+
+        shard_lists = await asyncio.gather(*(_run_shard(spec, sp) for spec, sp in shards))
+        merged: list[dict[str, Any]] = []
+        for sl in shard_lists:
+            merged.extend(sl)
+        return merged
 
     if call_fn is None and aiohttp is not None:
-        connector = aiohttp.TCPConnector(limit=min(48, max_conc + 8))
+        connector = aiohttp.TCPConnector(limit=min(128, max_conc * max(1, len(shards)) + 16))
         async with aiohttp.ClientSession(connector=connector) as session:
             results = await run_with_session(session)
     else:
@@ -848,6 +1000,14 @@ async def evaluate_draft(
 
     agg = aggregate_post_reactions(results, post_signals=signals, archetype_weights=archetype_weights)
     scores = compute_x_algo_score(agg, algo_weights=algo_weights, include_struct=True)
+    disagreement = compute_family_disagreement(
+        results,
+        aggregate_fn=aggregate_post_reactions,
+        score_fn=compute_x_algo_score,
+        post_signals=signals,
+        archetype_weights=archetype_weights,
+        algo_weights=algo_weights,
+    )
 
     # Top triggers & dunks
     valid_rows = [r for r in results if r["ok"] and r["reaction"]]
@@ -860,6 +1020,7 @@ async def evaluate_draft(
         {
             "persona_id": r["persona_id"],
             "archetype": r["archetype"],
+            "model_family": r.get("model_family", ""),
             "tag": r["reaction"]["reaction_tag"],
             "trigger_line": r["reaction"]["trigger_line"],
             "comment": r["reaction"]["dunk_or_reply_text"] or r["reaction"]["internal_monologue"],
@@ -879,8 +1040,19 @@ async def evaluate_draft(
             "p_dunk": round(sum(x["p_quote_dunk"] for x in rows_a) / len(rows_a), 3),
         }
 
+    parse_telemetry = {
+        "http_completed": guard.http_completed,
+        "parse_ok": guard.parse_ok,
+        "parse_failed": guard.parse_failed,
+        "parse_ok_rate": guard.parse_ok_rate,
+        "truncated_calls": guard.truncated_calls,
+    }
+
     return {
         "metrics": {**agg, **scores},
+        "models": [s.model for s in model_specs],
+        "inter_model_disagreement": disagreement,
+        "parse_telemetry": parse_telemetry,
         "signals": signals,
         "top_scroll_triggers": [{"line": ln, "count": c} for ln, c in scroll_triggers.most_common(6)],
         "sample_dunks_and_replies": dunks[:10],
@@ -1606,6 +1778,38 @@ def detect_stages(text: str, stage_arg: str = "auto", *, staged: str = "auto", i
     return ["full"]
 
 
+def _resolve_model_specs(args: argparse.Namespace) -> list[ModelSpec]:
+    return parse_model_panel(
+        models_arg=getattr(args, "models", None),
+        panel_name=getattr(args, "panel", None),
+        default_model=str(getattr(args, "model", DEFAULT_MODEL) or DEFAULT_MODEL),
+    )
+
+
+def _format_disagreement_section(dis: dict[str, Any] | None) -> list[str]:
+    if not dis or int(dis.get("distinct_families", 0)) < 2:
+        return []
+    lines = [
+        "",
+        "## Inter-Model Disagreement",
+        (
+            f"- **Families:** `{dis['distinct_families']}` · **Equal-Family Raw:** `{dis['equal_family_raw_score']:.3f}` · "
+            f"**Raw Spread:** `{dis['raw_score_spread']:.3f}` (stdev `{dis['raw_score_stdev']:.3f}`) · "
+            f"**Max Disagreement Metric:** `{dis.get('max_disagreement_metric') or 'none'}`"
+        ),
+        "",
+        "| Family | Valid N | Raw Score | Dist Index | Stop % | BM % | Copy % | Dunk % | Neg % |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for fam, fm in sorted((dis.get("family_means") or {}).items()):
+        lines.append(
+            f"| `{fam}` | {int(fm['n_valid'])} | `{fm['raw_score']:.3f}` | {fm['distribution_index']:.1f} | "
+            f"{fm['stop_rate']*100:.1f}% | {fm['p_bookmark']*100:.1f}% | {fm['p_share_copy_link']*100:.1f}% | "
+            f"{fm['p_quote_dunk']*100:.1f}% | {fm['p_negative']*100:.1f}% |"
+        )
+    return lines
+
+
 def format_diagnose_markdown(res: dict[str, Any], spent_usd: float) -> str:
     m = res["metrics"]
     lines = ["# Wind Tunnel Diagnosis", ""]
@@ -1614,11 +1818,20 @@ def format_diagnose_markdown(res: dict[str, Any], spent_usd: float) -> str:
             f"> **WARNING:** Draft truncated at `--max-chars` (original `{res.get('orig_chars')}` chars). "
             "Pass a higher `--max-chars` for full evaluation.\n"
         )
+    pt = res.get("parse_telemetry") or {}
+    parse_str = (
+        f" · parse `{pt['parse_ok_rate']*100:.1f}%` ({pt['parse_ok']}/{pt['http_completed']})"
+        if pt.get("http_completed", 0) > 0
+        else ""
+    )
     lines.extend([
-        f"- **Distribution Index:** `{m['distribution_index']:.1f} / 100` | **Raw Algo Score:** `{m['raw_score']:.3f}` (OON `{m['oon_score']:.3f}` · spend `${spent_usd:.4f}`)",
+        f"- **Distribution Index:** `{m['distribution_index']:.1f} / 100` | **Raw Algo Score:** `{m['raw_score']:.3f}` (OON `{m['oon_score']:.3f}` · spend `${spent_usd:.4f}`{parse_str})",
         f"- **3s Hook Stop Rate:** `{m['stop_rate']*100:.1f}%` · **Mean Dwell:** `{m['dwell_secs']:.1f}s`",
         f"- **Positive Signals:** Bookmark `{m['p_bookmark']*100:.1f}%` · Like `{m['p_like']*100:.1f}%` · Repost `{m['p_repost']*100:.1f}%` · Reply `{m['p_reply']*100:.1f}%` · Copy-Link Share `{m['p_share_copy_link']*100:.1f}%` · Debate Quote `{m['p_quote_debate']*100:.1f}%`",
         f"- **Negative Friction:** Quote-Dunk `{m['p_quote_dunk']*100:.1f}%` · Mute/Not-Interested `{m['p_negative']*100:.1f}%` · Bait Flags `{sum(res['signals']['bait'].values())}`",
+    ])
+    lines.extend(_format_disagreement_section(res.get("inter_model_disagreement")))
+    lines.extend([
         "",
         "## Top Scroll-Past Triggers",
     ])
@@ -1628,10 +1841,191 @@ def format_diagnose_markdown(res: dict[str, Any], spent_usd: float) -> str:
         lines.append("- (none)")
     lines.append("\n## Sample Skeptical Replies & Quote-Dunks")
     for d in res["sample_dunks_and_replies"][:6]:
-        lines.append(f"- **[{d['archetype']} | {d['tag']}]** {d['comment']} *(on `{d['trigger_line']}`)*")
+        fam_tag = f" | {d['model_family']}" if d.get("model_family") else ""
+        lines.append(f"- **[{d['archetype']}{fam_tag} | {d['tag']}]** {d['comment']} *(on `{d['trigger_line']}`)*")
     if not res["sample_dunks_and_replies"]:
         lines.append("- (none)")
     return "\n".join(lines)
+
+
+async def run_order_swapped_pairwise(
+    contenders: list[dict[str, str]],
+    *,
+    api_key: str,
+    guard: SpendGuard,
+    judge_models: list[ModelSpec],
+    or_preset: str = "speed_fp8",
+    session_key: str = "wt-pw",
+    title_only: bool = False,
+    call_fn: CallFn | None = None,
+) -> dict[str, Any]:
+    """Run anonymized order-swapped (A,B) + (B,A) pairwise finals across judge models to cancel position bias.
+
+    Each contender dict expects `{"id": str, "label": str, "text": str}`.
+    Returns standings, matchups, consistent_wins, position_flip_ties, and position_flip_rate.
+    """
+    if len(contenders) < 2:
+        return {
+            "contenders": len(contenders),
+            "total_swapped_pairs": 0,
+            "consistent_wins": 0,
+            "position_flip_ties": 0,
+            "position_flip_rate": 0.0,
+            "winner_id": contenders[0]["id"] if contenders else None,
+            "standings": [],
+            "matchups": [],
+        }
+
+    caller = call_fn or default_openrouter_call
+    scope = "bare headline (stop + click appeal)" if title_only else "X post/thread/article (3-second stop rate, bookmark/copy-link utility, zero cringe/dunk risk)"
+    pw_sys = (
+        f"You are a strict blind head-to-head editorial judge comparing Draft A vs Draft B for an {scope}.\n"
+        "Pick the stronger draft that stops real engineering/tech readers on X, earns genuine bookmarks/shares, "
+        "and avoids hype, AI slop, or dunkable overclaims. Do NOT favor Draft A by position.\n"
+        "Respond with STRICT JSON ONLY (put winner FIRST):\n"
+        '{"winner": "A" | "B" | "tie", "margin": "decisive" | "narrow" | "tie", "reason": "<=20 words"}'
+    )
+
+    pairs: list[tuple[dict[str, str], dict[str, str]]] = []
+    for i in range(len(contenders)):
+        for j in range(i + 1, len(contenders)):
+            pairs.append((contenders[i], contenders[j]))
+
+    async def _run_with_session(session: Any) -> list[tuple[tuple[str, str, str], str, str, str, dict[str, Any] | None]]:
+        async def _run_judge_shard(spec: ModelSpec) -> list[tuple[tuple[str, str, str], str, str, str, dict[str, Any] | None]]:
+            lim = AIMDLimiter(initial=8, min_conc=2, max_conc=16)
+            strip: set[str] = set()
+            shash = hashlib.sha1(f"{session_key}:{spec.model}".encode()).hexdigest()[:10]
+            skey = f"{session_key}-{shash}"
+
+            async def _eval_one(
+                c_left: dict[str, str],
+                c_right: dict[str, str],
+                order_tag: str,
+                cand_a: dict[str, str],
+                cand_b: dict[str, str],
+            ) -> tuple[tuple[str, str, str], str, str, str, dict[str, Any] | None]:
+                up = (
+                    f"=== DRAFT A ===\n{cand_a['text']}\n\n"
+                    f"=== DRAFT B ===\n{cand_b['text']}\n\n"
+                    "Which draft wins head-to-head? Return STRICT JSON ONLY."
+                )
+                extra: dict[str, Any] = {}
+                if caller is default_openrouter_call:
+                    extra["or_preset"] = or_preset
+                    extra["shard_strip_fields"] = strip
+                parsed, _ = await caller(
+                    session=session,
+                    limiter=lim,
+                    guard=guard,
+                    api_key=api_key,
+                    model=spec.model,
+                    system_prompt=pw_sys,
+                    user_prompt=up,
+                    max_tokens=220,
+                    session_key=skey,
+                    temperature=0.1,
+                    **extra,
+                )
+                return ((c_left["id"], c_right["id"], spec.model), order_tag, cand_a["id"], cand_b["id"], parsed)
+
+            jobs = [
+                (c_left, c_right, order_tag, cand_a, cand_b)
+                for c_left, c_right in pairs
+                for order_tag, cand_a, cand_b in (("ab", c_left, c_right), ("ba", c_right, c_left))
+            ]
+            if not jobs:
+                return []
+            first = await _eval_one(*jobs[0])
+            rest = await asyncio.gather(*(_eval_one(*j) for j in jobs[1:]))
+            return [first, *rest]
+
+        shard_res = await asyncio.gather(*(_run_judge_shard(s) for s in judge_models))
+        flat: list[tuple[tuple[str, str, str], str, str, str, dict[str, Any] | None]] = []
+        for sr in shard_res:
+            flat.extend(sr)
+        return flat
+
+    if call_fn is None and aiohttp is not None:
+        connector = aiohttp.TCPConnector(limit=48)
+        async with aiohttp.ClientSession(connector=connector) as session:
+            raw_duels = await _run_with_session(session)
+    else:
+        raw_duels = await _run_with_session(None)
+
+    by_pair_judge: dict[tuple[str, str, str], dict[str, str]] = {}
+    for pk, order_tag, cid_a, cid_b, parsed in raw_duels:
+        w = str((parsed or {}).get("winner") or "tie").strip().upper()
+        resolved = cid_a if w == "A" else (cid_b if w == "B" else "tie")
+        by_pair_judge.setdefault(pk, {})[order_tag] = resolved
+
+    stats: dict[str, dict[str, float]] = {
+        c["id"]: {"wins": 0.0, "ties": 0.0, "losses": 0.0, "points": 0.0} for c in contenders
+    }
+    label_by_id = {c["id"]: c["label"] for c in contenders}
+    consistent_wins = 0
+    position_flip_ties = 0
+    consistent_ties = 0
+    matchups: list[dict[str, Any]] = []
+
+    for (c1, c2, jmodel), rmap in by_pair_judge.items():
+        w_ab = rmap.get("ab", "tie")
+        w_ba = rmap.get("ba", "tie")
+        if w_ab == w_ba:
+            if w_ab == "tie":
+                consistent_ties += 1
+                outcome = "tie"
+                status_tag = "consistent_tie"
+            else:
+                consistent_wins += 1
+                outcome = w_ab
+                status_tag = "consistent_win"
+        else:
+            position_flip_ties += 1
+            outcome = "tie"
+            status_tag = "position_flip_tie"
+
+        if outcome == c1:
+            stats[c1]["wins"] += 1.0
+            stats[c1]["points"] += 1.0
+            stats[c2]["losses"] += 1.0
+        elif outcome == c2:
+            stats[c2]["wins"] += 1.0
+            stats[c2]["points"] += 1.0
+            stats[c1]["losses"] += 1.0
+        else:
+            stats[c1]["ties"] += 1.0
+            stats[c2]["ties"] += 1.0
+            stats[c1]["points"] += 0.5
+            stats[c2]["points"] += 0.5
+
+        matchups.append({
+            "pair": [c1, c2],
+            "judge": jmodel,
+            "forward_winner": w_ab,
+            "swapped_winner": w_ba,
+            "outcome": status_tag,
+            "resolved_winner": outcome,
+        })
+
+    standings = sorted(
+        [{"id": cid, "label": label_by_id[cid], **st} for cid, st in stats.items()],
+        key=lambda r: (r["points"], r["wins"], -r["losses"]),
+        reverse=True,
+    )
+    total_pairs = consistent_wins + consistent_ties + position_flip_ties
+    return {
+        "contenders": len(contenders),
+        "judge_models": [j.model for j in judge_models],
+        "total_swapped_pairs": total_pairs,
+        "consistent_wins": consistent_wins,
+        "consistent_ties": consistent_ties,
+        "position_flip_ties": position_flip_ties,
+        "position_flip_rate": round(position_flip_ties / max(1, total_pairs), 4),
+        "winner_id": standings[0]["id"] if standings else None,
+        "standings": standings,
+        "matchups": matchups,
+    }
 
 
 def _resolve_quoted_text(args: argparse.Namespace) -> str:
@@ -1800,6 +2194,18 @@ def format_hillclimb_markdown(payload: dict[str, Any], cur_eval: dict[str, Any])
             f"Copy `{hm['p_share_copy_link']*100:.1f}%` · Dunk `{hm['p_quote_dunk']*100:.1f}%` · Neg `{hm['p_negative']*100:.1f}%`",
             f"- **Holdout Targets Passed:** `{payload.get('holdout_targets_passed')}`",
         ])
+    if payload.get("pairwise_finals"):
+        pf = payload["pairwise_finals"]
+        lines.extend([
+            "",
+            "## Order-Swapped Pairwise Verification",
+            (
+                f"- **Swapped Pairs:** `{pf['total_swapped_pairs']}` · "
+                f"**Consistent Wins:** `{pf['consistent_wins']}` · "
+                f"**Position-Flip Ties:** `{pf['position_flip_ties']}` (`{pf['position_flip_rate']*100:.1f}%`) · "
+                f"**Pairwise Winner:** `{pf.get('winner_id')}`"
+            ),
+        ])
     if payload.get("goodhart_flags"):
         lines.append(f"- **Anti-Goodhart Warnings:** `{', '.join(payload['goodhart_flags'])}`")
     lines.extend(["", format_diagnose_markdown(cur_eval, payload["spend_usd"])])
@@ -1814,8 +2220,11 @@ async def run_diagnose_cmd(args: argparse.Namespace, *, call_fn: CallFn | None =
     panel = build_panel(args.panel_size, seed=args.seed)
     temp = float(getattr(args, "temperature", DEFAULT_TEMPERATURE))
     title_only = bool(getattr(args, "title_only", False))
+    model_specs = _resolve_model_specs(args)
+    or_preset = str(getattr(args, "or_preset", "speed_fp8") or "speed_fp8")
     res = await evaluate_draft(
-        text, panel, api_key=api_key, guard=guard, model=args.model,
+        text, panel, api_key=api_key, guard=guard, model=model_specs[0].model,
+        models=model_specs, or_preset=or_preset,
         archetype_weights=arch_w, algo_weights=algo_w,
         has_media=args.has_media, is_article=args.is_article,
         quoted_text=_resolve_quoted_text(args),
@@ -1849,13 +2258,21 @@ async def run_ab_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None)
     max_neg = float(getattr(args, "max_neg", 0.08))
     temp = float(getattr(args, "temperature", DEFAULT_TEMPERATURE))
     title_only = bool(getattr(args, "title_only", False))
+    model_specs = _resolve_model_specs(args)
+    or_preset = str(getattr(args, "or_preset", "speed_fp8") or "speed_fp8")
+    use_pairwise = bool(getattr(args, "pairwise", False))
+    pairwise_top_k = max(2, int(getattr(args, "pairwise_top_k", 3) or 3))
 
     qtxt = _resolve_quoted_text(args)
     arms: list[dict[str, Any]] = []
+    arm_texts: dict[str, str] = {}
     for idx, fpath in enumerate(args.variants):
         txt, truncated, orig_chars = _read_draft_text(Path(fpath), args.max_chars)
+        arm_id = f"Arm_{idx+1}"
+        arm_texts[arm_id] = txt
         res = await evaluate_draft(
-            txt, panel, api_key=api_key, guard=guard, model=args.model,
+            txt, panel, api_key=api_key, guard=guard, model=model_specs[0].model,
+            models=model_specs, or_preset=or_preset,
             archetype_weights=arch_w, algo_weights=algo_w,
             has_media=args.has_media, is_article=args.is_article,
             quoted_text=qtxt,
@@ -1864,44 +2281,122 @@ async def run_ab_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None)
             call_fn=call_fn,
         )
         arms.append({
-            "arm": f"Arm_{idx+1}",
+            "arm": arm_id,
             "file": fpath,
             "truncated": truncated,
             "orig_chars": orig_chars,
             "metrics": res["metrics"],
+            "inter_model_disagreement": res["inter_model_disagreement"],
             "top_scroll_triggers": res["top_scroll_triggers"][:6],
             "per_archetype": res["per_archetype"],
             "sample_dunks_and_replies": res["sample_dunks_and_replies"],
         })
 
+    norm_info = normalize_arms_across_families(arms)
     ranked = rank_ab_arms(arms, max_dunk=max_dunk, max_neg=max_neg)
+    if norm_info["normalized"]:
+        # Re-rank ceiling-compliant arms using within-family Borda + z-score to prevent lenient-model swamping
+        ranked.sort(
+            key=lambda a: (
+                0 if a["ceiling_ok"] else 1,
+                round(max(0.0, a["metrics"]["p_quote_dunk"] - max_dunk) + max(0.0, a["metrics"]["p_negative"] - max_neg), 6),
+                -float(a.get("borda_score", 0.0)),
+                -float(a.get("z_composite", 0.0)),
+                -float(a["metrics"]["raw_score"]),
+            )
+        )
+
+    pairwise_finals: dict[str, Any] | None = None
+    if use_pairwise and len(ranked) >= 2 and not guard.cap_reached:
+        top_arms = ranked[: min(pairwise_top_k, len(ranked))]
+        contenders = [
+            {"id": a["arm"], "label": Path(a["file"]).name, "text": arm_texts[a["arm"]]}
+            for a in top_arms
+        ]
+        pairwise_finals = await run_order_swapped_pairwise(
+            contenders,
+            api_key=api_key,
+            guard=guard,
+            judge_models=model_specs,
+            or_preset=or_preset,
+            session_key=f"wt-ab-pw-{args.seed}",
+            title_only=title_only,
+            call_fn=call_fn,
+        )
+        # Promote ceiling-compliant pairwise winner when unambiguous
+        pw_standings = {s["id"]: s for s in pairwise_finals.get("standings") or []}
+        for a in top_arms:
+            if a["arm"] in pw_standings:
+                a["pairwise"] = pw_standings[a["arm"]]
+        top_arms_sorted = sorted(
+            top_arms,
+            key=lambda a: (
+                0 if a["ceiling_ok"] else 1,
+                -float((a.get("pairwise") or {}).get("points", 0.0)),
+                -float(a.get("borda_score", 0.0)),
+                -float(a["metrics"]["raw_score"]),
+            ),
+        )
+        ranked = [*top_arms_sorted, *ranked[len(top_arms) :]]
+
     cache_pct = round((guard.cached_tokens / max(1, guard.prompt_tokens)) * 100, 2)
+    parse_str = f" · Parse: `{guard.parse_ok_rate*100:.1f}%`" if guard.http_completed > 0 else ""
     lines = [
         "# Wind Tunnel Blind A/B Bake-Off",
         "",
-        f"Ceilings: `p_quote_dunk <= {max_dunk:.2%}`, `p_negative <= {max_neg:.2%}` · Spend: `${guard.spent_usd:.4f}` · Cache Hit: `{cache_pct:.1f}%`",
+        f"Ceilings: `p_quote_dunk <= {max_dunk:.2%}`, `p_negative <= {max_neg:.2%}` · Spend: `${guard.spent_usd:.4f}` · Cache Hit: `{cache_pct:.1f}%`{parse_str}",
         "",
-        "| Rank | Arm | File | Dist Index | Raw Score | Stop % | Bookmark % | Dunk % | Neg % | Ceiling |",
-        "| :---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+        "| Rank | Arm | File | Dist Index | Raw Score | Z-Norm | Stop % | Bookmark % | Dunk % | Neg % | Ceiling |",
+        "| :---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
     ]
     for rnk, a in enumerate(ranked, start=1):
         m = a["metrics"]
         ceil_lbl = "PASS" if a["ceiling_ok"] else "FLAGGED"
+        z_str = f"{a.get('z_composite', 0.0):+.2f}" if norm_info["normalized"] else "-"
         lines.append(
             f"| {rnk} | {a['arm']} | `{Path(a['file']).name}` | **{m['distribution_index']:.1f}** | {m['raw_score']:.3f} | "
-            f"{m['stop_rate']*100:.1f}% | {m['p_bookmark']*100:.1f}% | {m['p_quote_dunk']*100:.1f}% | "
+            f"{z_str} | {m['stop_rate']*100:.1f}% | {m['p_bookmark']*100:.1f}% | {m['p_quote_dunk']*100:.1f}% | "
             f"{m['p_negative']*100:.1f}% | {ceil_lbl} |"
         )
+    if pairwise_finals:
+        lines.extend([
+            "",
+            "## Order-Swapped Pairwise Finals",
+            (
+                f"- **Swapped Pairs:** `{pairwise_finals['total_swapped_pairs']}` · "
+                f"**Consistent Wins:** `{pairwise_finals['consistent_wins']}` · "
+                f"**Position-Flip Ties:** `{pairwise_finals['position_flip_ties']}` "
+                f"(`{pairwise_finals['position_flip_rate']*100:.1f}%`)"
+            ),
+            "",
+            "| Arm | File | Wins | Ties | Losses | Points |",
+            "| :--- | :--- | ---: | ---: | ---: | ---: |",
+        ])
+        for st in pairwise_finals["standings"]:
+            lines.append(
+                f"| {st['id']} | `{st['label']}` | {int(st['wins'])} | {int(st['ties'])} | {int(st['losses'])} | {st['points']:.1f} |"
+            )
     print("\n".join(lines))
-    payload = {
+    payload: dict[str, Any] = {
         "mode": "ab",
+        "models": [s.model for s in model_specs],
         "spend_usd": round(guard.spent_usd, 6),
         "cache_hit_pct": cache_pct,
+        "parse_telemetry": {
+            "http_completed": guard.http_completed,
+            "parse_ok": guard.parse_ok,
+            "parse_failed": guard.parse_failed,
+            "parse_ok_rate": guard.parse_ok_rate,
+            "truncated_calls": guard.truncated_calls,
+        },
+        "family_normalization": norm_info,
         "max_dunk": max_dunk,
         "max_neg": max_neg,
         "winner": ranked[0]["file"] if ranked else None,
         "arms": arms,
     }
+    if pairwise_finals is not None:
+        payload["pairwise_finals"] = pairwise_finals
     if args.out_json:
         Path(args.out_json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return payload
@@ -2006,8 +2501,13 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
     staged_mode = str(getattr(args, "staged", "auto") or "auto")
     stage_override = str(getattr(args, "stages", "auto") or "auto")
     preserve_voice = str(getattr(args, "preserve_voice", "auto") or "auto")
+    model_specs = _resolve_model_specs(args)
+    primary_model = model_specs[0].model
+    or_preset = str(getattr(args, "or_preset", "speed_fp8") or "speed_fp8")
+    use_pairwise = bool(getattr(args, "pairwise", False))
 
     cur_text, truncated, orig_chars = _read_draft_text(Path(args.draft), args.max_chars)
+    orig_draft_text = cur_text
     draft_format, targets = resolve_hillclimb_targets(cur_text, args)
     voice_mode = detect_voice_mode(cur_text, preserve_voice=preserve_voice, is_article=bool(args.is_article))
     min_raw = targets["min_raw"]
@@ -2033,7 +2533,8 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
     # Baseline full initial draft on panel0 for apples-to-apples before -> after -> holdout comparisons.
     full_init_txt, full_title_only = stage_eval_text("full", cur_text)
     cur_eval = await evaluate_draft(
-        full_init_txt, panel0, api_key=api_key, guard=guard, model=args.model,
+        full_init_txt, panel0, api_key=api_key, guard=guard, model=primary_model,
+        models=model_specs, or_preset=or_preset,
         archetype_weights=arch_w, algo_weights=algo_w,
         has_media=args.has_media, is_article=args.is_article,
         quoted_text=qtxt, session_key=session_key,
@@ -2061,7 +2562,8 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
             # Re-evaluate champion on this round's matched panel if stage slice or round seed changed.
             if eval_txt != last_eval_txt or round_seed != last_eval_seed:
                 cur_eval = await evaluate_draft(
-                    eval_txt, round_panel, api_key=api_key, guard=guard, model=args.model,
+                    eval_txt, round_panel, api_key=api_key, guard=guard, model=primary_model,
+                    models=model_specs, or_preset=or_preset,
                     archetype_weights=arch_w, algo_weights=algo_w,
                     has_media=args.has_media, is_article=args.is_article,
                     quoted_text=qtxt, session_key=session_key,
@@ -2205,7 +2707,8 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                     break
                 c_eval_txt, c_title_only = stage_eval_text(stage, cand)
                 ce = await evaluate_draft(
-                    c_eval_txt, round_panel, api_key=api_key, guard=guard, model=args.model,
+                    c_eval_txt, round_panel, api_key=api_key, guard=guard, model=primary_model,
+                    models=model_specs, or_preset=or_preset,
                     archetype_weights=arch_w, algo_weights=algo_w,
                     has_media=args.has_media, is_article=args.is_article,
                     quoted_text=qtxt, session_key=session_key,
@@ -2310,7 +2813,8 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
     full_final_txt, _ = stage_eval_text("full", cur_text)
     if (last_eval_txt != full_final_txt or last_eval_seed != args.seed) and not guard.cap_reached:
         cur_eval = await evaluate_draft(
-            full_final_txt, panel0, api_key=api_key, guard=guard, model=args.model,
+            full_final_txt, panel0, api_key=api_key, guard=guard, model=primary_model,
+            models=model_specs, or_preset=or_preset,
             archetype_weights=arch_w, algo_weights=algo_w,
             has_media=args.has_media, is_article=args.is_article,
             quoted_text=qtxt, session_key=session_key,
@@ -2321,7 +2825,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
 
     if args.red_team and last_rt_text != cur_text and not guard.cap_reached:
         last_rt_res = await red_team_audit(
-            cur_text, api_key=api_key, guard=guard, model=args.model, caller=caller, voice_mode=voice_mode
+            cur_text, api_key=api_key, guard=guard, model=primary_model, caller=caller, voice_mode=voice_mode
         )
 
     # Fresh held-out validation panel on unseen persona seeds to catch overfitting / Goodharting.
@@ -2333,7 +2837,8 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
         holdout_seed = args.seed + 100003
         holdout_panel = build_panel(holdout_size, seed=holdout_seed)
         holdout_eval = await evaluate_draft(
-            full_final_txt, holdout_panel, api_key=api_key, guard=guard, model=args.model,
+            full_final_txt, holdout_panel, api_key=api_key, guard=guard, model=primary_model,
+            models=model_specs, or_preset=or_preset,
             archetype_weights=arch_w, algo_weights=algo_w,
             has_media=args.has_media, is_article=args.is_article,
             quoted_text=qtxt, session_key=session_key,
@@ -2359,14 +2864,30 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
             max_goodhart=max_goodhart,
         )
 
+    pairwise_finals: dict[str, Any] | None = None
+    if use_pairwise and cur_text != orig_draft_text and not guard.cap_reached:
+        pairwise_finals = await run_order_swapped_pairwise(
+            [
+                {"id": "baseline", "label": "baseline_draft", "text": orig_draft_text},
+                {"id": "final", "label": "optimized_draft", "text": cur_text},
+            ],
+            api_key=api_key,
+            guard=guard,
+            judge_models=model_specs,
+            or_preset=or_preset,
+            session_key=f"wt-hc-pw-{args.seed}",
+            call_fn=call_fn,
+        )
+
     goodhart_flags = detect_goodhart_flags(cur_text)
     goodhart_ok = max_goodhart is None or len(goodhart_flags) <= max_goodhart
     cache_pct = round((guard.cached_tokens / max(1, guard.prompt_tokens)) * 100, 2)
 
     if args.out:
         Path(args.out).write_text(cur_text, encoding="utf-8")
-    payload = {
+    payload: dict[str, Any] = {
         "mode": "hillclimb",
+        "models": [s.model for s in model_specs],
         "format": draft_format,
         "voice_mode": voice_mode or None,
         "staged": staged_mode,
@@ -2387,6 +2908,14 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
         },
         "spend_usd": round(guard.spent_usd, 6),
         "cache_hit_pct": cache_pct,
+        "parse_telemetry": {
+            "http_completed": guard.http_completed,
+            "parse_ok": guard.parse_ok,
+            "parse_failed": guard.parse_failed,
+            "parse_ok_rate": guard.parse_ok_rate,
+            "truncated_calls": guard.truncated_calls,
+        },
+        "inter_model_disagreement": cur_eval.get("inter_model_disagreement"),
         "truncated": truncated,
         "orig_chars": orig_chars,
         "initial_metrics": initial_metrics,
@@ -2401,6 +2930,8 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
         "history": history,
         "final_text": cur_text,
     }
+    if pairwise_finals is not None:
+        payload["pairwise_finals"] = pairwise_finals
     if args.out_json:
         Path(args.out_json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
     print(format_hillclimb_markdown(payload, cur_eval))
@@ -2452,6 +2983,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     def add_common(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--model", default=DEFAULT_MODEL)
+        sp.add_argument("--models", default=None, help="Comma-separated model specs with optional :weight (e.g. deepseek/...:50,qwen/...:25,google/...:25).")
+        sp.add_argument("--panel", default=None, choices=tuple(sorted(PANEL_PRESETS.keys())), help="Named heterogeneous model panel preset (deepseek | diverse-3 | diverse-4).")
+        sp.add_argument("--or-preset", default="speed_fp8", choices=("speed_fp8", "cheap", "default"), help="OpenRouter routing preset for open-weight shards (default: speed_fp8).")
         sp.add_argument("--panel-size", type=int, default=60)
         sp.add_argument("--budget-usd", type=float, default=0.50)
         sp.add_argument("--seed", type=int, default=20261208)
@@ -2477,11 +3011,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ab.set_defaults(panel_size=50)
     sp_ab.add_argument("--max-dunk", type=float, default=0.08, help="Max quote-dunk ceiling when selecting winner (default: 0.08).")
     sp_ab.add_argument("--max-neg", type=float, default=0.08, help="Max negative-feedback ceiling when selecting winner (default: 0.08).")
+    sp_ab.add_argument("--pairwise", action="store_true", help="Run anonymized order-swapped (A,B)/(B,A) pairwise finals on top contenders.")
+    sp_ab.add_argument("--pairwise-top-k", type=int, default=3, help="Number of top A/B contenders to enter order-swapped pairwise finals (default: 3).")
 
     sp_hc = sub.add_parser("hillclimb", help="Staged iterative optimizer with paired rounds, multi-gate retries, and held-out check.")
     sp_hc.add_argument("draft", help="Path to starting draft file.")
     add_common(sp_hc)
     sp_hc.set_defaults(panel_size=40, budget_usd=0.80, _from_cli=True)
+    sp_hc.add_argument("--pairwise", action="store_true", help="Run order-swapped (A,B)/(B,A) pairwise verification comparing baseline vs optimized draft.")
     sp_hc.add_argument("--staged", default="auto", choices=("auto", "off", "thread", "article"), help="Staged optimization mode (default: auto).")
     sp_hc.add_argument("--stages", default="auto", help="Override stage list (auto | title,hook,body | lead,thread | full).")
     sp_hc.add_argument("--preserve-voice", default="auto", choices=("auto", "on", "off"), help="Preserve literary/essay voice instead of X-thread tables/cards (default: auto).")

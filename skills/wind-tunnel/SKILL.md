@@ -11,7 +11,7 @@ Empirically calibrated social post simulator modeling 3-second scroll attention,
 ## Setup & Guardrails
 
 - Provide `OPENROUTER_API_KEY` in the environment or current working `.env`.
-- Run commands with `uv run --with aiohttp python3 <skill-dir>/scripts/wind_tunnel.py ...` (puts shared draft text first for prefix caching, uses `1` warmup call + shared `session_id` + AIMD concurrency `<= 40` + atomic `--budget-usd` cap, calibrated `--temperature 0.2`, and `--max-chars 16000` with loud truncation warnings).
+- Run commands with `uv run --with aiohttp python3 <skill-dir>/scripts/wind_tunnel.py ...` (defaults to DeepSeek; supports heterogeneous `--panel deepseek|diverse-3|diverse-4` or weighted `--models "deepseek/...:50,qwen/...:25,google/...:25"` sharded by model family with 1-call prefix warmup, OpenRouter multipart `cache_control` for Google/Anthropic, `--or-preset speed_fp8|cheap|default`, AIMD concurrency `<= 40`, HTTP `400`/`404` shard-cached parameter stripping, `finish_reason="length"` auto-retry, and atomic `--budget-usd` cap).
 - Keep personal X analytics CSVs, calibration datasets, and `--profile-out` profiles inside your workspace (`tmp/` or local config), outside this skill directory.
 - Pair cleanly with `/x` and `/react` drafts by chaining repeatable `--gate-cmd` flags (or `--auto-lint` for sibling `<skills-dir>/x/scripts/lint_x.py`; add `--strict-lint` to treat `WARN:` lines as failures) and `--quoted-file <quoted-post.txt>`.
 
@@ -21,9 +21,9 @@ Automatically climb articles (`title -> hook -> body`), threads (`lead -> thread
 
 ```bash
 uv run --with aiohttp python3 <skill-dir>/scripts/wind_tunnel.py hillclimb <draft.md> \
-  --staged auto --max-rounds 3 --patience 2 --panel-size 40 --budget-usd 0.50 \
+  --staged auto --max-rounds 3 --patience 2 --panel-size 40 --panel diverse-3 --budget-usd 0.50 \
   --gate-cmd "python3 <skills-dir>/x/scripts/lint_x.py --mode article" --strict-lint \
-  --red-team --out <winning_draft.md> --out-json <hc.json>
+  --red-team --pairwise --out <winning_draft.md> --out-json <hc.json>
 ```
 
 - **Calibrated "super good" format defaults** (override any `--min-*`/`--max-*` flag explicitly; pass `0` on `--min-raw`/`--min-copy-link` or `-1` on `--max-goodhart` to disable):
@@ -31,35 +31,36 @@ uv run --with aiohttp python3 <skill-dir>/scripts/wind_tunnel.py hillclimb <draf
   - `thread`: same ceilings & holdout (`40`), raised conversion floor (`min_raw >= 20.5`, `min_bm >= 0.70`, `min_copy_link >= 0.38`)
 - **Slice-and-stitch locking & wrapper hygiene:** `title`, `hook`, `lead`, and `thread` stages mutate and evaluate only the active slice, stitching deterministically back onto locked sections while automatically preserving YAML frontmatter, trailing `## Story/Post brief` notes, and `## Post N` thread blocks (normalizing wrappers for `lint_x` while passing full files to OPSEC gates).
 - **Editorial voice preservation (`--preserve-voice auto|on|off`):** Auto-activates on `type: story|essay` frontmatter, footnote citations (`[^1]`), or `## Sources`, protecting literary narrative cadence, citations, and quiet endings from generic X-thread tables or defensive Q&A cards.
-- **Multi-gate retry + paired A/B + anti-Goodhart hygiene:** Repeatable `--gate-cmd` feeds exact linter/OPSEC/taste failures back into a corrective retry if `0` candidates survive, blocks template-convergence clichés (`max_goodhart = 0`), evaluates champion and candidates on identical matched round panels, and validates the final winner on `40` unseen persona seeds (`goodhart_gap`).
+- **Multi-gate retry + paired A/B + anti-Goodhart + pairwise verification:** Repeatable `--gate-cmd` feeds exact linter/OPSEC/taste failures back into a corrective retry if `0` candidates survive, blocks template-convergence clichés (`max_goodhart = 0`), evaluates champion and candidates on identical matched round panels, validates the final winner on `40` unseen persona seeds (`goodhart_gap`), and optionally runs `--pairwise` order-swapped `(A,B)/(B,A)` verification against baseline.
 
-**Done when:** `--out` holds the winning gate-clean draft, `final_metrics` and `holdout_metrics` pass all format targets (with `0` Goodhart flags and `<= --max-vuln` red-team claims), and `hc.json` logs round deltas, drop reasons, cache hit %, and USD spend.
+**Done when:** `--out` holds the winning gate-clean draft, `final_metrics` and `holdout_metrics` pass all format targets (with `0` Goodhart flags and `<= --max-vuln` red-team claims), and `hc.json` logs round deltas, `inter_model_disagreement`, honest `parse_telemetry`, cache hit %, and USD spend.
 
-## 2. `diagnose` — Stratified Audience & Trigger Audit
+## 2. `diagnose` — Stratified Audience, Multi-Model Disagreement & Trigger Audit
 
-Run a stratified panel across 10 realistic reader archetypes (2-second mobile scrollers through ML eval skeptics and anti-hype reply-guys):
+Run a stratified panel across 10 realistic reader archetypes (single DeepSeek default or multi-family `--panel diverse-3` to surface per-family means, `raw_score_spread`, and `max_disagreement_metric`):
 
 ```bash
 uv run --with aiohttp python3 <skill-dir>/scripts/wind_tunnel.py diagnose <draft.md> \
-  --panel-size 100 --budget-usd 0.40 --out-json <diag.json>
+  --panel-size 60 --panel diverse-3 --budget-usd 0.40 --out-json <diag.json>
 ```
 
 Add `--has-media`, `--is-article`, `--title-only`, `--quoted-file <quoted.txt>`, or `--profile <profile.json>` when applicable.
 
-**Done when:** `raw_score`, `Distribution Index`, `stop_rate`, `p_bookmark`, `p_share_copy_link`, `p_quote_dunk`, `p_negative`, scroll triggers, and verbatim skeptical dunks are inspected.
+**Done when:** `raw_score`, `Distribution Index`, `stop_rate`, `p_bookmark`, `p_share_copy_link`, `p_quote_dunk`, `p_negative`, `inter_model_disagreement`, `parse_telemetry`, scroll triggers, and verbatim skeptical dunks are inspected.
 
-## 3. `ab` — Matched Blind Variant Bake-Off
+## 3. `ab` — Matched Blind Variant Bake-Off + Order-Swapped Pairwise Finals
 
-Evaluate 2+ manually authored hooks or drafts against the exact same deterministic persona panel (preserves `per_archetype` and `sample_dunks_and_replies` per arm; winner selection enforces `--max-dunk` and `--max-neg` ceilings):
+Evaluate 2+ manually authored hooks or drafts against the exact same deterministic persona panel. With `--panel diverse-3` (or multi-model `--models`), arms are normalized via within-family z-score & Borda ranking so a lenient model family cannot swamp a strict one. Add `--pairwise` (`--pairwise-top-k 3`) to run anonymized **order-swapped `(A,B)` + `(B,A)`** head-to-head finals that convert position-bias flips into ties (`position_flip_rate`):
 
 ```bash
 uv run --with aiohttp python3 <skill-dir>/scripts/wind_tunnel.py ab <variant_a.md> <variant_b.md> [<variant_c.md>] \
-  --panel-size 50 --budget-usd 0.50 --max-dunk 0.05 --max-neg 0.05 --out-json <ab.json>
+  --panel-size 45 --panel diverse-3 --pairwise --budget-usd 0.50 \
+  --max-dunk 0.05 --max-neg 0.05 --out-json <ab.json>
 ```
 
 Add `--title-only` when comparing bare headlines without a body stub.
 
-**Done when:** variants are ranked by `raw_score` within `--max-dunk` / `--max-neg` ceilings with matched deltas and cache telemetry.
+**Done when:** variants are ranked within `--max-dunk` / `--max-neg` ceilings with per-family z-scores, `pairwise_finals` (`consistent_wins` vs `position_flip_ties`), and cache/parse telemetry.
 
 ## 4. `calibrate` — Tune Weights to Your Own Audience
 

@@ -18,6 +18,7 @@ import pytest
 
 REX_DIR = Path(__file__).resolve().parents[1]
 OSC_SCRIPT = REX_DIR / "rex-osc-status"
+BUS_SCRIPT = REX_DIR / "rex-bus"
 SPAWN_SCRIPT = REX_DIR / "rex-spawn-track"
 PING_SCRIPT = REX_DIR / "rex-ping-chief"
 BRIDGE_SCRIPT = REX_DIR / "rex-chief-bridge"
@@ -36,6 +37,7 @@ def _load_script(name: str, path: Path) -> ModuleType:
 
 
 osc_mod = _load_script("rex_osc_status", OSC_SCRIPT)
+bus_mod = _load_script("rex_bus", BUS_SCRIPT)
 spawn_mod = _load_script("rex_spawn_track", SPAWN_SCRIPT)
 ping_mod = _load_script("rex_ping_chief", PING_SCRIPT)
 bridge_mod = _load_script("rex_chief_bridge", BRIDGE_SCRIPT)
@@ -718,7 +720,7 @@ def test_mode_b_focused_tab_suppression_and_10s_escalation(tmp_path: Path) -> No
     eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "working"))
     assert "block:w2" not in eng.escalations
 
-    # Unfocused w2 stuck blocked >= 10s -> escalates with inline capture tail!
+    # Unfocused w2 stuck blocked >= 10s -> stores tail in bus.db and injects ONLY 1-line doorbell!
     now[0] += 20.0
     client.states["block:w2"] = "blocked"
     client.msgs["block:w2"] = "Allow Bash?"
@@ -730,8 +732,14 @@ def test_mode_b_focused_tab_suppression_and_10s_escalation(tmp_path: Path) -> No
     eng.maybe_flush()
     assert len(client.deliveries) == 1
     alert = client.deliveries[0][2]
-    assert alert.startswith("[rex-alert] work/PROJ-2 (block:w2) stuck in blocked")
-    assert "Permission prompt: Allow Bash? (y/n)" in alert
+    assert alert == "[rex-bus #1 PROJ-2:blocked] Allow Bash? (run: rex-bus read 1)"
+    assert "\n" not in alert
+    assert "Permission prompt: Allow Bash? (y/n)" not in alert
+    stored = bus_mod.read_message(1, db_path=eng.bus_db_path)
+    assert stored is not None
+    assert stored["from_agent"] == "PROJ-2"
+    assert stored["state"] == "blocked"
+    assert "Permission prompt: Allow Bash? (y/n)" in stored["body"]
 
 
 def test_mode_b_ping_chief_and_busy_spool(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -740,22 +748,27 @@ def test_mode_b_ping_chief_and_busy_spool(monkeypatch: pytest.MonkeyPatch, tmp_p
     monkeypatch.setattr(ping_mod, "_rex_run", lambda args, timeout=10: sent.append(args))
     monkeypatch.setattr(ping_mod.time, "sleep", lambda _s: None)
 
-    # Chief idle -> direct delivery
+    # Chief idle -> writes to bus.db and delivers 1-line doorbell directly
     monkeypatch.setattr(ping_mod, "_chief_state", lambda _s, _b: "idle")
-    res_ok = ping_mod.send_or_queue_ping("Deploy passed\nready", sender="PROJ-7", queue_path=tmp_path / "ping.jsonl")
+    spool = tmp_path / "ping.jsonl"
+    res_ok = ping_mod.send_or_queue_ping("Deploy passed\nready", sender="PROJ-7", queue_path=spool, osc_tty="/nonexistent/tty")
     assert res_ok["status"] == "delivered"
-    assert res_ok["text"] == "[rex-ping] PROJ-7: Deploy passed ready"
+    assert res_ok["bus_id"] == 1
+    assert res_ok["text"] == "[rex-bus #1 PROJ-7:info] Deploy passed ready (run: rex-bus read 1)"
     assert sent == [
-        ["send", "-s", "session:1", "-b", "block:chief", "[rex-ping] PROJ-7: Deploy passed ready"],
+        ["send", "-s", "session:1", "-b", "block:chief", "[rex-bus #1 PROJ-7:info] Deploy passed ready (run: rex-bus read 1)"],
         ["send-key", "-s", "session:1", "-b", "block:chief", "enter"],
     ]
+    saved_ok = bus_mod.read_message(1, db_path=tmp_path / "bus.db")
+    assert saved_ok is not None
+    assert saved_ok["body"] == "Deploy passed\nready"
 
-    # Chief busy (working) -> queued to ping_queue.jsonl, drained & delivered by bridge when Chief settles
+    # Chief busy (working) -> stores in bus.db and queues to ping_queue.jsonl; bridge reuses bus#2 when Chief settles
     sent.clear()
-    spool = tmp_path / "ping.jsonl"
     monkeypatch.setattr(ping_mod, "_chief_state", lambda _s, _b: "working")
-    res_q = ping_mod.send_or_queue_ping("DB migrated", sender="PROJ-8", queue_path=spool)
+    res_q = ping_mod.send_or_queue_ping("DB migrated", sender="PROJ-8", state="done", queue_path=spool, osc_tty="/nonexistent/tty")
     assert res_q["status"] == "queued"
+    assert res_q["bus_id"] == 2
     assert sent == []
 
     now = [300.0]
@@ -765,6 +778,7 @@ def test_mode_b_ping_chief_and_busy_spool(monkeypatch: pytest.MonkeyPatch, tmp_p
         client=client,
         inbox_path=tmp_path / "inbox.jsonl",
         ping_queue_path=spool,
+        bus_db_path=tmp_path / "bus.db",
         clock=lambda: now[0],
     )
     eng.refresh_topology(seed_states=True)
@@ -776,8 +790,9 @@ def test_mode_b_ping_chief_and_busy_spool(monkeypatch: pytest.MonkeyPatch, tmp_p
     now[0] += 2.0
     eng.maybe_flush()
     assert len(client.deliveries) == 1
-    assert client.deliveries[0][2] == "[rex-ping] PROJ-8: DB migrated"
+    assert client.deliveries[0][2] == "[rex-bus #2 PROJ-8:done] DB migrated (run: rex-bus read 2)"
     assert spool.read_text(encoding="utf-8") == ""
+    assert bus_mod.get_stats(db_path=tmp_path / "bus.db")["total"] == 2
 
     # Verify rex-spawn-track --notify-chief wires rex-ping-chief in wrapper
     calls: list[list[str]] = []
@@ -828,8 +843,12 @@ def test_mode_b_self_loop_child_exit_and_alert_busy_batch(monkeypatch: pytest.Mo
     eng.maybe_flush()
     assert len(client.deliveries) == 1
     batch = client.deliveries[0][2]
-    assert "[rex-alert] work/PROJ-1 (block:w1) stuck in error" in batch
-    assert "[rex-alert] work/PROJ-2 (block:w2) stuck in blocked" in batch
+    assert "[rex-bus #1 PROJ-1:error] exit status 2 (run: rex-bus read 1)" in batch
+    assert "[rex-bus #2 PROJ-2:blocked] Auth needed (run: rex-bus read 2)" in batch
+    assert "AssertionError: expected 1" not in batch
+    assert "Password required" not in batch
+    assert "AssertionError: expected 1" in (bus_mod.read_message(1, db_path=eng.bus_db_path) or {})["body"]
+    assert "Password required" in (bus_mod.read_message(2, db_path=eng.bus_db_path) or {})["body"]
 
     # CLI inbox subcommand smoke check
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))

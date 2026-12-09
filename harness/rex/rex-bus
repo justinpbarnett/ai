@@ -1,0 +1,637 @@
+#!/usr/bin/env python3
+"""Local A2A-shaped SQLite WAL mailbox and 1-line doorbell bus for Glass-Box Rex."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+VALID_STATES: tuple[str, ...] = ("working", "done", "blocked", "error", "info", "steer")
+VALID_STATE_SET: frozenset[str] = frozenset(VALID_STATES)
+SUMMARY_MAX = 140
+DOORBELL_SUMMARY_MAX = 120
+BUS_ID_RE = re.compile(r"(?:\brex-bus\s*#|\bbus#)(\d+)\b", re.IGNORECASE)
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    from_agent TEXT NOT NULL,
+    to_agent TEXT NOT NULL,
+    task_id TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    artifacts_json TEXT NOT NULL DEFAULT '[]',
+    needs_decision TEXT NOT NULL DEFAULT '',
+    reply_to INTEGER,
+    read_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_messages_to_read ON messages (to_agent, read_at, id);
+CREATE INDEX IF NOT EXISTS idx_messages_reply ON messages (reply_to);
+CREATE INDEX IF NOT EXISTS idx_messages_task ON messages (task_id);
+CREATE TABLE IF NOT EXISTS doorbell_deliveries (
+    message_id INTEGER PRIMARY KEY,
+    sent_at TEXT NOT NULL
+);
+"""
+
+
+def _utc_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _norm_line(raw: str) -> str:
+    return " ".join(str(raw).split())
+
+
+def clamp_summary(raw: str, limit: int = SUMMARY_MAX) -> str:
+    """Normalize whitespace and clamp a 1-line summary to at most `limit` characters."""
+    clean = _norm_line(raw)
+    if not clean:
+        return ""
+    if len(clean) <= limit:
+        return clean
+    return clean[: max(1, limit - 1)].rstrip() + "…"
+
+
+def extract_bus_id(text: str) -> int | None:
+    """Extract a `bus#<id>` or `rex-bus #<id>` reference from text if present."""
+    match = BUS_ID_RE.search(text or "")
+    return int(match.group(1)) if match else None
+
+
+def format_doorbell(
+    msg_id: int,
+    from_agent: str,
+    state: str,
+    summary: str,
+    *,
+    max_summary: int = DOORBELL_SUMMARY_MAX,
+) -> str:
+    """Format a guaranteed single-line doorbell pointer for PTY injection."""
+    clean_from = _norm_line(from_agent) or "track"
+    clean_state = _norm_line(state) or "info"
+    short = clamp_summary(summary, limit=max_summary) or "-"
+    return f"[rex-bus #{int(msg_id)} {clean_from}:{clean_state}] {short} (run: rex-bus read {int(msg_id)})"
+
+
+def default_db_path() -> Path:
+    """Return the active SQLite mailbox path (`$REX_BUS_DB` or `~/.local/state/rex/bus.db`)."""
+    override = os.environ.get("REX_BUS_DB", "").strip()
+    if override:
+        return Path(override).expanduser()
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(base) / "rex" / "bus.db"
+
+
+def _rex_bin() -> str:
+    found = shutil.which("rex")
+    if found:
+        return found
+    mac_bundled = (
+        Path.home()
+        / "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+    )
+    return str(mac_bundled) if mac_bundled.exists() else "rex"
+
+
+def detect_agent_name(*, cwd_hint: str | None = None) -> str:
+    """Auto-detect sender/recipient label from `$REX_TRACK_NAME`, active Rex tab, or cwd."""
+    for env_key in ("REX_TRACK_NAME", "REX_PING_FROM"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
+    caller_block = os.environ.get("REX_BLOCK", "").strip()
+    if caller_block:
+        with contextlib.suppress(Exception):
+            proc = subprocess.run(
+                [_rex_bin(), "ls", "--json"],
+                text=True,
+                capture_output=True,
+                timeout=3,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                sessions = json.loads(proc.stdout).get("sessions") or []
+                for sess in sessions:
+                    sid = str(sess.get("session_id") or "")
+                    if not sid:
+                        continue
+                    inspect = subprocess.run(
+                        [_rex_bin(), "session", "inspect", sid, "--json"],
+                        text=True,
+                        capture_output=True,
+                        timeout=3,
+                        check=False,
+                    )
+                    if inspect.returncode != 0 or not inspect.stdout.strip():
+                        continue
+                    view = json.loads(inspect.stdout)
+                    for win in view.get("windows") or []:
+                        for layer in win.get("layers") or []:
+                            for blk in layer.get("blocks") or []:
+                                if str(blk.get("block_id") or "") == caller_block:
+                                    label = str(win.get("label") or "").strip()
+                                    if label:
+                                        return label
+    if cwd_hint:
+        name = Path(cwd_hint).name
+        if name:
+            return name
+    return Path.cwd().name or "agent"
+
+
+def _connect(db_path: Path | None = None) -> sqlite3.Connection:
+    path = Path(db_path) if db_path is not None else default_db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000")
+    for attempt in range(5):
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.executescript(SCHEMA_SQL)
+            break
+        except sqlite3.OperationalError as exc:
+            if "locked" in str(exc).lower() and attempt < 4:
+                time.sleep(0.05 * (attempt + 1))
+                continue
+            conn.close()
+            raise
+    return conn
+
+
+def init_db(db_path: Path | None = None) -> Path:
+    """Ensure the SQLite WAL mailbox exists and is initialized."""
+    path = Path(db_path) if db_path is not None else default_db_path()
+    with contextlib.closing(_connect(path)):
+        pass
+    return path
+
+
+def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    raw_artifacts = str(row["artifacts_json"] or "[]")
+    try:
+        parsed_artifacts = json.loads(raw_artifacts)
+        if not isinstance(parsed_artifacts, list):
+            parsed_artifacts = []
+    except json.JSONDecodeError:
+        parsed_artifacts = []
+    return {
+        "id": int(row["id"]),
+        "ts": str(row["ts"]),
+        "from_agent": str(row["from_agent"]),
+        "to_agent": str(row["to_agent"]),
+        "task_id": str(row["task_id"] or ""),
+        "state": str(row["state"]),
+        "summary": str(row["summary"]),
+        "body": str(row["body"] or ""),
+        "artifacts": parsed_artifacts,
+        "artifacts_json": raw_artifacts,
+        "needs_decision": str(row["needs_decision"] or ""),
+        "reply_to": int(row["reply_to"]) if row["reply_to"] is not None else None,
+        "read_at": str(row["read_at"]) if row["read_at"] is not None else None,
+    }
+
+
+def send_message(
+    *,
+    to_agent: str,
+    summary: str,
+    state: str = "info",
+    from_agent: str | None = None,
+    task_id: str = "",
+    body: str = "",
+    artifacts: list[str] | None = None,
+    needs_decision: str = "",
+    reply_to: int | None = None,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Insert a structured A2A-shaped envelope into the SQLite WAL bus."""
+    clean_to = _norm_line(to_agent)
+    if not clean_to:
+        raise ValueError("--to must not be empty.")
+    if state not in VALID_STATE_SET:
+        raise ValueError(f"Unsupported state: {state!r} (expected one of {', '.join(VALID_STATES)})")
+    clean_summary = clamp_summary(summary, limit=SUMMARY_MAX)
+    if not clean_summary:
+        raise ValueError("--summary must not be empty.")
+    clean_from = _norm_line(from_agent) if from_agent else detect_agent_name()
+    clean_from = clean_from or "agent"
+    clean_task = _norm_line(task_id)
+    clean_decision = str(needs_decision or "").strip()
+    clean_artifacts = [str(ref).strip() for ref in (artifacts or []) if str(ref).strip()]
+    artifacts_json = json.dumps(clean_artifacts)
+    ts = _utc_now()
+
+    with contextlib.closing(_connect(db_path)) as conn:
+        with conn:
+            cur = conn.execute(
+                """
+                INSERT INTO messages (
+                    ts, from_agent, to_agent, task_id, state, summary,
+                    body, artifacts_json, needs_decision, reply_to, read_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                """,
+                (
+                    ts,
+                    clean_from,
+                    clean_to,
+                    clean_task,
+                    state,
+                    clean_summary,
+                    str(body or ""),
+                    artifacts_json,
+                    clean_decision,
+                    int(reply_to) if reply_to is not None else None,
+                ),
+            )
+            msg_id = int(cur.lastrowid or 0)
+        row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
+        assert row is not None
+        return _row_to_dict(row)
+
+
+def read_message(
+    msg_id: int,
+    *,
+    mark_read: bool = False,
+    db_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Fetch a single message by ID, optionally marking it read."""
+    with contextlib.closing(_connect(db_path)) as conn:
+        row = conn.execute("SELECT * FROM messages WHERE id = ?", (int(msg_id),)).fetchone()
+        if row is None:
+            return None
+        if mark_read and row["read_at"] is None:
+            now = _utc_now()
+            with conn:
+                conn.execute("UPDATE messages SET read_at = ? WHERE id = ? AND read_at IS NULL", (now, int(msg_id)))
+            row = conn.execute("SELECT * FROM messages WHERE id = ?", (int(msg_id),)).fetchone()
+            assert row is not None
+        return _row_to_dict(row)
+
+
+def list_inbox(
+    *,
+    for_agent: str | None = None,
+    unread: bool = False,
+    mark_read: bool = False,
+    limit: int = 50,
+    db_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """List inbox messages (including `broadcast` when `--for` is set), optionally marking read."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    if for_agent and for_agent.strip():
+        clauses.append("(LOWER(to_agent) = LOWER(?) OR LOWER(to_agent) = 'broadcast')")
+        params.append(for_agent.strip())
+    if unread:
+        clauses.append("read_at IS NULL")
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    lim = max(1, int(limit))
+
+    with contextlib.closing(_connect(db_path)) as conn:
+        rows = conn.execute(
+            f"SELECT * FROM messages {where_sql} ORDER BY id DESC LIMIT ?",
+            (*params, lim),
+        ).fetchall()
+        rows.reverse()
+        messages = [_row_to_dict(r) for r in rows]
+        if mark_read and messages:
+            unread_ids = [m["id"] for m in messages if m["read_at"] is None]
+            if unread_ids:
+                now = _utc_now()
+                placeholders = ",".join("?" for _ in unread_ids)
+                with conn:
+                    conn.execute(
+                        f"UPDATE messages SET read_at = ? WHERE read_at IS NULL AND id IN ({placeholders})",
+                        (now, *unread_ids),
+                    )
+                for msg in messages:
+                    if msg["read_at"] is None:
+                        msg["read_at"] = now
+        return messages
+
+
+def get_thread(msg_id: int, *, db_path: Path | None = None) -> list[dict[str, Any]]:
+    """Return the full root-to-leaves reply chain containing `msg_id` in chronological order."""
+    with contextlib.closing(_connect(db_path)) as conn:
+        start = conn.execute("SELECT * FROM messages WHERE id = ?", (int(msg_id),)).fetchone()
+        if start is None:
+            return []
+
+        # Walk up reply_to pointers to find the thread root (cycle-safe).
+        root_row = start
+        visited_up: set[int] = {int(root_row["id"])}
+        while root_row["reply_to"] is not None:
+            parent_id = int(root_row["reply_to"])
+            if parent_id in visited_up:
+                break
+            parent = conn.execute("SELECT * FROM messages WHERE id = ?", (parent_id,)).fetchone()
+            if parent is None:
+                break
+            visited_up.add(parent_id)
+            root_row = parent
+
+        # BFS downward from root_row to collect all messages in the thread.
+        collected: dict[int, sqlite3.Row] = {int(root_row["id"]): root_row}
+        frontier: list[int] = [int(root_row["id"])]
+        while frontier:
+            placeholders = ",".join("?" for _ in frontier)
+            children = conn.execute(
+                f"SELECT * FROM messages WHERE reply_to IN ({placeholders}) ORDER BY id ASC",
+                frontier,
+            ).fetchall()
+            next_frontier: list[int] = []
+            for child in children:
+                cid = int(child["id"])
+                if cid not in collected:
+                    collected[cid] = child
+                    next_frontier.append(cid)
+            frontier = next_frontier
+
+        return [_row_to_dict(collected[mid]) for mid in sorted(collected)]
+
+
+def get_stats(*, db_path: Path | None = None) -> dict[str, Any]:
+    """Return total and unread message counts grouped by recipient and state."""
+    path = Path(db_path) if db_path is not None else default_db_path()
+    with contextlib.closing(_connect(path)) as conn:
+        rows = conn.execute(
+            """
+            SELECT to_agent, state, COUNT(*) AS total,
+                   SUM(CASE WHEN read_at IS NULL THEN 1 ELSE 0 END) AS unread
+            FROM messages
+            GROUP BY to_agent, state
+            """
+        ).fetchall()
+
+    total = 0
+    unread = 0
+    by_recipient: dict[str, dict[str, int]] = {}
+    by_state: dict[str, dict[str, int]] = {}
+    for row in rows:
+        to_agent = str(row["to_agent"])
+        state = str(row["state"])
+        cnt = int(row["total"] or 0)
+        unr = int(row["unread"] or 0)
+        total += cnt
+        unread += unr
+        rec_bucket = by_recipient.setdefault(to_agent, {"total": 0, "unread": 0})
+        rec_bucket["total"] += cnt
+        rec_bucket["unread"] += unr
+        st_bucket = by_state.setdefault(state, {"total": 0, "unread": 0})
+        st_bucket["total"] += cnt
+        st_bucket["unread"] += unr
+
+    return {
+        "db_path": str(path),
+        "total": total,
+        "unread": unread,
+        "by_recipient": dict(sorted(by_recipient.items())),
+        "by_state": dict(sorted(by_state.items())),
+    }
+
+
+def mark_doorbell_sent(msg_id: int, *, db_path: Path | None = None) -> bool:
+    """Record doorbell delivery for `msg_id`; returns True if newly claimed, False if already sent."""
+    with contextlib.closing(_connect(db_path)) as conn:
+        with conn:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO doorbell_deliveries (message_id, sent_at) VALUES (?, ?)",
+                (int(msg_id), _utc_now()),
+            )
+            return cur.rowcount > 0
+
+
+def is_doorbell_sent(msg_id: int, *, db_path: Path | None = None) -> bool:
+    """Return True if a doorbell has already been delivered for `msg_id`."""
+    with contextlib.closing(_connect(db_path)) as conn:
+        row = conn.execute(
+            "SELECT 1 FROM doorbell_deliveries WHERE message_id = ?",
+            (int(msg_id),),
+        ).fetchone()
+        return row is not None
+
+
+def handle_hook_stdin(
+    *,
+    for_agent: str | None = None,
+    raw_stdin: str = "",
+    db_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Claude Code `UserPromptSubmit` hook helper: check unread messages, mark read, emit compact context."""
+    payload: dict[str, Any] = {}
+    stripped = raw_stdin.strip()
+    if stripped:
+        with contextlib.suppress(json.JSONDecodeError):
+            loaded = json.loads(stripped)
+            if isinstance(loaded, dict):
+                payload = loaded
+
+    event_name = str(payload.get("hook_event_name") or payload.get("hookEventName") or "UserPromptSubmit")
+    cwd_hint = str(payload.get("cwd") or "").strip() or None
+    target = (
+        (for_agent or "").strip()
+        or str(payload.get("agent") or "").strip()
+        or detect_agent_name(cwd_hint=cwd_hint)
+    )
+    unread_msgs = list_inbox(for_agent=target, unread=True, mark_read=True, limit=20, db_path=db_path)
+    if not unread_msgs:
+        return None
+
+    lines = [f"Unread rex-bus messages for {target} ({len(unread_msgs)}):"]
+    for msg in unread_msgs:
+        line = f"- [rex-bus #{msg['id']} {msg['from_agent']}:{msg['state']}] {msg['summary']}"
+        if msg["needs_decision"]:
+            line += f" | decision: {clamp_summary(msg['needs_decision'], 100)}"
+        if msg["body"] or msg["artifacts"]:
+            line += f" (run: rex-bus read {msg['id']})"
+        lines.append(line)
+
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": event_name,
+            "additionalContext": "\n".join(lines),
+        }
+    }
+
+
+def _format_message_human(msg: dict[str, Any]) -> str:
+    status_tag = f"read {msg['read_at']}" if msg["read_at"] else "unread"
+    out = [f"#{msg['id']} [{msg['state']}] {msg['from_agent']} -> {msg['to_agent']}  ({msg['ts']}, {status_tag})"]
+    meta_parts: list[str] = []
+    if msg["task_id"]:
+        meta_parts.append(f"Task: {msg['task_id']}")
+    if msg["reply_to"] is not None:
+        meta_parts.append(f"Reply-To: #{msg['reply_to']}")
+    if meta_parts:
+        out.append("  ".join(meta_parts))
+    out.append(f"Summary: {msg['summary']}")
+    if msg["needs_decision"]:
+        out.append(f"Needs Decision: {msg['needs_decision']}")
+    if msg["artifacts"]:
+        out.append("Artifacts:")
+        for ref in msg["artifacts"]:
+            out.append(f"  - {ref}")
+    if msg["body"]:
+        out.append("---")
+        out.append(msg["body"])
+    return "\n".join(out)
+
+
+def _format_inbox_row(msg: dict[str, Any]) -> str:
+    tag = "READ" if msg["read_at"] else "UNREAD"
+    reply_part = f" (re:#{msg['reply_to']})" if msg["reply_to"] is not None else ""
+    dec_part = " [DECISION]" if msg["needs_decision"] else ""
+    return (
+        f"#{msg['id']} [{tag}] [{msg['state']}] {msg['from_agent']} -> {msg['to_agent']}{reply_part}{dec_part}: "
+        f"{msg['summary']}"
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Local SQLite WAL mailbox for Glass-Box Rex agents.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_send = sub.add_parser("send", help="Send a structured message to an agent or broadcast.")
+    p_send.add_argument("--to", dest="to_agent", required=True, help="Recipient agent (chief, track name, or broadcast).")
+    p_send.add_argument("--state", choices=VALID_STATES, default="info", help="Envelope state.")
+    p_send.add_argument("--summary", required=True, help="Short 1-line summary (<=140 chars).")
+    body_grp = p_send.add_mutually_exclusive_group()
+    body_grp.add_argument("--body", default="", help="Full message body (text/markdown).")
+    body_grp.add_argument("--body-file", type=Path, help="Read full body from file.")
+    body_grp.add_argument("--stdin", action="store_true", help="Read full body from stdin.")
+    p_send.add_argument("--artifact", action="append", default=[], help="Artifact ref (path, URL, commit). Repeatable.")
+    p_send.add_argument("--needs-decision", default="", help="Explicit decision prompt if human/Chief input is needed.")
+    p_send.add_argument("--task-id", default="", help="Task/ticket/track identifier.")
+    p_send.add_argument("--reply-to", type=int, default=None, help="Parent message ID for threading.")
+    p_send.add_argument("--from", dest="from_agent", default=None, help="Sender label (auto-detected if omitted).")
+    p_send.add_argument("--json", action="store_true", help="Emit JSON envelope.")
+
+    p_read = sub.add_parser("read", help="Read a full message envelope by ID.")
+    p_read.add_argument("id", type=int, help="Message ID.")
+    p_read.add_argument("--mark-read", action="store_true", help="Mark message as read.")
+    p_read.add_argument("--json", action="store_true", help="Emit JSON envelope.")
+
+    p_inbox = sub.add_parser("inbox", help="List inbox messages (includes broadcast when --for is set).")
+    p_inbox.add_argument("--for", dest="for_agent", default=None, help="Recipient filter (includes broadcast).")
+    p_inbox.add_argument("--unread", action="store_true", help="Only unread messages.")
+    p_inbox.add_argument("--mark-read", action="store_true", help="Mark returned messages as read.")
+    p_inbox.add_argument("--limit", type=int, default=50, help="Max messages to return (default 50).")
+    p_inbox.add_argument("--json", action="store_true", help="Emit JSON array.")
+
+    p_thread = sub.add_parser("thread", help="Show full parent + reply thread containing ID.")
+    p_thread.add_argument("id", type=int, help="Any message ID in the thread.")
+    p_thread.add_argument("--json", action="store_true", help="Emit JSON array.")
+
+    p_hook = sub.add_parser("hook-stdin", help="Claude Code UserPromptSubmit hook helper.")
+    p_hook.add_argument("--for", dest="for_agent", default=None, help="Override recipient label.")
+
+    p_stats = sub.add_parser("stats", help="Show unread/total counts by recipient and state.")
+    p_stats.add_argument("--json", action="store_true", help="Emit JSON stats.")
+
+    args = parser.parse_args(argv)
+
+    if args.cmd == "send":
+        body = args.body
+        if args.body_file is not None:
+            body = args.body_file.read_text(encoding="utf-8")
+        elif args.stdin:
+            body = sys.stdin.read()
+        msg = send_message(
+            to_agent=args.to_agent,
+            summary=args.summary,
+            state=args.state,
+            from_agent=args.from_agent,
+            task_id=args.task_id,
+            body=body,
+            artifacts=args.artifact,
+            needs_decision=args.needs_decision,
+            reply_to=args.reply_to,
+        )
+        if args.json:
+            print(json.dumps(msg, indent=2))
+        else:
+            print(f"sent #{msg['id']} [{msg['state']}] {msg['from_agent']} -> {msg['to_agent']}: {msg['summary']}")
+        return 0
+
+    if args.cmd == "read":
+        msg = read_message(args.id, mark_read=args.mark_read)
+        if msg is None:
+            print(f"Message #{args.id} not found.", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(msg, indent=2))
+        else:
+            print(_format_message_human(msg))
+        return 0
+
+    if args.cmd == "inbox":
+        items = list_inbox(
+            for_agent=args.for_agent,
+            unread=args.unread,
+            mark_read=args.mark_read,
+            limit=args.limit,
+        )
+        if args.json:
+            print(json.dumps(items, indent=2))
+        elif not items:
+            print("No unread messages." if args.unread else "Inbox empty.")
+        else:
+            for item in items:
+                print(_format_inbox_row(item))
+        return 0
+
+    if args.cmd == "thread":
+        items = get_thread(args.id)
+        if not items:
+            print(f"Message #{args.id} not found.", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(items, indent=2))
+        else:
+            for idx, item in enumerate(items):
+                if idx:
+                    print()
+                print(_format_message_human(item))
+        return 0
+
+    if args.cmd == "hook-stdin":
+        raw = "" if sys.stdin.isatty() else sys.stdin.read()
+        out = handle_hook_stdin(for_agent=args.for_agent, raw_stdin=raw)
+        if out is not None:
+            print(json.dumps(out))
+        return 0
+
+    stats = get_stats()
+    if args.json:
+        print(json.dumps(stats, indent=2))
+    else:
+        print(f"rex-bus ({stats['db_path']}): total={stats['total']} unread={stats['unread']}")
+        if stats["by_recipient"]:
+            print("By recipient:")
+            for name, counts in stats["by_recipient"].items():
+                print(f"  {name}: total={counts['total']} unread={counts['unread']}")
+        if stats["by_state"]:
+            print("By state:")
+            for st, counts in stats["by_state"].items():
+                print(f"  {st}: total={counts['total']} unread={counts['unread']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

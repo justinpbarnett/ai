@@ -7,6 +7,8 @@ import argparse
 import contextlib
 import dataclasses
 import fcntl
+import importlib.machinery
+import importlib.util
 import json
 import logging
 import logging.handlers
@@ -20,7 +22,29 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import ModuleType
 from typing import Any
+
+_BUS_MOD: ModuleType | None = None
+
+
+def _bus() -> ModuleType:
+    global _BUS_MOD
+    if _BUS_MOD is not None:
+        return _BUS_MOD
+    existing = sys.modules.get("rex_bus")
+    if existing is not None:
+        _BUS_MOD = existing
+        return existing
+    script_path = Path(__file__).resolve().parent / "rex-bus"
+    loader = importlib.machinery.SourceFileLoader("rex_bus", str(script_path))
+    spec = importlib.util.spec_from_loader("rex_bus", loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["rex_bus"] = mod
+    loader.exec_module(mod)
+    _BUS_MOD = mod
+    return mod
 
 ESCALATE_STATES: frozenset[tuple[str, str]] = frozenset(
     {
@@ -112,17 +136,30 @@ def _short_msg(raw: str, limit: int = 140) -> str:
     return (clean[: limit - 1] + "…") if len(clean) > limit else (clean or "-")
 
 
-def format_alert_message(event: WakeupEvent, tail_lines: list[str]) -> str:
-    """Format a self-contained single-line `[rex-alert]` with inline tail context."""
+def format_alert_body(event: WakeupEvent, tail_lines: list[str]) -> str:
+    """Format full structured alert body (with captured terminal tail) for bus.db."""
     target = f"{event.session_label or event.session_id}/{event.window_label or event.block_id}"
     kind_part = f"/{event.kind}" if event.kind else ""
     app_part = f" ({event.app})" if event.app else ""
-    snippet = " ; ".join(_norm_msg(line)[:100] for line in tail_lines[-8:] if _norm_msg(line))
-    tail_part = f" | tail: {snippet[:360]}" if snippet else ""
-    return (
-        f"[rex-alert] {target} ({event.block_id}) stuck in {event.new_state}{kind_part}{app_part}: "
-        f"{_short_msg(event.msg)}{tail_part}. Brief user in 1 turn and offer next step."
-    )
+    lines = [
+        f"Target: {target} ({event.block_id})",
+        f"State: {event.old_state} -> {event.new_state}{kind_part}{app_part}",
+    ]
+    if event.msg:
+        lines.append(f"Message: {event.msg}")
+    cleaned_tail = [ln.rstrip() for ln in tail_lines if ln.strip()]
+    if cleaned_tail:
+        lines.append("")
+        lines.append("Captured pane tail:")
+        lines.append("```")
+        lines.extend(cleaned_tail[-20:])
+        lines.append("```")
+    return "\n".join(lines)
+
+
+def format_doorbell_message(bus_id: int, from_agent: str, state: str, summary: str) -> str:
+    """Format a guaranteed 1-line doorbell pointer for Chief's PTY."""
+    return _bus().format_doorbell(bus_id, from_agent, state, summary)
 
 
 def _dedup_texts(texts: list[str]) -> list[str]:
@@ -223,6 +260,7 @@ class BridgeEngine:
         client: Any,
         inbox_path: Path,
         ping_queue_path: Path | None = None,
+        bus_db_path: Path | None = None,
         escalate_delay: float = DEFAULT_ESCALATE_DELAY,
         dry_run: bool = False,
         logger: logging.Logger | None = None,
@@ -232,6 +270,12 @@ class BridgeEngine:
         self.client = client
         self.inbox_path = inbox_path
         self.ping_queue_path = ping_queue_path or (inbox_path.parent / "ping_queue.jsonl")
+        if bus_db_path is not None:
+            self.bus_db_path = bus_db_path
+        elif os.environ.get("REX_BUS_DB", "").strip():
+            self.bus_db_path = Path(os.environ["REX_BUS_DB"]).expanduser()
+        else:
+            self.bus_db_path = inbox_path.parent / "bus.db"
         self.escalate_delay = max(0.0, float(escalate_delay))
         self.dry_run = dry_run
         self.log = logger or logging.getLogger("rex-chief-bridge")
@@ -248,6 +292,8 @@ class BridgeEngine:
         self.last_delivered: dict[tuple[str, str], tuple[str, float]] = {}
         self.escalations: dict[str, EscalationTimer] = {}
         self.pending_alerts: list[str] = []
+        self._pending_bus_ids: set[int] = set()
+        self.delivered_bus_ids: set[int] = set()
         self.flush_due_at: float | None = None
         self.delivered_count = 0
         self.inbox_logged_count = 0
@@ -403,6 +449,7 @@ class BridgeEngine:
                 ts=str(rec.get("updated_at") or ""),
                 kind=str(rec.get("kind") or ""),
                 from_child_exit=False,
+                record_id=str(bp.get("id") or ""),
             )
         elif bname == "child_exited":
             if is_chief:
@@ -463,6 +510,68 @@ class BridgeEngine:
         with self.inbox_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry) + "\n")
         self.inbox_logged_count += 1
+        with contextlib.suppress(Exception):
+            from_label = event.window_label or event.block_id
+            summary = _short_msg(event.msg or f"{event.app or 'track'} done", 140)
+            body_lines = [
+                f"Target: {event.session_label or event.session_id}/{from_label} ({event.block_id})",
+                f"Transition: {event.old_state} -> {event.new_state}" + (f" ({event.app})" if event.app else ""),
+            ]
+            if event.msg:
+                body_lines.extend(["", event.msg])
+            _bus().send_message(
+                to_agent="chief",
+                summary=summary,
+                state="done",
+                from_agent=from_label,
+                task_id=from_label,
+                body="\n".join(body_lines),
+                db_path=self.bus_db_path,
+            )
+
+    def _is_explicit_ping(self, *, msg: str, app: str, record_id: str) -> bool:
+        stripped = msg.strip()
+        if stripped.startswith("[rex-ping]"):
+            return True
+        return (record_id == "ping" or app == "rex-ping") and _bus().extract_bus_id(stripped) is not None
+
+    def _handle_explicit_ping(self, event: WakeupEvent) -> None:
+        bus = _bus()
+        raw_msg = event.msg.strip()
+        bus_id = bus.extract_bus_id(raw_msg)
+        if bus_id is not None:
+            if (
+                bus_id in self.delivered_bus_ids
+                or bus_id in self._pending_bus_ids
+                or bus.is_doorbell_sent(bus_id, db_path=self.bus_db_path)
+            ):
+                return
+            existing = bus.read_message(bus_id, db_path=self.bus_db_path)
+            if existing is not None:
+                doorbell = format_doorbell_message(
+                    existing["id"], existing["from_agent"], existing["state"], existing["summary"]
+                )
+                self._enqueue_or_deliver_text(doorbell, bus_id=existing["id"])
+                return
+
+        clean_body_msg = raw_msg[len("[rex-ping]") :].strip() if raw_msg.startswith("[rex-ping]") else raw_msg
+        from_label = event.window_label or event.block_id
+        state = event.new_state if event.new_state in bus.VALID_STATE_SET else "info"
+        summary = _short_msg(clean_body_msg or f"ping from {from_label}", 120)
+        capture_tail = getattr(self.client, "capture_tail", None)
+        tail = capture_tail(event.session_id, event.block_id, 20) if callable(capture_tail) else []
+        body = format_alert_body(dataclasses.replace(event, msg=clean_body_msg or event.msg), tail)
+        env = bus.send_message(
+            to_agent="chief",
+            summary=summary,
+            state=state,
+            from_agent=from_label,
+            task_id=from_label,
+            body=body,
+            db_path=self.bus_db_path,
+        )
+        doorbell = format_doorbell_message(env["id"], from_label, state, summary)
+        self._enqueue_or_deliver_text(doorbell, bus_id=env["id"])
 
     def _process_transition(
         self,
@@ -476,13 +585,9 @@ class BridgeEngine:
         ts: str,
         kind: str,
         from_child_exit: bool,
+        record_id: str = "",
     ) -> None:
         old_state = self.last_state.get(bid, "unset")
-        self.last_state[bid] = new_state
-
-        if new_state in {"working", "done", "idle"}:
-            self.escalations.pop(bid, None)
-
         event = WakeupEvent(
             session_id=sid,
             session_label=meta.session_label if meta else sid,
@@ -495,6 +600,15 @@ class BridgeEngine:
             ts=ts,
             kind=kind,
         )
+        if self._is_explicit_ping(msg=msg, app=app, record_id=record_id):
+            self._handle_explicit_ping(event)
+            return
+
+        self.last_state[bid] = new_state
+
+        if new_state in {"working", "done", "idle"}:
+            self.escalations.pop(bid, None)
+
         now = self.clock()
 
         if (old_state, new_state) == ("working", "done"):
@@ -536,30 +650,84 @@ class BridgeEngine:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
         except OSError:
             return
+        bus = _bus()
         for raw in lines:
             if not raw.strip():
                 continue
             try:
                 obj = json.loads(raw)
-                txt = str(obj.get("text") or "").strip()
-                if txt:
-                    self._queue_alert_text(txt)
+                if not isinstance(obj, dict):
+                    continue
             except (json.JSONDecodeError, TypeError):
                 continue
+            raw_text = str(obj.get("text") or "").strip()
+            raw_bus_id = obj.get("bus_id")
+            bus_id = int(raw_bus_id) if isinstance(raw_bus_id, int) else bus.extract_bus_id(raw_text)
+            if bus_id is not None:
+                if (
+                    bus_id in self.delivered_bus_ids
+                    or bus_id in self._pending_bus_ids
+                    or bus.is_doorbell_sent(bus_id, db_path=self.bus_db_path)
+                ):
+                    continue
+                existing = bus.read_message(bus_id, db_path=self.bus_db_path)
+                if existing is not None:
+                    doorbell = format_doorbell_message(
+                        existing["id"], existing["from_agent"], existing["state"], existing["summary"]
+                    )
+                    self._queue_alert_text(doorbell, bus_id=existing["id"])
+                    continue
+                label = str(obj.get("label") or "track")
+                state = str(obj.get("state") or "info")
+                summary = str(obj.get("summary") or raw_text or "ping")
+                self._queue_alert_text(format_doorbell_message(bus_id, label, state, summary), bus_id=bus_id)
+                continue
 
-    def _queue_alert_text(self, text: str) -> None:
-        norm = _norm_msg(text)
-        if not norm or any(_norm_msg(existing) == norm for existing in self.pending_alerts):
+            if not raw_text:
+                continue
+            label = str(obj.get("label") or "track").strip() or "track"
+            state = str(obj.get("state") or "info").strip()
+            if state not in bus.VALID_STATE_SET:
+                state = "info"
+            summary = str(obj.get("summary") or "").strip()
+            if not summary:
+                summary = raw_text[len("[rex-ping]") :].strip() if raw_text.startswith("[rex-ping]") else raw_text
+            env = bus.send_message(
+                to_agent="chief",
+                summary=_short_msg(summary, 120),
+                state=state,
+                from_agent=label,
+                task_id=label,
+                body=raw_text,
+                db_path=self.bus_db_path,
+            )
+            doorbell = format_doorbell_message(env["id"], label, state, env["summary"])
+            self._queue_alert_text(doorbell, bus_id=env["id"])
+
+    def _queue_alert_text(self, text: str, *, bus_id: int | None = None) -> None:
+        if bus_id is not None and (bus_id in self._pending_bus_ids or bus_id in self.delivered_bus_ids):
             return
-        self.pending_alerts.append(text)
+        one_line = _norm_msg(text)
+        if not one_line or any(_norm_msg(existing) == one_line for existing in self.pending_alerts):
+            return
+        self.pending_alerts.append(one_line)
+        if bus_id is not None:
+            self._pending_bus_ids.add(bus_id)
 
-    def _enqueue_or_deliver_text(self, text: str) -> None:
+    def _enqueue_or_deliver_text(self, text: str, *, bus_id: int | None = None) -> None:
+        one_line = _norm_msg(text)
+        if not one_line:
+            return
         state = self._refresh_chief_live()
         if not self.chief_block_id or not self.chief_session_id or state == "working":
-            self._queue_alert_text(text)
+            self._queue_alert_text(one_line, bus_id=bus_id)
             return
-        self._deliver_texts([*self.pending_alerts, text])
+        batch_bus_ids = set(self._pending_bus_ids)
+        if bus_id is not None:
+            batch_bus_ids.add(bus_id)
+        self._deliver_texts([*self.pending_alerts, one_line], bus_ids=batch_bus_ids)
         self.pending_alerts.clear()
+        self._pending_bus_ids.clear()
         self.flush_due_at = None
 
     def maybe_flush(self) -> None:
@@ -586,8 +754,27 @@ class BridgeEngine:
                 continue
             self._mark_delivered(bid, esc.event.new_state, esc.event.msg, now)
             capture_tail = getattr(self.client, "capture_tail", None)
-            tail = capture_tail(esc.event.session_id, bid, 8) if callable(capture_tail) else []
-            self._enqueue_or_deliver_text(format_alert_message(esc.event, tail))
+            tail = capture_tail(esc.event.session_id, bid, 20) if callable(capture_tail) else []
+            from_label = esc.event.window_label or bid
+            summary = _short_msg(esc.event.msg or f"stuck in {esc.event.new_state}", 120)
+            body = format_alert_body(esc.event, tail)
+            needs_decision = (
+                f"Pane stuck in {esc.event.new_state}" + (f" ({esc.event.kind})" if esc.event.kind else "")
+                if esc.event.new_state == "blocked"
+                else ""
+            )
+            env = _bus().send_message(
+                to_agent="chief",
+                summary=summary,
+                state=esc.event.new_state,
+                from_agent=from_label,
+                task_id=from_label,
+                body=body,
+                needs_decision=needs_decision,
+                db_path=self.bus_db_path,
+            )
+            doorbell = format_doorbell_message(env["id"], from_label, esc.event.new_state, summary)
+            self._enqueue_or_deliver_text(doorbell, bus_id=env["id"])
 
         if not self.pending_alerts:
             return
@@ -598,8 +785,9 @@ class BridgeEngine:
             return
         if not self.chief_block_id or not self.chief_session_id:
             return
-        self._deliver_texts(self.pending_alerts)
+        self._deliver_texts(self.pending_alerts, bus_ids=set(self._pending_bus_ids))
         self.pending_alerts.clear()
+        self._pending_bus_ids.clear()
         self.flush_due_at = None
 
     def next_timeout(self, cap: float = 0.5) -> float:
@@ -611,19 +799,29 @@ class BridgeEngine:
             return cap
         return max(0.05, min(cap, min(deadlines) - now))
 
-    def _deliver_texts(self, texts: list[str]) -> None:
-        unique = _dedup_texts(texts)
+    def _deliver_texts(self, texts: list[str], *, bus_ids: set[int] | None = None) -> None:
+        unique = _dedup_texts([_norm_msg(t) for t in texts])
         if not unique or not self.chief_block_id or not self.chief_session_id:
             return
         payload = unique[0] if len(unique) == 1 else " | ".join(unique)
+        all_ids = set(bus_ids or ())
+        for item in unique:
+            found = _bus().extract_bus_id(item)
+            if found is not None:
+                all_ids.add(found)
         if self.dry_run:
             self.log.info("[DRY-RUN] -> %s: %s", self.chief_block_id, payload)
             print(f"[DRY-RUN -> {self.chief_block_id}] {payload}", flush=True)
             self.delivered_count += 1
+            self.delivered_bus_ids.update(all_ids)
             return
         try:
             self.client.deliver(self.chief_session_id, self.chief_block_id, payload)
             self.delivered_count += 1
+            self.delivered_bus_ids.update(all_ids)
+            for bid in all_ids:
+                with contextlib.suppress(Exception):
+                    _bus().mark_doorbell_sent(bid, db_path=self.bus_db_path)
             self.log.info("Delivered %d alert/ping(s) to %s", len(unique), self.chief_block_id)
         except Exception as exc:
             self.log.error("Failed delivery to %s: %s", self.chief_block_id, exc)
@@ -653,6 +851,10 @@ def _unread_inbox_count(inbox_path: Path) -> int:
 
 
 def _write_status(status_path: Path, engine: BridgeEngine, *, running: bool) -> None:
+    bus_unread = 0
+    with contextlib.suppress(Exception):
+        stats = _bus().get_stats(db_path=engine.bus_db_path)
+        bus_unread = int((stats.get("by_recipient") or {}).get("chief", {}).get("unread", 0))
     payload = {
         "mode": "B",
         "running": running,
@@ -666,6 +868,7 @@ def _write_status(status_path: Path, engine: BridgeEngine, *, running: bool) -> 
         "pending_escalations": len(engine.escalations),
         "queued_alerts": len(engine.pending_alerts),
         "inbox_unread": _unread_inbox_count(engine.inbox_path),
+        "bus_unread": bus_unread,
         "inbox_logged": engine.inbox_logged_count,
         "events_delivered": engine.delivered_count,
         "reconnects": engine.reconnect_count,

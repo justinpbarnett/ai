@@ -1,18 +1,52 @@
 #!/usr/bin/env python3
-"""Explicitly ping Chief from any Rex pane or script (`[rex-ping]`)."""
+"""Explicitly ping Chief via rex-bus + OSC 7501 + 1-line doorbell."""
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 SEND_ENTER_DELAY = 0.15
+VALID_STATES = ("working", "done", "blocked", "error", "info", "steer")
+_SIBLING_CACHE: dict[str, ModuleType] = {}
+
+
+def _load_sibling(module_name: str, script_name: str) -> ModuleType:
+    cached = _SIBLING_CACHE.get(module_name)
+    if cached is not None:
+        return cached
+    existing = sys.modules.get(module_name)
+    if existing is not None:
+        _SIBLING_CACHE[module_name] = existing
+        return existing
+    script_path = Path(__file__).resolve().parent / script_name
+    loader = importlib.machinery.SourceFileLoader(module_name, str(script_path))
+    spec = importlib.util.spec_from_loader(module_name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = mod
+    loader.exec_module(mod)
+    _SIBLING_CACHE[module_name] = mod
+    return mod
+
+
+def _bus() -> ModuleType:
+    return _load_sibling("rex_bus", "rex-bus")
+
+
+def _osc() -> ModuleType:
+    return _load_sibling("rex_osc_status", "rex-osc-status")
 
 
 def _state_dir() -> Path:
@@ -26,7 +60,10 @@ def _rex_bin() -> str:
     found = shutil.which("rex")
     if found:
         return found
-    mac_bundled = Path.home() / "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+    mac_bundled = (
+        Path.home()
+        / "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+    )
     return str(mac_bundled) if mac_bundled.exists() else "rex"
 
 
@@ -77,9 +114,10 @@ def _chief_state(session_id: str, block_id: str) -> str:
 
 
 def _default_from_label() -> str:
-    env_from = os.environ.get("REX_PING_FROM", "").strip()
-    if env_from:
-        return env_from
+    for env_key in ("REX_TRACK_NAME", "REX_PING_FROM"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
     caller = os.environ.get("REX_BLOCK", "")
     if caller:
         try:
@@ -95,54 +133,177 @@ def _default_from_label() -> str:
     return Path.cwd().name or "track"
 
 
+def _resolve_db_path(bus_db_path: Path | None, queue_path: Path | None) -> Path:
+    if bus_db_path is not None:
+        return bus_db_path
+    env_db = os.environ.get("REX_BUS_DB", "").strip()
+    if env_db:
+        return Path(env_db).expanduser()
+    if queue_path is not None:
+        return queue_path.parent / "bus.db"
+    return _bus().default_db_path()
+
+
+def _emit_osc_ping(
+    *,
+    bus_id: int,
+    label: str,
+    state: str,
+    short_summary: str,
+    osc_tty: str,
+    osc_stdout: bool,
+) -> str:
+    osc_mod = _osc()
+    osc_state = state if state in {"working", "done", "blocked", "error"} else "done"
+    osc_msg = f"[rex-ping] bus#{bus_id} {short_summary}"
+    seq = osc_mod.build_osc7501(
+        state=osc_state,
+        record_id="ping",
+        app="rex-ping",
+        title=label,
+        msg=osc_msg,
+    )
+    with contextlib.suppress(Exception):
+        osc_mod._emit(seq, use_stdout=osc_stdout, tty_path=osc_tty)
+    return osc_msg
+
+
 def send_or_queue_ping(
     summary: str,
     *,
     sender: str | None = None,
     chief_target: str | None = None,
+    state: str = "info",
+    body: str = "",
+    artifacts: list[str] | None = None,
+    needs_decision: str = "",
+    task_id: str = "",
+    reply_to: int | None = None,
     force: bool = False,
     queue_path: Path | None = None,
+    bus_db_path: Path | None = None,
+    osc_tty: str = "/dev/tty",
+    osc_stdout: bool = False,
 ) -> dict[str, Any]:
-    """Deliver `[rex-ping] <label>: <summary>` or queue safely if Chief is busy."""
-    clean_summary = " ".join(summary.split())
-    if not clean_summary:
+    """Store full ping in rex-bus, emit OSC 7501 bus#<id> ping, and send/queue 1-line doorbell."""
+    raw_summary = summary.strip()
+    if not raw_summary:
         raise ValueError("Summary must not be empty.")
+    bus = _bus()
+    short_summary = bus.clamp_summary(raw_summary, limit=120)
+    full_body = body
+    if not full_body and ("\n" in raw_summary or len(" ".join(raw_summary.split())) > 120):
+        full_body = raw_summary
     label = " ".join((sender or _default_from_label()).split()) or "track"
     target = (chief_target or os.environ.get("REX_CHIEF_WINDOW") or "chief").strip() or "chief"
-    text = f"[rex-ping] {label}: {clean_summary}"
+    db_path = _resolve_db_path(bus_db_path, queue_path)
+
+    envelope = bus.send_message(
+        to_agent="chief",
+        summary=short_summary,
+        state=state,
+        from_agent=label,
+        task_id=task_id or label,
+        body=full_body,
+        artifacts=artifacts,
+        needs_decision=needs_decision,
+        reply_to=reply_to,
+        db_path=db_path,
+    )
+    bus_id = int(envelope["id"])
+    doorbell = bus.format_doorbell(bus_id, label, state, short_summary)
 
     sid, bid = _resolve_chief(target)
-    state = _chief_state(sid, bid)
-    if state == "working" and not force:
+    chief_st = _chief_state(sid, bid)
+    if chief_st == "working" and not force:
         spool = queue_path or (_state_dir() / "ping_queue.jsonl")
         spool.parent.mkdir(parents=True, exist_ok=True)
         entry = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "bus_id": bus_id,
             "label": label,
-            "summary": clean_summary,
-            "text": text,
+            "state": state,
+            "summary": short_summary,
+            "text": doorbell,
             "block_id": os.environ.get("REX_BLOCK", ""),
         }
         with spool.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry) + "\n")
-        return {"status": "queued", "chief_block_id": bid, "chief_state": state, "text": text, "queue_path": str(spool)}
+        osc_msg = _emit_osc_ping(
+            bus_id=bus_id,
+            label=label,
+            state=state,
+            short_summary=short_summary,
+            osc_tty=osc_tty,
+            osc_stdout=osc_stdout,
+        )
+        return {
+            "status": "queued",
+            "bus_id": bus_id,
+            "chief_block_id": bid,
+            "chief_state": chief_st,
+            "text": doorbell,
+            "osc_msg": osc_msg,
+            "queue_path": str(spool),
+            "db_path": str(db_path),
+        }
 
-    _rex_run(["send", "-s", sid, "-b", bid, text])
+    # Claim doorbell before emitting OSC 7501 so rex-chief-bridge will not double-deliver.
+    bus.mark_doorbell_sent(bus_id, db_path=db_path)
+    _rex_run(["send", "-s", sid, "-b", bid, doorbell])
     time.sleep(SEND_ENTER_DELAY)
     _rex_run(["send-key", "-s", sid, "-b", bid, "enter"])
-    return {"status": "delivered", "chief_block_id": bid, "chief_state": state, "text": text}
+    osc_msg = _emit_osc_ping(
+        bus_id=bus_id,
+        label=label,
+        state=state,
+        short_summary=short_summary,
+        osc_tty=osc_tty,
+        osc_stdout=osc_stdout,
+    )
+    return {
+        "status": "delivered",
+        "bus_id": bus_id,
+        "chief_block_id": bid,
+        "chief_state": chief_st,
+        "text": doorbell,
+        "osc_msg": osc_msg,
+        "db_path": str(db_path),
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Send an explicit 1-line wakeup ping to Chief.")
-    parser.add_argument("summary", help="One-line summary to send to Chief.")
-    parser.add_argument("--from", dest="sender", help="Source label (defaults to window label or cwd).")
+    parser = argparse.ArgumentParser(description="Send an explicit rex-bus + 1-line doorbell wakeup to Chief.")
+    parser.add_argument("summary", help="Summary message to store in rex-bus and ping Chief.")
+    parser.add_argument("--from", dest="sender", help="Source label (defaults to $REX_TRACK_NAME, window label, or cwd).")
     parser.add_argument("--chief", help="Chief window/block target (default $REX_CHIEF_WINDOW / chief).")
+    parser.add_argument("--state", choices=VALID_STATES, default="info", help="Envelope state (default: info).")
+    body_grp = parser.add_mutually_exclusive_group()
+    body_grp.add_argument("--body", default="", help="Optional full markdown/text body.")
+    body_grp.add_argument("--body-file", type=Path, default=None, help="Read full body from file.")
+    parser.add_argument("--artifact", action="append", default=[], help="Artifact ref (path, URL, commit). Repeatable.")
+    parser.add_argument("--needs-decision", default="", help="Explicit decision prompt for Chief/user.")
+    parser.add_argument("--task-id", default="", help="Task/track ID (defaults to sender).")
+    parser.add_argument("--reply-to", type=int, default=None, help="Optional parent rex-bus message ID.")
     parser.add_argument("--force", action="store_true", help="Send immediately even if Chief is working.")
+    parser.add_argument("--osc-stdout", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--json", action="store_true", help="Print JSON result.")
     args = parser.parse_args(argv)
 
-    res = send_or_queue_ping(args.summary, sender=args.sender, chief_target=args.chief, force=args.force)
+    body_text = args.body_file.read_text(encoding="utf-8") if args.body_file is not None else args.body
+    res = send_or_queue_ping(
+        args.summary,
+        sender=args.sender,
+        chief_target=args.chief,
+        state=args.state,
+        body=body_text,
+        artifacts=args.artifact,
+        needs_decision=args.needs_decision,
+        task_id=args.task_id,
+        reply_to=args.reply_to,
+        force=args.force,
+        osc_stdout=args.osc_stdout,
+    )
     if args.json:
         print(json.dumps(res, indent=2))
     else:

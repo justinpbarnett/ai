@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -13,13 +15,35 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 STATE_PRIORITY = {"blocked": 0, "error": 1, "done": 2, "working": 3, "idle": 4, "": 5}
 SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+STEER_INLINE_MAX = 180
 AGENT_ALIASES: dict[str, list[str]] = {
     "agyy": ["agy", "--dangerously-skip-permissions"],
 }
+_BUS_MOD: ModuleType | None = None
+
+
+def _bus() -> ModuleType:
+    global _BUS_MOD
+    if _BUS_MOD is not None:
+        return _BUS_MOD
+    existing = sys.modules.get("rex_bus")
+    if existing is not None:
+        _BUS_MOD = existing
+        return existing
+    script_path = Path(__file__).resolve().parent / "rex-bus"
+    loader = importlib.machinery.SourceFileLoader("rex_bus", str(script_path))
+    spec = importlib.util.spec_from_loader("rex_bus", loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["rex_bus"] = mod
+    loader.exec_module(mod)
+    _BUS_MOD = mod
+    return mod
 
 
 def _resolve_command(cmd: list[str], *, agent: str | None) -> list[str]:
@@ -98,11 +122,11 @@ def _remote_shell_path(raw: str) -> str:
     return shlex.quote(raw)
 
 
-def _ping_snippet(anchor: str, msg: str, *, shell_msg_expr: str | None = None) -> str:
+def _ping_snippet(anchor: str, msg: str, *, state: str = "done", shell_msg_expr: str | None = None) -> str:
     arg = shell_msg_expr if shell_msg_expr else shlex.quote(msg)
     return (
         f"if command -v rex-ping-chief >/dev/null 2>&1; then "
-        f"rex-ping-chief --from {shlex.quote(anchor)} {arg} >/dev/null 2>&1 || true; fi"
+        f"rex-ping-chief --from {shlex.quote(anchor)} --state {shlex.quote(state)} {arg} >/dev/null 2>&1 || true; fi"
     )
 
 
@@ -157,6 +181,7 @@ def build_wrapped_shell(
         parts.append(f"export REX_TRACK_DIR={_remote_shell_path(target_dir) if remote_worktree else shlex.quote(target_dir)}")
     if branch:
         parts.append(f"export REX_TRACK_BRANCH={shlex.quote(branch)}")
+    parts.append(f"export REX_TRACK_NAME={shlex.quote(anchor)}")
     if cmd:
         preview = " ".join(cmd)[:80]
         parts.append(_osc_snippet("working", app, anchor, preview))
@@ -164,8 +189,8 @@ def build_wrapped_shell(
         done_cmd = _osc_snippet("done", app, anchor, "Completed (exit 0)")
         err_cmd = _osc_snippet("error", app, anchor, "Command failed", shell_msg_expr='"Failed (exit $rc)"')
         if notify_chief:
-            done_cmd += "; " + _ping_snippet(anchor, "Completed (exit 0)")
-            err_cmd += "; " + _ping_snippet(anchor, "Failed", shell_msg_expr='"Failed (exit $rc)"')
+            done_cmd += "; " + _ping_snippet(anchor, "Completed (exit 0)", state="done")
+            err_cmd += "; " + _ping_snippet(anchor, "Failed", state="error", shell_msg_expr='"Failed (exit $rc)"')
         hold = ' && printf "\\n[glassbox] Failed (exit %s) — press Enter to close\\n" "$rc" && { read -r _ </dev/tty 2>/dev/null || sleep 86400; }' if auto_close else ""
         parts.append(f'if [ "$rc" -eq 0 ]; then {done_cmd}; else {err_cmd}{hold}; fi')
         parts.append('exit "$rc"')
@@ -226,6 +251,7 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
         rex_args += ["-s", session_id]
     if not host or not args.worktree or explicit_cwd:
         rex_args += ["-c", spawn_cwd]
+    rex_args += ["--env", f"REX_TRACK_NAME={anchor}"]
     if not remote_wt:
         rex_args += ["--env", f"REX_TRACK_DIR={target_dir}"]
         if branch:
@@ -381,8 +407,10 @@ def steer_target(
     sender: str = "chief",
     force: bool = False,
     enter: bool = True,
+    via_bus: bool = False,
+    bus_db_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Send attributed steering text to a pane, refusing working targets unless --force."""
+    """Send attributed steering text to a pane, offloading long/multiline prompts via rex-bus."""
     clean_msg = message.strip()
     if not clean_msg:
         raise ValueError("Steer message must not be empty.")
@@ -405,11 +433,28 @@ def steer_target(
             "state": "working",
             "hint": "Target is actively generating; pass --force to interrupt mid-turn.",
         }
-    formatted = f"[{clean_sender}-steer] {clean_msg}"
+    use_bus = bool(via_bus or ("\n" in clean_msg) or ("\r" in clean_msg) or (len(clean_msg) > STEER_INLINE_MAX))
+    bus_id: int | None = None
+    if use_bus:
+        bus = _bus()
+        first_line = next((ln.strip() for ln in clean_msg.splitlines() if ln.strip()), clean_msg)
+        env = bus.send_message(
+            to_agent=wlabel or target,
+            summary=bus.clamp_summary(first_line, limit=120),
+            state="steer",
+            from_agent=clean_sender,
+            task_id=wlabel or "",
+            body=clean_msg,
+            db_path=bus_db_path,
+        )
+        bus_id = int(env["id"])
+        formatted = f"[{clean_sender}-steer rex-bus #{bus_id}] Run: rex-bus read {bus_id} --mark-read"
+    else:
+        formatted = f"[{clean_sender}-steer] {clean_msg}"
     _run_text(_rex_cmd(host, "send", "-s", sid, "-b", bid, formatted))
     if enter:
         _run_text(_rex_cmd(host, "send-key", "-s", sid, "-b", bid, "enter"))
-    return {
+    result: dict[str, Any] = {
         "steered": True,
         "host": host or "local",
         "session_id": sid,
@@ -420,8 +465,12 @@ def steer_target(
         "state": state,
         "forced": bool(force and "working" in states and "blocked" not in states),
         "enter": enter,
+        "via_bus": use_bus,
         "text": formatted,
     }
+    if bus_id is not None:
+        result["bus_id"] = bus_id
+    return result
 
 
 def _cleanup_skip_reason(
@@ -536,6 +585,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--steer", nargs=2, metavar=("TARGET", "MESSAGE"), help="Send turn-boundary-safe steering message.")
     parser.add_argument("--from", dest="from_label", default="chief", help="Attribution label prefix for --steer.")
     parser.add_argument("--force", action="store_true", help="Override working turn-boundary guard on --steer.")
+    parser.add_argument("--via-bus", action="store_true", help="Offload --steer prompt through rex-bus mailbox.")
     parser.add_argument("--no-enter", action="store_true", help="Do not press enter after --steer text.")
     parser.add_argument("--status", action="store_true", help="List live Rex panes across local + $REX_REMOTE_HOSTS.")
     parser.add_argument("--cleanup", action="store_true", help="Close finished done non-chief windows safely.")
@@ -548,7 +598,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.steer:
         res = steer_target(
-            args.steer[0], args.steer[1], host=args.host, sender=args.from_label, force=args.force, enter=not args.no_enter
+            args.steer[0],
+            args.steer[1],
+            host=args.host,
+            sender=args.from_label,
+            force=args.force,
+            enter=not args.no_enter,
+            via_bus=args.via_bus,
         )
         if args.json:
             print(json.dumps(res, indent=2))

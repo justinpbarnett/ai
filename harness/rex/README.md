@@ -6,6 +6,7 @@ Zero-bloat, native Rex terminal orchestration for multi-track agent workflows. N
 
 | Component | Repo Path | Live Target |
 | --- | --- | --- |
+| Local A2A SQLite WAL bus | `harness/rex/rex-bus` | `~/.local/bin/rex-bus` |
 | OSC 7501 emitter | `harness/rex/rex-osc-status` | `~/.local/bin/rex-osc-status` |
 | Track spawner / fleet CLI | `harness/rex/rex-spawn-track` | `~/.local/bin/rex-spawn-track` |
 | Explicit Chief ping CLI | `harness/rex/rex-ping-chief` | `~/.local/bin/rex-ping-chief` |
@@ -76,26 +77,40 @@ rex-osc-status --clear
 ### 4. Optional environment variables
 
 - `REX_CHIEF_WINDOW`: window/session name `ctrl+cmd+c` jumps to (default: `chief`).
+- `REX_BUS_DB`: override path for the `rex-bus` SQLite WAL database (default: `~/.local/state/rex/bus.db`).
+- `REX_TRACK_NAME`: track/agent identity exported automatically by `rex-spawn-track` and used as default `--from` in `rex-bus` / `rex-ping-chief`.
 - `REX_DEFAULT_WORKDIR`: default `--repo` / `glassbox_spawn_track` directory (default: `.` / `$HOME`).
 - `REX_TRUSTED_CWD`: already-trusted workspace directory for starting `rex-spawn-track` panes without triggering per-worktree trust prompts (overridden by `--cwd`; target repo/worktree stays in `$REX_TRACK_DIR`).
 - `REX_DEFAULT_AGENT`: default interactive agent for `rex-spawn-track` when no command follows `--` (default: `agyy` → `agy --dangerously-skip-permissions`).
 - `REX_REMOTE_HOSTS`: comma- or space-separated remote Rex host labels included by `rex-spawn-track --status`.
 
-### 5. Mode B Bridge (`rex-chief-bridge`) & Explicit Pings (`rex-ping-chief`)
+### 5. Local Mailbox (`rex-bus`), Mode B Bridge (`rex-chief-bridge`) & Explicit Pings (`rex-ping-chief`)
 
-Streams `rex events --all --json` with **Smart Escalation + Silent Inbox**:
-- **Routine `working -> done`**: logged silently to `~/.local/state/rex/chief_inbox.jsonl` (zero chat clutter).
+`rex-bus` provides a zero-dependency SQLite WAL mailbox (`~/.local/state/rex/bus.db`) paired with a **1-line doorbell** protocol so terminal tails and long prompts never corrupt PTYs:
+
+- **Routine `working -> done`**: logged silently to `bus.db` (and `~/.local/state/rex/chief_inbox.jsonl` for compatibility) — zero chat clutter.
 - **Focused tab**: never auto-escalated while you are viewing it.
-- **Unfocused `blocked` / `error` > 10s** (`--escalate-delay 10`): captures the last ~8 non-empty lines inline and sends one self-contained `[rex-alert]` to `$REX_CHIEF_WINDOW` (cancelled if resolved or focused within 10s; queued if Chief is `working`).
-- **Explicit opt-in (`rex-ping-chief` / `--notify-chief`)**: sends `[rex-ping] <label>: <summary>` straight to Chief (or queues safely when Chief is `working`).
+- **Unfocused `blocked` / `error` > 10s** (`--escalate-delay 10`): captures the pane tail into `bus.db` and sends ONLY a 1-line doorbell (`[rex-bus #<id> <track>:<state>] <summary> (run: rex-bus read <id>)`) to `$REX_CHIEF_WINDOW` (cancelled if resolved or focused within 10s; queued if Chief is `working`).
+- **Explicit opt-in (`rex-ping-chief` / `--notify-chief`)**: writes the full envelope (`--state`, `--body-file`, `--artifact`, `--needs-decision`) to `bus.db`, emits an OSC 7501 ping carrying `bus#<id>`, and delivers/queues a single 1-line doorbell (reused by `rex-chief-bridge` with cross-process deduplication).
+- **Long steering prompts (`rex-spawn-track --steer`)**: single-line steers `<= 180` chars inject inline; multiline, `> 180`-char, or `--via-bus` steers store the full prompt in `bus.db` (`--state steer`) and inject only `[chief-steer rex-bus #<id>] Run: rex-bus read <id> --mark-read`.
+- **Peer-to-peer worker messaging**: tracks address each other or `broadcast` directly using `$REX_TRACK_NAME` auto-detection and `--reply-to` threading.
 
 ```sh
-rex-chief-bridge start                       # start Mode B daemon
-rex-chief-bridge status                      # live PID, mode, focus, escalations, unread inbox count
-rex-chief-bridge inbox --unread --mark-read  # drain silent completions on demand
-rex-ping-chief --from PROJ-123 "Tests green" # explicit 1-line wakeup to Chief
+# Structured mailbox & peer-to-peer threads
+rex-bus send --to chief --state done --summary "PR #42 green" --artifact https://example.com/pr/42
+rex-bus send --to worker-b --state info --summary "Schema ready" --body-file ./notes.md
+rex-bus send --to worker-a --state info --reply-to 2 --summary "Ack, running migrations"
+rex-bus thread 2                                  # full parent + reply chain
+rex-bus read 42 --mark-read                       # inspect full body, tail, artifacts, decision
+rex-bus inbox --for chief --unread --mark-read    # drain unread messages (+ broadcast)
+rex-bus stats                                     # unread/total counts by recipient & state
+
+# Mode B bridge & explicit pings
+rex-chief-bridge start                            # start Mode B daemon
+rex-chief-bridge status                           # live PID, mode, focus, escalations, unread counts
+rex-ping-chief --from PROJ-123 --state done "Tests green" --artifact commit:abc1234
 rex-spawn-track --anchor PROJ-123 --notify-chief -- pytest -q
-rex-chief-bridge install-launchd --load      # persistent macOS LaunchAgent
+rex-chief-bridge install-launchd --load           # persistent macOS LaunchAgent
 ```
 
 ### 6. Attention Log (`attention.jsonl`)
@@ -115,7 +130,10 @@ Add these entries under `"hooks"` in `~/.claude/settings.json` to emit automatic
 ```json
 "Notification": [{"hooks": [{"type": "command", "command": "rex-osc-status --hook-stdin || true", "timeout": 5}]}],
 "PermissionRequest": [{"hooks": [{"type": "command", "command": "rex-osc-status --hook-stdin || true", "timeout": 5}]}],
-"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "rex-osc-status --hook-stdin || true", "timeout": 5}]}],
+"UserPromptSubmit": [
+  {"hooks": [{"type": "command", "command": "rex-osc-status --hook-stdin || true", "timeout": 5}]},
+  {"hooks": [{"type": "command", "command": "rex-bus hook-stdin || true", "timeout": 5}]}
+],
 "Stop": [{"hooks": [{"type": "command", "command": "rex-osc-status --hook-stdin || true", "timeout": 5}]}],
 "PostToolUseFailure": [{"hooks": [{"type": "command", "command": "rex-osc-status --hook-stdin || true", "timeout": 5}]}]
 ```

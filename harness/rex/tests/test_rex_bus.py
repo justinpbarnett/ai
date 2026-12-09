@@ -1,0 +1,611 @@
+"""Unit and integration tests for rex-bus and 1-line doorbell Glass-Box Rex upgrades."""
+
+from __future__ import annotations
+
+import base64
+import concurrent.futures
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+REX_DIR = Path(__file__).resolve().parents[1]
+BUS_SCRIPT = REX_DIR / "rex-bus"
+PING_SCRIPT = REX_DIR / "rex-ping-chief"
+BRIDGE_SCRIPT = REX_DIR / "rex-chief-bridge"
+SPAWN_SCRIPT = REX_DIR / "rex-spawn-track"
+
+
+def _load_script(name: str, path: Path) -> ModuleType:
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+bus_mod = _load_script("rex_bus", BUS_SCRIPT)
+ping_mod = _load_script("rex_ping_chief", PING_SCRIPT)
+bridge_mod = _load_script("rex_chief_bridge", BRIDGE_SCRIPT)
+spawn_mod = _load_script("rex_spawn_track", SPAWN_SCRIPT)
+
+
+def _decode_osc(seq: str) -> dict[str, str]:
+    assert seq.startswith("\x1b]7501;")
+    assert seq.endswith("\x1b\\")
+    pairs: dict[str, str] = {}
+    for pair in seq[len("\x1b]7501;") : -len("\x1b\\")].split(":"):
+        k, v = pair.split("=", 1)
+        pairs[k] = v
+    return pairs
+
+
+def _status_ev(
+    sid: str,
+    bid: str,
+    state: str,
+    *,
+    app: str = "agyy",
+    msg: str = "",
+    record_id: str = "",
+    kind: str = "",
+) -> str:
+    return json.dumps({
+        "type": "session_event",
+        "payload": {
+            "session_id": sid,
+            "event": {
+                "type": "block_event",
+                "payload": {
+                    "block_id": bid,
+                    "creator_name": "com.superlogical.terminal",
+                    "name": "program_status_changed",
+                    "payload": {
+                        "id": record_id,
+                        "record": {
+                            "state": state,
+                            "kind": kind,
+                            "app": app,
+                            "effective_app": app,
+                            "msg": msg,
+                            "updated_at": "2026-12-09T00:30:00Z",
+                        },
+                        "reason": "report",
+                    },
+                },
+            },
+        },
+    })
+
+
+class _FakeRexClient:
+    def __init__(
+        self,
+        states: dict[str, str],
+        *,
+        active_wids: set[str] | None = None,
+        focused_bids: set[str] | None = None,
+        tails: dict[str, list[str]] | None = None,
+    ) -> None:
+        self.states = dict(states)
+        self.active_wids = set(active_wids or {"window:c"})
+        self.focused_bids = set(focused_bids or {"block:chief"})
+        self.tails = dict(tails or {})
+        self.deliveries: list[tuple[str, str, str]] = []
+
+    def fetch_topology(self) -> dict[str, Any]:
+        return {
+            "block:chief": bridge_mod.BlockMeta("session:1", "work", "window:c", "chief", "block:chief"),
+            "block:w1": bridge_mod.BlockMeta("session:1", "work", "window:w1", "track-api", "block:w1"),
+            "block:w2": bridge_mod.BlockMeta("session:1", "work", "window:w2", "track-ui", "block:w2"),
+        }
+
+    def fetch_focus(self) -> tuple[set[str], set[str]]:
+        return (set(self.active_wids), set(self.focused_bids))
+
+    def get_program_record(self, session_id: str, block_id: str) -> tuple[str, str]:
+        return (self.states.get(block_id, "unset"), "")
+
+    def get_program_state(self, session_id: str, block_id: str) -> str:
+        return self.states.get(block_id, "unset")
+
+    def capture_tail(self, session_id: str, block_id: str, lines: int = 20) -> list[str]:
+        return list(self.tails.get(block_id, []))[-lines:]
+
+    def deliver(self, session_id: str, block_id: str, text: str) -> None:
+        self.deliveries.append((session_id, block_id, text))
+
+
+def test_rex_bus_wal_mode_and_concurrent_writes(tmp_path: Path) -> None:
+    db_path = tmp_path / "bus.db"
+    bus_mod.init_db(db_path)
+
+    conn = sqlite3.connect(str(db_path))
+    journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)").fetchall()}
+    conn.close()
+
+    assert journal_mode.lower() == "wal"
+    assert cols == {
+        "id",
+        "ts",
+        "from_agent",
+        "to_agent",
+        "task_id",
+        "state",
+        "summary",
+        "body",
+        "artifacts_json",
+        "needs_decision",
+        "reply_to",
+        "read_at",
+    }
+
+    def _writer(idx: int) -> int:
+        env = bus_mod.send_message(
+            to_agent="chief",
+            from_agent=f"worker-{idx % 4}",
+            state="done",
+            summary=f"Concurrent item {idx}",
+            body=f"Detailed line 1\nDetailed line 2 for {idx}",
+            artifacts=[f"commit:abc{idx:03d}"],
+            db_path=db_path,
+        )
+        return int(env["id"])
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+        ids = list(pool.map(_writer, range(40)))
+
+    assert len(set(ids)) == 40
+    stats = bus_mod.get_stats(db_path=db_path)
+    assert stats["total"] == 40
+    assert stats["unread"] == 40
+    assert stats["by_recipient"]["chief"] == {"total": 40, "unread": 40}
+
+
+def test_rex_bus_cli_send_read_thread_broadcast_and_stats(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    db_path = tmp_path / "bus.db"
+    body_file = tmp_path / "notes.md"
+    body_file.write_text("# Migration Plan\n- Step 1\n- Step 2\n", encoding="utf-8")
+
+    env = {**os.environ, "REX_BUS_DB": str(db_path), "REX_TRACK_NAME": "worker-a"}
+
+    def _run_bus(*args: str, stdin_text: str | None = None, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        run_env = {**env, **(extra_env or {})}
+        return subprocess.run(
+            [sys.executable, str(BUS_SCRIPT), *args],
+            input=stdin_text,
+            text=True,
+            capture_output=True,
+            env=run_env,
+            check=False,
+        )
+
+    # 1. Send via --body-file with auto-detected --from ($REX_TRACK_NAME) and multiple artifacts
+    long_summary = "x" * 200
+    r1 = _run_bus(
+        "send",
+        "--to", "worker-b",
+        "--state", "info",
+        "--summary", long_summary,
+        "--body-file", str(body_file),
+        "--artifact", "docs/schema.sql",
+        "--artifact", "https://example.com/pr/12",
+        "--task-id", "PROJ-42",
+        "--needs-decision", "Approve index rename?",
+        "--json",
+    )
+    assert r1.returncode == 0, r1.stderr
+    m1 = json.loads(r1.stdout)
+    assert m1["id"] == 1
+    assert m1["from_agent"] == "worker-a"
+    assert m1["to_agent"] == "worker-b"
+    assert len(m1["summary"]) == 140 and m1["summary"].endswith("…")
+    assert m1["artifacts"] == ["docs/schema.sql", "https://example.com/pr/12"]
+    assert m1["needs_decision"] == "Approve index rename?"
+    assert "# Migration Plan" in m1["body"]
+
+    # 2. Peer-to-peer reply via --stdin + nested reply
+    r2 = _run_bus(
+        "send",
+        "--to", "worker-a",
+        "--state", "working",
+        "--summary", "Ack, reviewing index",
+        "--stdin",
+        "--reply-to", "1",
+        "--json",
+        stdin_text="Full review notes\nLine 2",
+        extra_env={"REX_TRACK_NAME": "worker-b"},
+    )
+    assert r2.returncode == 0
+    m2 = json.loads(r2.stdout)
+    assert m2["from_agent"] == "worker-b"
+    assert m2["reply_to"] == 1
+    assert m2["body"] == "Full review notes\nLine 2"
+
+    r3 = _run_bus(
+        "send",
+        "--to", "worker-b",
+        "--state", "done",
+        "--summary", "Index merged",
+        "--reply-to", "2",
+        "--json",
+    )
+    assert r3.returncode == 0
+
+    # 3. Broadcast message reaches both worker-b and chief inboxes
+    rb = _run_bus(
+        "send",
+        "--to", "broadcast",
+        "--state", "info",
+        "--summary", "Staging freeze at 17:00 UTC",
+        "--from", "chief",
+        "--json",
+    )
+    assert rb.returncode == 0
+
+    # 4. Thread from middle message (#2) returns full chronological chain (#1 -> #2 -> #3)
+    rt = _run_bus("thread", "2", "--json")
+    assert rt.returncode == 0
+    chain = json.loads(rt.stdout)
+    assert [m["id"] for m in chain] == [1, 2, 3]
+
+    # 5. Inbox includes broadcast and marks read cleanly
+    ri = _run_bus("inbox", "--for", "worker-b", "--unread", "--json")
+    assert ri.returncode == 0
+    wb_msgs = json.loads(ri.stdout)
+    assert [m["id"] for m in wb_msgs] == [1, 3, 4]
+
+    ri_chief = _run_bus("inbox", "--for", "chief", "--unread", "--json")
+    assert [m["id"] for m in json.loads(ri_chief.stdout)] == [4]
+
+    # 6. Read single message with --mark-read + missing message exits 1
+    rr = _run_bus("read", "1", "--mark-read", "--json")
+    assert rr.returncode == 0
+    assert json.loads(rr.stdout)["read_at"] is not None
+    assert _run_bus("read", "999").returncode == 1
+
+    # 7. Stats reflects recipient & state breakdowns
+    rs = _run_bus("stats", "--json")
+    assert rs.returncode == 0
+    stats = json.loads(rs.stdout)
+    assert stats["total"] == 4
+    assert stats["unread"] == 3
+    assert stats["by_recipient"]["worker-b"] == {"total": 2, "unread": 1}
+    assert stats["by_recipient"]["broadcast"] == {"total": 1, "unread": 1}
+
+
+def test_rex_bus_hook_stdin_silent_when_empty_and_emits_context(tmp_path: Path) -> None:
+    db_path = tmp_path / "bus.db"
+    env = {**os.environ, "REX_BUS_DB": str(db_path), "REX_TRACK_NAME": "worker-x"}
+
+    # Empty inbox -> silent exit 0
+    p_empty = subprocess.run(
+        [sys.executable, str(BUS_SCRIPT), "hook-stdin"],
+        input=json.dumps({"hook_event_name": "UserPromptSubmit", "cwd": "/tmp/demo"}),
+        text=True,
+        capture_output=True,
+        env=env,
+        check=True,
+    )
+    assert p_empty.stdout == ""
+
+    # Malformed stdin JSON with no messages -> still silent exit 0
+    p_bad = subprocess.run(
+        [sys.executable, str(BUS_SCRIPT), "hook-stdin"],
+        input="{broken-json",
+        text=True,
+        capture_output=True,
+        env=env,
+        check=True,
+    )
+    assert p_bad.stdout == ""
+
+    # Deliver direct + broadcast messages for worker-x
+    bus_mod.send_message(
+        to_agent="worker-x",
+        from_agent="chief",
+        state="steer",
+        summary="Switch test target to staging",
+        body="Full instructions\nStep 1\nStep 2",
+        needs_decision="Confirm port 8443?",
+        db_path=db_path,
+    )
+    bus_mod.send_message(
+        to_agent="broadcast",
+        from_agent="worker-y",
+        state="info",
+        summary="Lockfile updated on main",
+        db_path=db_path,
+    )
+
+    p_hit = subprocess.run(
+        [sys.executable, str(BUS_SCRIPT), "hook-stdin"],
+        input=json.dumps({"hook_event_name": "UserPromptSubmit", "cwd": "/tmp/demo"}),
+        text=True,
+        capture_output=True,
+        env=env,
+        check=True,
+    )
+    payload = json.loads(p_hit.stdout)
+    hook_out = payload["hookSpecificOutput"]
+    assert hook_out["hookEventName"] == "UserPromptSubmit"
+    ctx = hook_out["additionalContext"]
+    assert "Unread rex-bus messages for worker-x (2):" in ctx
+    assert "[rex-bus #1 chief:steer] Switch test target to staging" in ctx
+    assert "decision: Confirm port 8443?" in ctx
+    assert "(run: rex-bus read 1)" in ctx
+    assert "[rex-bus #2 worker-y:info] Lockfile updated on main" in ctx
+
+    # Second call is silent because messages were marked read
+    p_after = subprocess.run(
+        [sys.executable, str(BUS_SCRIPT), "hook-stdin"],
+        input=json.dumps({"hook_event_name": "UserPromptSubmit"}),
+        text=True,
+        capture_output=True,
+        env=env,
+        check=True,
+    )
+    assert p_after.stdout == ""
+
+
+def test_ping_chief_to_bus_to_bridge_1line_doorbell_and_no_tail_dump(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db_path = tmp_path / "bus.db"
+    spool = tmp_path / "ping_queue.jsonl"
+    body_file = tmp_path / "report.md"
+    body_file.write_text("## Full Report\nLine 1\nLine 2\nTraceback details\n", encoding="utf-8")
+
+    monkeypatch.setenv("REX_BUS_DB", str(db_path))
+    monkeypatch.setattr(ping_mod, "_resolve_chief", lambda _t: ("session:1", "block:chief"))
+    monkeypatch.setattr(ping_mod, "_chief_state", lambda _s, _b: "working")
+    monkeypatch.setattr(ping_mod, "_rex_run", lambda args, timeout=10: None)
+
+    # 1. rex-ping-chief writes full envelope + emits OSC 7501 carrying bus#1 + <=120-char summary
+    rc = ping_mod.main([
+        "--from", "track-api",
+        "--state", "done",
+        "--body-file", str(body_file),
+        "--artifact", "commit:9f8e7d6",
+        "--needs-decision", "Merge PR #101?",
+        "--osc-stdout",
+        "--json",
+        "All 84 integration tests passed on staging",
+    ])
+    assert rc == 0
+    raw_out = capsys.readouterr().out
+    osc_end = raw_out.index("\x1b\\") + 2
+    osc_seq = raw_out[:osc_end]
+    res = json.loads(raw_out[osc_end:])
+
+    fields = _decode_osc(osc_seq)
+    assert fields["state"] == "done"
+    assert fields["id"] == "ping"
+    osc_msg = base64.b64decode(fields["msg"]).decode("utf-8")
+    assert osc_msg.startswith("[rex-ping] bus#1 ")
+    assert len(osc_msg) <= 145
+
+    assert res["status"] == "queued"
+    assert res["bus_id"] == 1
+    assert res["text"] == "[rex-bus #1 track-api:done] All 84 integration tests passed on staging (run: rex-bus read 1)"
+
+    stored = bus_mod.read_message(1, db_path=db_path)
+    assert stored is not None
+    assert stored["artifacts"] == ["commit:9f8e7d6"]
+    assert stored["needs_decision"] == "Merge PR #101?"
+    assert "Traceback details" in stored["body"]
+
+    # 2. rex-chief-bridge receives OSC [rex-ping] bus#1 AND drains ping_queue.jsonl ->
+    #    reuses bus#1 (no duplicate DB row!), delivers EXACTLY ONE 1-line doorbell when Chief settles!
+    now = [100.0]
+    client = _FakeRexClient(
+        {"block:chief": "working", "block:w1": "working", "block:w2": "working"},
+        active_wids={"window:w1"},  # focused on w1 — explicit ping still wakes Chief!
+        focused_bids={"block:w1"},
+        tails={"block:w2": ["ERROR line 1", "Stack trace line 2", "Secret multiline output"]},
+    )
+    eng = bridge_mod.BridgeEngine(
+        chief_target="chief",
+        client=client,
+        inbox_path=tmp_path / "chief_inbox.jsonl",
+        ping_queue_path=spool,
+        bus_db_path=db_path,
+        escalate_delay=10.0,
+        clock=lambda: now[0],
+    )
+    eng.refresh_topology(seed_states=True)
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", app="rex-ping", msg=osc_msg, record_id="ping"))
+    eng.maybe_flush()
+    assert client.deliveries == []  # Chief working
+
+    client.states["block:chief"] = "done"
+    eng.handle_ndjson_line(_status_ev("session:1", "block:chief", "done"))
+    now[0] += 2.0
+    eng.maybe_flush()
+    assert len(client.deliveries) == 1
+    doorbell = client.deliveries[0][2]
+    assert doorbell == "[rex-bus #1 track-api:done] All 84 integration tests passed on staging (run: rex-bus read 1)"
+    assert "\n" not in doorbell
+    assert bus_mod.get_stats(db_path=db_path)["total"] == 1  # reused bus#1, zero duplicate!
+
+    # 3. Unfocused blocked pane (>10s) stores multiline tail in bus.db, injects ONLY 1-line doorbell
+    client.deliveries.clear()
+    client.states["block:w2"] = "blocked"
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "blocked", kind="permission", msg="Approve deploy?"))
+    now[0] += 11.0
+    eng.maybe_flush()
+    assert len(client.deliveries) == 1
+    esc_doorbell = client.deliveries[0][2]
+    assert esc_doorbell == "[rex-bus #2 track-ui:blocked] Approve deploy? (run: rex-bus read 2)"
+    assert "\n" not in esc_doorbell
+    assert "Stack trace line 2" not in esc_doorbell
+    assert "Secret multiline output" not in esc_doorbell
+    esc_env = bus_mod.read_message(2, db_path=db_path)
+    assert esc_env is not None
+    assert "Stack trace line 2" in esc_env["body"]
+    assert "Secret multiline output" in esc_env["body"]
+
+
+def test_ping_chief_direct_delivery_dedups_against_bridge_osc(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    db_path = tmp_path / "bus.db"
+    sent: list[list[str]] = []
+    monkeypatch.setattr(ping_mod, "_resolve_chief", lambda _t: ("session:1", "block:chief"))
+    monkeypatch.setattr(ping_mod, "_chief_state", lambda _s, _b: "idle")
+    monkeypatch.setattr(ping_mod, "_rex_run", lambda args, timeout=10: sent.append(args))
+    monkeypatch.setattr(ping_mod.time, "sleep", lambda _s: None)
+
+    res = ping_mod.send_or_queue_ping(
+        "Build finished",
+        sender="track-api",
+        state="done",
+        bus_db_path=db_path,
+        osc_tty="/nonexistent/tty",
+    )
+    assert res["status"] == "delivered"
+    assert len(sent) == 2
+
+    # Bridge later sees the corresponding OSC 7501 ping -> already claimed in doorbell_deliveries -> no duplicate!
+    client = _FakeRexClient({"block:chief": "idle", "block:w1": "working"})
+    eng = bridge_mod.BridgeEngine(
+        chief_target="chief",
+        client=client,
+        inbox_path=tmp_path / "inbox.jsonl",
+        bus_db_path=db_path,
+    )
+    eng.refresh_topology(seed_states=True)
+    eng.handle_ndjson_line(
+        _status_ev("session:1", "block:w1", "done", app="rex-ping", msg=res["osc_msg"], record_id="ping")
+    )
+    eng.maybe_flush()
+    assert client.deliveries == []
+
+
+def test_mode_b_silent_done_writes_to_bus_db_without_wakeup(tmp_path: Path) -> None:
+    now = [100.0]
+    db_path = tmp_path / "bus.db"
+    client = _FakeRexClient({"block:chief": "idle", "block:w1": "working"})
+    eng = bridge_mod.BridgeEngine(
+        chief_target="chief",
+        client=client,
+        inbox_path=tmp_path / "chief_inbox.jsonl",
+        bus_db_path=db_path,
+        clock=lambda: now[0],
+    )
+    eng.refresh_topology(seed_states=True)
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", app="pytest", msg="42 passed"))
+    eng.maybe_flush()
+
+    assert client.deliveries == []
+    assert eng.inbox_logged_count == 1
+    msgs = bus_mod.list_inbox(for_agent="chief", unread=True, db_path=db_path)
+    assert len(msgs) == 1
+    assert msgs[0]["from_agent"] == "track-api"
+    assert msgs[0]["state"] == "done"
+    assert msgs[0]["summary"] == "42 passed"
+
+
+def test_spawn_track_exports_track_name_and_steer_bus_offload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db_path = tmp_path / "bus.db"
+    monkeypatch.setenv("REX_BUS_DB", str(db_path))
+
+    spawn_calls: list[list[str]] = []
+    inspect_payload = {
+        "windows": [
+            {
+                "window_id": "window:w1",
+                "label": "track-api",
+                "focused_block_id": "block:b1",
+                "layers": [{"blocks": [{"block_id": "block:b1", "label": "shell", "creator_name": "com.superlogical.terminal"}]}],
+            }
+        ]
+    }
+    sent_cmds: list[list[str]] = []
+
+    def fake_run_json(cmd: list[str], *, timeout: int = 12) -> Any:
+        spawn_calls.append(cmd)
+        if cmd[1:3] == ["ls", "--json"]:
+            return {"sessions": [{"session_id": "session:1", "label": "main"}]}
+        if "inspect" in cmd:
+            return inspect_payload
+        if "program_status" in cmd:
+            return {"records": [{"state": "idle"}]}
+        return {"window_id": "window:w1", "block_ids": ["block:b1"]}
+
+    monkeypatch.setattr(spawn_mod, "_run_json", fake_run_json)
+    monkeypatch.setattr(spawn_mod, "_run_text", lambda cmd, timeout=12: sent_cmds.append(cmd) or "")
+
+    # 1. spawn_track exports REX_TRACK_NAME in both --env and wrapped shell
+    spawn_mod.spawn_track(
+        type("Args", (), {
+            "anchor": "track-api", "repo": "/tmp", "cwd": None, "branch": None,
+            "worktree": False, "host": None, "app": None, "agent": None,
+            "session": "session:1", "focus": False, "no_keep_open": False,
+            "auto_close": False, "notify_chief": False,
+        })(),
+        ["pytest", "-q"],
+    )
+    spawn_cmd = spawn_calls[-1]
+    assert "REX_TRACK_NAME=track-api" in spawn_cmd
+    assert "export REX_TRACK_NAME=track-api" in spawn_cmd[-1]
+
+    # 2. Short single-line steer -> stays inline (does not write to bus.db)
+    rc_short = spawn_mod.main(["--steer", "track-api", "Re-run unit tests", "--json"])
+    assert rc_short == 0
+    out_short = json.loads(capsys.readouterr().out)
+    assert out_short["via_bus"] is False
+    assert out_short["text"] == "[chief-steer] Re-run unit tests"
+    assert not db_path.exists()
+
+    # 3. Multiline steer -> offloads to bus.db and injects ONLY 1-line doorbell pointer
+    sent_cmds.clear()
+    multi = "Please apply two fixes:\n1. Add WAL retry\n2. Re-run pytest with 'quotes' and $VARS"
+    rc_multi = spawn_mod.main(["--steer", "track-api", multi, "--json"])
+    assert rc_multi == 0
+    out_multi = json.loads(capsys.readouterr().out)
+    assert out_multi["via_bus"] is True
+    assert out_multi["bus_id"] == 1
+    assert out_multi["text"] == "[chief-steer rex-bus #1] Run: rex-bus read 1 --mark-read"
+    assert "\n" not in out_multi["text"]
+    assert sent_cmds[0][-1] == "[chief-steer rex-bus #1] Run: rex-bus read 1 --mark-read"
+    env1 = bus_mod.read_message(1, db_path=db_path)
+    assert env1 is not None
+    assert env1["to_agent"] == "track-api"
+    assert env1["from_agent"] == "chief"
+    assert env1["state"] == "steer"
+    assert env1["body"] == multi
+
+    # 4. >180 char single-line steer -> offloads automatically
+    long_prompt = "Review the following migration plan carefully and verify all constraints: " + ("a" * 150)
+    rc_long = spawn_mod.main(["--steer", "track-api", long_prompt, "--json"])
+    assert rc_long == 0
+    out_long = json.loads(capsys.readouterr().out)
+    assert out_long["via_bus"] is True
+    assert out_long["bus_id"] == 2
+    assert out_long["text"] == "[chief-steer rex-bus #2] Run: rex-bus read 2 --mark-read"
+    assert (bus_mod.read_message(2, db_path=db_path) or {})["body"] == long_prompt
+
+    # 5. Short steer with explicit --via-bus -> offloads via bus
+    rc_via = spawn_mod.main(["--steer", "track-api", "Short bus steer", "--via-bus", "--json"])
+    assert rc_via == 0
+    out_via = json.loads(capsys.readouterr().out)
+    assert out_via["via_bus"] is True
+    assert out_via["bus_id"] == 3
+    assert out_via["text"] == "[chief-steer rex-bus #3] Run: rex-bus read 3 --mark-read"

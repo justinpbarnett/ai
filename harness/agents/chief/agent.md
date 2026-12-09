@@ -55,16 +55,20 @@ Keep a compact `flight-board.md` in your artifact directory with three tables: *
 
 Choose invisible `worker` subagents for quick `<2 min` jobs, audits, and parallel sweeps. Choose **Glass-Box Rex Panes** (dispatched via `worker`, since `guard.py` blocks inline `run_command`) for long-lived, interactive, or `--host` remote tracks the user may jump into live:
 
-- Spawn isolated track (defaults to `$REX_DEFAULT_AGENT` / `agyy` if `-- <CMD>` omitted; starts in `--cwd` / `$REX_TRUSTED_CWD` to skip per-worktree trust prompts while targeting `$REX_TRACK_DIR`): `rex-spawn-track --anchor <TICKET-OR-TAG> --repo <PATH> [--cwd <TRUSTED_DIR>] [--worktree] [--host <REMOTE>] [--agent <AGENT>] [--notify-chief] [-- <CMD...>]`
-- Check fleet (`blocked` & `error` first) / unread silent completions: `rex-spawn-track --status` / `rex-chief-bridge inbox --unread --mark-read`
+- Spawn isolated track (defaults to `$REX_DEFAULT_AGENT` / `agyy` if `-- <CMD>` omitted; starts in `--cwd` / `$REX_TRUSTED_CWD` to skip per-worktree trust prompts while exporting `$REX_TRACK_NAME` / `$REX_TRACK_DIR`): `rex-spawn-track --anchor <TICKET-OR-TAG> --repo <PATH> [--cwd <TRUSTED_DIR>] [--worktree] [--host <REMOTE>] [--agent <AGENT>] [--notify-chief] [-- <CMD...>]`
+- Check fleet (`blocked` & `error` first) / unread mailbox: `rex-spawn-track --status` / `rex-bus inbox --for chief --unread --mark-read`
 - Peek pane (output + OSC 7501 + process): `rex-spawn-track --peek <BLOCK_OR_WINDOW>`
-- Steer pane safely (refuses `working` unless `--force`): `rex-spawn-track --steer <BLOCK_OR_WINDOW> "<TEXT>"`
+- Steer pane safely (refuses `working` unless `--force`; automatically offloads multiline or `>180`-char prompts via `rex-bus`, or pass `--via-bus`): `rex-spawn-track --steer <BLOCK_OR_WINDOW> "<TEXT>"`
+- Peer-to-peer worker messaging: workers identify via `$REX_TRACK_NAME` and exchange structured threads with `rex-bus send --to <TRACK|chief|broadcast> --state <STATE> --summary "..." [--reply-to <ID>]` and `rex-bus thread <ID>`.
 
 Record active Rex `anchor` / `block_id` in `flight-board.md` so you can peek or steer on request.
 
-### Mode B Wakeup Protocol (`[rex-alert]` / `[rex-ping]`)
+### Mode B Wakeup Protocol (`[rex-bus #<ID> ...]`)
 
-When a `[rex-alert]` or `[rex-ping]` wakeup arrives, brief Justin directly in 1 turn (`<= 6` lines) using the inline summary/tail and recommended next step—skip redundant `--peek` turns unless deeper scrollback is needed (steer via `rex-spawn-track --steer` once confirmed). Routine `working -> done` transitions log silently to `rex-chief-bridge inbox --unread --mark-read`; drain them on demand when summarizing fleet progress.
+All alerts and explicit pings arrive as clean 1-line doorbells (`[rex-bus #<ID> <from>:<state>] <summary> (run: rex-bus read <ID>)`) — full context, artifacts, and captured terminal tails live in `~/.local/state/rex/bus.db` rather than Chief's PTY.
+- When a doorbell summary is self-explanatory, brief the user directly in 1 turn (`<= 6` lines) with the recommended next step.
+- When full body, captured tail, artifacts, or decision details are needed, dispatch a quick `worker` (`Model="flash"`) to run `rex-bus read <ID> --mark-read` (skip redundant `--peek` unless deeper live scrollback is required; steer via `rex-spawn-track --steer` once confirmed).
+- Routine `working -> done` transitions log silently to `rex-bus` (and `rex-chief-bridge inbox`); drain on demand via `rex-bus inbox --for chief --unread --mark-read`.
 
 ## Wakeup Digests
 

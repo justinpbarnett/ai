@@ -4,17 +4,17 @@ Core thesis (for accounts under 10K followers): **bookmarks per 100 likes** is t
 
 Combine **reader outcome first** ("the quarter-inch hole") with **first-hand builder proof second** (*"I just tested this on..."*). Generic advice dies at 800 views; real first-hand numbers earn saves and follows.
 
-## 0. Voice calibration (casual, direct, 3rd-5th grade)
+## 0. Two-Mode voice calibration (organic short takes vs structured depth)
 
-Write like you're explaining something cool you just ran into to your younger self or a builder friend in a DM (never lecturing from a stage or writing a LinkedIn playbook):
+Match the format to how real builders actually write on X:
 
-- **3rd-5th grade reading level:** Explain complex technical ideas simply without talking down. Keep real tech nouns (`RTX 3090`, `KV cache`, `Playwright`), and keep the words around them short and everyday.
-- **Parentheses for asides:** Drop real reactions, dry humor, and side thoughts in parentheses (like this).
-- **Unpolished & direct:** Use natural contractions, plain verbs (`use`, `cut`, `broke`, `tried`), and zero filler or corporate buzzwords. Skip slick X growth-bro templates (`"Stop doing X."`, `"Here's the 4-part system:"`).
+- **Mode A (`quote` / short `post`, default `<= 280` chars, or `<= 320` with visual):** Off-the-hip peer talk. Write 1-3 crisp sentences with earned `"I"`/`"my"`/`"we"` and natural conversational glue (`honestly`, `turns out`, `actually`, `kept`, `ripped out`). Never put numbered/bullet checklists, colon-opener setup lines (`Before you X, keep these 3 rules:`), re-summaries of the quoted tweet, or aphorism closers (`Delete X. Keep Y.`) inside a short post or quote.
+- **Mode B (`post --long`, `thread`, `article`):** Structured save-worthy depth. Casual 3rd-5th grade reading level, parentheses for asides (like this), plain verbs (`use`, `cut`, `broke`, `tried`), and at least one concrete table, checklist, command, or diagram a stranger would hate to lose. Keep real tech nouns intact (`RTX 3090`, `KV cache`, `SQLite`) and skip corporate or X growth-bro templates.
 
 Quick calibration:
-- *Too polished / stiff:* `Stop picking your local LLM quant by tok/s. Across 12 production evaluations, a 3-bit quant introduced 43% token bloat. Here's the 4-point framework to optimize your stack:`
-- *Casual (target):* `Faster tok/s doesn't mean faster coding. I ran a 3-bit quant on my 3090 that was 1.35x faster on paper and still finished tasks 23% slower (it just burned way more tokens getting stuck). Check these 4 numbers before you switch:`
+- *AI-smell quote (avoid):* `Benchmark 44-ticket eval showed +89% cost. Before you rip out your harness, keep these 3 guards:\n1. Loop killer\n2. Elapsed-time cues\n3. SQLite WAL\nDelete nagging prompts. Keep physics.`
+- *Mode-A organic quote (target):* `yeah I ripped out every mid-loop critic prompt from my local harness last month and nothing broke. turns out a hard loop killer and a plain elapsed-time note on tool output cover 90% of it at zero extra tokens.`
+- *Mode-B structured opening (target):* `Faster tok/s doesn't mean faster coding. I ran a 3-bit quant on my 3090 that was 1.35x faster on paper and still finished tasks 23% slower (it just burned way more tokens getting stuck). Check these 4 numbers before you switch:`
 
 ## 1. Three 3-second hook patterns (first 3 lines)
 
@@ -43,7 +43,7 @@ Start about the reader (`you`/`your`) in plain, casual talk, then ground line 2 
 | **Vertical data deck (`1080x1920`)** | 3-6 slide visual playbooks (charts > bullets) | `scripts/render_card.py` (`template: "deck"` with `delta_chart`/`paired_bars`/`scatter`/`art_map`) |
 | **Short concrete clip** | UI wins, terminal workflows, speed demos | `/demo-video` or clean 20s terminal capture |
 
-Visual signature (**Pattern 26 §4.1 x RAVEN dot-matrix**): `#0B0C0E` structural ground, `#141517` dot-grid plane with subtle abstract topographic dot-contour backdrop, `#F2F2F0` bright ink, `#70706E` dim, `#FFD60A` electric yellow act accent (<10% of surface, only on the 5x7 dot-matrix hero number, gains, or Pareto leader), `#DC143C` crimson for regressions/traps, dotted rules, dot-strip gauges, **high-res ASCII dot-art subjects (`photo_halftone.py` or procedural dot-art — prefer dot-art over raw photoreal renders)**, and clean `@handle` watermark on every card/slide.
+Visual signature (**Pattern 26 dot-matrix**): `#0B0C0E` structural ground, `#141517` dot-grid plane with subtle abstract topographic dot-contour backdrop, `#F2F2F0` bright ink, `#70706E` dim, `#FFD60A` electric yellow act accent (<10% of surface, only on the 5x7 dot-matrix hero number, gains, or Pareto leader), `#DC143C` crimson for regressions/traps, dotted rules, dot-strip gauges, **high-res ASCII dot-art subjects (`photo_halftone.py` or procedural dot-art — prefer dot-art over raw photoreal renders)**, and clean `@handle` watermark on every card/slide.
 
 **Phone-first simplicity (`375px` rule):** 99% of X readers view horizontal graphics on a phone screen. Strip corner badges/tooltips and lower-third summary text, keep text inside graphics minimal (or zero when surrounding post/article prose explains the visual), and scale any remaining labels up so every element reads cleanly when downscaled to `375px` wide.
 
@@ -51,9 +51,10 @@ Never use cheap bookmark bait (`"100 AI tools you MUST save!"`, `"Bookmark this 
 
 ## 3. Format sizing & winner-extension loop
 
-- **`post` (short):** strictly `<= 280` chars (aim `160-255`). Pair with a 16:9 scorecard PNG.
-- **`post --long` / `quote <url>`:** `400-900` chars. Keep the opening hook + key proof cleanly above the `240`-char `"Show more"` fold. Quote-reposting trending launches with your own independent test borrows active distribution without spam.
-- **`thread`:** 3-7 posts separated by `---`, every post `<= 280` chars.
+- **`quote <url>` (Mode A default):** strictly `<= 280` chars (`<= 320` with visual). Off-the-hip first-hand reaction or concrete pushback; never re-summarize the quoted tweet or dump a numbered checklist.
+- **`post` (Mode A short):** strictly `<= 280` chars (aim `140-260`, or `<= 320` with a 16:9 visual card). Earned `"I"`/`"my"`, plain prose, zero checklists.
+- **`post --long` (Mode B):** `400-900` chars when structured multi-point depth is needed. Keep the opening hook + key proof cleanly above the `240`-char `"Show more"` fold.
+- **`thread` (Mode B):** 3-7 posts separated by `---`, every post `<= 280` chars.
 - **`deck`:** Short punchy intro post (`<= 280` chars) + 4-8 vertical `1080x1920` carousel slides (`SWIPE ->` footer + `@handle` watermark on every slide).
 - **`v2` / self-quote follow-up:** When a post earns strong bookmarks per 100 likes, don't abandon it:
   1. **Self-quote** it days later with fresh follow-up data (e.g., adding the control run or V2 results).

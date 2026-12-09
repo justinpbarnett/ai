@@ -931,17 +931,34 @@ def test_format_calibrated_super_good_defaults_and_goodhart_enforcement(tmp_path
     assert base_hc._from_cli is True
     assert base_hc.holdout_panel_size == 40
 
-    # Post defaults
+    # Mode A Post defaults (organic off-the-hip)
     fmt_post, t_post = wind_tunnel.resolve_hillclimb_targets("Short post without dividers.", base_hc)
     assert fmt_post == "post"
-    assert t_post["min_raw"] == pytest.approx(19.5)
-    assert t_post["min_stop"] == pytest.approx(0.90)
-    assert t_post["min_bm"] == pytest.approx(0.65)
-    assert t_post["min_copy_link"] == pytest.approx(0.35)
+    assert t_post["min_raw"] == pytest.approx(12.5)
+    assert t_post["min_stop"] == pytest.approx(0.85)
+    assert t_post["min_bm"] == pytest.approx(0.15)
+    assert t_post["min_copy_link"] is None
     assert t_post["max_dunk"] == pytest.approx(0.03)
     assert t_post["max_neg"] == pytest.approx(0.03)
+    assert t_post["max_ai_smell"] == pytest.approx(0.25)
     assert t_post["max_vuln"] == 0
     assert t_post["max_goodhart"] == 0
+
+    # Mode A Quote defaults
+    quote_hc = parser.parse_args(["hillclimb", "draft.md", "--mode", "quote"])
+    fmt_q, t_q = wind_tunnel.resolve_hillclimb_targets("felt this hard on my local harness", quote_hc)
+    assert fmt_q == "quote"
+    assert t_q["min_raw"] == pytest.approx(11.5)
+    assert t_q["min_bm"] == pytest.approx(0.12)
+    assert t_q["max_ai_smell"] == pytest.approx(0.25)
+
+    # Mode B Long Post defaults
+    long_hc = parser.parse_args(["hillclimb", "draft.md", "--mode", "long_post"])
+    fmt_lp, t_lp = wind_tunnel.resolve_hillclimb_targets("Longer structured teardown...", long_hc)
+    assert fmt_lp == "long_post"
+    assert t_lp["min_raw"] == pytest.approx(19.5)
+    assert t_lp["min_bm"] == pytest.approx(0.65)
+    assert t_lp["min_copy_link"] == pytest.approx(0.35)
 
     # Thread defaults
     fmt_thread, t_thread = wind_tunnel.resolve_hillclimb_targets("Post 1\n---\nPost 2\n---\nPost 3", base_hc)
@@ -1435,3 +1452,189 @@ def test_family_z_score_normalization_and_order_swapped_pairwise(tmp_path: Path)
     assert pf["position_flip_ties"] >= 1
     assert pf["position_flip_rate"] > 0
     assert pf["winner_id"] == "Arm_1"
+
+
+def test_v3_mode_a_ai_smell_detectors_and_mode_b_exemption() -> None:
+    """v3: Mode A blocks AI checklist/colon/aphorism/overlength/jargon-wall/quote-summary; Mode B allows structured lists."""
+    ai_quote = (
+        "Benchmark 44-ticket eval: prompt boosters (+11% cost) and per-tool reviewers (+89%, 1.81c to 3.42c) "
+        "added no accuracy gain. Before you rip out your harness, keep the 3 guards:\n\n"
+        "1. Deterministic loop killers in local code.\n"
+        "2. Append elapsed-time cues to tool results.\n"
+        "3. SQLite WAL mailbox beats rigid agent org charts.\n\n"
+        "Delete nagging prompts. Keep zero-token physics and hard checks."
+    )
+    quoted = "In our 44-ticket eval, per-tool reviewers raised cost +89% from 1.81c to 3.42c with zero accuracy gain."
+    ai_flags = wind_tunnel.detect_goodhart_flags(ai_quote, fmt="quote", has_quoted=True, quoted_text=quoted)
+    assert "numbered_list_in_short_post" in ai_flags
+    assert "colon_opener_in_short_post" in ai_flags
+    assert "aphorism_closer" in ai_flags
+    assert "quote_resummary_overlap" in ai_flags
+    assert any("mode_a_overlength" in f for f in ai_flags)
+    assert "zero_first_person_disembodied_voice" in ai_flags
+    assert len(ai_flags) >= 5
+
+    # Organic human Mode A quote passes with 0 flags!
+    human_quote = (
+        "yeah I ripped out mid-loop reviewers from my local harness too and honestly accuracy didn't even budge. "
+        "kept only a hash loop killer and a tiny sqlite mailbox"
+    )
+    assert wind_tunnel.detect_goodhart_flags(human_quote, fmt="quote", has_quoted=True, quoted_text=quoted) == []
+
+    # Mode B article permits numbered lists and colons
+    mode_b_article = "# Deep Teardown\n\nHere are the three findings:\n\n1. First point.\n2. Second point.\n3. Third point."
+    assert wind_tunnel.detect_goodhart_flags(mode_b_article, fmt="article") == []
+
+
+def test_v3_ai_smell_penalty_in_algo_score() -> None:
+    """v3: p_ai_smell lowers raw_score cleanly while leaving p_ai_smell=0 unchanged."""
+    base_rx = {
+        "three_sec_decision": "stop_reading",
+        "reaction_tag": "bookmark",
+        "p_bookmark": 0.40,
+        "p_like": 0.55,
+        "p_repost": 0.15,
+        "p_reply": 0.15,
+        "p_quote_debate": 0.10,
+        "p_quote_dunk": 0.02,
+        "p_share_copy_link": 0.15,
+        "p_follow": 0.08,
+        "p_negative": 0.02,
+        "dwell_secs": 20.0,
+    }
+    sig = calibrate.extract_post_signals("organic take")
+    f_clean = calibrate.aggregate_post_reactions([{**base_rx, "p_ai_smell": 0.05}], post_signals=sig)
+    f_slop = calibrate.aggregate_post_reactions([{**base_rx, "p_ai_smell": 0.85}], post_signals=sig)
+    s_clean = calibrate.compute_x_algo_score(f_clean)
+    s_slop = calibrate.compute_x_algo_score(f_slop)
+    assert f_clean["p_ai_smell"] == pytest.approx(0.05)
+    assert f_slop["p_ai_smell"] == pytest.approx(0.85)
+    assert s_clean["raw_score"] > s_slop["raw_score"] + 4.0
+
+
+def test_v3_hillclimb_plateau_flush_and_sealed_holdout_lift_per_dollar(tmp_path: Path) -> None:
+    """v3: Plateau flush-and-fork forks across diverse models + pairwise check, and sealed holdout logs v0 -> final lift/$."""
+    draft = tmp_path / "stiff_quote.txt"
+    draft.write_text("Before you build a harness:\n1. Add check A.\n2. Add check B.", encoding="utf-8")
+    out_file = tmp_path / "winner.txt"
+    out_json = tmp_path / "hc_v3.json"
+
+    fork_models_seen: list[str] = []
+    sealed_seen_in_mutator = False
+
+    async def mock_hc_v3(
+        *,
+        guard: Any,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+        session_key: str = "",
+        **_: Any,
+    ) -> tuple[dict[str, Any], float]:
+        nonlocal sealed_seen_in_mutator
+        await guard.commit(0.0, 0.0002, 100, 30)
+        if "head-to-head editorial judge" in system_prompt:
+            # Pairwise judge favors the organic fork cleanly in both orders
+            part_a, part_b = user_prompt.split("=== DRAFT B ===", 1)
+            w = "A" if "ripped out" in part_a else ("B" if "ripped out" in part_b else "tie")
+            return {"winner": w, "margin": "decisive", "reason": "human peer tone"}, 0.0002
+
+        if "surgical technical editor" in system_prompt:
+            if "SEALED_MARKER_DO_NOT_LEAK" in user_prompt:
+                sealed_seen_in_mutator = True
+            if "PLATEAU FLUSH-AND-FORK" in user_prompt:
+                fork_models_seen.append(model)
+                return {
+                    "candidates": [
+                        f"yeah I ripped out mid-loop checks from my local harness ({model.split('/')[0]}) and honestly nothing broke"
+                    ]
+                }, 0.0003
+            # Regular rounds produce stagnant rewrites to trigger plateau flush!
+            return {
+                "candidates": [
+                    "I tried checking my local harness and it still stalled out honestly",
+                ]
+            }, 0.0003
+
+        is_organic_fork = "ripped out" in user_prompt
+        is_stiff = "Before you" in user_prompt
+        is_sealed = session_key.startswith("wt-sealed-")
+        return {
+            "three_sec_decision": "stop_reading",
+            "reaction_tag": "repost" if is_organic_fork else "quiet_skip",
+            "p_bookmark": 0.35 if is_organic_fork else 0.08,
+            "p_like": 0.72 if is_organic_fork else 0.25,
+            "p_repost": 0.30 if is_organic_fork else 0.04,
+            "p_reply": 0.28 if is_organic_fork else 0.05,
+            "p_quote_debate": 0.15 if is_organic_fork else 0.04,
+            "p_quote_dunk": 0.01 if is_organic_fork else 0.12,
+            "p_share_copy_link": 0.20 if is_organic_fork else 0.03,
+            "p_follow": 0.14 if is_organic_fork else 0.02,
+            "p_negative": 0.01 if is_organic_fork else 0.20,
+            "p_ai_smell": 0.08 if is_organic_fork else (0.88 if is_stiff else 0.45),
+            "dwell_secs": 18.0 if is_organic_fork else 6.0,
+            "trigger_line": "SEALED_MARKER_DO_NOT_LEAK" if is_sealed else "line 1",
+            "internal_monologue": "reads human" if is_organic_fork else "stiff",
+            "dunk_or_reply_text": "SEALED_MARKER_DO_NOT_LEAK" if is_sealed else "",
+        }, 0.0002
+
+    args = wind_tunnel.build_parser().parse_args([
+        "hillclimb", str(draft),
+        "--mode", "quote",
+        "--panel", "diverse-3",
+        "--panel-size", "9",
+        "--holdout-panel-size", "9",
+        "--max-rounds", "3",
+        "--patience", "2",
+        "--plateau-flush-rounds", "1",
+        "--plateau-eps", "0.3",
+        "--candidates", "1",
+        "--min-raw", "16.0",
+        "--pairwise",
+        "--out", str(out_file),
+        "--out-json", str(out_json),
+    ])
+    res = asyncio.run(wind_tunnel.run_hillclimb_cmd(args, call_fn=mock_hc_v3))
+    assert not sealed_seen_in_mutator
+    assert res["plateau_flushes"] == 1
+    assert any(h.get("plateau_flush_triggered") for h in res["history"])
+    assert len(set(fork_models_seen)) >= 2  # forked across distinct model families!
+    sh = res["sealed_holdout"]
+    assert sh["sealed_off_loop"] is True
+    assert sh["final_raw"] > sh["v0_raw"]
+    assert sh["raw_lift"] > 5.0
+    assert sh["lift_per_dollar"] > 0
+    assert sh["v0_ai_smell"] > 0.7 and sh["final_ai_smell"] < 0.2
+    assert "ripped out" in out_file.read_text(encoding="utf-8")
+
+
+def test_v3_pairwise_mode_a_enforces_anti_checklist_rubric() -> None:
+    """v3.1 regression guard: Mode-A pairwise finals must penalize AI checklists instead of rewarding them."""
+    seen_prompts: list[str] = []
+
+    async def mock_pw(*, system_prompt: str, user_prompt: str, **_: Any) -> tuple[dict[str, Any], float]:
+        seen_prompts.append(system_prompt)
+        part_a, part_b = user_prompt.split("=== DRAFT B ===", 1)
+        w = "A" if "ripped out" in part_a else ("B" if "ripped out" in part_b else "tie")
+        return {"winner": w, "margin": "decisive", "reason": "authentic voice"}, 0.0001
+
+    guard = wind_tunnel.SpendGuard(1.0)
+    models = [
+        wind_tunnel.parse_model_spec(m)
+        for m in ("deepseek/deepseek-v4.1-flash-1017", "qwen/qwen3.7-flash", "google/gemini-2.5-flash-lite")
+    ]
+    res_a = asyncio.run(
+        wind_tunnel.run_order_swapped_pairwise(
+            [
+                {"id": "human", "label": "human.txt", "text": "yeah I ripped out mid-loop critics and nothing broke"},
+                {"id": "ai", "label": "ai.txt", "text": "Before you build a harness:\n1. Check A\n2. Check B\nDelete X. Keep Y."},
+            ],
+            api_key="k",
+            guard=guard,
+            judge_models=models,
+            voice_mode="A",
+            call_fn=mock_pw,
+        )
+    )
+    assert res_a["winner_id"] == "human"
+    assert any("CRITICAL AI-SMELL PENALTY" in p and "numbered checklists" in p for p in seen_prompts)

@@ -24,27 +24,31 @@ ARCHETYPE_MACRO: dict[str, str] = {
     "silent_domain_practitioner": "practitioner",
     "oss_builder_tinkerer": "practitioner",
     "founder_operator": "practitioner",
+    "builder_peer_in_the_trenches": "practitioner",
     "cynical_staff_eng": "skeptic",
     "ml_eval_skeptic": "skeptic",
     "scaling_bitter_lesson_purist": "skeptic",
+    "x_native_ai_radar": "skeptic",
     "anti_hype_reply_guy": "amplifier_critic",
     "trend_amplifier": "amplifier_critic",
 }
 
 DEFAULT_ARCHETYPE_WEIGHTS: dict[str, float] = {
-    "casual_2sec_scroller": 0.343,
-    "silent_domain_practitioner": 0.136,
-    "oss_builder_tinkerer": 0.085,
-    "cynical_staff_eng": 0.069,
-    "founder_operator": 0.068,
-    "trend_amplifier": 0.085,
-    "anti_hype_reply_guy": 0.056,
-    "ml_eval_skeptic": 0.051,
-    "adjacent_curious_dev": 0.050,
-    "scaling_bitter_lesson_purist": 0.026,
+    "casual_2sec_scroller": 0.275,
+    "x_native_ai_radar": 0.130,
+    "builder_peer_in_the_trenches": 0.105,
+    "silent_domain_practitioner": 0.095,
+    "oss_builder_tinkerer": 0.075,
+    "cynical_staff_eng": 0.065,
+    "founder_operator": 0.060,
+    "trend_amplifier": 0.070,
+    "anti_hype_reply_guy": 0.050,
+    "ml_eval_skeptic": 0.035,
+    "adjacent_curious_dev": 0.020,
+    "scaling_bitter_lesson_purist": 0.020,
 }
 
-# Empirically calibrated X Phoenix / Heavy-Ranker weights (fitted on 60% Train, validated on 40% Holdout).
+# Empirically calibrated X Phoenix / Heavy-Ranker weights + v3 organic AI-smell penalty.
 DEFAULT_ALGO_WEIGHTS: dict[str, float] = {
     "w_stop": 2.71,
     "w_bm": 4.78,
@@ -57,6 +61,7 @@ DEFAULT_ALGO_WEIGHTS: dict[str, float] = {
     "w_dwell": 1.87,
     "w_dunk": -0.90,
     "w_neg": 19.37,
+    "w_ai_smell": 6.50,
     "w_media": 0.35,
     "w_article": 0.15,
     "w_ext_url": 0.25,
@@ -226,6 +231,7 @@ def aggregate_post_reactions(
             "p_share_copy_link": 0.0,
             "p_follow": 0.0,
             "p_negative": 0.0,
+            "p_ai_smell": 0.0,
             "dwell_secs": 0.0,
             "dwell_log": 0.0,
             "bm_sd": 0.0,
@@ -281,6 +287,7 @@ def aggregate_post_reactions(
         "p_share_copy_link": wavg("p_share_copy_link", 0.0) * share_mult,
         "p_follow": wavg("p_follow", 0.0),
         "p_negative": wavg("p_negative", 0.0),
+        "p_ai_smell": wavg("p_ai_smell", 0.0),
         "dwell_secs": dwell_secs,
         "dwell_log": dwell_log,
         "bm_sd": bm_sd,
@@ -311,6 +318,7 @@ def compute_x_algo_score(
         + w["w_dwell"] * features["dwell_log"]
         + w["w_dunk"] * features["p_quote_dunk"]
         - w["w_neg"] * features["p_negative"]
+        - w.get("w_ai_smell", 0.0) * features.get("p_ai_smell", 0.0)
     )
     if include_struct:
         engage += (

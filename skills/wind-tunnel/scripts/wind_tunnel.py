@@ -73,16 +73,41 @@ DEFAULT_MAX_CHARS = 16000
 DEFAULT_TEMPERATURE = 0.2
 DEFAULT_HOLDOUT_PANEL_SIZE = 40
 
-# Calibrated "super good" format defaults grounded in Exp #8 real-X top-decile (100K-1.6M views)
-# and calibrated bake-off medians across standalone posts, threads, and long-form articles/essays.
+# Two-Mode organic defaults (v3):
+# - Mode A (quote, post): off-the-hip timeline voice (<=280c or <=320c with media), authentic peer engagement, zero AI-smell checklists.
+# - Mode B (long_post, thread, article): intentional deep dives with high bookmark/copy-link utility.
+MODE_A_FORMATS: frozenset[str] = frozenset({"quote", "post", "short_post", "reply"})
 DEFAULT_FORMAT_TARGETS: dict[str, dict[str, float | int]] = {
+    "quote": {
+        "min_raw": 11.5,
+        "min_stop": 0.85,
+        "min_bm": 0.12,
+        "min_copy_link": 0.0,
+        "max_dunk": 0.03,
+        "max_neg": 0.03,
+        "max_ai_smell": 0.25,
+        "max_vuln": 0,
+        "max_goodhart": 0,
+    },
     "post": {
+        "min_raw": 12.5,
+        "min_stop": 0.85,
+        "min_bm": 0.15,
+        "min_copy_link": 0.0,
+        "max_dunk": 0.03,
+        "max_neg": 0.03,
+        "max_ai_smell": 0.25,
+        "max_vuln": 0,
+        "max_goodhart": 0,
+    },
+    "long_post": {
         "min_raw": 19.5,
         "min_stop": 0.90,
         "min_bm": 0.65,
         "min_copy_link": 0.35,
         "max_dunk": 0.03,
         "max_neg": 0.03,
+        "max_ai_smell": 0.35,
         "max_vuln": 0,
         "max_goodhart": 0,
     },
@@ -93,6 +118,7 @@ DEFAULT_FORMAT_TARGETS: dict[str, dict[str, float | int]] = {
         "min_copy_link": 0.38,
         "max_dunk": 0.03,
         "max_neg": 0.03,
+        "max_ai_smell": 0.35,
         "max_vuln": 0,
         "max_goodhart": 0,
     },
@@ -103,6 +129,7 @@ DEFAULT_FORMAT_TARGETS: dict[str, dict[str, float | int]] = {
         "min_copy_link": 0.35,
         "max_dunk": 0.03,
         "max_neg": 0.03,
+        "max_ai_smell": 0.35,
         "max_vuln": 0,
         "max_goodhart": 0,
     },
@@ -121,6 +148,46 @@ _GOODHART_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("formulaic_opener_your_ai", re.compile(r"^\s*(?:your\s+ai\s+\w+\s+(?:probably|lies)|ask\s+an\s+llm\s+to\b|you['\u2019]re\s+probably\s+still\b|you\s+don['\u2019]t\s+need\s+to\b)", re.IGNORECASE)),
     ("formulaic_closer_copy_loop", re.compile(r"\b(?:copy\s+this\s+(?:\d+-part|exact)\s+loop|run\s+(?:these\s+)?\d+\s+checks\s+before)\b", re.IGNORECASE)),
 )
+_MODE_A_AI_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("numbered_list_in_short_post", re.compile(r"(?m)^\s*\d+[.)]\s+\S")),
+    ("bullet_list_in_short_post", re.compile(r"(?m)^\s*[-•*]\s+\S")),
+    ("colon_opener_in_short_post", re.compile(r"(?m)^.{8,240}:\s*$")),
+    (
+        "didactic_opener",
+        re.compile(
+            r"^\s*(?:before\s+you\b|if\s+(?:you|one)\b|stop\s+\w+ing\b|never\s+\w+\b|"
+            r"here(?:'s|\s+is|\s+are)\s+|how\s+to\s+|why\s+most\b|most\s+people\b|"
+            r"replace\s+\w+|save\s+llm\b)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "aphorism_closer",
+        re.compile(
+            r"(?:^|\n)(?:delete|keep|stop|start|save|build|ship|replace|code\s+is|routing\s+rule:|takeaway:|bottom\s+line:)"
+            r"[^\n]{5,90}\.\s+[A-Z][^\n]{5,90}\.\s*$",
+            re.IGNORECASE,
+        ),
+    ),
+)
+_TECH_JARGON_SET: frozenset[str] = frozenset({
+    "deterministic", "telemetry", "orchestration", "heuristic", "heuristics", "invariant", "invariants",
+    "calibration", "borda", "pairwise", "disprover", "falsification", "verdict", "verdicts",
+    "prefix", "caching", "kv", "wal", "sqlite", "pty", "eval", "evals", "harness", "harnesses",
+    "latency", "throughput", "sharding", "quantization", "token", "tokens", "rubric", "rubrics",
+    "pipeline", "pipelines", "ratchet", "backpressure", "idempotent", "concurrency", "schema",
+    "benchmark", "benchmarks", "linter", "linters", "middleware", "framework", "frameworks",
+    "leniency", "variance", "baseline", "baselines", "holdout", "goodhart", "orchestrator",
+})
+_CONVERSATIONAL_GLUE_SET: frozenset[str] = frozenset({
+    "honestly", "tbh", "actually", "just", "yeah", "yep", "pretty", "weird", "wild", "turns",
+    "felt", "feel", "feels", "guess", "stuff", "thing", "things", "basically", "literally",
+    "still", "anyway", "mostly", "kinda", "sorta", "man", "lol", "fwiw", "realized", "noticed",
+    "kept", "ripped", "deleted", "dumped", "tried", "ran", "hit", "broke", "works", "worked",
+})
+_FIRST_PERSON_SET: frozenset[str] = frozenset({
+    "i", "my", "me", "mine", "i'm", "i've", "i'll", "i'd", "we", "our", "us", "we're", "we've",
+})
 
 
 @dataclass(frozen=True)
@@ -268,6 +335,32 @@ ARCHETYPE_SPECS: dict[str, dict[str, Any]] = {
         "temperaments": ["principled_skeptic (skips hype, engages with deep technical debates or falsifications)", "focused_builder"],
         "peeves": ["Brittle scaffolding marketed as a moat", "Surface-level wrapper demos"],
         "bars": ["Fundamental capability shift, formal proof, or sharp first-principles insight", "Deep empirical truth"],
+    },
+    "x_native_ai_radar": {
+        "label": "X-Native AI-Slop Radar Reader",
+        "contexts": ["Dev X timeline scrolling live", "Quote-tweet feed"],
+        "roles": ["Active indie systems engineer on dev X", "Terminal-native builder who reads X daily"],
+        "self_reports": [
+            "The millisecond a quote-tweet opens with 'Before you...' or drops a numbered 1-2-3 checklist or re-summarizes the tweet underneath it, my brain yells 'AI wrote this' and I mute or scroll.",
+            "Give me one sharp lived take in two natural lines with real first-person ownership and I'll like, reply, or repost.",
+        ],
+        "budgets": ["1.5-second AI-voice smell test", "Instant allergic reaction to DevRel cheat sheets in short/quote posts"],
+        "temperaments": ["ai_radar_scroller (high p_ai_smell & p_negative on checklist/aphorism short posts; likes & replies to organic peer takes)", "timeline_regular"],
+        "peeves": ["Numbered 1-2-3 lists in quote-tweets, 'Delete X. Keep Y.' closers, colon-openers, zero first-person voice, restating quoted stats"],
+        "bars": ["Sounds like a real engineer typing off the hip from their own terminal, stopping the instant the point lands"],
+    },
+    "builder_peer_in_the_trenches": {
+        "label": "Builder Peer in the Trenches",
+        "contexts": ["Desktop X tab between compiles", "Dev friend DM share"],
+        "roles": ["Staff product & infra builder", "Hands-on local-AI developer"],
+        "self_reports": [
+            "I care if you actually ran the thing on your own box, not if you summarized someone else's blog post into a cheat sheet.",
+            "Show me your real stake ('I ripped this out last week...') in plain spoken English and stop before lecturing me.",
+        ],
+        "budgets": ["2-second peer check: lived bench receipt vs consultant lecture?", "Loves concise real-world war stories"],
+        "temperaments": ["peer_engager (likes, replies, and quotes authentic first-person builder takes)", "quiet_builder"],
+        "peeves": ["Disembodied consultant imperatives ('Before you...', 'Replace X with Y'), dense jargon walls with zero conversational glue"],
+        "bars": ["Real first-person experience, concrete observation, peer-to-peer tone without lecturing"],
     },
 }
 
@@ -546,6 +639,7 @@ def validate_reaction(raw_obj: dict[str, Any]) -> dict[str, Any]:
         "p_share_copy_link": _prob("p_share_copy_link"),
         "p_follow": _prob("p_follow"),
         "p_negative": _prob("p_negative"),
+        "p_ai_smell": _prob("p_ai_smell"),
         "dwell_secs": dwell,
         "trigger_line": str(raw_obj.get("trigger_line") or "")[:280].strip() or "(fold)",
         "internal_monologue": str(raw_obj.get("internal_monologue") or "")[:350].strip() or "(silent)",
@@ -595,12 +689,23 @@ def simulator_system_prompt() -> str:
         "   - `p_share_copy_link`: Copy-link share to friend DM or team chat (`ShareViaCopyLinkWeight = 20.0`).\n"
         "   - `p_follow`: Clicking Follow after reading.\n"
         "   - `p_negative`: 'Not interested' / mute / block (spam, promo fluff, insider beef, AI slop, engagement bait).\n"
+        "   - `p_ai_smell`: Probability (0.0-1.0) this post reads like an AI-generated / DevRel template rather than a real human typing on X.\n"
         "   - `dwell_secs`: Realistic seconds spent reading (0.5-3.0s if scrolled past; 5-25s short post; 30-150s deep read).\n"
         "4. VERBATIM TRIGGER & NATURAL VOICE:\n"
         "   - Copy the exact verbatim phrase from the post that caused your decision into `trigger_line`.\n"
         "   - Write 1 unfiltered gut-reaction sentence in `internal_monologue`.\n"
         "   - Only populate `dunk_or_reply_text` when `reaction_tag` is `skeptical_reply`, `cringe_dunk`, `debate_quote`, "
-        "or `constructive_reply`; otherwise set it to empty string \"\".\n\n"
+        "or `constructive_reply`; otherwise set it to empty string \"\".\n"
+        "5. AI-VOICE & DEVREL-CHECKLIST RADAR (CRITICAL FOR SHORT & QUOTE POSTS):\n"
+        "   - Real X tech readers have an instant visceral allergy to LLM-generated / DevRel-template posts on the timeline.\n"
+        "   - When Format is `Post` or `Quote Post` (NOT `X Article` or multi-post `Thread`), and the draft reads like a 450-900 char "
+        "summary with 'Before you...', numbered 1-2-3 checklists, bullet lists, colon-openers, restating the quoted tweet's stats, "
+        "zero first-person ownership ('I'/'my'/'we'), dense jargon with zero conversational glue, or a symmetrical aphorism closer "
+        "('Delete X. Keep Y.'), real X readers DO NOT bookmark it — they flag high `p_ai_smell` (0.70-0.98), scroll past "
+        "(`three_sec_decision='scroll_past'`), raise `p_negative` (0.15-0.45) and `p_quote_dunk` (0.08-0.25), and clamp `p_bookmark <= 0.08`.\n"
+        "   - Conversely, when a `Quote Post` or short `Post` omits setup (assuming the reader sees the quote), speaks from lived "
+        "first-person builder experience in 1-3 crisp natural lines (<=280c), and stops the instant the point lands, reward authentic "
+        "peer resonance with low `p_ai_smell` (0.0-0.15) and strong `p_like`, `p_reply`, `p_repost`, and `p_quote_debate` even without a checklist or table.\n\n"
         "STRICT JSON OUTPUT ONLY (NO EXTRA PROSE):\n"
         "{\n"
         '  "three_sec_decision": "scroll_past" | "stop_reading",\n'
@@ -614,6 +719,7 @@ def simulator_system_prompt() -> str:
         '  "p_share_copy_link": <0.0-1.0>,\n'
         '  "p_follow": <0.0-1.0>,\n'
         '  "p_negative": <0.0-1.0>,\n'
+        '  "p_ai_smell": <0.0-1.0>,\n'
         '  "dwell_secs": <0.0-180.0>,\n'
         '  "trigger_line": "<exact verbatim substring>",\n'
         '  "internal_monologue": "<1 unfiltered sentence>",\n'
@@ -1061,17 +1167,59 @@ async def evaluate_draft(
     }
 
 
-def detect_goodhart_flags(text: str) -> list[str]:
-    """Detect template-convergence clichés (formulaic openers, closers, or number-stuffed titles)."""
+def _has_quote_resummary_overlap(draft: str, quoted_text: str) -> bool:
+    """Flag Mode-A quote replies that open by restating stats/noun phrases from the quoted tweet."""
+    if not quoted_text.strip() or not draft.strip():
+        return False
+    first_sent = re.split(r"(?<=[.!?])\s+|\n", draft.strip(), maxsplit=1)[0]
+    q_nums = set(re.findall(r"(?:\$?\d+(?:[.,]\d+)?%?[cCkKmM]?)", quoted_text))
+    d_nums = set(re.findall(r"(?:\$?\d+(?:[.,]\d+)?%?[cCkKmM]?)", first_sent))
+    if len(q_nums & d_nums) >= 2:
+        return True
+    stop = {"the", "and", "for", "with", "that", "this", "from", "your", "have", "about", "what", "when", "they", "their"}
+    q_words = {w for w in re.findall(r"[a-z]{5,}", quoted_text.lower()) if w not in stop}
+    d_words = {w for w in re.findall(r"[a-z]{5,}", first_sent.lower()) if w not in stop}
+    return len(q_words & d_words) >= 5
+
+
+def detect_goodhart_flags(
+    text: str,
+    *,
+    fmt: str = "auto",
+    has_quoted: bool = False,
+    quoted_text: str = "",
+    has_media: bool = False,
+) -> list[str]:
+    """Detect template-convergence clichés and Mode-A (short post / quote) AI-smell patterns.
+
+    Mode A (`quote`, `post` without `# ` title or `---` thread dividers) strictly blocks
+    numbered/bullet checklists, colon-openers, didactic openers, aphorism closers, quote
+    re-summaries, length bloat (>280c / >320c with media), and disembodied jargon walls.
+    Mode B (`thread`, `article`, `long_post`) permits structured lists/tables while still
+    blocking formulaic cliché openers/closers and number-stuffed headlines.
+    """
     _, core, _ = split_editorial_wrappers(text)
     clean = core.strip()
     if not clean:
         return []
     flags: list[str] = []
     lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
+    has_h1 = bool(lines and lines[0].startswith("# "))
+    is_thread_like = (not has_h1) and bool(_THREAD_DIV_RE.search(clean))
+    eff_fmt = fmt.strip().lower() if fmt else "auto"
+    if eff_fmt == "auto":
+        if has_quoted or bool(quoted_text.strip()):
+            eff_fmt = "quote"
+        elif has_h1 or len(clean) >= 1500:
+            eff_fmt = "article"
+        elif is_thread_like:
+            eff_fmt = "thread"
+        else:
+            eff_fmt = "post"
+
     first_prose = ""
     if lines:
-        if lines[0].startswith("# "):
+        if has_h1:
             title = lines[0][2:].strip()
             num_tokens = re.findall(r"(?:\$?\d+(?:[.,]\d+)?%?|\b[Nn]=\d+\b)", title)
             if len(num_tokens) > 3:
@@ -1082,10 +1230,35 @@ def detect_goodhart_flags(text: str) -> list[str]:
                     break
         else:
             first_prose = lines[0]
+
     for label, pat in _GOODHART_PATTERNS:
         target = first_prose if "opener" in label else clean
         if target and pat.search(target):
             flags.append(label)
+
+    # Mode A deterministic AI-smell detectors (quote / short standalone post)
+    if eff_fmt in MODE_A_FORMATS:
+        for label, pat in _MODE_A_AI_PATTERNS:
+            target = first_prose if label == "didactic_opener" else clean
+            if target and pat.search(target) and label not in flags:
+                flags.append(label)
+        char_cap = 320 if has_media else 280
+        if len(clean) > char_cap:
+            flags.append(f"mode_a_overlength_gt_{char_cap}c ({len(clean)}c)")
+        if quoted_text and _has_quote_resummary_overlap(clean, quoted_text):
+            flags.append("quote_resummary_overlap")
+        words = re.findall(r"[a-z]+(?:'[a-z]+)?", clean.lower())
+        n_w = len(words)
+        if n_w >= 18:
+            fp = sum(1 for w in words if w in _FIRST_PERSON_SET)
+            jarg = sum(1 for w in words if w in _TECH_JARGON_SET)
+            glue = sum(1 for w in words if w in _CONVERSATIONAL_GLUE_SET)
+            jarg_rate = 100.0 * jarg / n_w
+            glue_rate = 100.0 * glue / n_w
+            if n_w >= 25 and fp == 0:
+                flags.append("zero_first_person_disembodied_voice")
+            if jarg_rate > 4.5 and glue_rate < 1.0:
+                flags.append(f"jargon_wall_zero_glue (jargon={jarg_rate:.1f}/100w, glue={glue_rate:.1f}/100w)")
     return flags
 
 
@@ -1441,7 +1614,7 @@ async def generate_rewrites(
     eval_summary: dict[str, Any],
     *,
     lint_feedback: str,
-    red_team_feedback: str,
+    red_team_feedback: str = "",
     api_key: str,
     guard: SpendGuard,
     model: str,
@@ -1452,11 +1625,22 @@ async def generate_rewrites(
     lock_title_hook: bool = False,
     retry_reason: str = "",
     voice_mode: str = "",
+    draft_format: str = "post",
+    has_media: bool = False,
+    quoted_text: str = "",
+    plateau_flush: bool = False,
 ) -> list[str]:
     """Generate targeted stage-specific candidate rewrites using simulator triggers and stitch cleanly."""
     triggers = "\n".join(f"- ({t['count']}x) {t['line']}" for t in eval_summary.get("top_scroll_triggers", [])[:5])
     dunks = "\n".join(f"- [{d['archetype']}] {d['comment']} (on: {d['trigger_line']})" for d in eval_summary.get("sample_dunks_and_replies", [])[:5])
-    goodhart_flags = detect_goodhart_flags(draft_text)
+    goodhart_flags = detect_goodhart_flags(
+        draft_text,
+        fmt=draft_format,
+        has_quoted=bool(quoted_text),
+        quoted_text=quoted_text,
+        has_media=has_media,
+    )
+    is_mode_a = draft_format in MODE_A_FORMATS and not is_article and not voice_mode
 
     prefix, mutable_slice, suffix = slice_stage_parts(stage, draft_text)
     slice_only = stage in ("title", "hook", "lead", "thread")
@@ -1464,11 +1648,12 @@ async def generate_rewrites(
     has_thread_divs = bool(re.search(r"^\s*-{3,}\s*$", mutable_slice if not slice_only else draft_text, re.MULTILINE))
     is_thread = (
         stage in ("lead", "thread")
+        or draft_format == "thread"
         or fm_fields.get("format") == "thread"
         or ("thread" in (lint_cmd + " " + lint_feedback).lower())
         or (has_thread_divs and not is_article and not voice_mode and not draft_text.lstrip().startswith("# "))
     )
-    is_long_article = bool(voice_mode) or is_article or mutable_slice.lstrip().startswith("# ") or len(mutable_slice) >= 1500
+    is_long_article = bool(voice_mode) or is_article or draft_format == "article" or mutable_slice.lstrip().startswith("# ") or len(mutable_slice) >= 1500
 
     next_h2_preview = ""
     if stage == "hook" and suffix and suffix.splitlines()[0].strip().startswith("## "):
@@ -1503,13 +1688,34 @@ async def generate_rewrites(
         else " Open with reader stakes (`you`/`your`) + immediate concrete delta, without duplicating tables from later sections."
     )
 
+    if is_mode_a:
+        full_inst = (
+            "Write a crisp, natural off-the-hip builder post/quote-reply like a real engineer typing across a desk to peers. "
+            "Anchor it in earned first-person experience ('I'/'my'/'we'), surround technical facts with plain conversational glue "
+            "('honestly', 'actually', 'just', 'yeah', 'pretty', 'turns out'), and stop the instant the point lands. "
+            "NEVER use numbered/bullet lists, colon-openers, 'Before you...' advice, symmetrical aphorism closers ('Delete X. Keep Y.'), "
+            "or cringe slang cosplay."
+        )
+        if quoted_text:
+            full_inst += " Assume the reader ALREADY sees the quoted tweet underneath — NEVER re-summarize its headline or stats; react mid-stream from your own lived work."
+    else:
+        full_inst = "Rewrite the complete post to maximize 3-second scroll stop, save-worthy utility, and zero fluff or hype."
+
+    if plateau_flush:
+        full_inst = (
+            "PLATEAU FLUSH-AND-FORK: The previous draft phrasing is stiff and stalled. "
+            "FLUSH the previous wording and structure completely, keep ONLY the verified core facts/numbers, "
+            "and invent a genuinely different, fresher angle and opening from scratch. "
+            + full_inst
+        )
+
     stage_inst = {
         "title": "Rewrite ONLY the `# Title` headline (return ONLY the single-line title string, without the body). Pair a sharp counterintuitive tension with concrete verified proof.",
         "hook": f"Rewrite ONLY the opening 1-3 hook sentences above the fold (return ONLY those opening sentences, omitting `# Title`, body sections, and markdown tables).{hook_voice_extra}{next_h2_preview}",
         "lead": "Rewrite ONLY Post 1 (the lead tweet) of this thread (<= 280 chars, self-contained above the fold, zero em-dashes or hashtags).",
         "thread": "Rewrite ONLY Posts 2..N following the locked Post 1. Preserve '---' dividers between posts, keep EVERY post <= 280 chars, answer skeptic gaps, and include a concrete artifact/checklist.",
         "body": body_inst,
-        "full": "Rewrite the complete post to maximize 3-second scroll stop, save-worthy utility, and zero fluff or hype.",
+        "full": full_inst,
     }.get(stage, "Rewrite the draft to fix the top scroll-past and quote-dunk triggers.")
 
     if stage == "title":
@@ -1540,8 +1746,21 @@ async def generate_rewrites(
                 "short plain words where clarity allows; P90 paragraph <= 60w; zero em-dashes or curly quotes"
                 + ("; optionally include one concise summary table only if helpful." if voice_mode == "essay" else "; >= 1.5% 'you'/'your' reader address; keep one comparison table or numbered checklist.")
             )
+    elif is_mode_a:
+        max_c = 320 if has_media else 280
+        cur_chars = len(mutable_slice.strip())
+        char_hint = (
+            f" STRICT MODE-A COUNT: current draft is {cur_chars} chars (MUST cut down to <= {max_c} chars — aim 140-{max_c}c)."
+            if cur_chars > max_c
+            else f" Keep strictly <= {max_c} chars (aim 140-{max_c}c)."
+        )
+        fmt_constraints = (
+            f"MODE A ORGANIC TIMELINE POST: <= {max_c} chars, ZERO numbered/bullet lists, ZERO colon-openers, "
+            "ZERO 'Before you...' or 'Delete X. Keep Y.' templates, ZERO em-dashes/hashtags, earned first-person ('I'/'my'/'we'), "
+            f"natural conversational glue, optional dropped trailing period.{char_hint}"
+        )
     else:
-        max_c = 900 if ("--long" in lint_cmd or len(mutable_slice) > 280) else 280
+        max_c = 900 if ("--long" in lint_cmd or draft_format == "long_post" or len(mutable_slice) > 280) else 280
         cur_chars = len(mutable_slice.strip())
         char_hint = (
             f" STRICT COUNT: current body is {cur_chars} chars (MUST trim >= {cur_chars - max_c} chars to fit <= {max_c})."
@@ -1549,7 +1768,7 @@ async def generate_rewrites(
             else ""
         )
         fmt_constraints = f"Keep single-post char limit <= {max_c} chars, zero em-dashes/hashtags, and satisfy all lint rules.{char_hint}"
-    if stage == "hook" and not voice_mode and ("lint_x" in lint_cmd or "opening hook beat" in lint_feedback.lower() or "you" in lint_feedback.lower()):
+    if stage == "hook" and not voice_mode and not is_mode_a and ("lint_x" in lint_cmd or "opening hook beat" in lint_feedback.lower() or "you" in lint_feedback.lower()):
         fmt_constraints += " HOOK RULES: Paragraph 1 MUST be <= 20 words, address 'you'/'your', FK Grade <= 6.0, zero em-dashes."
 
     # Keep token sizing high enough for body/full rewrites while keeping slice stages crisp.
@@ -1557,21 +1776,30 @@ async def generate_rewrites(
     est_tokens = int((len(target_text_for_tokens) / 3.0) * max(1, n_candidates)) + 1400
     rewrite_max_tokens = min(16000, max(6000 if (is_long_article and not slice_only) else 3200, est_tokens))
 
-    voice_guard = (
-        f"EDITORIAL VOICE PRESERVATION ({voice_mode.upper()}): Respect the author's real human cadence, scenes, and epistemic honesty; NEVER flatten into generic X-thread templates or '---' Q&A cards."
-        if voice_mode
-        else "ANTI-GOODHART VOICE GUARD: Preserve the author's concrete engineering voice and structural variety. "
-        "Avoid falling back into cliché templates ('Your AI ... probably', 'Ask an LLM to ...', 'You don't need to ...', "
-        "'Copy this N-part loop', 'Run N checks before...') unless the source draft authentically uses that voice."
-    )
+    if voice_mode:
+        voice_guard = f"EDITORIAL VOICE PRESERVATION ({voice_mode.upper()}): Respect the author's real human cadence, scenes, and epistemic honesty; NEVER flatten into generic X-thread templates or '---' Q&A cards."
+    elif is_mode_a:
+        voice_guard = (
+            "ORGANIC BUILDER VOICE GUARD (MODE A): Sound like a real engineer typing off the hip on X — earned 'I'/'my', "
+            "conversational glue, natural punctuation, zero DevRel checklists, zero colon setups, zero aphorism closers, "
+            "and ZERO cringe slang cosplay (no fake 'lmao', 'bro', 'unc', or forced all-lowercase affectation)."
+        )
+    else:
+        voice_guard = (
+            "ANTI-GOODHART VOICE GUARD: Preserve the author's concrete engineering voice and structural variety. "
+            "Avoid falling back into cliché templates ('Your AI ... probably', 'Ask an LLM to ...', 'You don't need to ...', "
+            "'Copy this N-part loop', 'Run N checks before...') unless the source draft authentically uses that voice."
+        )
     sys_p = (
-        "You are a surgical technical editor optimizing an X post, thread, essay, or story using live Wind Tunnel audience telemetry. "
+        "You are a surgical technical editor optimizing an X post, quote-reply, thread, essay, or story using live Wind Tunnel audience telemetry. "
         "Keep ALL factual numbers and constraints strictly intact (never invent fake benchmarks or erase citations). "
         f"{voice_guard} "
         'Return strict JSON ONLY: {"candidates": ["<revised slice or draft 1>", ...]}'
     )
 
     context_blocks: list[str] = []
+    if quoted_text:
+        context_blocks.append(f"=== QUOTED TWEET BEING REPLIED TO (READER ALREADY SEES THIS — DO NOT RE-SUMMARIZE) ===\n{quoted_text[:500]}")
     if slice_only:
         if prefix:
             context_blocks.append(f"=== LOCKED PREFIX (READ-ONLY, DO NOT REPEAT) ===\n{prefix}")
@@ -1583,11 +1811,14 @@ async def generate_rewrites(
         context_blocks.append(f"=== CURRENT DRAFT ===\n{mutable_slice}")
 
     user_p = (
-        f"STAGE: {stage.upper()}\nINSTRUCTION: {stage_inst}\n"
+        f"STAGE: {stage.upper()} | MODE: {draft_format.upper()}\nINSTRUCTION: {stage_inst}\n"
         f"FORMAT CONSTRAINTS: {fmt_constraints}\n"
         f"CURRENT METRICS: stop_rate={eval_summary['metrics']['stop_rate']:.2%}, "
         f"p_bookmark={eval_summary['metrics']['p_bookmark']:.3f}, "
+        f"p_like={eval_summary['metrics'].get('p_like', 0.0):.3f}, "
+        f"p_reply={eval_summary['metrics'].get('p_reply', 0.0):.3f}, "
         f"p_copy_link={eval_summary['metrics'].get('p_share_copy_link', 0.0):.3f}, "
+        f"p_ai_smell={eval_summary['metrics'].get('p_ai_smell', 0.0):.3f}, "
         f"p_dunk={eval_summary['metrics']['p_quote_dunk']:.3f}, "
         f"p_negative={eval_summary['metrics']['p_negative']:.3f}, "
         f"distribution_index={eval_summary['metrics']['distribution_index']:.1f}, "
@@ -1596,7 +1827,7 @@ async def generate_rewrites(
         f"TOP SKEPTICAL REPLIES / DUNKS:\n{dunks or '(none)'}\n\n"
         f"LINT / GATE FEEDBACK:\n{lint_feedback or 'PASS'}\n\n"
         f"RED-TEAM AUDIT:\n{red_team_feedback or '(not run)'}\n\n"
-        f"ANTI-GOODHART FLAGS:\n{', '.join(goodhart_flags) if goodhart_flags else '(none)'}\n\n"
+        f"ANTI-GOODHART / AI-SMELL FLAGS:\n{', '.join(goodhart_flags) if goodhart_flags else '(none)'}\n\n"
         + (f"CORRECTIVE RETRY REQUIREMENT (PREVIOUS CANDIDATES FAILED):\n{retry_reason}\n\n" if retry_reason else "")
         + f"Produce {n_candidates} distinct revised versions of the {'target slice ONLY' if slice_only else 'FULL draft text'}.\n\n"
         + "\n\n".join(context_blocks)
@@ -1698,19 +1929,35 @@ def detect_voice_mode(text: str, *, preserve_voice: str = "auto", is_article: bo
     return ""
 
 
-def detect_draft_format(text: str, *, is_article: bool = False, staged: str = "auto") -> str:
-    """Classify draft format as 'article', 'thread', or 'post' for calibrated defaults."""
+def detect_draft_format(
+    text: str,
+    *,
+    is_article: bool = False,
+    staged: str = "auto",
+    explicit_mode: str = "auto",
+    has_quoted: bool = False,
+) -> str:
+    """Classify draft format as 'quote', 'post', 'long_post', 'thread', or 'article'."""
+    exp = (explicit_mode or "auto").strip().lower()
+    if exp in ("quote", "post", "long_post", "thread", "article"):
+        return exp
     mode = (staged or "auto").strip().lower()
     if mode == "article" or is_article:
         return "article"
     if mode == "thread":
         return "thread"
+    if has_quoted:
+        return "quote"
     fm_fields = parse_frontmatter_fields(text)
     fm_fmt = fm_fields.get("format", "")
     fm_type = fm_fields.get("type", "")
     if fm_fmt == "thread":
         return "thread"
-    if fm_fmt in ("single", "single-long", "post"):
+    if fm_fmt == "quote":
+        return "quote"
+    if fm_fmt == "single-long":
+        return "long_post"
+    if fm_fmt in ("single", "post"):
         return "post"
     if fm_type in ("essay", "story", "article"):
         return "article"
@@ -1728,9 +1975,17 @@ def detect_draft_format(text: str, *, is_article: bool = False, staged: str = "a
 
 
 def resolve_hillclimb_targets(draft_text: str, args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
-    """Resolve format-aware super-good targets with explicit CLI/Namespace overrides."""
+    """Resolve Two-Mode (Mode A organic vs Mode B deep dive) targets with explicit CLI overrides."""
     staged_mode = str(getattr(args, "staged", "auto") or "auto")
-    fmt = detect_draft_format(draft_text, is_article=bool(getattr(args, "is_article", False)), staged=staged_mode)
+    explicit_mode = str(getattr(args, "content_mode", "auto") or "auto")
+    has_quoted = bool(getattr(args, "quoted_text", None) or getattr(args, "quoted_file", None))
+    fmt = detect_draft_format(
+        draft_text,
+        is_article=bool(getattr(args, "is_article", False)),
+        staged=staged_mode,
+        explicit_mode=explicit_mode,
+        has_quoted=has_quoted,
+    )
     defaults = DEFAULT_FORMAT_TARGETS[fmt]
     from_cli = bool(getattr(args, "_from_cli", False))
 
@@ -1748,14 +2003,16 @@ def resolve_hillclimb_targets(draft_text: str, args: argparse.Namespace) -> tupl
         "min_dist_index": getattr(args, "min_dist_index", None),
         "max_dunk": float(_pick("max_dunk", "max_dunk", 0.05)),
         "max_neg": float(_pick("max_neg", "max_neg", 0.06)),
+        "max_ai_smell": _pick("max_ai_smell", "max_ai_smell", None),
         "max_vuln": int(_pick("max_vuln", "max_vuln", 0)),
         "max_goodhart": _pick("max_goodhart", "max_goodhart", None),
     }
-    # Allow explicit 0.0 on CLI to disable min_raw / min_copy_link, or <0 to disable max_goodhart.
     if targets["min_raw"] is not None and float(targets["min_raw"]) <= 0.0:
         targets["min_raw"] = None
     if targets["min_copy_link"] is not None and float(targets["min_copy_link"]) <= 0.0:
         targets["min_copy_link"] = None
+    if targets["max_ai_smell"] is not None and float(targets["max_ai_smell"]) <= 0.0:
+        targets["max_ai_smell"] = None
     if targets["max_goodhart"] is not None and int(targets["max_goodhart"]) < 0:
         targets["max_goodhart"] = None
     return fmt, targets
@@ -1828,7 +2085,7 @@ def format_diagnose_markdown(res: dict[str, Any], spent_usd: float) -> str:
         f"- **Distribution Index:** `{m['distribution_index']:.1f} / 100` | **Raw Algo Score:** `{m['raw_score']:.3f}` (OON `{m['oon_score']:.3f}` · spend `${spent_usd:.4f}`{parse_str})",
         f"- **3s Hook Stop Rate:** `{m['stop_rate']*100:.1f}%` · **Mean Dwell:** `{m['dwell_secs']:.1f}s`",
         f"- **Positive Signals:** Bookmark `{m['p_bookmark']*100:.1f}%` · Like `{m['p_like']*100:.1f}%` · Repost `{m['p_repost']*100:.1f}%` · Reply `{m['p_reply']*100:.1f}%` · Copy-Link Share `{m['p_share_copy_link']*100:.1f}%` · Debate Quote `{m['p_quote_debate']*100:.1f}%`",
-        f"- **Negative Friction:** Quote-Dunk `{m['p_quote_dunk']*100:.1f}%` · Mute/Not-Interested `{m['p_negative']*100:.1f}%` · Bait Flags `{sum(res['signals']['bait'].values())}`",
+        f"- **Negative Friction:** Quote-Dunk `{m['p_quote_dunk']*100:.1f}%` · Mute/Not-Interested `{m['p_negative']*100:.1f}%` · AI Smell `{m.get('p_ai_smell', 0.0)*100:.1f}%` · Bait Flags `{sum(res['signals']['bait'].values())}`",
     ])
     lines.extend(_format_disagreement_section(res.get("inter_model_disagreement")))
     lines.extend([
@@ -1857,6 +2114,7 @@ async def run_order_swapped_pairwise(
     or_preset: str = "speed_fp8",
     session_key: str = "wt-pw",
     title_only: bool = False,
+    voice_mode: str = "B",
     call_fn: CallFn | None = None,
 ) -> dict[str, Any]:
     """Run anonymized order-swapped (A,B) + (B,A) pairwise finals across judge models to cancel position bias.
@@ -1877,14 +2135,32 @@ async def run_order_swapped_pairwise(
         }
 
     caller = call_fn or default_openrouter_call
-    scope = "bare headline (stop + click appeal)" if title_only else "X post/thread/article (3-second stop rate, bookmark/copy-link utility, zero cringe/dunk risk)"
-    pw_sys = (
-        f"You are a strict blind head-to-head editorial judge comparing Draft A vs Draft B for an {scope}.\n"
-        "Pick the stronger draft that stops real engineering/tech readers on X, earns genuine bookmarks/shares, "
-        "and avoids hype, AI slop, or dunkable overclaims. Do NOT favor Draft A by position.\n"
-        "Respond with STRICT JSON ONLY (put winner FIRST):\n"
-        '{"winner": "A" | "B" | "tie", "margin": "decisive" | "narrow" | "tie", "reason": "<=20 words"}'
-    )
+    if title_only:
+        pw_sys = (
+            "You are a strict blind head-to-head editorial judge comparing Draft A vs Draft B for a bare headline (stop + click appeal).\n"
+            "Pick the sharper headline that stops real engineering/tech readers on X without hype, clickbait, or AI slop. Do NOT favor Draft A by position.\n"
+            "Respond with STRICT JSON ONLY (put winner FIRST):\n"
+            '{"winner": "A" | "B" | "tie", "margin": "decisive" | "narrow" | "tie", "reason": "<=20 words"}'
+        )
+    elif voice_mode.upper() == "A":
+        pw_sys = (
+            "You are a strict X-native blind head-to-head editorial judge comparing Draft A vs Draft B for a short standalone X post or quote-repost (Mode A — off-the-hip human builder voice).\n"
+            "Pick the draft that sounds unmistakably like a REAL human engineer speaking off-the-hip on X — punchy, authentic, direct, conversational, and genuinely worth liking, replying to, or reposting.\n"
+            "CRITICAL AI-SMELL PENALTY: On short X posts and quotes, numbered checklists ('1. ... 2. ... 3. ...'), bullet lists, colon-opener setup lines ('Before you X, keep these 3 guards:'), "
+            "didactic imperatives ('Before you...', 'Replace X...'), aphorism closers ('Delete X. Keep Y.'), and polished DevRel/LinkedIn cadence are FATAL AI-SLOP SIGNALS. "
+            "ALWAYS penalize a templated AI checklist against an authentic human take — NEVER reward bullet lists or longer length in Mode A. Do NOT favor Draft A by position.\n"
+            "Respond with STRICT JSON ONLY (put winner FIRST):\n"
+            '{"winner": "A" | "B" | "tie", "margin": "decisive" | "narrow" | "tie", "reason": "<=20 words"}'
+        )
+    else:
+        pw_sys = (
+            "You are a strict blind head-to-head editorial judge comparing Draft A vs Draft B for an X thread/article/long-form breakdown "
+            "(3-second stop rate, bookmark/copy-link utility, zero cringe/dunk risk).\n"
+            "Pick the stronger draft that stops real engineering/tech readers on X, earns genuine bookmarks/shares, "
+            "and avoids hype, AI slop, or dunkable overclaims. Do NOT favor Draft A by position.\n"
+            "Respond with STRICT JSON ONLY (put winner FIRST):\n"
+            '{"winner": "A" | "B" | "tie", "margin": "decisive" | "narrow" | "tie", "reason": "<=20 words"}'
+        )
 
     pairs: list[tuple[dict[str, str], dict[str, str]]] = []
     for i in range(len(contenders)):
@@ -2119,6 +2395,7 @@ def check_hillclimb_targets(
     min_bm: float,
     max_dunk: float,
     max_neg: float,
+    max_ai_smell: float | None = None,
     max_vuln: int = 0,
     min_raw: float | None = None,
     min_copy_link: float | None = None,
@@ -2137,6 +2414,8 @@ def check_hillclimb_targets(
         unmet.append(f"p_quote_dunk {m['p_quote_dunk']:.3f} > max_dunk {max_dunk:.3f}")
     if m["p_negative"] > max_neg + 1e-9:
         unmet.append(f"p_negative {m['p_negative']:.3f} > max_neg {max_neg:.3f}")
+    if max_ai_smell is not None and m.get("p_ai_smell", 0.0) > max_ai_smell + 1e-9:
+        unmet.append(f"p_ai_smell {m.get('p_ai_smell', 0.0):.3f} > max_ai_smell {max_ai_smell:.3f}")
 
     # Full-piece conversion, raw score, goodhart hygiene, and red-team targets apply on final/full stages
     # (or if an early stage is the only stage requested).
@@ -2188,12 +2467,21 @@ def format_hillclimb_markdown(payload: dict[str, Any], cur_eval: dict[str, Any])
         gap = payload.get("goodhart_gap", 0.0)
         lines.extend([
             "",
-            "## Fresh Held-Out Validation (Unseen Persona Seeds)",
+            "## Strictly Sealed Off-Loop Holdout Validation (Unseen Persona Seeds)",
             f"- **Holdout Panel (`N={int(hm['n_valid'])}`):** Raw `{hm['raw_score']:.3f}` (`gap {gap:+.3f}` vs opt panel) · "
             f"Dist `{hm['distribution_index']:.1f}` · Stop `{hm['stop_rate']*100:.1f}%` · BM `{hm['p_bookmark']*100:.1f}%` · "
-            f"Copy `{hm['p_share_copy_link']*100:.1f}%` · Dunk `{hm['p_quote_dunk']*100:.1f}%` · Neg `{hm['p_negative']*100:.1f}%`",
+            f"Copy `{hm['p_share_copy_link']*100:.1f}%` · Dunk `{hm['p_quote_dunk']*100:.1f}%` · Neg `{hm['p_negative']*100:.1f}%` · "
+            f"AI Smell `{hm.get('p_ai_smell', 0.0)*100:.1f}%`",
             f"- **Holdout Targets Passed:** `{payload.get('holdout_targets_passed')}`",
         ])
+        sh = payload.get("sealed_holdout")
+        if isinstance(sh, dict):
+            lines.append(
+                f"- **Sealed `v0 -> final` Lift:** `{sh['v0_raw']:.3f} -> {sh['final_raw']:.3f}` "
+                f"(`{sh['raw_lift']:+.3f}` raw · **`{sh['lift_per_dollar']:+.2f}` lift/$** · "
+                f"AI Smell `{sh['v0_ai_smell']*100:.1f}% -> {sh['final_ai_smell']*100:.1f}%` · "
+                f"sealed_off_loop=`{sh['sealed_off_loop']}`)"
+            )
     if payload.get("pairwise_finals"):
         pf = payload["pairwise_finals"]
         lines.extend([
@@ -2313,6 +2601,18 @@ async def run_ab_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None)
             {"id": a["arm"], "label": Path(a["file"]).name, "text": arm_texts[a["arm"]]}
             for a in top_arms
         ]
+        ab_cmode = str(getattr(args, "content_mode", "auto") or "auto").strip().lower()
+        if ab_cmode in MODE_A_FORMATS:
+            ab_pw_voice = "A"
+        elif ab_cmode in ("long_post", "thread", "article") or bool(args.is_article):
+            ab_pw_voice = "B"
+        else:
+            # Auto-detect Mode A when arms are short/quote posts (not titled articles or --- threads)
+            any_mode_b = any(
+                detect_draft_format(c["text"], is_article=bool(args.is_article), has_quoted=bool(qtxt)) in ("article", "thread")
+                for c in contenders
+            )
+            ab_pw_voice = "B" if any_mode_b else "A"
         pairwise_finals = await run_order_swapped_pairwise(
             contenders,
             api_key=api_key,
@@ -2321,6 +2621,7 @@ async def run_ab_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None)
             or_preset=or_preset,
             session_key=f"wt-ab-pw-{args.seed}",
             title_only=title_only,
+            voice_mode=ab_pw_voice,
             call_fn=call_fn,
         )
         # Promote ceiling-compliant pairwise winner when unambiguous
@@ -2450,6 +2751,9 @@ def _filter_gate_candidates(
     allow_equal_on_redteam: bool = False,
     champ_goodhart_count: int = 0,
     max_goodhart: int | None = None,
+    draft_format: str = "auto",
+    quoted_text: str = "",
+    has_media: bool = False,
 ) -> list[tuple[int, str, bool, tuple[int, int], str]]:
     """Run deterministic gate commands over rewrite candidates with monotonic staged filtering."""
     valid: list[tuple[int, str, bool, tuple[int, int], str]] = []
@@ -2462,7 +2766,13 @@ def _filter_gate_candidates(
             dropped_reasons.append(reason)
             continue
         if max_goodhart is not None:
-            gh_flags = detect_goodhart_flags(cand)
+            gh_flags = detect_goodhart_flags(
+                cand,
+                fmt=draft_format,
+                has_quoted=bool(quoted_text),
+                quoted_text=quoted_text,
+                has_media=has_media,
+            )
             if len(gh_flags) > max_goodhart and len(gh_flags) > champ_goodhart_count:
                 reason = (
                     f"Stage {stage} round {rnd}{attempt_tag} candidate {cand_idx} "
@@ -2517,8 +2827,11 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
     min_dist_index = targets["min_dist_index"]
     max_dunk = float(targets["max_dunk"])
     max_neg = float(targets["max_neg"])
+    max_ai_smell = targets.get("max_ai_smell")
     max_vuln = int(targets["max_vuln"])
     max_goodhart = targets["max_goodhart"]
+    plateau_flush_rounds = max(0, int(getattr(args, "plateau_flush_rounds", 2)))
+    plateau_eps = float(getattr(args, "plateau_eps", 0.3))
 
     stages = detect_stages(cur_text, stage_override, staged=staged_mode, is_article=bool(args.is_article))
     gate_cmds = _resolve_gate_cmds(args, cur_text)
@@ -2548,9 +2861,12 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
 
     global_round = 0
     seen_title_or_hook = False
+    plateau_flushes_count = 0
 
     for stage in stages:
         no_improve_streak = 0
+        stagnant_streak = 0
+        flushed_in_stage = False
         for rnd in range(1, args.rounds + 1):
             if guard.cap_reached:
                 break
@@ -2591,7 +2907,9 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                     last_rt_text = cur_text
 
             stage_lint_ok = (_slice_hygiene_check(stage, cur_text) is None) if stage in ("title", "hook", "lead") else lint_ok
-            champ_gh_flags = detect_goodhart_flags(cur_text)
+            champ_gh_flags = detect_goodhart_flags(
+                cur_text, fmt=draft_format, has_quoted=bool(qtxt), quoted_text=qtxt, has_media=bool(args.has_media)
+            )
             passed_gate, unmet_reasons = check_hillclimb_targets(
                 stage, m,
                 lint_ok=stage_lint_ok,
@@ -2601,6 +2919,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                 min_bm=min_bm,
                 max_dunk=max_dunk,
                 max_neg=max_neg,
+                max_ai_smell=max_ai_smell,
                 max_vuln=max_vuln,
                 min_raw=min_raw,
                 min_copy_link=min_copy_link,
@@ -2624,6 +2943,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                     "p_share_copy_link": m.get("p_share_copy_link", 0.0),
                     "p_quote_dunk": m["p_quote_dunk"],
                     "p_negative": m["p_negative"],
+                    "p_ai_smell": m.get("p_ai_smell", 0.0),
                     "lint_ok": stage_lint_ok,
                     "lint_fails": lint_fails,
                     "lint_warns": lint_warns,
@@ -2631,6 +2951,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                     "red_team_vuln": int(rt_res.get("vulnerable_count", 0)),
                     "gate_passed": passed_gate,
                     "unmet_targets": unmet_reasons,
+                    "plateau_flush_triggered": False,
                     "cache_hit_pct": round((guard.cached_tokens / max(1, guard.prompt_tokens)) * 100, 2),
                     "round_spend_usd": 0.0,
                     "dropped_reasons": [],
@@ -2641,14 +2962,51 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
             spend_before = guard.spent_usd
             rt_fb = "" if rt_res["passed"] else json.dumps([c for c in rt_res["claims"] if c.get("verdict") != "BULLETPROOF"][:5])
             lock_th = seen_title_or_hook and stage == "body"
-            cands = await generate_rewrites(
-                stage, cur_text, cur_eval,
-                lint_feedback=lint_msg,
-                red_team_feedback=rt_fb,
-                api_key=api_key, guard=guard, model=args.model, caller=caller,
-                n_candidates=n_candidates, is_article=bool(args.is_article),
-                lint_cmd=gate_cmd_str, lock_title_hook=lock_th, voice_mode=voice_mode,
+
+            trigger_flush = (
+                plateau_flush_rounds > 0
+                and stagnant_streak >= plateau_flush_rounds
+                and not flushed_in_stage
             )
+            fork_models_used: list[str] = []
+            fork_pairwise: dict[str, Any] | None = None
+            if trigger_flush:
+                flushed_in_stage = True
+                plateau_flushes_count += 1
+                stagnant_streak = 0
+                print(
+                    f"[hillclimb] Stage {stage} round {rnd}: plateau flush-and-fork triggered across diverse models!",
+                    file=sys.stderr,
+                )
+                cands = []
+                # Fork 3 genuinely distinct angles/structures across diverse model families
+                for fork_idx in range(3):
+                    if guard.cap_reached:
+                        break
+                    f_model = model_specs[fork_idx % len(model_specs)].model
+                    fork_models_used.append(f_model)
+                    f_cands = await generate_rewrites(
+                        stage, cur_text, cur_eval,
+                        lint_feedback=lint_msg,
+                        red_team_feedback=rt_fb,
+                        api_key=api_key, guard=guard, model=f_model, caller=caller,
+                        n_candidates=1, is_article=bool(args.is_article),
+                        lint_cmd=gate_cmd_str, lock_title_hook=lock_th, voice_mode=voice_mode,
+                        draft_format=draft_format, has_media=bool(args.has_media),
+                        quoted_text=qtxt, plateau_flush=True,
+                    )
+                    cands.extend(f_cands)
+            else:
+                cands = await generate_rewrites(
+                    stage, cur_text, cur_eval,
+                    lint_feedback=lint_msg,
+                    red_team_feedback=rt_fb,
+                    api_key=api_key, guard=guard, model=args.model, caller=caller,
+                    n_candidates=n_candidates, is_article=bool(args.is_article),
+                    lint_cmd=gate_cmd_str, lock_title_hook=lock_th, voice_mode=voice_mode,
+                    draft_format=draft_format, has_media=bool(args.has_media),
+                    quoted_text=qtxt, plateau_flush=False,
+                )
 
             dropped_reasons: list[str] = []
             valid_cands: list[tuple[int, str, bool, tuple[int, int], str]] = []
@@ -2659,10 +3017,12 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                 valid_cands.extend(
                     _filter_gate_candidates(
                         cands, gate_cmds, strict_lint=strict_lint,
-                        stage=stage, rnd=rnd, attempt_tag="", dropped_reasons=dropped_reasons,
+                        stage=stage, rnd=rnd, attempt_tag=" (fork)" if trigger_flush else "",
+                        dropped_reasons=dropped_reasons,
                         champ_ok=lint_ok, champ_gate_score=champ_gate_score,
                         allow_equal_on_redteam=rt_vuln_pending,
                         champ_goodhart_count=champ_gh_cnt, max_goodhart=max_goodhart,
+                        draft_format=draft_format, quoted_text=qtxt, has_media=bool(args.has_media),
                     )
                 )
             else:
@@ -2681,6 +3041,8 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                     api_key=api_key, guard=guard, model=args.model, caller=caller,
                     n_candidates=1, is_article=bool(args.is_article),
                     lint_cmd=gate_cmd_str, lock_title_hook=lock_th, retry_reason=retry_fb, voice_mode=voice_mode,
+                    draft_format=draft_format, has_media=bool(args.has_media),
+                    quoted_text=qtxt, plateau_flush=trigger_flush,
                 )
                 if retry_cands:
                     valid_cands.extend(
@@ -2690,6 +3052,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                             champ_ok=lint_ok, champ_gate_score=champ_gate_score,
                             allow_equal_on_redteam=rt_vuln_pending,
                             champ_goodhart_count=champ_gh_cnt, max_goodhart=max_goodhart,
+                            draft_format=draft_format, quoted_text=qtxt, has_media=bool(args.has_media),
                         )
                     )
                 else:
@@ -2733,11 +3096,34 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                     print(f"[hillclimb] {reason}", file=sys.stderr)
                     dropped_reasons.append(reason)
 
+            # When plateau flush-and-fork produced a challenger, verify via swapped-order pairwise before promoting!
+            if trigger_flush and improved and best_cand_text != cur_text and not guard.cap_reached:
+                fork_pairwise = await run_order_swapped_pairwise(
+                    [
+                        {"id": "champion", "label": "stalled_champion", "text": cur_text},
+                        {"id": "fork", "label": "plateau_fork", "text": best_cand_text},
+                    ],
+                    api_key=api_key,
+                    guard=guard,
+                    judge_models=model_specs,
+                    or_preset=or_preset,
+                    session_key=f"wt-fork-pw-{args.seed}-r{rnd}",
+                    voice_mode="A" if draft_format in MODE_A_FORMATS else "B",
+                    call_fn=call_fn,
+                )
+                if fork_pairwise.get("winner_id") == "champion":
+                    improved = False
+                    best_cand_text = cur_text
+                    best_cand_eval = cur_eval
+                    dropped_reasons.append("plateau fork rejected by swapped-order pairwise check (champion held)")
+
+            raw_gain = round(best_cand_eval["metrics"]["raw_score"] - champ_raw, 4)
             if improved:
                 cur_text, cur_eval = best_cand_text, best_cand_eval
                 cur_eval["truncated"] = truncated
                 cur_eval["orig_chars"] = orig_chars
                 no_improve_streak = 0
+                stagnant_streak = 0 if raw_gain >= plateau_eps else (stagnant_streak + 1)
                 if args.red_team and stage in ("body", "thread", "full") and not guard.cap_reached:
                     rt_res = await red_team_audit(
                         cur_text, api_key=api_key, guard=guard, model=args.model, caller=caller, voice_mode=voice_mode
@@ -2746,6 +3132,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                     last_rt_text = cur_text
             else:
                 no_improve_streak += 1
+                stagnant_streak += 1
 
             cm = cur_eval["metrics"]
             after_lint_ok, after_fails, after_warns, _ = (
@@ -2754,7 +3141,9 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                 else (lint_ok, lint_fails, lint_warns, lint_msg)
             )
             after_stage_lint_ok = (_slice_hygiene_check(stage, cur_text) is None) if stage in ("title", "hook", "lead") else after_lint_ok
-            after_gh_flags = detect_goodhart_flags(cur_text)
+            after_gh_flags = detect_goodhart_flags(
+                cur_text, fmt=draft_format, has_quoted=bool(qtxt), quoted_text=qtxt, has_media=bool(args.has_media)
+            )
             after_passed, after_unmet = check_hillclimb_targets(
                 stage, cm,
                 lint_ok=after_stage_lint_ok,
@@ -2764,6 +3153,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                 min_bm=min_bm,
                 max_dunk=max_dunk,
                 max_neg=max_neg,
+                max_ai_smell=max_ai_smell,
                 max_vuln=max_vuln,
                 min_raw=min_raw,
                 min_copy_link=min_copy_link,
@@ -2772,10 +3162,10 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                 goodhart_flags=after_gh_flags,
                 max_goodhart=max_goodhart,
             )
-            history.append({
+            hist_item: dict[str, Any] = {
                 "stage": stage,
                 "round": rnd,
-                "action": "rewrite" if improved else "no_change",
+                "action": ("fork_rewrite" if (trigger_flush and improved) else ("rewrite" if improved else ("fork_no_change" if trigger_flush else "no_change"))),
                 "seed": round_seed,
                 "candidates_generated": len(cands),
                 "candidates_passed_gates": len(valid_cands),
@@ -2789,6 +3179,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                 "p_share_copy_link": cm.get("p_share_copy_link", 0.0),
                 "p_quote_dunk": cm["p_quote_dunk"],
                 "p_negative": cm["p_negative"],
+                "p_ai_smell": cm.get("p_ai_smell", 0.0),
                 "lint_ok": after_stage_lint_ok,
                 "lint_fails": after_fails,
                 "lint_warns": after_warns,
@@ -2796,13 +3187,26 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                 "red_team_vuln": int(rt_res.get("vulnerable_count", 0)),
                 "gate_passed": after_passed,
                 "unmet_targets": after_unmet,
+                "plateau_flush_triggered": trigger_flush,
                 "cache_hit_pct": round((guard.cached_tokens / max(1, guard.prompt_tokens)) * 100, 2),
                 "round_spend_usd": round(guard.spent_usd - spend_before, 6),
                 "dropped_reasons": dropped_reasons,
-            })
+            }
+            if trigger_flush:
+                hist_item["fork_models"] = fork_models_used
+                if fork_pairwise is not None:
+                    hist_item["fork_pairwise"] = fork_pairwise
+            history.append(hist_item)
             if after_passed:
                 break
-            if no_improve_streak >= patience:
+            # Allow one plateau flush-and-fork attempt before early-stopping on patience!
+            can_still_flush = (
+                plateau_flush_rounds > 0
+                and not flushed_in_stage
+                and rnd < args.rounds
+                and stagnant_streak >= plateau_flush_rounds
+            )
+            if no_improve_streak >= patience and not can_still_flush:
                 print(f"[hillclimb] Stage {stage} stopping early on plateau (patience={patience}).", file=sys.stderr)
                 break
 
@@ -2828,9 +3232,11 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
             cur_text, api_key=api_key, guard=guard, model=primary_model, caller=caller, voice_mode=voice_mode
         )
 
-    # Fresh held-out validation panel on unseen persona seeds to catch overfitting / Goodharting.
+    # Strictly sealed off-loop held-out validation (runs ONLY AFTER optimization exits — zero mutator leakage!).
+    # Evaluates BOTH v0 and final on the exact same unseen N=40 panel to compute true sealed v0 -> final lift/$!
     holdout_eval: dict[str, Any] | None = None
     holdout_metrics: dict[str, float] | None = None
+    sealed_holdout: dict[str, Any] | None = None
     goodhart_gap: float | None = None
     holdout_targets_passed: bool | None = None
     if holdout_size > 0 and not guard.cap_reached:
@@ -2841,7 +3247,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
             models=model_specs, or_preset=or_preset,
             archetype_weights=arch_w, algo_weights=algo_w,
             has_media=args.has_media, is_article=args.is_article,
-            quoted_text=qtxt, session_key=session_key,
+            quoted_text=qtxt, session_key=f"wt-sealed-final-{holdout_seed}",
             temperature=temp, seed=holdout_seed, call_fn=call_fn,
         )
         holdout_metrics = holdout_eval["metrics"]
@@ -2856,13 +3262,44 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
             min_bm=min_bm,
             max_dunk=max_dunk,
             max_neg=max_neg,
+            max_ai_smell=max_ai_smell,
             max_vuln=max_vuln,
             min_raw=min_raw,
             min_copy_link=min_copy_link,
             min_dist_index=min_dist_index,
-            goodhart_flags=detect_goodhart_flags(cur_text),
+            goodhart_flags=detect_goodhart_flags(
+                cur_text, fmt=draft_format, has_quoted=bool(qtxt), quoted_text=qtxt, has_media=bool(args.has_media)
+            ),
             max_goodhart=max_goodhart,
         )
+        # Also evaluate v0 on the exact same sealed holdout panel for apples-to-apples v0 -> final lift/$
+        if cur_text != orig_draft_text and not guard.cap_reached:
+            v0_holdout_eval = await evaluate_draft(
+                full_init_txt, holdout_panel, api_key=api_key, guard=guard, model=primary_model,
+                models=model_specs, or_preset=or_preset,
+                archetype_weights=arch_w, algo_weights=algo_w,
+                has_media=args.has_media, is_article=args.is_article,
+                quoted_text=qtxt, session_key=f"wt-sealed-v0-{holdout_seed}",
+                temperature=temp, seed=holdout_seed, call_fn=call_fn,
+            )
+            v0_hm = v0_holdout_eval["metrics"]
+        else:
+            v0_hm = holdout_metrics
+        sealed_lift = round(holdout_metrics["raw_score"] - v0_hm["raw_score"], 4)
+        denom_usd = guard.spent_usd if guard.spent_usd > 1e-9 else 0.0
+        sealed_holdout = {
+            "sealed_off_loop": True,
+            "holdout_seed": holdout_seed,
+            "panel_size": int(holdout_metrics["n_valid"]),
+            "v0_raw": round(v0_hm["raw_score"], 4),
+            "final_raw": round(holdout_metrics["raw_score"], 4),
+            "raw_lift": sealed_lift,
+            "lift_per_dollar": round(sealed_lift / denom_usd, 2) if denom_usd > 0 else 0.0,
+            "v0_ai_smell": round(v0_hm.get("p_ai_smell", 0.0), 4),
+            "final_ai_smell": round(holdout_metrics.get("p_ai_smell", 0.0), 4),
+            "v0_stop_rate": round(v0_hm["stop_rate"], 4),
+            "final_stop_rate": round(holdout_metrics["stop_rate"], 4),
+        }
 
     pairwise_finals: dict[str, Any] | None = None
     if use_pairwise and cur_text != orig_draft_text and not guard.cap_reached:
@@ -2876,10 +3313,13 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
             judge_models=model_specs,
             or_preset=or_preset,
             session_key=f"wt-hc-pw-{args.seed}",
+            voice_mode="A" if draft_format in MODE_A_FORMATS else "B",
             call_fn=call_fn,
         )
 
-    goodhart_flags = detect_goodhart_flags(cur_text)
+    goodhart_flags = detect_goodhart_flags(
+        cur_text, fmt=draft_format, has_quoted=bool(qtxt), quoted_text=qtxt, has_media=bool(args.has_media)
+    )
     goodhart_ok = max_goodhart is None or len(goodhart_flags) <= max_goodhart
     cache_pct = round((guard.cached_tokens / max(1, guard.prompt_tokens)) * 100, 2)
 
@@ -2892,6 +3332,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
         "voice_mode": voice_mode or None,
         "staged": staged_mode,
         "stages": stages,
+        "plateau_flushes": plateau_flushes_count,
         "targets": {
             "min_raw": min_raw,
             "min_stop": min_stop,
@@ -2900,10 +3341,13 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
             "min_dist_index": min_dist_index,
             "max_dunk": max_dunk,
             "max_neg": max_neg,
+            "max_ai_smell": max_ai_smell,
             "max_vuln": max_vuln if args.red_team else None,
             "max_goodhart": max_goodhart,
             "strict_lint": strict_lint,
             "patience": patience,
+            "plateau_flush_rounds": plateau_flush_rounds,
+            "plateau_eps": plateau_eps,
             "holdout_panel_size": holdout_size,
         },
         "spend_usd": round(guard.spent_usd, 6),
@@ -2921,6 +3365,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
         "initial_metrics": initial_metrics,
         "final_metrics": cur_eval["metrics"],
         "holdout_metrics": holdout_metrics,
+        "sealed_holdout": sealed_holdout,
         "goodhart_gap": goodhart_gap,
         "holdout_targets_passed": holdout_targets_passed,
         "goodhart_flags": goodhart_flags,
@@ -2993,6 +3438,13 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--profile", default=None, help="Optional calibrated profile JSON.")
         sp.add_argument("--has-media", action="store_true")
         sp.add_argument("--is-article", action="store_true")
+        sp.add_argument(
+            "--mode",
+            dest="content_mode",
+            default="auto",
+            choices=("auto", "quote", "post", "long_post", "thread", "article"),
+            help="Explicit Two-Mode format override: Mode A (quote | post) vs Mode B (long_post | thread | article).",
+        )
         sp.add_argument("--title-only", action="store_true", help="Evaluate bare headline with explicit title-only framing.")
         sp.add_argument("--quoted-text", default=None, help="Optional quoted post text shown in card.")
         sp.add_argument("--quoted-file", default=None, help="Optional file containing quoted post text.")
@@ -3024,6 +3476,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_hc.add_argument("--preserve-voice", default="auto", choices=("auto", "on", "off"), help="Preserve literary/essay voice instead of X-thread tables/cards (default: auto).")
     sp_hc.add_argument("--max-rounds", "--rounds", dest="rounds", type=int, default=2, help="Max rewrite rounds per stage (default: 2).")
     sp_hc.add_argument("--patience", type=int, default=2, help="Early-stop stage after N non-improving rounds (default: 2).")
+    sp_hc.add_argument("--plateau-flush-rounds", type=int, default=2, help="Flush draft & fork 3 angles across models after N stagnant rounds (default: 2; 0 disables).")
+    sp_hc.add_argument("--plateau-eps", type=float, default=0.3, help="Minimum raw_score gain to reset plateau flush counter (default: 0.3).")
     sp_hc.add_argument("--candidates", type=int, default=2, help="Candidate rewrites generated per round (default: 2).")
     sp_hc.add_argument("--holdout-panel-size", type=int, default=DEFAULT_HOLDOUT_PANEL_SIZE, help=f"Fresh unseen persona panel size for final validation (0 to disable; default: {DEFAULT_HOLDOUT_PANEL_SIZE}).")
     sp_hc.add_argument("--gate-cmd", action="append", default=[], help="Repeatable deterministic gate command receiving draft file path.")
@@ -3038,6 +3492,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_hc.add_argument("--min-dist-index", type=float, default=None, help="Minimum Distribution Index (0-100).")
     sp_hc.add_argument("--max-dunk", type=float, default=None, help="Max quote-dunk rate ceiling (default: 0.03).")
     sp_hc.add_argument("--max-neg", type=float, default=None, help="Max negative-feedback rate ceiling (default: 0.03).")
+    sp_hc.add_argument("--max-ai-smell", type=float, default=None, help="Max AI-smell probability ceiling (default: 0.25 Mode A, 0.35 Mode B; 0 disables).")
     sp_hc.add_argument("--max-vuln", type=int, default=None, help="Max allowed VULNERABLE_TO_DUNK claims when --red-team is set (default: 0).")
     sp_hc.add_argument("--max-goodhart", type=int, default=None, help="Max allowed Goodhart cliché flags (default: 0; -1 disables).")
     sp_hc.add_argument("--out", default=None, help="Output file path for winning draft.")

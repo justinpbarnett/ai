@@ -37,10 +37,10 @@ Real authority comes from lived engineering judgment, never synthetic hot takes.
    python3 <skill-dir>/scripts/react_helper.py taste --workspace . --topic "<keywords>"
    ```
    This reads `context/taste/{brand-vision.md,terminology.md,expertise.md,memory.yaml}` (or falls back to `context/voice.md` when present) without hardcoding personal identity inside the skill.
-2. Pick the requested or best-fit format:
-   - **`quote`** (default for X links, `<= 900` chars): pointed quote-repost with the hook and key proof cleanly above the 240-char `"Show more"` fold.
-   - **`post`** (`<= 280` chars): one punchy reaction with a concrete number or rule.
-   - **`thread`** (4-5 posts separated by `---`, every post `<= 280` chars): setup, 1st-party reality check, real-world proof, and a save-worthy table or checklist.
+2. Pick the requested or best-fit format (Two-Mode voice: **Mode A** off-the-hip for `quote`/`post` vs **Mode B** structured depth for `thread`):
+   - **`quote`** (default for X links, Mode A `<= 280` chars, or `<= 320` with visual): off-the-hip 1-3 sentence reaction adding fresh first-hand experience. Earned `"I"`/`"my"` is encouraged; zero numbered/bullet checklists, zero colon-openers, zero re-summarizing the quoted tweet, zero aphorism closers (`Delete X. Keep Y.`).
+   - **`post`** (Mode A `<= 280` chars): one punchy reaction with a concrete number or observation in plain spoken prose.
+   - **`thread`** (Mode B, 4-5 posts separated by `---`, every post `<= 280` chars): setup, 1st-party reality check, real-world proof, and a save-worthy table or checklist.
    - **`linkedin`**: native LinkedIn cross-post with a crisp `<= 210`-char opener before `...see more`, zero X handles/thread numbering, and a plain closing question.
 3. **Optional visual:** Whenever the reaction compares hard numbers or tradeoffs, render a clean visual card using sibling `../x/scripts/render_card.py` and visually inspect the PNG before delivering.
 
@@ -57,7 +57,7 @@ python3 <skill-dir>/scripts/react_helper.py gate <draft-file> --workspace . --fo
 For X formats (`quote`, `post`, `thread`), also run the sibling X linter when present:
 
 ```bash
-python3 <skill-dir>/../x/scripts/lint_x.py --mode <post|thread> [--long] <draft-file>
+python3 <skill-dir>/../x/scripts/lint_x.py --mode <quote|post|thread> [--has-media] [--long] <draft-file>
 ```
 
 Fix every `FAIL` (OPSEC leaks, banned terms from workspace `terminology.md`, emdashes, hashtags, emojis, char overruns) until both exit `0`.

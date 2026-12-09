@@ -80,10 +80,48 @@ _OPSEC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
+_SELF_CONGRAT_RE = re.compile(
+    r"\b(?:"
+    r"(?:i['\u2019]?m|we['\u2019]?re)\s+(?:so\s+)?(?:thrilled|excited|proud|humbled|honored|delighted)\s+to\s+(?:announce|share)|"
+    r"(?:thrilled|excited|proud|humbled)\s+to\s+(?:announce|share)|"
+    r"huge\s+milestone|big\s+announcement"
+    r")\b",
+    re.IGNORECASE,
+)
+_MODE_A_NUMBERED_RE = re.compile(r"(?m)^\s*\d+[.)]\s+\S")
+_MODE_A_BULLET_RE = re.compile(r"(?m)^\s*[-•*]\s+\S")
+_MODE_A_COLON_OPENER_RE = re.compile(r"(?m)^.{8,240}:\s*$")
+_MODE_A_DIDACTIC_RE = re.compile(
+    r"^\s*(?:before\s+you\b|if\s+(?:you|one)\b|stop\s+\w+ing\b|never\s+\w+\b|"
+    r"here(?:'s|\s+is|\s+are)\s+|how\s+to\s+|why\s+most\b|most\s+people\b|"
+    r"replace\s+\w+|save\s+llm\b)",
+    re.IGNORECASE,
+)
+_MODE_A_APHORISM_CLOSER_RE = re.compile(
+    r"(?:^|\n)(?:delete|keep|stop|start|save|build|ship|replace|code\s+is|routing\s+rule:|takeaway:|bottom\s+line:)"
+    r"[^\n]{5,90}\.\s+[A-Z][^\n]{5,90}\.\s*$",
+    re.IGNORECASE,
+)
+_TECH_JARGON_WORDS = frozenset({
+    "deterministic", "telemetry", "orchestration", "heuristic", "heuristics", "invariant", "invariants",
+    "calibration", "borda", "pairwise", "disprover", "falsification", "verdict", "verdicts",
+    "prefix", "caching", "kv", "wal", "sqlite", "pty", "eval", "evals", "harness", "harnesses",
+    "latency", "throughput", "sharding", "quantization", "token", "tokens", "rubric", "rubrics",
+    "pipeline", "pipelines", "ratchet", "backpressure", "idempotent", "concurrency", "schema",
+    "benchmark", "benchmarks", "linter", "linters", "middleware", "framework", "frameworks",
+    "leniency", "variance", "baseline", "baselines", "holdout", "goodhart", "orchestrator",
+})
+_GLUE_WORDS = frozenset({
+    "honestly", "tbh", "actually", "just", "yeah", "yep", "pretty", "weird", "wild", "turns",
+    "felt", "feel", "feels", "guess", "stuff", "thing", "things", "basically", "literally",
+    "still", "anyway", "mostly", "kinda", "sorta", "man", "lol", "fwiw", "realized", "noticed",
+    "kept", "ripped", "deleted", "dumped", "tried", "ran", "hit", "broke", "works", "worked",
+})
+
 _YOU_WORDS = {"you", "your", "you're", "you'll", "you've", "you'd", "yourself", "yours"}
-_I_WORDS = {"i", "my", "i'm", "i've", "i'll", "i'd", "me", "mine", "myself"}
+_I_WORDS = {"i", "my", "i'm", "i've", "i'll", "i'd", "me", "mine", "myself", "we", "our", "we're", "we've"}
 _WORD_RE = re.compile(r"[A-Za-z][A-Za-z'’\-]*")
-_SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(])")
+_SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Za-z0-9\"'(])")
 _THREAD_SEP_RE = re.compile(r"(?m)^[ \t]*---+[ \t]*$")
 
 
@@ -229,9 +267,43 @@ def _scan_common(text: str, *, label: str) -> tuple[list[str], list[str]]:
             f"{label}: stiff/corporate phrasing ({', '.join(stiff_matches[:5])}); swap for casual plain English"
         )
 
+    if _SELF_CONGRAT_RE.search(text_no_code):
+        hit = _SELF_CONGRAT_RE.search(text_no_code)
+        warns.append(f"{label}: self-congratulatory announcement phrasing ({hit.group(0)!r}); lead with the concrete result")
+
     for kind, pattern in _OPSEC_PATTERNS:
         if pattern.search(text):
             fails.append(f"{label}: potential OPSEC leak ({kind})")
+
+    return fails, warns
+
+
+def _scan_mode_a_ai_smell(text: str, *, label: str) -> tuple[list[str], list[str]]:
+    """Mode-A (short post / quote) AI-smell checks: block checklists, colon-openers, aphorism closers, jargon walls."""
+    fails: list[str] = []
+    warns: list[str] = []
+    text_no_code = re.sub(r"```[\s\S]*?```", "", text)
+
+    if _MODE_A_NUMBERED_RE.search(text_no_code):
+        fails.append(f"{label}: numbered list in Mode-A short post/quote (write organic prose or switch to --mode thread)")
+    if _MODE_A_BULLET_RE.search(text_no_code):
+        fails.append(f"{label}: bullet list in Mode-A short post/quote (write organic prose or switch to --mode thread)")
+    if _MODE_A_COLON_OPENER_RE.search(text_no_code):
+        fails.append(f"{label}: colon-opener setup line in Mode-A short post/quote (say the take straight)")
+    if _MODE_A_APHORISM_CLOSER_RE.search(text_no_code):
+        fails.append(f"{label}: aphorism closer ('Delete X. Keep Y.') reads like templated AI copy")
+    if _MODE_A_DIDACTIC_RE.search(text_no_code):
+        warns.append(f"{label}: didactic opener ('Before you...' / 'Here's...' / 'Replace...') sounds like DevRel copy")
+
+    words = [w.lower().replace("\u2019", "'") for w in _WORD_RE.findall(text_no_code)]
+    if len(words) >= 14:
+        fp_cnt = sum(1 for w in words if w in _I_WORDS)
+        jargon_per_100 = 100.0 * sum(1 for w in words if w in _TECH_JARGON_WORDS) / len(words)
+        glue_per_100 = 100.0 * sum(1 for w in words if w in _GLUE_WORDS) / len(words)
+        if fp_cnt == 0 and jargon_per_100 >= 8.0 and glue_per_100 < 1.0:
+            warns.append(
+                f"{label}: disembodied jargon wall ({jargon_per_100:.1f} jargon/100w, 0 first-person, 0 conversational glue)"
+            )
 
     return fails, warns
 
@@ -244,7 +316,13 @@ def _has_reusable_artifact(text: str) -> bool:
     return has_table or has_numbered or has_bullets or has_code
 
 
-def lint_text(text: str, *, mode: str, long_post: bool = False) -> dict[str, Any]:
+def lint_text(
+    text: str,
+    *,
+    mode: str,
+    long_post: bool = False,
+    has_media: bool = False,
+) -> dict[str, Any]:
     cleaned = (text or "").strip()
     fails: list[str] = []
     warns: list[str] = []
@@ -253,34 +331,36 @@ def lint_text(text: str, *, mode: str, long_post: bool = False) -> dict[str, Any
     if not cleaned:
         return {"ok": False, "fails": ["empty draft"], "warns": [], "summary": summary}
 
-    if mode == "post":
-        f, w = _scan_common(cleaned, label="post")
+    if mode in ("post", "quote"):
+        f, w = _scan_common(cleaned, label=mode)
         fails.extend(f)
         warns.extend(w)
         char_len = len(cleaned)
-        max_chars = 900 if long_post else 280
+        max_chars = 900 if long_post else (320 if has_media else 280)
         summary["chars"] = char_len
         summary["max_chars"] = max_chars
-        if char_len < 20:
-            fails.append(f"post: too short ({char_len} chars)")
+        summary["voice_mode"] = "B" if long_post else "A"
+        if char_len < 15:
+            fails.append(f"{mode}: too short ({char_len} chars)")
         if char_len > max_chars:
-            fails.append(f"post: exceeds {max_chars} chars ({char_len} chars)")
+            fails.append(f"{mode}: exceeds {max_chars} chars ({char_len} chars)")
         if long_post:
             first_block = re.split(r"\n\s*\n", cleaned, maxsplit=1)[0].strip()
             summary["fold_hook_chars"] = len(first_block)
             if len(first_block) > 240:
                 warns.append(
-                    f"post: opening block before blank line is {len(first_block)} chars (keep <= 240 chars above 'Show more')"
+                    f"{mode}: opening block before blank line is {len(first_block)} chars (keep <= 240 chars above 'Show more')"
                 )
+        else:
+            # Mode A (short standalone post / quote): natural 'I'/'my' is encouraged; flag AI checklist/template smell.
+            af, aw = _scan_mode_a_ai_smell(cleaned, label=mode)
+            fails.extend(af)
+            warns.extend(aw)
         m = compute_metrics(cleaned)
         summary["metrics"] = m
-        if m["opening_i_count"] > 0 and m["opening_you_count"] == 0:
-            warns.append(
-                "post: opening focuses on 'I' with zero 'you'/'your' reader address (replace 'I' with 'you' in the hook)"
-            )
         if m["words"] >= 20 and m["fk_grade"] > 7.5:
             warns.append(
-                f"post: FK Grade {m['fk_grade']:.1f} reads formal/dense (aim for casual 3rd-5th grade prose)"
+                f"{mode}: FK Grade {m['fk_grade']:.1f} reads formal/dense (aim for casual plain prose)"
             )
 
     elif mode == "thread":
@@ -353,14 +433,15 @@ def lint_text(text: str, *, mode: str, long_post: bool = False) -> dict[str, Any
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Lint an X build-in-public draft.")
     parser.add_argument("file", nargs="?", help="Path to markdown/text draft (or omit to read stdin)")
-    parser.add_argument("--mode", choices=("post", "thread", "article"), default="post")
-    parser.add_argument("--long", action="store_true", help="Allow X Premium long post (<= 900 chars)")
+    parser.add_argument("--mode", choices=("quote", "post", "thread", "article"), default="post")
+    parser.add_argument("--long", action="store_true", help="Allow X Premium Mode-B long post (<= 900 chars)")
+    parser.add_argument("--has-media", action="store_true", help="Allow <= 320 chars on Mode-A post/quote with attached visual")
     parser.add_argument("--json", action="store_true", help="Emit JSON output")
     args = parser.parse_args(argv)
 
     text = Path(args.file).read_text(encoding="utf-8") if args.file else sys.stdin.read()
 
-    result = lint_text(text, mode=args.mode, long_post=args.long)
+    result = lint_text(text, mode=args.mode, long_post=args.long, has_media=args.has_media)
     if args.json:
         print(json.dumps(result, indent=2))
     else:

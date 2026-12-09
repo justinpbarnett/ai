@@ -58,7 +58,8 @@ Choose invisible `worker` subagents for quick `<2 min` jobs, audits, and paralle
 - Spawn isolated track (defaults to `$REX_DEFAULT_AGENT` / `agyy` if `-- <CMD>` omitted; starts in `--cwd` / `$REX_TRUSTED_CWD` to skip per-worktree trust prompts while exporting `$REX_TRACK_NAME` / `$REX_TRACK_DIR`): `rex-spawn-track --anchor <TICKET-OR-TAG> --repo <PATH> [--cwd <TRUSTED_DIR>] [--worktree] [--host <REMOTE>] [--agent <AGENT>] [--notify-chief] [-- <CMD...>]`
 - Check fleet (`blocked` & `error` first) / unread mailbox: `rex-spawn-track --status` / `rex-bus inbox --for chief --unread --mark-read`
 - Peek pane (output + OSC 7501 + process): `rex-spawn-track --peek <BLOCK_OR_WINDOW>`
-- Steer pane safely (refuses `working` unless `--force`; automatically offloads multiline or `>180`-char prompts via `rex-bus`, or pass `--via-bus`): `rex-spawn-track --steer <BLOCK_OR_WINDOW> "<TEXT>"`
+- Steer pane safely (refuses `working` unless `--enqueue` or `--force`; `--enqueue` queues in `rex-bus` for automatic 1-line doorbell on `done`; multiline/`>180`-char/`--via-bus` steers offload via `rex-bus`): `rex-spawn-track --steer <BLOCK_OR_WINDOW> "<TEXT>" [--enqueue]`
+- Shared leases & kill switch: `rex-bus claim <RESOURCE> [--ttl 300]` / `release` / `claims`; `rex-bus pause [all|<TAB>]` / `resume` / `status` (halts bridge auto-deliveries & doorbells while keeping silent logs).
 - Peer-to-peer worker messaging: workers identify via `$REX_TRACK_NAME` and exchange structured threads with `rex-bus send --to <TRACK|chief|broadcast> --state <STATE> --summary "..." [--reply-to <ID>]` and `rex-bus thread <ID>`.
 
 Record active Rex `anchor` / `block_id` in `flight-board.md` so you can peek or steer on request.

@@ -92,24 +92,28 @@ rex-osc-status --clear
 - **Focused tab**: never auto-escalated while you are viewing it.
 - **Unfocused `blocked` / `error` > 10s** (`--escalate-delay 10`): captures the pane tail into `bus.db` and sends ONLY a 1-line doorbell (`[rex-bus #<id> <track>:<state>] <summary> (run: rex-bus read <id>)`) to `$REX_CHIEF_WINDOW` (cancelled if resolved or focused within 10s; queued if Chief is `working`).
 - **Explicit opt-in (`rex-ping-chief` / `--notify-chief`)**: writes the full envelope (`--state`, `--body-file`, `--artifact`, `--needs-decision`) to `bus.db`, emits an OSC 7501 ping carrying `bus#<id>`, and delivers/queues a single 1-line doorbell (reused by `rex-chief-bridge` with cross-process deduplication).
-- **Long steering prompts (`rex-spawn-track --steer`)**: single-line steers `<= 180` chars inject inline; multiline, `> 180`-char, or `--via-bus` steers store the full prompt in `bus.db` (`--state steer`) and inject only `[chief-steer rex-bus #<id>] Run: rex-bus read <id> --mark-read`.
+- **Long steering prompts & `enqueue` auto-deliver (`rex-spawn-track --steer`)**: single-line steers `<= 180` chars inject inline; multiline, `> 180`-char, or `--via-bus` steers store the full prompt in `bus.db` (`--state steer`) and inject only `[chief-steer rex-bus #<id>] Run: rex-bus read <id> --mark-read`. Pass `--enqueue` (or `rex-bus send --policy enqueue`) to queue a prompt while a pane is `working` — `rex-chief-bridge` rings its 1-line doorbell once on `working -> done` (or `idle`).
+- **Atomic resource leases (`claims`) & kill switch (`pause`/`resume`)**: serialize shared-resource access with TTL leases (`BEGIN IMMEDIATE`) and halt auto-deliveries globally (`all`) or per tab without losing mailbox logs.
 - **Peer-to-peer worker messaging**: tracks address each other or `broadcast` directly using `$REX_TRACK_NAME` auto-detection and `--reply-to` threading.
 
 ```sh
-# Structured mailbox & peer-to-peer threads
+# Structured mailbox, peer threads, leases & kill switch
 rex-bus send --to chief --state done --summary "PR #42 green" --artifact https://example.com/pr/42
-rex-bus send --to worker-b --state info --summary "Schema ready" --body-file ./notes.md
-rex-bus send --to worker-a --state info --reply-to 2 --summary "Ack, running migrations"
+rex-bus send --to worker-b --state steer --policy enqueue --summary "Run staging smoke next"
 rex-bus thread 2                                  # full parent + reply chain
 rex-bus read 42 --mark-read                       # inspect full body, tail, artifacts, decision
 rex-bus inbox --for chief --unread --mark-read    # drain unread messages (+ broadcast)
-rex-bus stats                                     # unread/total counts by recipient & state
+rex-bus claim repo:api-migrations --ttl 300       # atomic TTL lease (exit 1 if held by another)
+rex-bus claims && rex-bus release repo:api-migrations
+rex-bus pause all --reason "quiet hours"          # or: rex-bus pause worker-b / rex-bus resume
+rex-bus status && rex-bus stats                   # control state, active claims & unread counts
 
 # Mode B bridge & explicit pings
 rex-chief-bridge start                            # start Mode B daemon
 rex-chief-bridge status                           # live PID, mode, focus, escalations, unread counts
 rex-ping-chief --from PROJ-123 --state done "Tests green" --artifact commit:abc1234
 rex-spawn-track --anchor PROJ-123 --notify-chief -- pytest -q
+rex-spawn-track --steer PROJ-123 "Follow-up task" --enqueue
 rex-chief-bridge install-launchd --load           # persistent macOS LaunchAgent
 ```
 

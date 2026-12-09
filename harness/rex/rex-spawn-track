@@ -408,9 +408,10 @@ def steer_target(
     force: bool = False,
     enter: bool = True,
     via_bus: bool = False,
+    enqueue: bool = False,
     bus_db_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Send attributed steering text to a pane, offloading long/multiline prompts via rex-bus."""
+    """Send attributed steering text to a pane, offloading long/multiline or --enqueue prompts via rex-bus."""
     clean_msg = message.strip()
     if not clean_msg:
         raise ValueError("Steer message must not be empty.")
@@ -421,6 +422,36 @@ def steer_target(
     states = {str(r.get("state") or "") for r in records}
     state = str(_pick_record(records).get("state") or "idle")
     if "working" in states and "blocked" not in states and not force:
+        if enqueue:
+            bus = _bus()
+            first_line = next((ln.strip() for ln in clean_msg.splitlines() if ln.strip()), clean_msg)
+            env = bus.send_message(
+                to_agent=wlabel or target,
+                summary=bus.clamp_summary(first_line, limit=120),
+                state="steer",
+                from_agent=clean_sender,
+                task_id=wlabel or "",
+                body=clean_msg,
+                delivery_policy="enqueue",
+                db_path=bus_db_path,
+            )
+            bus_id = int(env["id"])
+            return {
+                "steered": False,
+                "queued": True,
+                "reason": "queued_for_done",
+                "bus_id": bus_id,
+                "delivery_policy": "enqueue",
+                "host": host or "local",
+                "session_id": sid,
+                "session": slabel,
+                "window_id": wid,
+                "window": wlabel,
+                "block_id": bid,
+                "state": "working",
+                "via_bus": True,
+                "text": f"[{clean_sender}-steer rex-bus #{bus_id}] Run: rex-bus read {bus_id} --mark-read",
+            }
         return {
             "steered": False,
             "reason": "target_working",
@@ -431,7 +462,7 @@ def steer_target(
             "window": wlabel,
             "block_id": bid,
             "state": "working",
-            "hint": "Target is actively generating; pass --force to interrupt mid-turn.",
+            "hint": "Target is actively generating; pass --enqueue to auto-deliver on done or --force to interrupt.",
         }
     use_bus = bool(via_bus or ("\n" in clean_msg) or ("\r" in clean_msg) or (len(clean_msg) > STEER_INLINE_MAX))
     bus_id: int | None = None
@@ -445,6 +476,7 @@ def steer_target(
             from_agent=clean_sender,
             task_id=wlabel or "",
             body=clean_msg,
+            delivery_policy="enqueue" if enqueue else "steer",
             db_path=bus_db_path,
         )
         bus_id = int(env["id"])
@@ -454,6 +486,8 @@ def steer_target(
     _run_text(_rex_cmd(host, "send", "-s", sid, "-b", bid, formatted))
     if enter:
         _run_text(_rex_cmd(host, "send-key", "-s", sid, "-b", bid, "enter"))
+    if bus_id is not None:
+        _bus().mark_delivered(bus_id, db_path=bus_db_path)
     result: dict[str, Any] = {
         "steered": True,
         "host": host or "local",
@@ -586,6 +620,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--from", dest="from_label", default="chief", help="Attribution label prefix for --steer.")
     parser.add_argument("--force", action="store_true", help="Override working turn-boundary guard on --steer.")
     parser.add_argument("--via-bus", action="store_true", help="Offload --steer prompt through rex-bus mailbox.")
+    parser.add_argument("--enqueue", action="store_true", help="If target is working, queue in rex-bus (--policy enqueue) for auto-delivery on done.")
     parser.add_argument("--no-enter", action="store_true", help="Do not press enter after --steer text.")
     parser.add_argument("--status", action="store_true", help="List live Rex panes across local + $REX_REMOTE_HOSTS.")
     parser.add_argument("--cleanup", action="store_true", help="Close finished done non-chief windows safely.")
@@ -605,14 +640,17 @@ def main(argv: list[str] | None = None) -> int:
             force=args.force,
             enter=not args.no_enter,
             via_bus=args.via_bus,
+            enqueue=args.enqueue,
         )
         if args.json:
             print(json.dumps(res, indent=2))
         elif res["steered"]:
             print(f"[STEERED] {res['host']} {res['session']}/{res['window']} ({res['block_id']}) state={res['state']}: {res['text']}")
+        elif res.get("queued"):
+            print(f"[QUEUED] {res['host']} {res['session']}/{res['window']} ({res['block_id']}) bus#{res['bus_id']} (auto-deliver on done)")
         else:
             print(f"Refused: {res['window']} ({res['block_id']}) is actively {res['state']}; {res['hint']}", file=sys.stderr)
-        return 0 if res["steered"] else 1
+        return 0 if (res["steered"] or res.get("queued")) else 1
 
     if args.cleanup:
         result = cleanup_done(hosts, dry_run=args.dry_run)

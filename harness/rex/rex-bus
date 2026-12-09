@@ -18,6 +18,8 @@ from typing import Any
 
 VALID_STATES: tuple[str, ...] = ("working", "done", "blocked", "error", "info", "steer")
 VALID_STATE_SET: frozenset[str] = frozenset(VALID_STATES)
+VALID_POLICIES: tuple[str, ...] = ("steer", "enqueue")
+VALID_POLICY_SET: frozenset[str] = frozenset(VALID_POLICIES)
 SUMMARY_MAX = 140
 DOORBELL_SUMMARY_MAX = 120
 BUS_ID_RE = re.compile(r"(?:\brex-bus\s*#|\bbus#)(\d+)\b", re.IGNORECASE)
@@ -35,7 +37,9 @@ CREATE TABLE IF NOT EXISTS messages (
     artifacts_json TEXT NOT NULL DEFAULT '[]',
     needs_decision TEXT NOT NULL DEFAULT '',
     reply_to INTEGER,
-    read_at TEXT
+    read_at TEXT,
+    delivery_policy TEXT NOT NULL DEFAULT 'steer',
+    delivered_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_messages_to_read ON messages (to_agent, read_at, id);
 CREATE INDEX IF NOT EXISTS idx_messages_reply ON messages (reply_to);
@@ -44,11 +48,25 @@ CREATE TABLE IF NOT EXISTS doorbell_deliveries (
     message_id INTEGER PRIMARY KEY,
     sent_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS claims (
+    resource TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    acquired_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS control (
+    scope TEXT PRIMARY KEY,
+    paused INTEGER NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
 """
 
 
-def _utc_now() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+def _utc_now(offset_seconds: float = 0.0, *, now_ts: float | None = None) -> str:
+    base = time.time() if now_ts is None else float(now_ts)
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(base + offset_seconds))
 
 
 def _norm_line(raw: str) -> str:
@@ -152,10 +170,24 @@ def detect_agent_name(*, cwd_hint: str | None = None) -> str:
     return Path.cwd().name or "agent"
 
 
-def _connect(db_path: Path | None = None) -> sqlite3.Connection:
+def _migrate(conn: sqlite3.Connection) -> None:
+    cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+    if "delivery_policy" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN delivery_policy TEXT NOT NULL DEFAULT 'steer'")
+    if "delivered_at" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN delivered_at TEXT")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_queue ON messages (to_agent, delivery_policy, delivered_at, read_at, id)"
+    )
+
+
+def _connect(db_path: Path | None = None, *, autocommit: bool = False) -> sqlite3.Connection:
     path = Path(db_path) if db_path is not None else default_db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), timeout=5.0)
+    kwargs: dict[str, Any] = {"timeout": 5.0}
+    if autocommit:
+        kwargs["isolation_level"] = None
+    conn = sqlite3.connect(str(path), **kwargs)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000")
     for attempt in range(5):
@@ -163,6 +195,7 @@ def _connect(db_path: Path | None = None) -> sqlite3.Connection:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(SCHEMA_SQL)
+            _migrate(conn)
             break
         except sqlite3.OperationalError as exc:
             if "locked" in str(exc).lower() and attempt < 4:
@@ -189,6 +222,7 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
             parsed_artifacts = []
     except json.JSONDecodeError:
         parsed_artifacts = []
+    keys = set(row.keys())
     return {
         "id": int(row["id"]),
         "ts": str(row["ts"]),
@@ -203,6 +237,8 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "needs_decision": str(row["needs_decision"] or ""),
         "reply_to": int(row["reply_to"]) if row["reply_to"] is not None else None,
         "read_at": str(row["read_at"]) if row["read_at"] is not None else None,
+        "delivery_policy": str(row["delivery_policy"] or "steer") if "delivery_policy" in keys else "steer",
+        "delivered_at": str(row["delivered_at"]) if ("delivered_at" in keys and row["delivered_at"] is not None) else None,
     }
 
 
@@ -217,6 +253,7 @@ def send_message(
     artifacts: list[str] | None = None,
     needs_decision: str = "",
     reply_to: int | None = None,
+    delivery_policy: str = "steer",
     db_path: Path | None = None,
 ) -> dict[str, Any]:
     """Insert a structured A2A-shaped envelope into the SQLite WAL bus."""
@@ -225,6 +262,8 @@ def send_message(
         raise ValueError("--to must not be empty.")
     if state not in VALID_STATE_SET:
         raise ValueError(f"Unsupported state: {state!r} (expected one of {', '.join(VALID_STATES)})")
+    if delivery_policy not in VALID_POLICY_SET:
+        raise ValueError(f"Unsupported policy: {delivery_policy!r} (expected one of {', '.join(VALID_POLICIES)})")
     clean_summary = clamp_summary(summary, limit=SUMMARY_MAX)
     if not clean_summary:
         raise ValueError("--summary must not be empty.")
@@ -242,8 +281,9 @@ def send_message(
                 """
                 INSERT INTO messages (
                     ts, from_agent, to_agent, task_id, state, summary,
-                    body, artifacts_json, needs_decision, reply_to, read_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                    body, artifacts_json, needs_decision, reply_to, read_at,
+                    delivery_policy, delivered_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)
                 """,
                 (
                     ts,
@@ -256,6 +296,7 @@ def send_message(
                     artifacts_json,
                     clean_decision,
                     int(reply_to) if reply_to is not None else None,
+                    delivery_policy,
                 ),
             )
             msg_id = int(cur.lastrowid or 0)
@@ -403,7 +444,236 @@ def get_stats(*, db_path: Path | None = None) -> dict[str, Any]:
         "unread": unread,
         "by_recipient": dict(sorted(by_recipient.items())),
         "by_state": dict(sorted(by_state.items())),
+        "active_claims": len(list_claims(db_path=path)),
+        "control": get_control_status(db_path=path),
     }
+
+
+def _claim_to_dict(row: sqlite3.Row, *, now_iso: str, acquired: bool | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "resource": str(row["resource"]),
+        "owner": str(row["owner"]),
+        "acquired_at": str(row["acquired_at"]),
+        "expires_at": str(row["expires_at"]),
+        "note": str(row["note"] or ""),
+        "active": str(row["expires_at"]) > now_iso,
+    }
+    if acquired is not None:
+        out["acquired"] = acquired
+    return out
+
+
+def claim_resource(
+    resource: str,
+    *,
+    owner: str | None = None,
+    ttl: int = 300,
+    note: str = "",
+    db_path: Path | None = None,
+    now_ts: float | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Atomically acquire or renew a TTL lease via BEGIN IMMEDIATE."""
+    clean_res = _norm_line(resource)
+    if not clean_res:
+        raise ValueError("resource must not be empty.")
+    clean_owner = _norm_line(owner) if owner else detect_agent_name()
+    clean_owner = clean_owner or "agent"
+    ttl_sec = max(1, int(ttl))
+    now_iso = _utc_now(now_ts=now_ts)
+    exp_iso = _utc_now(offset_seconds=ttl_sec, now_ts=now_ts)
+    clean_note = str(note or "").strip()
+
+    with contextlib.closing(_connect(db_path, autocommit=True)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute("SELECT * FROM claims WHERE resource = ?", (clean_res,)).fetchone()
+            if row is not None and str(row["expires_at"]) > now_iso and str(row["owner"]).lower() != clean_owner.lower():
+                conn.execute("ROLLBACK")
+                return (False, _claim_to_dict(row, now_iso=now_iso, acquired=False))
+            conn.execute(
+                """
+                INSERT INTO claims (resource, owner, acquired_at, expires_at, note)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(resource) DO UPDATE SET
+                    owner = excluded.owner,
+                    acquired_at = excluded.acquired_at,
+                    expires_at = excluded.expires_at,
+                    note = excluded.note
+                """,
+                (clean_res, clean_owner, now_iso, exp_iso, clean_note),
+            )
+            saved = conn.execute("SELECT * FROM claims WHERE resource = ?", (clean_res,)).fetchone()
+            conn.execute("COMMIT")
+            assert saved is not None
+            return (True, _claim_to_dict(saved, now_iso=now_iso, acquired=True))
+        except Exception:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("ROLLBACK")
+            raise
+
+
+def release_resource(
+    resource: str,
+    *,
+    owner: str | None = None,
+    force: bool = False,
+    db_path: Path | None = None,
+    now_ts: float | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Release a claim if owned by caller (or expired, or --force)."""
+    clean_res = _norm_line(resource)
+    if not clean_res:
+        raise ValueError("resource must not be empty.")
+    clean_owner = _norm_line(owner) if owner else detect_agent_name()
+    now_iso = _utc_now(now_ts=now_ts)
+
+    with contextlib.closing(_connect(db_path, autocommit=True)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute("SELECT * FROM claims WHERE resource = ?", (clean_res,)).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK")
+                return (True, {"resource": clean_res, "released": False, "reason": "not_found"})
+            live_other = str(row["expires_at"]) > now_iso and str(row["owner"]).lower() != clean_owner.lower()
+            if live_other and not force:
+                conn.execute("ROLLBACK")
+                return (False, {**_claim_to_dict(row, now_iso=now_iso), "released": False, "reason": "held_by_other"})
+            conn.execute("DELETE FROM claims WHERE resource = ?", (clean_res,))
+            conn.execute("COMMIT")
+            return (True, {"resource": clean_res, "released": True, "owner": str(row["owner"])})
+        except Exception:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("ROLLBACK")
+            raise
+
+
+def list_claims(
+    *,
+    include_expired: bool = False,
+    db_path: Path | None = None,
+    now_ts: float | None = None,
+) -> list[dict[str, Any]]:
+    """List active claims (or all claims including expired when include_expired=True)."""
+    now_iso = _utc_now(now_ts=now_ts)
+    with contextlib.closing(_connect(db_path)) as conn:
+        if include_expired:
+            rows = conn.execute("SELECT * FROM claims ORDER BY resource ASC").fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM claims WHERE expires_at > ? ORDER BY resource ASC", (now_iso,)).fetchall()
+        return [_claim_to_dict(r, now_iso=now_iso) for r in rows]
+
+
+def set_pause(
+    scope: str = "all",
+    *,
+    paused: bool,
+    reason: str = "",
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Pause or resume auto-deliveries & doorbells globally (`all`) or for one tab/agent."""
+    clean_scope = _norm_line(scope).lower() or "all"
+    clean_reason = str(reason or "").strip() if paused else ""
+    now_iso = _utc_now()
+    with contextlib.closing(_connect(db_path)) as conn:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO control (scope, paused, reason, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(scope) DO UPDATE SET
+                    paused = excluded.paused,
+                    reason = excluded.reason,
+                    updated_at = excluded.updated_at
+                """,
+                (clean_scope, 1 if paused else 0, clean_reason, now_iso),
+            )
+    return {"scope": clean_scope, "paused": bool(paused), "reason": clean_reason, "updated_at": now_iso}
+
+
+def is_paused(scope: str | None = None, *, db_path: Path | None = None) -> tuple[bool, str]:
+    """Return `(True, reason)` if global `all` or specific `scope` is currently paused."""
+    scopes = ["all"]
+    clean = _norm_line(scope).lower() if scope else ""
+    if clean and clean != "all":
+        scopes.append(clean)
+    placeholders = ",".join("?" for _ in scopes)
+    with contextlib.closing(_connect(db_path)) as conn:
+        row = conn.execute(
+            f"SELECT scope, reason FROM control WHERE paused = 1 AND LOWER(scope) IN ({placeholders}) "
+            "ORDER BY CASE WHEN LOWER(scope) = 'all' THEN 0 ELSE 1 END LIMIT 1",
+            scopes,
+        ).fetchone()
+        if row is None:
+            return (False, "")
+        return (True, str(row["reason"] or f"paused:{row['scope']}"))
+
+
+def get_control_status(*, db_path: Path | None = None) -> dict[str, Any]:
+    """Return global pause state and all active paused scopes."""
+    with contextlib.closing(_connect(db_path)) as conn:
+        rows = conn.execute("SELECT scope, reason, updated_at FROM control WHERE paused = 1 ORDER BY scope ASC").fetchall()
+    scopes = [{"scope": str(r["scope"]), "reason": str(r["reason"] or ""), "updated_at": str(r["updated_at"])} for r in rows]
+    return {"global_paused": any(s["scope"] == "all" for s in scopes), "paused_scopes": scopes}
+
+
+def mark_delivered(msg_id: int, *, db_path: Path | None = None) -> bool:
+    """Stamp `delivered_at` once for `msg_id` so queued delivery never double-rings."""
+    with contextlib.closing(_connect(db_path)) as conn:
+        with conn:
+            cur = conn.execute(
+                "UPDATE messages SET delivered_at = ? WHERE id = ? AND delivered_at IS NULL",
+                (_utc_now(), int(msg_id)),
+            )
+            return cur.rowcount > 0
+
+
+def clear_delivered(msg_id: int, *, db_path: Path | None = None) -> None:
+    """Clear `delivered_at` on transient PTY delivery failure so the next transition retries."""
+    with contextlib.closing(_connect(db_path)) as conn:
+        with conn:
+            conn.execute("UPDATE messages SET delivered_at = NULL WHERE id = ?", (int(msg_id),))
+
+
+def claim_next_queued_for_agent(agent: str, *, db_path: Path | None = None) -> dict[str, Any] | None:
+    """Atomically claim the oldest unread, undelivered steer/enqueue message for `agent` if unpaused."""
+    clean_agent = _norm_line(agent)
+    if not clean_agent:
+        return None
+    with contextlib.closing(_connect(db_path, autocommit=True)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            paused_row = conn.execute(
+                "SELECT 1 FROM control WHERE paused = 1 AND LOWER(scope) IN ('all', LOWER(?)) LIMIT 1",
+                (clean_agent,),
+            ).fetchone()
+            if paused_row is not None:
+                conn.execute("ROLLBACK")
+                return None
+            row = conn.execute(
+                """
+                SELECT * FROM messages
+                WHERE LOWER(to_agent) = LOWER(?)
+                  AND read_at IS NULL
+                  AND delivered_at IS NULL
+                  AND (state = 'steer' OR delivery_policy = 'enqueue')
+                ORDER BY id ASC
+                LIMIT 1
+                """,
+                (clean_agent,),
+            ).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK")
+                return None
+            now_iso = _utc_now()
+            conn.execute("UPDATE messages SET delivered_at = ? WHERE id = ?", (now_iso, int(row["id"])))
+            updated = conn.execute("SELECT * FROM messages WHERE id = ?", (int(row["id"]),)).fetchone()
+            conn.execute("COMMIT")
+            assert updated is not None
+            return _row_to_dict(updated)
+        except Exception:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("ROLLBACK")
+            raise
 
 
 def mark_doorbell_sent(msg_id: int, *, db_path: Path | None = None) -> bool:
@@ -520,6 +790,7 @@ def main(argv: list[str] | None = None) -> int:
     p_send.add_argument("--task-id", default="", help="Task/ticket/track identifier.")
     p_send.add_argument("--reply-to", type=int, default=None, help="Parent message ID for threading.")
     p_send.add_argument("--from", dest="from_agent", default=None, help="Sender label (auto-detected if omitted).")
+    p_send.add_argument("--policy", choices=VALID_POLICIES, default="steer", help="Delivery policy: steer (default) or enqueue (auto-deliver on done).")
     p_send.add_argument("--json", action="store_true", help="Emit JSON envelope.")
 
     p_read = sub.add_parser("read", help="Read a full message envelope by ID.")
@@ -544,6 +815,35 @@ def main(argv: list[str] | None = None) -> int:
     p_stats = sub.add_parser("stats", help="Show unread/total counts by recipient and state.")
     p_stats.add_argument("--json", action="store_true", help="Emit JSON stats.")
 
+    p_claim = sub.add_parser("claim", help="Atomically acquire or renew a resource TTL lease.")
+    p_claim.add_argument("resource", help="Resource identifier (branch, file, ticket, host).")
+    p_claim.add_argument("--owner", default=None, help="Owner label (auto-detected if omitted).")
+    p_claim.add_argument("--ttl", type=int, default=300, help="Lease TTL in seconds (default 300).")
+    p_claim.add_argument("--note", default="", help="Optional lease note.")
+    p_claim.add_argument("--json", action="store_true", help="Emit JSON result.")
+
+    p_rel = sub.add_parser("release", help="Release a resource lease.")
+    p_rel.add_argument("resource", help="Resource identifier.")
+    p_rel.add_argument("--owner", default=None, help="Owner label (auto-detected if omitted).")
+    p_rel.add_argument("--force", action="store_true", help="Force release even if held by another agent.")
+    p_rel.add_argument("--json", action="store_true", help="Emit JSON result.")
+
+    p_claims = sub.add_parser("claims", help="List active (or --all) resource leases.")
+    p_claims.add_argument("--all", dest="include_expired", action="store_true", help="Include expired leases.")
+    p_claims.add_argument("--json", action="store_true", help="Emit JSON array.")
+
+    p_pause = sub.add_parser("pause", help="Pause bridge auto-deliveries & doorbells (global or per-agent).")
+    p_pause.add_argument("scope", nargs="?", default="all", help="Scope: 'all' (default) or tab/agent name.")
+    p_pause.add_argument("--reason", default="", help="Optional pause reason.")
+    p_pause.add_argument("--json", action="store_true", help="Emit JSON result.")
+
+    p_resume = sub.add_parser("resume", help="Resume bridge auto-deliveries & doorbells.")
+    p_resume.add_argument("scope", nargs="?", default="all", help="Scope: 'all' (default) or tab/agent name.")
+    p_resume.add_argument("--json", action="store_true", help="Emit JSON result.")
+
+    p_status = sub.add_parser("status", help="Show pause/control state, active claims, and unread totals.")
+    p_status.add_argument("--json", action="store_true", help="Emit JSON status.")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "send":
@@ -562,11 +862,13 @@ def main(argv: list[str] | None = None) -> int:
             artifacts=args.artifact,
             needs_decision=args.needs_decision,
             reply_to=args.reply_to,
+            delivery_policy=args.policy,
         )
         if args.json:
             print(json.dumps(msg, indent=2))
         else:
-            print(f"sent #{msg['id']} [{msg['state']}] {msg['from_agent']} -> {msg['to_agent']}: {msg['summary']}")
+            pol = f" policy={msg['delivery_policy']}" if msg["delivery_policy"] != "steer" else ""
+            print(f"sent #{msg['id']} [{msg['state']}{pol}] {msg['from_agent']} -> {msg['to_agent']}: {msg['summary']}")
         return 0
 
     if args.cmd == "read":
@@ -617,11 +919,87 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(out))
         return 0
 
+    if args.cmd == "claim":
+        ok, info = claim_resource(args.resource, owner=args.owner, ttl=args.ttl, note=args.note)
+        if args.json:
+            print(json.dumps(info, indent=2))
+        elif ok:
+            print(f"claimed {info['resource']} owner={info['owner']} expires={info['expires_at']}")
+        else:
+            print(f"held: {info['resource']} owned by {info['owner']} until {info['expires_at']}", file=sys.stderr)
+        return 0 if ok else 1
+
+    if args.cmd == "release":
+        ok, info = release_resource(args.resource, owner=args.owner, force=args.force)
+        if args.json:
+            print(json.dumps(info, indent=2))
+        elif ok:
+            print(f"released {info['resource']}" if info.get("released") else f"not held: {info['resource']}")
+        else:
+            print(f"refused: {info['resource']} owned by {info['owner']} (pass --force)", file=sys.stderr)
+        return 0 if ok else 1
+
+    if args.cmd == "claims":
+        items = list_claims(include_expired=args.include_expired)
+        if args.json:
+            print(json.dumps(items, indent=2))
+        elif not items:
+            print("No active claims." if not args.include_expired else "No claims.")
+        else:
+            for item in items:
+                tag = "ACTIVE" if item["active"] else "EXPIRED"
+                note_part = f" — {item['note']}" if item["note"] else ""
+                print(f"[{tag}] {item['resource']} owner={item['owner']} expires={item['expires_at']}{note_part}")
+        return 0
+
+    if args.cmd == "pause":
+        res = set_pause(args.scope, paused=True, reason=args.reason)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            reason_part = f" ({res['reason']})" if res["reason"] else ""
+            print(f"paused scope={res['scope']}{reason_part}")
+        return 0
+
+    if args.cmd == "resume":
+        res = set_pause(args.scope, paused=False)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"resumed scope={res['scope']}")
+        return 0
+
+    if args.cmd == "status":
+        stats = get_stats()
+        payload = {
+            "db_path": stats["db_path"],
+            "control": stats["control"],
+            "active_claims": stats["active_claims"],
+            "total": stats["total"],
+            "unread": stats["unread"],
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            ctrl = stats["control"]
+            state_lbl = "PAUSED(all)" if ctrl["global_paused"] else (
+                "PAUSED(" + ",".join(s["scope"] for s in ctrl["paused_scopes"]) + ")" if ctrl["paused_scopes"] else "active"
+            )
+            print(f"rex-bus status={state_lbl} claims={stats['active_claims']} unread={stats['unread']}/{stats['total']}")
+        return 0
+
     stats = get_stats()
     if args.json:
         print(json.dumps(stats, indent=2))
     else:
-        print(f"rex-bus ({stats['db_path']}): total={stats['total']} unread={stats['unread']}")
+        ctrl = stats["control"]
+        paused_str = "PAUSED(all)" if ctrl["global_paused"] else (
+            "PAUSED(" + ",".join(s["scope"] for s in ctrl["paused_scopes"]) + ")" if ctrl["paused_scopes"] else "active"
+        )
+        print(
+            f"rex-bus ({stats['db_path']}): total={stats['total']} unread={stats['unread']} "
+            f"claims={stats['active_claims']} control={paused_str}"
+        )
         if stats["by_recipient"]:
             print("By recipient:")
             for name, counts in stats["by_recipient"].items():

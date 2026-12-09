@@ -15,6 +15,7 @@ import logging.handlers
 import os
 import plistlib
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -529,6 +530,35 @@ class BridgeEngine:
                 db_path=self.bus_db_path,
             )
 
+    def _is_paused(self, scope: str | None = None) -> bool:
+        with contextlib.suppress(Exception):
+            return bool(_bus().is_paused(scope, db_path=self.bus_db_path)[0])
+        return False
+
+    def _maybe_deliver_queued_steer(self, event: WakeupEvent) -> None:
+        target = (event.window_label or "").strip()
+        if not target or self._is_chief(event.block_id, self.topology.get(event.block_id)):
+            return
+        bus = _bus()
+        msg = bus.claim_next_queued_for_agent(target, db_path=self.bus_db_path)
+        if msg is None:
+            return
+        clean_sender = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(msg["from_agent"]).strip()).strip("-") or "chief"
+        doorbell = f"[{clean_sender}-steer rex-bus #{msg['id']}] Run: rex-bus read {msg['id']} --mark-read"
+        if self.dry_run:
+            self.log.info("[DRY-RUN] queued steer -> %s: %s", event.block_id, doorbell)
+            print(f"[DRY-RUN -> {event.block_id}] {doorbell}", flush=True)
+            self.delivered_count += 1
+            return
+        try:
+            self.client.deliver(event.session_id, event.block_id, doorbell)
+            self.delivered_count += 1
+            self.log.info("Auto-delivered queued steer #%d to %s (%s)", msg["id"], target, event.block_id)
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                bus.clear_delivered(msg["id"], db_path=self.bus_db_path)
+            self.log.error("Failed queued steer delivery to %s: %s", event.block_id, exc)
+
     def _is_explicit_ping(self, *, msg: str, app: str, record_id: str) -> bool:
         stripped = msg.strip()
         if stripped.startswith("[rex-ping]"):
@@ -548,6 +578,8 @@ class BridgeEngine:
                 return
             existing = bus.read_message(bus_id, db_path=self.bus_db_path)
             if existing is not None:
+                if self._is_paused(existing["from_agent"]) or self._is_paused("chief"):
+                    return
                 doorbell = format_doorbell_message(
                     existing["id"], existing["from_agent"], existing["state"], existing["summary"]
                 )
@@ -570,6 +602,8 @@ class BridgeEngine:
             body=body,
             db_path=self.bus_db_path,
         )
+        if self._is_paused(from_label) or self._is_paused("chief"):
+            return
         doorbell = format_doorbell_message(env["id"], from_label, state, summary)
         self._enqueue_or_deliver_text(doorbell, bus_id=env["id"])
 
@@ -614,6 +648,11 @@ class BridgeEngine:
         if (old_state, new_state) == ("working", "done"):
             if not self._is_duplicate(bid, new_state, msg, now, record=True):
                 self._record_silent_inbox(event)
+            self._maybe_deliver_queued_steer(event)
+            return
+
+        if old_state in {"working", "done"} and new_state == "idle":
+            self._maybe_deliver_queued_steer(event)
             return
 
         if (old_state, new_state) not in ESCALATE_STATES:
@@ -672,12 +711,16 @@ class BridgeEngine:
                     continue
                 existing = bus.read_message(bus_id, db_path=self.bus_db_path)
                 if existing is not None:
+                    if self._is_paused(existing["from_agent"]) or self._is_paused("chief"):
+                        continue
                     doorbell = format_doorbell_message(
                         existing["id"], existing["from_agent"], existing["state"], existing["summary"]
                     )
                     self._queue_alert_text(doorbell, bus_id=existing["id"])
                     continue
                 label = str(obj.get("label") or "track")
+                if self._is_paused(label) or self._is_paused("chief"):
+                    continue
                 state = str(obj.get("state") or "info")
                 summary = str(obj.get("summary") or raw_text or "ping")
                 self._queue_alert_text(format_doorbell_message(bus_id, label, state, summary), bus_id=bus_id)
@@ -701,6 +744,8 @@ class BridgeEngine:
                 body=raw_text,
                 db_path=self.bus_db_path,
             )
+            if self._is_paused(label) or self._is_paused("chief"):
+                continue
             doorbell = format_doorbell_message(env["id"], label, state, env["summary"])
             self._queue_alert_text(doorbell, bus_id=env["id"])
 
@@ -773,6 +818,9 @@ class BridgeEngine:
                 needs_decision=needs_decision,
                 db_path=self.bus_db_path,
             )
+            if self._is_paused(from_label) or self._is_paused("chief"):
+                self.log.info("Paused scope skipped doorbell for %s (bus#%d logged)", from_label, env["id"])
+                continue
             doorbell = format_doorbell_message(env["id"], from_label, esc.event.new_state, summary)
             self._enqueue_or_deliver_text(doorbell, bus_id=env["id"])
 
@@ -800,6 +848,9 @@ class BridgeEngine:
         return max(0.05, min(cap, min(deadlines) - now))
 
     def _deliver_texts(self, texts: list[str], *, bus_ids: set[int] | None = None) -> None:
+        if self._is_paused("chief"):
+            self.log.info("Paused bridge skipped Chief delivery of %d alert(s)", len(texts))
+            return
         unique = _dedup_texts([_norm_msg(t) for t in texts])
         if not unique or not self.chief_block_id or not self.chief_session_id:
             return

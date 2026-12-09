@@ -152,6 +152,8 @@ def test_rex_bus_wal_mode_and_concurrent_writes(tmp_path: Path) -> None:
         "needs_decision",
         "reply_to",
         "read_at",
+        "delivery_policy",
+        "delivered_at",
     }
 
     def _writer(idx: int) -> int:
@@ -602,10 +604,246 @@ def test_spawn_track_exports_track_name_and_steer_bus_offload(
     assert out_long["text"] == "[chief-steer rex-bus #2] Run: rex-bus read 2 --mark-read"
     assert (bus_mod.read_message(2, db_path=db_path) or {})["body"] == long_prompt
 
-    # 5. Short steer with explicit --via-bus -> offloads via bus
+    # 5. Short steer with explicit --via-bus -> offloads via bus and marks delivered_at so bridge won't double-ring
     rc_via = spawn_mod.main(["--steer", "track-api", "Short bus steer", "--via-bus", "--json"])
     assert rc_via == 0
     out_via = json.loads(capsys.readouterr().out)
     assert out_via["via_bus"] is True
     assert out_via["bus_id"] == 3
     assert out_via["text"] == "[chief-steer rex-bus #3] Run: rex-bus read 3 --mark-read"
+    assert (bus_mod.read_message(3, db_path=db_path) or {})["delivered_at"] is not None
+
+
+def test_rex_bus_v1_schema_migration_preserves_existing_rows(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy_v1.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT NOT NULL,
+            from_agent TEXT NOT NULL,
+            to_agent TEXT NOT NULL,
+            task_id TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            body TEXT NOT NULL DEFAULT '',
+            artifacts_json TEXT NOT NULL DEFAULT '[]',
+            needs_decision TEXT NOT NULL DEFAULT '',
+            reply_to INTEGER,
+            read_at TEXT
+        );
+        INSERT INTO messages (ts, from_agent, to_agent, task_id, state, summary, body)
+        VALUES ('2026-12-09T01:00:00Z', 'worker-a', 'chief', 'T-1', 'info', 'First report', 'Full body 1');
+        INSERT INTO messages (ts, from_agent, to_agent, task_id, state, summary, body)
+        VALUES ('2026-12-09T01:30:00Z', 'chief', 'worker-a', 'T-2', 'steer', 'Queued audit', 'Full body 2');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    # Opening via v2 migrates in-place without losing rows #1 and #2
+    m1 = bus_mod.read_message(1, db_path=db_path)
+    m2 = bus_mod.read_message(2, db_path=db_path)
+    assert m1 is not None and m1["summary"] == "First report" and m1["delivery_policy"] == "steer" and m1["delivered_at"] is None
+    assert m2 is not None and m2["summary"] == "Queued audit" and m2["state"] == "steer" and m2["delivered_at"] is None
+
+    conn = sqlite3.connect(str(db_path))
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    conn.close()
+    assert {"messages", "claims", "control", "doorbell_deliveries"}.issubset(tables)
+
+
+def test_rex_bus_atomic_claims_contention_ttl_expiry_and_release(tmp_path: Path) -> None:
+    db_path = tmp_path / "bus.db"
+    t0 = 1_700_000_000.0
+
+    # Concurrent race: 8 different workers attempt to claim the same resource -> exactly 1 wins!
+    def _race(idx: int) -> tuple[bool, str]:
+        ok, info = bus_mod.claim_resource(
+            "repo:deploy-lock", owner=f"worker-{idx}", ttl=300, note=f"run-{idx}", db_path=db_path, now_ts=t0
+        )
+        return (ok, info["owner"])
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_race, range(8)))
+    winners = [owner for ok, owner in results if ok]
+    assert len(winners) == 1
+    holder = winners[0]
+    other = "worker-other"
+
+    # Contention by another agent fails cleanly with current holder info
+    ok_other, info_other = bus_mod.claim_resource("repo:deploy-lock", owner=other, ttl=300, db_path=db_path, now_ts=t0 + 10)
+    assert ok_other is False
+    assert info_other["owner"] == holder
+    assert info_other["acquired"] is False
+
+    # Owner renewal extends TTL cleanly
+    ok_renew, info_renew = bus_mod.claim_resource("repo:deploy-lock", owner=holder, ttl=600, note="renewed", db_path=db_path, now_ts=t0 + 50)
+    assert ok_renew is True
+    assert info_renew["note"] == "renewed"
+
+    # Release by non-owner without --force fails; --force succeeds
+    ok_rel_no, rel_no = bus_mod.release_resource("repo:deploy-lock", owner=other, force=False, db_path=db_path, now_ts=t0 + 60)
+    assert ok_rel_no is False and rel_no["reason"] == "held_by_other"
+
+    # Expired TTL allows automatic takeover by another agent
+    ok_takeover, info_take = bus_mod.claim_resource("repo:deploy-lock", owner=other, ttl=60, db_path=db_path, now_ts=t0 + 700)
+    assert ok_takeover is True
+    assert info_take["owner"] == other
+
+    # Active vs --all listing
+    assert len(bus_mod.list_claims(include_expired=False, db_path=db_path, now_ts=t0 + 710)) == 1
+    assert len(bus_mod.list_claims(include_expired=False, db_path=db_path, now_ts=t0 + 800)) == 0
+    assert len(bus_mod.list_claims(include_expired=True, db_path=db_path, now_ts=t0 + 800)) == 1
+
+    # CLI exit codes: 0 on acquire, 1 on contention, 0 on release
+    env = {**os.environ, "REX_BUS_DB": str(db_path)}
+    c1 = subprocess.run([sys.executable, str(BUS_SCRIPT), "claim", "gpu:0", "--owner", "a", "--ttl", "300", "--json"], text=True, capture_output=True, env=env, check=False)
+    assert c1.returncode == 0 and json.loads(c1.stdout)["acquired"] is True
+    c2 = subprocess.run([sys.executable, str(BUS_SCRIPT), "claim", "gpu:0", "--owner", "b", "--ttl", "300", "--json"], text=True, capture_output=True, env=env, check=False)
+    assert c2.returncode == 1 and json.loads(c2.stdout)["owner"] == "a"
+    r1 = subprocess.run([sys.executable, str(BUS_SCRIPT), "release", "gpu:0", "--owner", "b", "--json"], text=True, capture_output=True, env=env, check=False)
+    assert r1.returncode == 1
+    r2 = subprocess.run([sys.executable, str(BUS_SCRIPT), "release", "gpu:0", "--owner", "a", "--json"], text=True, capture_output=True, env=env, check=False)
+    assert r2.returncode == 0 and json.loads(r2.stdout)["released"] is True
+
+
+def test_enqueue_auto_deliver_on_done_and_spawn_track_enqueue(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db_path = tmp_path / "bus.db"
+    monkeypatch.setenv("REX_BUS_DB", str(db_path))
+
+    # 1. rex-spawn-track --steer --enqueue while target is working -> queues in bus.db (exit 0, zero PTY injection)
+    sent_cmds: list[list[str]] = []
+    inspect_payload = {
+        "windows": [{
+            "window_id": "window:w1",
+            "label": "track-api",
+            "focused_block_id": "block:w1",
+            "layers": [{"blocks": [{"block_id": "block:w1", "label": "shell", "creator_name": "com.superlogical.terminal"}]}],
+        }]
+    }
+
+    def fake_run_json(cmd: list[str], *, timeout: int = 12) -> Any:
+        if cmd[1:3] == ["ls", "--json"]:
+            return {"sessions": [{"session_id": "session:1", "label": "work"}]}
+        if "inspect" in cmd:
+            return inspect_payload
+        if "program_status" in cmd:
+            return {"records": [{"state": "working"}]}
+        return {}
+
+    monkeypatch.setattr(spawn_mod, "_run_json", fake_run_json)
+    monkeypatch.setattr(spawn_mod, "_run_text", lambda cmd, timeout=12: sent_cmds.append(cmd) or "")
+
+    rc = spawn_mod.main(["--steer", "track-api", "Run staging smoke tests next", "--enqueue", "--json"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["steered"] is False
+    assert out["queued"] is True
+    assert out["bus_id"] == 1
+    assert out["delivery_policy"] == "enqueue"
+    assert sent_cmds == []
+    m1 = bus_mod.read_message(1, db_path=db_path)
+    assert m1 is not None and m1["delivery_policy"] == "enqueue" and m1["delivered_at"] is None
+
+    # Queue a second message via rex-bus send --policy enqueue
+    m2 = bus_mod.send_message(
+        to_agent="track-api", from_agent="chief", state="info", delivery_policy="enqueue", summary="Second queued step", db_path=db_path
+    )
+    assert m2["id"] == 2
+
+    # 2. Bridge observes track-api working -> done -> auto-delivers ONLY oldest (#1) once!
+    now = [100.0]
+    client = _FakeRexClient({"block:chief": "idle", "block:w1": "working"})
+    eng = bridge_mod.BridgeEngine(
+        chief_target="chief",
+        client=client,
+        inbox_path=tmp_path / "inbox.jsonl",
+        bus_db_path=db_path,
+        clock=lambda: now[0],
+    )
+    eng.refresh_topology(seed_states=True)
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="Batch complete"))
+    assert len(client.deliveries) == 1
+    assert client.deliveries[0] == ("session:1", "block:w1", "[chief-steer rex-bus #1] Run: rex-bus read 1 --mark-read")
+    assert (bus_mod.read_message(1, db_path=db_path) or {})["delivered_at"] is not None
+    assert (bus_mod.read_message(2, db_path=db_path) or {})["delivered_at"] is None
+
+    # Next done -> idle delivers #2 (never double-rings #1!)
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "idle"))
+    assert len(client.deliveries) == 2
+    assert client.deliveries[1] == ("session:1", "block:w1", "[chief-steer rex-bus #2] Run: rex-bus read 2 --mark-read")
+
+    # Subsequent working -> done has nothing left -> zero extra deliveries!
+    now[0] += 30.0
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="All done"))
+    assert len(client.deliveries) == 2
+
+
+def test_rex_bus_pause_resume_global_and_per_tab_blocks_bridge_deliveries(tmp_path: Path) -> None:
+    db_path = tmp_path / "bus.db"
+    now = [100.0]
+    client = _FakeRexClient(
+        {"block:chief": "idle", "block:w1": "working", "block:w2": "working"},
+        tails={"block:w1": ["tail w1"], "block:w2": ["tail w2"]},
+    )
+    eng = bridge_mod.BridgeEngine(
+        chief_target="chief",
+        client=client,
+        inbox_path=tmp_path / "inbox.jsonl",
+        bus_db_path=db_path,
+        escalate_delay=10.0,
+        clock=lambda: now[0],
+    )
+    eng.refresh_topology(seed_states=True)
+
+    # Queue steers for both track-api and track-ui
+    bus_mod.send_message(to_agent="track-api", from_agent="chief", state="steer", summary="Steer API", db_path=db_path)
+    bus_mod.send_message(to_agent="track-ui", from_agent="chief", state="steer", summary="Steer UI", db_path=db_path)
+
+    # Pause ONLY track-api -> track-api auto-delivery is blocked, while track-ui delivers normally!
+    bus_mod.set_pause("track-api", paused=True, reason="maintenance", db_path=db_path)
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="API done"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "done", msg="UI done"))
+    assert len(client.deliveries) == 1
+    assert client.deliveries[0][1] == "block:w2"
+    assert (bus_mod.read_message(1, db_path=db_path) or {})["delivered_at"] is None
+    assert (bus_mod.read_message(2, db_path=db_path) or {})["delivered_at"] is not None
+
+    # Resume track-api, then pause global 'all' -> blocks Chief alert doorbells too (still logs silently to bus.db!)
+    bus_mod.set_pause("track-api", paused=False, db_path=db_path)
+    bus_mod.set_pause("all", paused=True, reason="focus block", db_path=db_path)
+    status = bus_mod.get_control_status(db_path=db_path)
+    assert status["global_paused"] is True
+
+    client.deliveries.clear()
+    client.states["block:w2"] = "blocked"
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "working"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "blocked", msg="Approve push?"))
+    now[0] += 11.0
+    eng.maybe_flush()
+    assert client.deliveries == []  # doorbell suppressed while paused!
+    # Alert WAS still logged silently to bus.db
+    chief_msgs = bus_mod.list_inbox(for_agent="chief", unread=True, db_path=db_path)
+    assert any(m["state"] == "blocked" and "Approve push?" in m["summary"] for m in chief_msgs)
+
+    # Resume global 'all' -> next track-api working -> done delivers queued steer #1 cleanly!
+    bus_mod.set_pause("all", paused=False, db_path=db_path)
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="API done 2"))
+    assert len(client.deliveries) == 1
+    assert client.deliveries[0] == ("session:1", "block:w1", "[chief-steer rex-bus #1] Run: rex-bus read 1 --mark-read")
+
+    # CLI pause / status / resume smoke
+    env = {**os.environ, "REX_BUS_DB": str(db_path)}
+    p1 = subprocess.run([sys.executable, str(BUS_SCRIPT), "pause", "all", "--reason", "quiet", "--json"], text=True, capture_output=True, env=env, check=True)
+    assert json.loads(p1.stdout)["paused"] is True
+    st = subprocess.run([sys.executable, str(BUS_SCRIPT), "status", "--json"], text=True, capture_output=True, env=env, check=True)
+    assert json.loads(st.stdout)["control"]["global_paused"] is True
+    p2 = subprocess.run([sys.executable, str(BUS_SCRIPT), "resume", "all", "--json"], text=True, capture_output=True, env=env, check=True)
+    assert json.loads(p2.stdout)["paused"] is False
+

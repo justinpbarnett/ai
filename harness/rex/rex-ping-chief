@@ -235,6 +235,10 @@ def send_or_queue_ping(
         full_body = raw_summary
     label = " ".join((sender or _default_from_label()).split()) or "track"
     target = (chief_target or os.environ.get("REX_CHIEF_WINDOW") or "chief").strip() or "chief"
+    sid, bid = _resolve_chief(target)
+    caller_block = os.environ.get("REX_BLOCK", "").strip()
+    if caller_block and caller_block == bid:
+        raise ValueError(f"Refusing self-ping from Chief block {bid}.")
     db_path = _resolve_db_path(bus_db_path, queue_path)
 
     envelope = bus.send_message(
@@ -252,7 +256,6 @@ def send_or_queue_ping(
     bus_id = int(envelope["id"])
     doorbell = bus.format_doorbell(bus_id, label, state, short_summary)
 
-    sid, bid = _resolve_chief(target)
     chief_st = _chief_state(sid, bid)
     defer_reason = ""
     if not force:

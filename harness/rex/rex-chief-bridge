@@ -287,22 +287,10 @@ class RexClient:
     def get_program_state(self, session_id: str, block_id: str) -> str:
         return self.get_program_record(session_id, block_id)[0]
 
-    def capture_tail(self, session_id: str, block_id: str, lines: int = 8) -> list[str]:
-        proc = subprocess.run(
-            [_rex_bin(), "capture", "-s", session_id, "-b", block_id, "--trim", "--unwrap"],
-            text=True,
-            capture_output=True,
-            timeout=8,
-            check=False,
-        )
-        if proc.returncode != 0:
-            return []
-        non_empty = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
-        return non_empty[-lines:]
+    def get_process(self, session_id: str, block_id: str) -> dict[str, Any]:
+        return _rex_json(["block", "call", "-s", session_id, "-b", block_id, "process"])
 
-    def capture_prompt_lines(
-        self, session_id: str, block_id: str, lines: int = PROMPT_CAPTURE_LINES
-    ) -> list[str] | None:
+    def _capture_raw(self, session_id: str, block_id: str) -> list[str] | None:
         proc = subprocess.run(
             [_rex_bin(), "capture", "-s", session_id, "-b", block_id, "--trim", "--unwrap"],
             text=True,
@@ -312,7 +300,23 @@ class RexClient:
         )
         if proc.returncode != 0:
             return None
-        return proc.stdout.splitlines()[-lines:]
+        return proc.stdout.splitlines()
+
+    def capture_tail_checked(self, session_id: str, block_id: str, lines: int = 8) -> list[str] | None:
+        raw = self._capture_raw(session_id, block_id)
+        if raw is None:
+            return None
+        non_empty = [ln.strip() for ln in raw if ln.strip()]
+        return non_empty[-lines:]
+
+    def capture_tail(self, session_id: str, block_id: str, lines: int = 8) -> list[str]:
+        return self.capture_tail_checked(session_id, block_id, lines=lines) or []
+
+    def capture_prompt_lines(
+        self, session_id: str, block_id: str, lines: int = PROMPT_CAPTURE_LINES
+    ) -> list[str] | None:
+        raw = self._capture_raw(session_id, block_id)
+        return None if raw is None else raw[-lines:]
 
     def deliver(self, session_id: str, block_id: str, text: str) -> None:
         _rex_run(["send", "-s", session_id, "-b", block_id, text])
@@ -383,6 +387,9 @@ class BridgeEngine:
         self.chief_block_id: str | None = None
         self.chief_session_id: str | None = None
         self.chief_window_ids: set[str] = set()
+        self.known_chief_block_ids: set[str] = set()
+        self.known_chief_window_ids: set[str] = set()
+        self.closed_block_ids: dict[str, None] = {}
         self.chief_state: str = "unset"
         self.last_state: dict[str, str] = {}
         self.debounce: dict[tuple[str, str, str], float] = {}
@@ -390,6 +397,7 @@ class BridgeEngine:
         self.escalations: dict[str, EscalationTimer] = {}
         self.pending_alerts: list[str] = []
         self._pending_bus_ids: set[int] = set()
+        self._pending_escalation_sources: dict[str, str] = {}
         self.delivered_bus_ids: set[int] = set()
         self._prompt_stable: dict[str, tuple[str, float]] = {}
         self._chief_defer_since: float | None = None
@@ -400,34 +408,101 @@ class BridgeEngine:
         self.delivered_count = 0
         self.inbox_logged_count = 0
         self.reconnect_count = 0
+        if self.chief_target.lower().startswith("block:"):
+            self.known_chief_block_ids.add(self.chief_target)
+
+    def _clear_block_runtime_state(self, bid: str) -> None:
+        self.last_state.pop(bid, None)
+        self.escalations.pop(bid, None)
+        self._prompt_stable.pop(bid, None)
+        self.pending_worker_steers.pop(bid, None)
+        self._worker_retry_at.pop(bid, None)
+
+    def _mark_block_closed(self, bid: str) -> None:
+        if not bid:
+            return
+        if len(self.closed_block_ids) >= 4096:
+            self.closed_block_ids.pop(next(iter(self.closed_block_ids)), None)
+        self.closed_block_ids[bid] = None
+        self._clear_block_runtime_state(bid)
+        if bid == self.chief_block_id:
+            self.chief_block_id = None
+            self.chief_session_id = None
+            self.chief_state = "unset"
+
+    def _prune_stale_pending_alerts(self) -> None:
+        if not self.pending_alerts or not self._pending_escalation_sources:
+            return
+        kept: list[str] = []
+        for alert in self.pending_alerts:
+            src_bid = self._pending_escalation_sources.get(alert)
+            if src_bid and (
+                src_bid in self.closed_block_ids
+                or self._is_chief(src_bid, self.topology.get(src_bid))
+                or (self.topology and src_bid not in self.topology)
+            ):
+                self._pending_escalation_sources.pop(alert, None)
+                bus_id = _bus().extract_bus_id(alert)
+                if bus_id is not None:
+                    self._pending_bus_ids.discard(bus_id)
+                continue
+            kept.append(alert)
+        if len(kept) != len(self.pending_alerts):
+            self.pending_alerts = kept
+            if not self.pending_alerts:
+                self.flush_due_at = None
+                self._chief_defer_since = None
 
     def refresh_topology(self, *, seed_states: bool = False) -> None:
-        self.topology = self.client.fetch_topology()
+        new_topology = self.client.fetch_topology()
+        prev_bids = set(self.topology)
+        self.topology = new_topology
+        for gone_bid in prev_bids - set(new_topology):
+            self._mark_block_closed(gone_bid)
+
         self._refresh_focus()
         want = self.chief_target.lower()
         exact: BlockMeta | None = None
         partial: BlockMeta | None = None
-        self.chief_window_ids.clear()
+        exact_wids: set[str] = set()
+        partial_wids: set[str] = set()
         for meta in self.topology.values():
             wl = meta.window_label.lower()
             if want.startswith("block:") and meta.block_id == self.chief_target:
                 exact = meta
-                self.chief_window_ids.add(meta.window_id)
+                exact_wids.add(meta.window_id)
             elif wl == want:
                 exact = exact or meta
-                self.chief_window_ids.add(meta.window_id)
-            elif want in wl:
+                exact_wids.add(meta.window_id)
+            elif want and not want.startswith("block:") and want in wl:
                 partial = partial or meta
-                self.chief_window_ids.add(meta.window_id)
+                partial_wids.add(meta.window_id)
         chosen = exact or partial
+        self.chief_window_ids = exact_wids if exact is not None else partial_wids
         if chosen:
+            if self.chief_block_id and self.chief_block_id != chosen.block_id:
+                self._prompt_stable.pop(self.chief_block_id, None)
             self.chief_block_id = chosen.block_id
             self.chief_session_id = chosen.session_id
+            self.known_chief_block_ids.add(chosen.block_id)
+            self.known_chief_window_ids.add(chosen.window_id)
             with contextlib.suppress(Exception):
                 self.chief_state = self.client.get_program_state(chosen.session_id, chosen.block_id)
         else:
+            if self.chief_block_id:
+                self._prompt_stable.pop(self.chief_block_id, None)
             self.chief_block_id = None
             self.chief_session_id = None
+            self.chief_state = "unset"
+
+        for bid, meta in self.topology.items():
+            if self._is_chief(bid, meta):
+                self.known_chief_block_ids.add(bid)
+                self.known_chief_window_ids.add(meta.window_id)
+                self.escalations.pop(bid, None)
+                self.pending_worker_steers.pop(bid, None)
+                self._worker_retry_at.pop(bid, None)
+        self._prune_stale_pending_alerts()
 
         if seed_states:
             now = self.clock()
@@ -467,11 +542,13 @@ class BridgeEngine:
                 self.escalations.pop(bid, None)
 
     def _is_chief(self, block_id: str, meta: BlockMeta | None) -> bool:
-        if block_id == self.chief_block_id:
+        if block_id and (block_id == self.chief_block_id or block_id in self.known_chief_block_ids):
+            return True
+        if self.chief_target.lower().startswith("block:") and block_id == self.chief_target:
             return True
         if meta is None:
             return False
-        if meta.window_id in self.chief_window_ids:
+        if meta.window_id in self.chief_window_ids or meta.window_id in self.known_chief_window_ids:
             return True
         want = self.chief_target.lower()
         return meta.window_label.lower() == want or (not want.startswith("block:") and want in meta.window_label.lower())
@@ -508,27 +585,34 @@ class BridgeEngine:
                 self._cancel_focused_escalations()
             return
 
-        if itype in {"window_created", "window_label_changed", "session_label_changed", "window_closed", "block_closed", "session_view_changed"}:
+        if itype in {
+            "window_created",
+            "window_label_changed",
+            "session_label_changed",
+            "window_closed",
+            "block_closed",
+            "session_closed",
+            "session_removed",
+            "session_view_changed",
+        }:
             if itype == "block_closed":
-                bid = str(ip.get("block_id") or "")
-                self.last_state.pop(bid, None)
-                self.escalations.pop(bid, None)
-                self._prompt_stable.pop(bid, None)
-                self.pending_worker_steers.pop(bid, None)
-                self._worker_retry_at.pop(bid, None)
+                self._mark_block_closed(str(ip.get("block_id") or ""))
             elif itype == "window_closed":
                 wid = str(ip.get("window_id") or "")
                 for bid, meta in list(self.topology.items()):
                     if meta.window_id == wid:
-                        self.escalations.pop(bid, None)
-                        self._prompt_stable.pop(bid, None)
-                        self.pending_worker_steers.pop(bid, None)
-                        self._worker_retry_at.pop(bid, None)
+                        self._mark_block_closed(bid)
+            elif itype in {"session_closed", "session_removed"}:
+                closed_sid = str(ip.get("session_id") or sid)
+                for bid, meta in list(self.topology.items()):
+                    if meta.session_id == closed_sid:
+                        self._mark_block_closed(bid)
             if itype != "session_view_changed":
                 with contextlib.suppress(Exception):
                     self.refresh_topology(seed_states=False)
             else:
                 self._refresh_focus()
+            self._prune_stale_pending_alerts()
             return
 
         if itype != "block_event" or ip.get("creator_name") != "com.superlogical.terminal":
@@ -536,7 +620,7 @@ class BridgeEngine:
         bid = str(ip.get("block_id") or "")
         bname = str(ip.get("name") or "")
         bp = ip.get("payload") or {}
-        if not bid:
+        if not bid or bid in self.closed_block_ids:
             return
         meta = self._resolve_meta(bid)
         is_chief = self._is_chief(bid, meta)
@@ -544,24 +628,41 @@ class BridgeEngine:
         if bname == "program_status_changed":
             rec = bp.get("record") or {}
             new_state = str(rec.get("state") or "idle")
+            app = str(rec.get("effective_app") or rec.get("app") or "")
+            msg = str(rec.get("msg") or "")
+            record_id = str(bp.get("id") or "")
             if is_chief:
-                self._update_chief_state(new_state)
+                self.known_chief_block_ids.add(bid)
+                if meta is not None:
+                    self.known_chief_window_ids.add(meta.window_id)
+                if bid == self.chief_block_id:
+                    self._update_chief_state(new_state)
+                return
+            if meta is None and not self._is_explicit_ping(msg=msg, app=app, record_id=record_id):
+                self.log.debug("Ignored %s for missing/untracked block %s", bname, bid)
                 return
             self._process_transition(
                 sid,
                 bid,
                 meta,
                 new_state,
-                app=str(rec.get("effective_app") or rec.get("app") or ""),
-                msg=str(rec.get("msg") or ""),
+                app=app,
+                msg=msg,
                 ts=str(rec.get("updated_at") or ""),
                 kind=str(rec.get("kind") or ""),
                 from_child_exit=False,
-                record_id=str(bp.get("id") or ""),
+                record_id=record_id,
             )
         elif bname == "child_exited":
             if is_chief:
-                self._update_chief_state("idle")
+                self.known_chief_block_ids.add(bid)
+                if meta is not None:
+                    self.known_chief_window_ids.add(meta.window_id)
+                if bid == self.chief_block_id:
+                    self._update_chief_state("idle")
+                return
+            if meta is None:
+                self.log.debug("Ignored child_exited for missing/untracked block %s", bid)
                 return
             code = bp.get("exit_code")
             old = self.last_state.get(bid, "unset")
@@ -752,6 +853,8 @@ class BridgeEngine:
         return (record_id == "ping" or app == "rex-ping") and _bus().extract_bus_id(stripped) is not None
 
     def _handle_explicit_ping(self, event: WakeupEvent) -> None:
+        if self._is_chief(event.block_id, self.topology.get(event.block_id)):
+            return
         bus = _bus()
         raw_msg = event.msg.strip()
         bus_id = bus.extract_bus_id(raw_msg)
@@ -764,6 +867,8 @@ class BridgeEngine:
                 return
             existing = bus.read_message(bus_id, db_path=self.bus_db_path)
             if existing is not None:
+                if self._is_chief(existing["from_agent"], None):
+                    return
                 if self._is_paused(existing["from_agent"]) or self._is_paused("chief"):
                     return
                 doorbell = format_doorbell_message(
@@ -772,6 +877,9 @@ class BridgeEngine:
                 self._enqueue_or_deliver_text(doorbell, bus_id=existing["id"])
                 return
 
+        if event.block_id in self.closed_block_ids or self.topology.get(event.block_id) is None:
+            self.log.debug("Ignored unbacked explicit ping from missing/closed block %s", event.block_id)
+            return
         clean_body_msg = raw_msg[len("[rex-ping]") :].strip() if raw_msg.startswith("[rex-ping]") else raw_msg
         from_label = event.window_label or event.block_id
         state = event.new_state if event.new_state in bus.VALID_STATE_SET else "info"
@@ -807,6 +915,8 @@ class BridgeEngine:
         from_child_exit: bool,
         record_id: str = "",
     ) -> None:
+        if bid in self.closed_block_ids or self._is_chief(bid, meta):
+            return
         old_state = self.last_state.get(bid, "unset")
         event = WakeupEvent(
             session_id=sid,
@@ -822,6 +932,9 @@ class BridgeEngine:
         )
         if self._is_explicit_ping(msg=msg, app=app, record_id=record_id):
             self._handle_explicit_ping(event)
+            return
+
+        if meta is None:
             return
 
         self.last_state[bid] = new_state
@@ -890,6 +1003,9 @@ class BridgeEngine:
                     continue
             except (json.JSONDecodeError, TypeError):
                 continue
+            spool_bid = str(obj.get("block_id") or "").strip()
+            if spool_bid and self._is_chief(spool_bid, self.topology.get(spool_bid)):
+                continue
             raw_text = str(obj.get("text") or "").strip()
             raw_bus_id = obj.get("bus_id")
             bus_id = int(raw_bus_id) if isinstance(raw_bus_id, int) else bus.extract_bus_id(raw_text)
@@ -902,6 +1018,8 @@ class BridgeEngine:
                     continue
                 existing = bus.read_message(bus_id, db_path=self.bus_db_path)
                 if existing is not None:
+                    if self._is_chief(existing["from_agent"], None):
+                        continue
                     if self._is_paused(existing["from_agent"]) or self._is_paused("chief"):
                         continue
                     doorbell = format_doorbell_message(
@@ -940,8 +1058,19 @@ class BridgeEngine:
             doorbell = format_doorbell_message(env["id"], label, state, env["summary"])
             self._queue_alert_text(doorbell, bus_id=env["id"])
 
-    def _queue_alert_text(self, text: str, *, bus_id: int | None = None) -> None:
+    def _queue_alert_text(
+        self,
+        text: str,
+        *,
+        bus_id: int | None = None,
+        source_block_id: str | None = None,
+        is_escalation: bool = False,
+    ) -> None:
         if bus_id is not None and (bus_id in self._pending_bus_ids or bus_id in self.delivered_bus_ids):
+            return
+        if source_block_id and self._is_chief(source_block_id, self.topology.get(source_block_id)):
+            return
+        if is_escalation and source_block_id and source_block_id in self.closed_block_ids:
             return
         one_line = _norm_msg(text)
         if not one_line or any(_norm_msg(existing) == one_line for existing in self.pending_alerts):
@@ -949,6 +1078,8 @@ class BridgeEngine:
         self.pending_alerts.append(one_line)
         if bus_id is not None:
             self._pending_bus_ids.add(bus_id)
+        if is_escalation and source_block_id:
+            self._pending_escalation_sources[one_line] = source_block_id
 
     def _maybe_notify_chief_deferred(self, reason: str) -> None:
         if reason not in {"prompt_has_text", "prompt_multiline_draft"}:
@@ -978,26 +1109,142 @@ class BridgeEngine:
             with contextlib.suppress(Exception):
                 notify_fn("Glass-Box Rex", msg)
 
-    def _enqueue_or_deliver_text(self, text: str, *, bus_id: int | None = None) -> None:
-        one_line = _norm_msg(text)
-        if not one_line:
+    def _flush_pending_alerts_if_safe(self, *, now: float | None = None) -> None:
+        self._prune_stale_pending_alerts()
+        if not self.pending_alerts:
             return
-        self._queue_alert_text(one_line, bus_id=bus_id)
-        state = self._refresh_chief_live()
-        if not self.chief_block_id or not self.chief_session_id or state in {"working", "blocked"}:
+        cur_now = self.clock() if now is None else now
+        if self.flush_due_at is not None and cur_now < self.flush_due_at:
+            return
+        if self._refresh_chief_live() in {"working", "blocked"}:
+            self.flush_due_at = None
+            return
+        if not self.chief_block_id or not self.chief_session_id:
             return
         safe, reason = self.chief_prompt_is_safe_to_inject()
         if not safe:
             self._maybe_notify_chief_deferred(reason)
-            self.flush_due_at = self.clock() + max(0.25, self.prompt_settle_seconds)
+            self.flush_due_at = cur_now + max(0.25, self.prompt_settle_seconds)
             self.log.debug("Deferred Chief doorbell (%s); %d pending", reason, len(self.pending_alerts))
             return
         if self._deliver_texts(self.pending_alerts, bus_ids=set(self._pending_bus_ids)):
             self.pending_alerts.clear()
             self._pending_bus_ids.clear()
+            self._pending_escalation_sources.clear()
             self._prompt_stable.pop(self.chief_block_id, None)
             self._chief_defer_since = None
             self.flush_due_at = None
+
+    def _enqueue_or_deliver_text(
+        self,
+        text: str,
+        *,
+        bus_id: int | None = None,
+        source_block_id: str | None = None,
+        is_escalation: bool = False,
+    ) -> None:
+        one_line = _norm_msg(text)
+        if not one_line:
+            return
+        self._queue_alert_text(
+            one_line, bus_id=bus_id, source_block_id=source_block_id, is_escalation=is_escalation
+        )
+        self._flush_pending_alerts_if_safe()
+
+    def _verify_live_alert_target(self, bid: str, esc: EscalationTimer) -> tuple[BlockMeta, list[str]] | None:
+        """Fail-closed check that `bid` is live, non-chief, non-closing, and has valid alert evidence."""
+        if bid in self.closed_block_ids:
+            self.log.debug("Suppressed alert for closed block %s", bid)
+            return None
+        meta = self.topology.get(bid)
+        if meta is None:
+            self.log.debug("Suppressed alert for missing block %s (not in live topology)", bid)
+            return None
+        if not meta.window_label.strip() or meta.window_label == bid:
+            self.log.debug("Suppressed alert for block %s with missing window metadata", bid)
+            return None
+        if self._is_chief(bid, meta):
+            self.known_chief_block_ids.add(bid)
+            self.known_chief_window_ids.add(meta.window_id)
+            self.log.debug("Suppressed self/superseded-chief alert for %s", bid)
+            return None
+        if self._is_focused(bid, meta):
+            return None
+
+        get_record = getattr(self.client, "get_program_record", None)
+        get_state = getattr(self.client, "get_program_state", None)
+        try:
+            if callable(get_record):
+                live_state, live_msg = get_record(meta.session_id, bid)
+                if live_msg:
+                    esc.event.msg = live_msg
+            elif callable(get_state):
+                live_state = get_state(meta.session_id, bid)
+            else:
+                return None
+        except Exception as exc:
+            self.log.debug("Suppressed alert for unreachable/closing block %s: %s", bid, exc)
+            return None
+
+        if live_state in {"working", "done", "idle"} or (live_state == "unset" and not esc.from_child_exit):
+            return None
+
+        get_process = getattr(self.client, "get_process", None)
+        if callable(get_process) and esc.event.new_state == "blocked":
+            try:
+                proc_info = get_process(meta.session_id, bid)
+            except Exception as exc:
+                self.log.debug("Suppressed blocked alert; process check failed for %s: %s", bid, exc)
+                return None
+            if (
+                isinstance(proc_info, dict)
+                and proc_info.get("foreground") is None
+                and proc_info.get("child") is None
+                and proc_info.get("last_exit") is not None
+            ):
+                self.log.debug("Suppressed blocked alert for exited pane %s", bid)
+                return None
+
+        capture_checked = getattr(self.client, "capture_tail_checked", None)
+        if callable(capture_checked):
+            try:
+                tail_opt = capture_checked(meta.session_id, bid, 20)
+            except Exception as exc:
+                self.log.debug("Suppressed alert; tail capture errored for %s: %s", bid, exc)
+                return None
+            if tail_opt is None:
+                self.log.debug("Suppressed alert; block capture failed for %s", bid)
+                return None
+            tail = tail_opt
+        else:
+            capture_prompt = getattr(self.client, "capture_prompt_lines", None)
+            if callable(capture_prompt):
+                try:
+                    if capture_prompt(meta.session_id, bid, 5) is None:
+                        self.log.debug("Suppressed alert; prompt capture failed for %s", bid)
+                        return None
+                except Exception as exc:
+                    self.log.debug("Suppressed alert; prompt capture errored for %s: %s", bid, exc)
+                    return None
+            capture_tail = getattr(self.client, "capture_tail", None)
+            if callable(capture_tail):
+                try:
+                    tail = capture_tail(meta.session_id, bid, 20)
+                except Exception as exc:
+                    self.log.debug("Suppressed alert; tail capture errored for %s: %s", bid, exc)
+                    return None
+            else:
+                tail = []
+
+        cleaned_tail = [ln.rstrip() for ln in tail if ln.strip()]
+        if esc.event.old_state == "unset" and not esc.from_child_exit and not cleaned_tail:
+            self.log.debug("Suppressed unset->%s dying/empty-tail alert for %s", esc.event.new_state, bid)
+            return None
+
+        esc.event.session_id = meta.session_id
+        esc.event.session_label = meta.session_label or meta.session_id
+        esc.event.window_label = meta.window_label
+        return (meta, tail)
 
     def maybe_flush(self) -> None:
         now = self.clock()
@@ -1008,28 +1255,24 @@ class BridgeEngine:
             if now >= due:
                 self._try_deliver_worker_steer(bid)
 
-        for bid in list(self.escalations):
-            esc = self.escalations[bid]
-            if now < esc.due_at:
+        due_bids = [bid for bid, esc in self.escalations.items() if now >= esc.due_at]
+        if due_bids:
+            try:
+                self.refresh_topology(seed_states=False)
+            except Exception as exc:
+                self.log.debug("Deferred %d due escalation(s); topology refresh failed: %s", len(due_bids), exc)
+                due_bids = []
+
+        for bid in due_bids:
+            esc = self.escalations.pop(bid, None)
+            if esc is None:
                 continue
-            self.escalations.pop(bid, None)
-            self._refresh_focus()
-            meta = self.topology.get(bid)
-            if self._is_focused(bid, meta):
+            verified = self._verify_live_alert_target(bid, esc)
+            if verified is None:
                 continue
-            live_state = esc.event.new_state
-            get_record = getattr(self.client, "get_program_record", None)
-            if callable(get_record):
-                with contextlib.suppress(Exception):
-                    live_state, live_msg = get_record(esc.event.session_id, bid)
-                    if live_msg:
-                        esc.event.msg = live_msg
-            if live_state in {"working", "done", "idle"} or (live_state == "unset" and not esc.from_child_exit):
-                continue
+            meta, tail = verified
             self._mark_delivered(bid, esc.event.new_state, esc.event.msg, now)
-            capture_tail = getattr(self.client, "capture_tail", None)
-            tail = capture_tail(esc.event.session_id, bid, 20) if callable(capture_tail) else []
-            from_label = esc.event.window_label or bid
+            from_label = meta.window_label
             summary = _short_msg(esc.event.msg or f"stuck in {esc.event.new_state}", 120)
             body = format_alert_body(esc.event, tail)
             needs_decision = (
@@ -1051,29 +1294,11 @@ class BridgeEngine:
                 self.log.info("Paused scope skipped doorbell for %s (bus#%d logged)", from_label, env["id"])
                 continue
             doorbell = format_doorbell_message(env["id"], from_label, esc.event.new_state, summary)
-            self._enqueue_or_deliver_text(doorbell, bus_id=env["id"])
+            self._enqueue_or_deliver_text(
+                doorbell, bus_id=env["id"], source_block_id=bid, is_escalation=True
+            )
 
-        if not self.pending_alerts:
-            return
-        if self.flush_due_at is not None and now < self.flush_due_at:
-            return
-        if self._refresh_chief_live() in {"working", "blocked"}:
-            self.flush_due_at = None
-            return
-        if not self.chief_block_id or not self.chief_session_id:
-            return
-        safe, reason = self.chief_prompt_is_safe_to_inject()
-        if not safe:
-            self._maybe_notify_chief_deferred(reason)
-            self.flush_due_at = now + max(0.25, self.prompt_settle_seconds)
-            self.log.debug("Deferred Chief doorbell (%s); %d pending", reason, len(self.pending_alerts))
-            return
-        if self._deliver_texts(self.pending_alerts, bus_ids=set(self._pending_bus_ids)):
-            self.pending_alerts.clear()
-            self._pending_bus_ids.clear()
-            self._prompt_stable.pop(self.chief_block_id, None)
-            self._chief_defer_since = None
-            self.flush_due_at = None
+        self._flush_pending_alerts_if_safe(now=now)
 
     def next_timeout(self, cap: float = 0.5) -> float:
         now = self.clock()

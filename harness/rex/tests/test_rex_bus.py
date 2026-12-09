@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import concurrent.futures
 import importlib.machinery
 import importlib.util
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -1138,5 +1140,427 @@ def test_send_and_read_write_plain_text_markdown_mirror(tmp_path: Path) -> None:
     got = bus_mod.read_message(1, db_path=db_path)
     assert got is not None
     assert Path(got["mirror_path"]).exists()
+
+
+def _closed_ev(kind: str, sid: str, key: str, value: str) -> str:
+    return json.dumps({
+        "type": "session_event",
+        "payload": {
+            "session_id": sid,
+            "event": {"type": kind, "payload": {key: value}},
+        },
+    })
+
+
+class _MutableTopologyClient(_FakeRexClient):
+    def __init__(
+        self,
+        topology: dict[str, Any],
+        states: dict[str, str],
+        *,
+        active_wids: set[str] | None = None,
+        focused_bids: set[str] | None = None,
+        tails: dict[str, list[str]] | None = None,
+        prompts: dict[str, list[str] | None] | None = None,
+        processes: dict[str, dict[str, Any]] | None = None,
+        record_errors: set[str] | None = None,
+    ) -> None:
+        super().__init__(states, active_wids=active_wids, focused_bids=focused_bids, tails=tails, prompts=prompts)
+        self.topology_map = dict(topology)
+        self.processes = dict(processes or {})
+        self.record_errors = set(record_errors or set())
+
+    def fetch_topology(self) -> dict[str, Any]:
+        return dict(self.topology_map)
+
+    def get_program_record(self, session_id: str, block_id: str) -> tuple[str, str]:
+        if block_id in self.record_errors or block_id not in self.topology_map:
+            raise RuntimeError(f'block target "{block_id}" not found')
+        return (self.states.get(block_id, "unset"), "")
+
+    def get_program_state(self, session_id: str, block_id: str) -> str:
+        if block_id in self.record_errors or block_id not in self.topology_map:
+            raise RuntimeError(f'block target "{block_id}" not found')
+        return self.states.get(block_id, "unset")
+
+    def get_process(self, session_id: str, block_id: str) -> dict[str, Any]:
+        if block_id in self.processes:
+            return dict(self.processes[block_id])
+        return {"foreground": {"name": "claude"}, "child": {"name": "zsh"}, "last_exit": None}
+
+
+def test_bridge_suppresses_self_and_superseded_chief_alerts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    db_path = tmp_path / "bus.db"
+    spool = tmp_path / "ping_queue.jsonl"
+    now = [100.0]
+    topo = {
+        "block:chief1": bridge_mod.BlockMeta("session:1", "work", "window:c1", "chief", "block:chief1"),
+        "block:chief1b": bridge_mod.BlockMeta("session:1", "work", "window:c1", "chief", "block:chief1b"),
+        "block:w1": bridge_mod.BlockMeta("session:1", "work", "window:w1", "track-api", "block:w1"),
+    }
+    client = _MutableTopologyClient(
+        topo,
+        {"block:chief1": "working", "block:chief1b": "idle", "block:w1": "idle"},
+        active_wids={"window:c1"},
+        focused_bids={"block:chief1"},
+        tails={"block:chief1": ["Approve plan"], "block:chief1b": ["Sibling error"]},
+    )
+    eng = bridge_mod.BridgeEngine(
+        chief_target="chief",
+        client=client,
+        inbox_path=tmp_path / "inbox.jsonl",
+        ping_queue_path=spool,
+        bus_db_path=db_path,
+        escalate_delay=10.0,
+        clock=lambda: now[0],
+    )
+    eng.refresh_topology(seed_states=True)
+
+    # 1. Self-chief and sibling chief-pane events never alert or corrupt active chief_state
+    eng.handle_ndjson_line(_status_ev("session:1", "block:chief1", "blocked", kind="permission", msg="Approve plan"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:chief1b", "error", msg="Sibling error"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:chief1b", "done", app="rex-ping", msg="[rex-ping] self", record_id="ping"))
+    assert eng.escalations == {}
+    assert eng.chief_state == "blocked"
+    # Sibling block:chief1b returning idle must NOT clobber block:chief1 state
+    eng.handle_ndjson_line(_status_ev("session:1", "block:chief1b", "idle"))
+    assert eng.chief_state == "blocked"
+
+    # 2. Spool ping originating from a known chief block is dropped, and rex-ping-chief / rex-bus reject self-alerts
+    spool.write_text(
+        json.dumps({"label": "chief", "state": "blocked", "summary": "self spool", "block_id": "block:chief1"}) + "\n",
+        encoding="utf-8",
+    )
+    now[0] += 15.0
+    eng.maybe_flush()
+    assert client.deliveries == []
+    assert bus_mod.get_stats(db_path=db_path)["total"] == 0
+
+    with pytest.raises(ValueError, match="self-alert"):
+        bus_mod.send_message(to_agent="chief", from_agent="chief", state="blocked", summary="Self loop", db_path=db_path)
+
+    monkeypatch.setenv("REX_BLOCK", "block:chief1")
+    monkeypatch.setattr(ping_mod, "_resolve_chief", lambda _t: ("session:1", "block:chief1"))
+    with pytest.raises(ValueError, match="self-ping"):
+        ping_mod.send_or_queue_ping("Self ping", bus_db_path=db_path, queue_path=spool, osc_tty="/nonexistent/tty")
+    monkeypatch.delenv("REX_BLOCK", raising=False)
+
+    # 3. Superseded closed Chief (exact #47 scenario): old chief1 closes, chief2 takes over, late blocked event arrives for chief1
+    client.topology_map.pop("block:chief1")
+    client.topology_map.pop("block:chief1b")
+    client.topology_map["block:chief2"] = bridge_mod.BlockMeta("session:1", "work", "window:c2", "chief", "block:chief2")
+    client.states["block:chief2"] = "working"
+    client.active_wids = {"window:c2"}
+    client.focused_bids = {"block:chief2"}
+    eng.handle_ndjson_line(_closed_ev("block_closed", "session:1", "block_id", "block:chief1"))
+    assert eng.chief_block_id == "block:chief2"
+
+    # Late teardown/stale unset->blocked event from old closed chief1 MUST NEVER emit doorbell #47 or corrupt chief2 state!
+    eng.handle_ndjson_line(
+        _status_ev("session:1", "block:chief1", "blocked", app="antigravity", kind="permission", msg="Approve plan")
+    )
+    assert eng.escalations == {}
+    assert eng.chief_state == "working"
+    now[0] += 15.0
+    eng.maybe_flush()
+    client.states["block:chief2"] = "done"
+    eng.handle_ndjson_line(_status_ev("session:1", "block:chief2", "done"))
+    now[0] += 2.0
+    eng.maybe_flush()
+    now[0] += 1.6
+    eng.maybe_flush()
+    assert client.deliveries == []
+    assert bus_mod.get_stats(db_path=db_path)["total"] == 0
+
+    # 4. Superseded renamed Chief: chief2 renamed to "old-chief", chief3 becomes "chief"; old chief2 still suppressed!
+    client.topology_map["block:chief2"] = bridge_mod.BlockMeta("session:1", "work", "window:c2", "old-chief", "block:chief2")
+    client.topology_map["block:chief3"] = bridge_mod.BlockMeta("session:1", "work", "window:c3", "chief", "block:chief3")
+    client.states["block:chief2"] = "blocked"
+    client.states["block:chief3"] = "idle"
+    client.active_wids = {"window:c3"}
+    client.focused_bids = {"block:chief3"}
+    eng.handle_ndjson_line(
+        json.dumps({"type": "session_event", "payload": {"session_id": "session:1", "event": {"type": "window_label_changed", "payload": {"window_id": "window:c2"}}}})
+    )
+    assert eng.chief_block_id == "block:chief3"
+    eng.handle_ndjson_line(_status_ev("session:1", "block:chief2", "blocked", kind="permission", msg="Old chief prompt"))
+    now[0] += 15.0
+    eng.maybe_flush()
+    now[0] += 2.0
+    eng.maybe_flush()
+    assert client.deliveries == []
+    assert bus_mod.get_stats(db_path=db_path)["total"] == 0
+
+
+def test_bridge_suppresses_closed_and_missing_block_alerts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    db_path = tmp_path / "bus.db"
+    now = [100.0]
+    topo = {
+        "block:chief": bridge_mod.BlockMeta("session:1", "work", "window:c", "chief", "block:chief"),
+        "block:w1": bridge_mod.BlockMeta("session:1", "work", "window:w1", "track-api", "block:w1"),
+        "block:w2": bridge_mod.BlockMeta("session:1", "work", "window:w2", "track-ui", "block:w2"),
+    }
+    client = _MutableTopologyClient(
+        topo,
+        {"block:chief": "idle", "block:w1": "working", "block:w2": "working"},
+        tails={"block:w1": ["Allow command?"], "block:w2": ["Allow UI?"]},
+    )
+    eng = bridge_mod.BridgeEngine(
+        chief_target="chief",
+        client=client,
+        inbox_path=tmp_path / "inbox.jsonl",
+        bus_db_path=db_path,
+        escalate_delay=10.0,
+        clock=lambda: now[0],
+    )
+    eng.refresh_topology(seed_states=True)
+
+    # 1. Closed block (block_closed / window_closed) ignores subsequent blocked/error events
+    client.topology_map.pop("block:w1")
+    eng.handle_ndjson_line(_closed_ev("block_closed", "session:1", "block_id", "block:w1"))
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "blocked", kind="permission", msg="Approve plan"))
+    eng.handle_ndjson_line(json.dumps({"type": "session_event", "payload": {"session_id": "session:1", "event": {"type": "block_event", "payload": {"block_id": "block:w1", "creator_name": "com.superlogical.terminal", "name": "child_exited", "payload": {"exit_code": 2}}}}}))
+
+    # 2. Completely missing/untracked block (not in Rex topology) is ignored
+    eng.handle_ndjson_line(_status_ev("session:1", "block:ghost", "blocked", kind="permission", msg="Ghost prompt"))
+    assert eng.escalations == {}
+
+    # 3. Block closes silently during 10s escalation window -> dropped at flush time
+    client.states["block:w2"] = "blocked"
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "blocked", kind="permission", msg="Allow UI?"))
+    assert "block:w2" in eng.escalations
+    client.topology_map.pop("block:w2")
+    now[0] += 11.0
+    eng.maybe_flush()
+    now[0] += 2.0
+    eng.maybe_flush()
+    assert client.deliveries == []
+    assert bus_mod.get_stats(db_path=db_path)["total"] == 0
+
+    # 4. Block still in topology when timer matures, but live program_status fails -> fail-closed (no alert!)
+    client.topology_map["block:w2"] = topo["block:w2"]
+    eng2 = bridge_mod.BridgeEngine(
+        chief_target="chief",
+        client=client,
+        inbox_path=tmp_path / "inbox2.jsonl",
+        bus_db_path=tmp_path / "bus2.db",
+        escalate_delay=10.0,
+        clock=lambda: now[0],
+    )
+    eng2.refresh_topology(seed_states=True)
+    client.states["block:w2"] = "blocked"
+    eng2.handle_ndjson_line(_status_ev("session:1", "block:w2", "blocked", kind="permission", msg="Allow UI?"))
+    client.record_errors.add("block:w2")
+    now[0] += 11.0
+    eng2.maybe_flush()
+    now[0] += 2.0
+    eng2.maybe_flush()
+    assert client.deliveries == []
+    assert bus_mod.get_stats(db_path=tmp_path / "bus2.db")["total"] == 0
+
+    # 5. Real RexClient fail-closed check: capture returns rc=3 (block target not found) -> no alert
+    real_client = bridge_mod.RexClient()
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[1:3] == ["ls", "--json"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"sessions": [{"session_id": "s1", "label": "work"}]}), "")
+        if cmd[1:3] == ["session", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                "active_window_id": "window:c",
+                "windows": [
+                    {"window_id": "window:c", "label": "chief", "focused_block_id": "block:c", "layers": [{"blocks": [{"block_id": "block:c"}]}]},
+                    {"window_id": "window:w3", "label": "track-3", "focused_block_id": "block:w3", "layers": [{"blocks": [{"block_id": "block:w3"}]}]},
+                ],
+            }), "")
+        if cmd[1:3] == ["client", "ls"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"clients": []}), "")
+        if "program_status" in cmd:
+            bid = cmd[cmd.index("-b") + 1]
+            st = "idle" if bid == "block:c" else "blocked"
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"records": [{"state": st, "msg": "Approve?"}]}), "")
+        if "process" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"foreground": {"name": "claude"}, "child": {"name": "zsh"}, "last_exit": None}), "")
+        if cmd[1] == "capture":
+            return subprocess.CompletedProcess(cmd, 3, "", 'Error: block target "block:w3" not found')
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(bridge_mod.subprocess, "run", fake_run)
+    assert real_client.capture_tail_checked("s1", "block:w3") is None
+    eng_real = bridge_mod.BridgeEngine(
+        chief_target="chief",
+        client=real_client,
+        inbox_path=tmp_path / "inbox_real.jsonl",
+        bus_db_path=tmp_path / "bus_real.db",
+        escalate_delay=10.0,
+        clock=lambda: now[0],
+    )
+    eng_real.refresh_topology(seed_states=True)
+    eng_real.handle_ndjson_line(_status_ev("s1", "block:w3", "blocked", kind="permission", msg="Approve?"))
+    now[0] += 12.0
+    eng_real.maybe_flush()
+    assert bus_mod.get_stats(db_path=tmp_path / "bus_real.db")["total"] == 0
+
+    # 6. Queued escalation is pruned if worker closes while Chief is working
+    client.record_errors.clear()
+    client.states["block:chief"] = "working"
+    client.states["block:w2"] = "working"
+    eng3 = bridge_mod.BridgeEngine(
+        chief_target="chief",
+        client=client,
+        inbox_path=tmp_path / "inbox3.jsonl",
+        bus_db_path=tmp_path / "bus3.db",
+        escalate_delay=10.0,
+        clock=lambda: now[0],
+    )
+    eng3.refresh_topology(seed_states=True)
+    client.states["block:w2"] = "blocked"
+    eng3.handle_ndjson_line(_status_ev("session:1", "block:w2", "blocked", kind="permission", msg="Approve UI?"))
+    now[0] += 11.0
+    eng3.maybe_flush()
+    assert len(eng3.pending_alerts) == 1
+    assert client.deliveries == []
+    client.topology_map.pop("block:w2")
+    eng3.handle_ndjson_line(_closed_ev("block_closed", "session:1", "block_id", "block:w2"))
+    assert eng3.pending_alerts == []
+    client.states["block:chief"] = "done"
+    eng3.handle_ndjson_line(_status_ev("session:1", "block:chief", "done"))
+    now[0] += 2.0
+    eng3.maybe_flush()
+    now[0] += 1.6
+    eng3.maybe_flush()
+    assert client.deliveries == []
+
+
+def test_bridge_suppresses_unset_to_blocked_dying_pane_but_allows_live_blocked(tmp_path: Path) -> None:
+    now = [100.0]
+    db_path = tmp_path / "bus.db"
+    topo = {
+        "block:chief": bridge_mod.BlockMeta("session:1", "work", "window:c", "chief", "block:chief"),
+        "block:dying_empty": bridge_mod.BlockMeta("session:1", "work", "window:d1", "dying-empty", "block:dying_empty"),
+        "block:dying_exited": bridge_mod.BlockMeta("session:1", "work", "window:d2", "dying-exited", "block:dying_exited"),
+        "block:no_win": bridge_mod.BlockMeta("session:1", "work", "window:d3", "", "block:no_win"),
+        "block:live_startup": bridge_mod.BlockMeta("session:1", "work", "window:w2", "track-ui", "block:live_startup"),
+    }
+    client = _MutableTopologyClient(
+        topo,
+        {
+            "block:chief": "idle",
+            "block:dying_empty": "unset",
+            "block:dying_exited": "unset",
+            "block:no_win": "unset",
+            "block:live_startup": "unset",
+        },
+        tails={
+            "block:dying_empty": [],
+            "block:dying_exited": ["old scrollback line"],
+            "block:no_win": ["Approve?"],
+            "block:live_startup": ["Allow Bash? (y/n)"],
+        },
+        processes={
+            "block:dying_exited": {"foreground": None, "child": None, "last_exit": {"exit_code": 0}},
+        },
+    )
+    eng = bridge_mod.BridgeEngine(
+        chief_target="chief",
+        client=client,
+        inbox_path=tmp_path / "inbox.jsonl",
+        bus_db_path=db_path,
+        escalate_delay=10.0,
+        clock=lambda: now[0],
+    )
+    eng.refresh_topology(seed_states=True)
+
+    # Dying/untracked unset -> blocked variants must be suppressed
+    for bid in ("block:dying_empty", "block:dying_exited", "block:no_win"):
+        client.states[bid] = "blocked"
+        eng.handle_ndjson_line(_status_ev("session:1", bid, "blocked", kind="permission", msg="Approve plan"))
+
+    # Live startup unset -> blocked WITH valid window metadata, running process, and non-empty tail succeeds
+    client.states["block:live_startup"] = "blocked"
+    eng.handle_ndjson_line(_status_ev("session:1", "block:live_startup", "blocked", kind="permission", msg="Allow Bash?"))
+
+    now[0] += 11.0
+    eng.maybe_flush()
+    now[0] += 1.6
+    eng.maybe_flush()
+
+    assert len(client.deliveries) == 1
+    assert client.deliveries[0][2] == "[rex-bus #1 track-ui:blocked] Allow Bash? (run: rex-bus read 1)"
+    assert bus_mod.get_stats(db_path=db_path)["total"] == 1
+
+
+def test_bridge_static_invariants_prevent_stale_closed_chief_alert_class() -> None:
+    """AST + lint invariant check blocking the closed/chief stale-alert bug class."""
+    bridge_src = BRIDGE_SCRIPT.read_text(encoding="utf-8")
+    bridge_tree = ast.parse(bridge_src, filename=str(BRIDGE_SCRIPT))
+
+    classes = {node.name: node for node in bridge_tree.body if isinstance(node, ast.ClassDef)}
+    bridge_cls = classes["BridgeEngine"]
+    methods = {node.name: node for node in bridge_cls.body if isinstance(node, ast.FunctionDef)}
+
+    def _call_name(call: ast.Call) -> str:
+        fn = call.func
+        if isinstance(fn, ast.Name):
+            return fn.id
+        if isinstance(fn, ast.Attribute):
+            return fn.attr
+        return ""
+
+    # 1. Historical chief tracking sets must never be .clear()ed in refresh_topology
+    for node in ast.walk(methods["refresh_topology"]):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "clear"
+            and isinstance(node.func.value, ast.Attribute)
+        ):
+            assert node.func.value.attr not in {"known_chief_block_ids", "known_chief_window_ids"}
+
+    # 2. Pre-alert verification & maybe_flush must never silence exceptions around liveness RPCs with contextlib.suppress
+    protected_rpcs = {"get_program_record", "get_program_state", "get_process", "capture_tail_checked", "fetch_topology"}
+    for mname in ("_verify_live_alert_target", "maybe_flush"):
+        for node in ast.walk(methods[mname]):
+            if isinstance(node, ast.With):
+                is_suppress = any(
+                    isinstance(item.context_expr, ast.Call) and _call_name(item.context_expr) == "suppress"
+                    for item in node.items
+                )
+                if is_suppress:
+                    inner_calls = {_call_name(sub) for sub in ast.walk(node) if isinstance(sub, ast.Call)}
+                    assert not (inner_calls & protected_rpcs), (
+                        f"{mname} must not suppress liveness RPC errors: {inner_calls & protected_rpcs}"
+                    )
+
+    # 3. maybe_flush must call _verify_live_alert_target before calling send_message
+    flush_lines = [(_call_name(n), n.lineno) for n in ast.walk(methods["maybe_flush"]) if isinstance(n, ast.Call)]
+    verify_lines = [ln for name, ln in flush_lines if name == "_verify_live_alert_target"]
+    send_lines = [ln for name, ln in flush_lines if name == "send_message"]
+    assert verify_lines and send_lines and min(verify_lines) < min(send_lines)
+
+    # 4. handle_ndjson_line must evaluate _is_chief before _process_transition
+    ndjson_lines = [(_call_name(n), n.lineno) for n in ast.walk(methods["handle_ndjson_line"]) if isinstance(n, ast.Call)]
+    chief_lines = [ln for name, ln in ndjson_lines if name == "_is_chief"]
+    trans_lines = [ln for name, ln in ndjson_lines if name == "_process_transition"]
+    assert chief_lines and trans_lines and min(chief_lines) < min(trans_lines)
+
+    # 5. rex-bus send_message must guard against self-alerting blocked/error messages
+    bus_tree = ast.parse(BUS_SCRIPT.read_text(encoding="utf-8"), filename=str(BUS_SCRIPT))
+    bus_send = next(n for n in bus_tree.body if isinstance(n, ast.FunctionDef) and n.name == "send_message")
+    raises_in_send = [ast.unparse(n) for n in ast.walk(bus_send) if isinstance(n, ast.Raise)]
+    assert any("self-alert" in r for r in raises_in_send)
+
+    # 6. All scripts & tests parse cleanly and pass ruff if available
+    scripts = [p for p in REX_DIR.iterdir() if p.is_file() and p.name.startswith("rex-")]
+    test_files = sorted((REX_DIR / "tests").glob("test_*.py"))
+    for path in [*scripts, *test_files]:
+        ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    if shutil.which("ruff"):
+        proc = subprocess.run(["ruff", "check", *(str(p) for p in [*scripts, *test_files])], text=True, capture_output=True, check=False)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+
 
 

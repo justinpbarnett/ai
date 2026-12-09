@@ -306,6 +306,8 @@ def send_message(
         raise ValueError("--summary must not be empty.")
     clean_from = _norm_line(from_agent) if from_agent else detect_agent_name()
     clean_from = clean_from or "agent"
+    if clean_from.lower() == clean_to.lower() and state in {"blocked", "error"}:
+        raise ValueError(f"Refusing self-alert message ({clean_from} -> {clean_to}, state={state}).")
     clean_task = _norm_line(task_id)
     clean_decision = str(needs_decision or "").strip()
     clean_artifacts = [str(ref).strip() for ref in (artifacts or []) if str(ref).strip()]
@@ -619,19 +621,18 @@ def set_pause(
     clean_scope = _norm_line(scope).lower() or "all"
     clean_reason = str(reason or "").strip() if paused else ""
     now_iso = _utc_now()
-    with contextlib.closing(_connect(db_path)) as conn:
-        with conn:
-            conn.execute(
-                """
-                INSERT INTO control (scope, paused, reason, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(scope) DO UPDATE SET
-                    paused = excluded.paused,
-                    reason = excluded.reason,
-                    updated_at = excluded.updated_at
-                """,
-                (clean_scope, 1 if paused else 0, clean_reason, now_iso),
-            )
+    with contextlib.closing(_connect(db_path)) as conn, conn:
+        conn.execute(
+            """
+            INSERT INTO control (scope, paused, reason, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(scope) DO UPDATE SET
+                paused = excluded.paused,
+                reason = excluded.reason,
+                updated_at = excluded.updated_at
+            """,
+            (clean_scope, 1 if paused else 0, clean_reason, now_iso),
+        )
     return {"scope": clean_scope, "paused": bool(paused), "reason": clean_reason, "updated_at": now_iso}
 
 
@@ -663,20 +664,18 @@ def get_control_status(*, db_path: Path | None = None) -> dict[str, Any]:
 
 def mark_delivered(msg_id: int, *, db_path: Path | None = None) -> bool:
     """Stamp `delivered_at` once for `msg_id` so queued delivery never double-rings."""
-    with contextlib.closing(_connect(db_path)) as conn:
-        with conn:
-            cur = conn.execute(
-                "UPDATE messages SET delivered_at = ? WHERE id = ? AND delivered_at IS NULL",
-                (_utc_now(), int(msg_id)),
-            )
-            return cur.rowcount > 0
+    with contextlib.closing(_connect(db_path)) as conn, conn:
+        cur = conn.execute(
+            "UPDATE messages SET delivered_at = ? WHERE id = ? AND delivered_at IS NULL",
+            (_utc_now(), int(msg_id)),
+        )
+        return cur.rowcount > 0
 
 
 def clear_delivered(msg_id: int, *, db_path: Path | None = None) -> None:
     """Clear `delivered_at` on transient PTY delivery failure so the next transition retries."""
-    with contextlib.closing(_connect(db_path)) as conn:
-        with conn:
-            conn.execute("UPDATE messages SET delivered_at = NULL WHERE id = ?", (int(msg_id),))
+    with contextlib.closing(_connect(db_path)) as conn, conn:
+        conn.execute("UPDATE messages SET delivered_at = NULL WHERE id = ?", (int(msg_id),))
 
 
 def peek_next_queued_for_agent(agent: str, *, db_path: Path | None = None) -> dict[str, Any] | None:
@@ -750,13 +749,12 @@ def claim_next_queued_for_agent(agent: str, *, db_path: Path | None = None) -> d
 
 def mark_doorbell_sent(msg_id: int, *, db_path: Path | None = None) -> bool:
     """Record doorbell delivery for `msg_id`; returns True if newly claimed, False if already sent."""
-    with contextlib.closing(_connect(db_path)) as conn:
-        with conn:
-            cur = conn.execute(
-                "INSERT OR IGNORE INTO doorbell_deliveries (message_id, sent_at) VALUES (?, ?)",
-                (int(msg_id), _utc_now()),
-            )
-            return cur.rowcount > 0
+    with contextlib.closing(_connect(db_path)) as conn, conn:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO doorbell_deliveries (message_id, sent_at) VALUES (?, ?)",
+            (int(msg_id), _utc_now()),
+        )
+        return cur.rowcount > 0
 
 
 def is_doorbell_sent(msg_id: int, *, db_path: Path | None = None) -> bool:

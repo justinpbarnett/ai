@@ -2500,6 +2500,37 @@ def format_hillclimb_markdown(payload: dict[str, Any], cur_eval: dict[str, Any])
     return "\n".join(lines)
 
 
+def build_proof_receipt(
+    mode: str,
+    *,
+    draft_text: str,
+    metrics: dict[str, Any],
+    spend_usd: float,
+    cache_hit_pct: float,
+    parse_ok_rate: float,
+    goodhart_flags: list[str] | None = None,
+    sealed_holdout: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Emit a deterministic SHA-256 verification receipt for a Wind Tunnel run."""
+    draft_sha = hashlib.sha256((draft_text or "").encode("utf-8")).hexdigest()
+    core: dict[str, Any] = {
+        "schema_version": "wind_tunnel.proof.v1",
+        "mode": mode,
+        "draft_sha256": draft_sha,
+        "raw_score": round(float(metrics.get("raw_score", 0.0)), 4),
+        "ai_smell": round(float(metrics.get("p_ai_smell", 0.0)), 4),
+        "goodhart_count": len(goodhart_flags or []),
+        "spend_usd": round(float(spend_usd), 6),
+        "cache_hit_pct": round(float(cache_hit_pct), 2),
+        "parse_ok_rate": round(float(parse_ok_rate), 4),
+        "sealed_holdout_lift": sealed_holdout.get("raw_lift") if sealed_holdout else None,
+        "lift_per_dollar": sealed_holdout.get("lift_per_dollar") if sealed_holdout else None,
+    }
+    sig = hashlib.sha256(json.dumps(core, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    core["receipt_sha256"] = sig
+    return core
+
+
 async def run_diagnose_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None) -> dict[str, Any]:
     text, truncated, orig_chars = _read_draft_text(Path(args.draft), args.max_chars)
     arch_w, algo_w = load_profile(Path(args.profile) if args.profile else None)
@@ -2522,10 +2553,23 @@ async def run_diagnose_cmd(args: argparse.Namespace, *, call_fn: CallFn | None =
     )
     res["truncated"] = truncated
     res["orig_chars"] = orig_chars
+    diag_cache = round((guard.cached_tokens / max(1, guard.prompt_tokens)) * 100, 2)
+    diag_gh = detect_goodhart_flags(
+        text, fmt=str(getattr(args, "content_mode", "auto") or "auto"), has_quoted=bool(_resolve_quoted_text(args)), has_media=bool(args.has_media)
+    )
     payload = {
         "mode": "diagnose",
         "spend_usd": round(guard.spent_usd, 6),
-        "cache_hit_pct": round((guard.cached_tokens / max(1, guard.prompt_tokens)) * 100, 2),
+        "cache_hit_pct": diag_cache,
+        "proof_receipt": build_proof_receipt(
+            "diagnose",
+            draft_text=text,
+            metrics=res["metrics"],
+            spend_usd=guard.spent_usd,
+            cache_hit_pct=diag_cache,
+            parse_ok_rate=guard.parse_ok_rate,
+            goodhart_flags=diag_gh,
+        ),
         **res,
     }
     if args.out_json:
@@ -2695,6 +2739,14 @@ async def run_ab_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None)
         "max_neg": max_neg,
         "winner": ranked[0]["file"] if ranked else None,
         "arms": arms,
+        "proof_receipt": build_proof_receipt(
+            "ab",
+            draft_text=arm_texts.get(ranked[0]["arm"], "") if ranked else "",
+            metrics=ranked[0]["metrics"] if ranked else {},
+            spend_usd=guard.spent_usd,
+            cache_hit_pct=cache_pct,
+            parse_ok_rate=guard.parse_ok_rate,
+        ),
     }
     if pairwise_finals is not None:
         payload["pairwise_finals"] = pairwise_finals
@@ -3370,6 +3422,16 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
         "holdout_targets_passed": holdout_targets_passed,
         "goodhart_flags": goodhart_flags,
         "goodhart_ok": goodhart_ok,
+        "proof_receipt": build_proof_receipt(
+            "hillclimb",
+            draft_text=cur_text,
+            metrics=cur_eval["metrics"],
+            spend_usd=guard.spent_usd,
+            cache_hit_pct=cache_pct,
+            parse_ok_rate=guard.parse_ok_rate,
+            goodhart_flags=goodhart_flags,
+            sealed_holdout=sealed_holdout,
+        ),
         "red_team_audit": last_rt_res,
         "red_team_claims": last_rt_res["claims"],
         "history": history,

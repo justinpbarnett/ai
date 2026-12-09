@@ -10,7 +10,7 @@ The scanner never installs packages, fetches grammars, or runs target tooling.
 Use the following examples from the target root; substitute the absolute skill path.
 
 ```bash
-SKILL="$HOME/dev/ai/skills/improve-codebase"
+SKILL="$HOME/dev/ai/skills/refactor"
 CLI="$SKILL/scripts/improve_codebase.py"
 PY="$SKILL/.venv/bin/python"
 "$PY" "$CLI" doctor

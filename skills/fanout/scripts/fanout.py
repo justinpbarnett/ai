@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import glob
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -48,6 +49,38 @@ from fanout_engine import (  # noqa: E402
     run_research,
     run_sim,
 )
+from fanout_engine.parsing import check_schema_scalar_first  # noqa: E402
+
+
+def build_proof_receipt(res: dict[str, Any], *, trace_db: str | None = None) -> dict[str, Any]:
+    """Build a deterministic SHA-256 verification proof receipt for a completed fanout run."""
+    summary = res.get("summary") or {}
+    dr = res.get("disprover_report") or {}
+    core_blob = json.dumps(
+        {
+            "mode": res.get("mode"),
+            "run_id": res.get("run_id"),
+            "summary": summary,
+            "disprover_confirmed": dr.get("confirmed_count"),
+            "disprover_refuted": dr.get("refuted_count"),
+        },
+        sort_keys=True,
+        default=str,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return {
+        "schema_version": "fanout.proof.v1",
+        "mode": res.get("mode"),
+        "run_id": res.get("run_id"),
+        "trace_db": trace_db,
+        "calls_total": summary.get("calls_total", summary.get("total_calls")),
+        "parse_ok_rate": summary.get("parse_ok_rate"),
+        "cache_hit_pct": summary.get("cache_hit_pct"),
+        "spend_usd": summary.get("spend_usd", summary.get("total_cost_usd")),
+        "disprover_confirmed": dr.get("confirmed_count") if dr else None,
+        "disprover_refuted": dr.get("refuted_count") if dr else None,
+        "result_sha256": hashlib.sha256(core_blob).hexdigest(),
+    }
 
 __all__ = [
     "AgentTask",
@@ -374,6 +407,9 @@ async def _dispatch_async(args: argparse.Namespace) -> dict[str, Any]:
                 items.extend(_load_structured_list(args.items))
             personas = _load_structured_list(args.personas) if args.personas else None
             schema = json.loads(Path(args.schema).expanduser().read_text(encoding="utf-8")) if args.schema else None
+            if schema is not None:
+                for w in check_schema_scalar_first(schema):
+                    print(f"[fanout] schema warning: {w}", file=sys.stderr)
             disprove_spec: ModelSpec | None = None
             if args.disprove_model:
                 disprove_spec = pick_cross_family_model(models, preferred=args.disprove_model)
@@ -520,6 +556,9 @@ async def _dispatch_async(args: argparse.Namespace) -> dict[str, Any]:
     finally:
         engine.close()
 
+    if not res.get("dry_run"):
+        res["proof_receipt"] = build_proof_receipt(res, trace_db=getattr(args, "trace_db", None))
+
     if args.out:
         out_p = Path(args.out).expanduser()
         out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -532,6 +571,7 @@ async def _dispatch_async(args: argparse.Namespace) -> dict[str, Any]:
             "mode": res.get("mode"),
             "run_id": res.get("run_id"),
             "summary": res.get("summary"),
+            "proof_receipt": res.get("proof_receipt"),
         }
         if "model_scoreboard" in res:
             brief["model_scoreboard"] = res["model_scoreboard"]

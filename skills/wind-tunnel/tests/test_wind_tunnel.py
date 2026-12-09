@@ -1638,3 +1638,22 @@ def test_v3_pairwise_mode_a_enforces_anti_checklist_rubric() -> None:
     )
     assert res_a["winner_id"] == "human"
     assert any("CRITICAL AI-SMELL PENALTY" in p and "numbered checklists" in p for p in seen_prompts)
+
+
+def test_v3_proof_receipt_sha256_integrity() -> None:
+    """Poteto mechanization: Wind Tunnel emits deterministic SHA-256 proof_receipt on runs."""
+    rec = wind_tunnel.build_proof_receipt(
+        "hillclimb",
+        draft_text="582 judge calls in and I'm done trusting single-model evals.",
+        metrics={"raw_score": 18.2, "p_ai_smell": 0.08},
+        spend_usd=0.031,
+        cache_hit_pct=72.0,
+        parse_ok_rate=1.0,
+        goodhart_flags=[],
+        sealed_holdout={"raw_lift": 2.3, "lift_per_dollar": 73.3},
+    )
+    assert rec["schema_version"] == "wind_tunnel.proof.v1"
+    assert rec["goodhart_count"] == 0
+    assert rec["sealed_holdout_lift"] == 2.3
+    assert len(rec["draft_sha256"]) == 64
+    assert len(rec["receipt_sha256"]) == 64

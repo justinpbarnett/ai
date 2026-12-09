@@ -1432,6 +1432,44 @@ def test_sim_wind_down_cue_preserves_shared_prefix_and_triggers_on_budget_or_fin
     assert all(c["user"].rstrip().endswith("do not start unfinished multi-step plans.]") for c in captured[4:])
 
 
+def test_schema_scalar_first_guard_and_proof_receipt() -> None:
+    """Mechanized Poteto guards: warn when complex fields precede scalars, and emit deterministic proof_receipt."""
+    from fanout_engine.parsing import check_schema_scalar_first
+    import fanout as fanout_cli
+
+    good_schema = {
+        "type": "object",
+        "properties": {
+            "verdict": {"type": "string"},
+            "score": {"type": "number"},
+            "evidence": {"type": "array"},
+        },
+    }
+    bad_schema = {
+        "type": "object",
+        "properties": {
+            "evidence": {"type": "array"},
+            "verdict": {"type": "string"},
+        },
+    }
+    assert check_schema_scalar_first(good_schema) == []
+    warns = check_schema_scalar_first(bad_schema)
+    assert len(warns) == 1 and "verdict" in warns[0]
+
+    rec = fanout_cli.build_proof_receipt(
+        {
+            "mode": "map",
+            "run_id": "r1",
+            "summary": {"calls_total": 6, "parse_ok_rate": 1.0, "cache_hit_pct": 85.0, "spend_usd": 0.01},
+            "disprover_report": {"confirmed_count": 2, "refuted_count": 3},
+        },
+        trace_db="tmp/t.db",
+    )
+    assert rec["schema_version"] == "fanout.proof.v1"
+    assert rec["disprover_confirmed"] == 2 and rec["disprover_refuted"] == 3
+    assert len(rec["result_sha256"]) == 64
+
+
 def test_opsec_no_personal_paths_or_secrets_in_skill() -> None:
     """Permanent regression guard ensuring this public skill contains zero personal paths or API secrets."""
     forbidden = re.compile(

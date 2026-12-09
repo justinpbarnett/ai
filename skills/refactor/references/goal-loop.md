@@ -19,7 +19,7 @@ Verification contract: From <absolute root>, run <absolute Python executable> <a
 ```
 
 Submit the objective separately via `/goal <objective>` and require human confirmation with the independent completion auditor enabled.
-Do not chain it with `/skill:improve-codebase` on the same line; only the first recognized command is promoted.
+Do not chain it with `/skill:refactor` on the same line; only the first recognized command is promoted.
 Use an explicitly authorized goal creation tool only when the user asks for creation; tool-created goals may remain idle pending `/goal-resume`.
 
 ## Checkpoint and finish

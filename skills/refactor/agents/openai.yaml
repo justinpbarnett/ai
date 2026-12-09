@@ -1,0 +1,5 @@
+interface:
+  display_name: "Refactor"
+  short_description: "Scan, review and verify codebase refactoring and improvements"
+policy:
+  allow_implicit_invocation: false

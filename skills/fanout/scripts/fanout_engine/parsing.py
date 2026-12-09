@@ -229,3 +229,30 @@ def validate_json_schema(data: Any, schema: dict[str, Any], path: str = "$") -> 
             errors.extend(validate_json_schema(item, item_schema, path=f"{path}[{idx}]"))
 
     return errors
+
+
+def check_schema_scalar_first(schema: dict[str, Any]) -> list[str]:
+    """Warn if a root object schema places array/object fields before scalar verdicts/scores.
+
+    Putting scalar fields (verdict, score, status) first prevents mid-stream token truncation
+    from dropping the verdict before it is emitted.
+    """
+    props = schema.get("properties")
+    if not isinstance(props, dict) or not props:
+        return []
+    warnings: list[str] = []
+    seen_complex: list[str] = []
+    scalar_types = {"string", "number", "integer", "boolean"}
+    for key, sub in props.items():
+        if not isinstance(sub, dict):
+            continue
+        t = sub.get("type")
+        t_set = {t} if isinstance(t, str) else (set(t) if isinstance(t, list) else set())
+        if t_set & {"array", "object"}:
+            seen_complex.append(str(key))
+        elif seen_complex and (t_set & scalar_types):
+            warnings.append(
+                f"scalar field '{key}' declared after complex field(s) {seen_complex}; "
+                "move scalar verdicts/scores first so truncation cannot drop them"
+            )
+    return warnings

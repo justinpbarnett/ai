@@ -49,15 +49,16 @@ Run one coherent hypothesis per iteration (or one 2-step **macro-move transactio
 Skip if `prod only` was passed. Read [TEST-PRUNING.md](TEST-PRUNING.md) before editing tests.
 
 1. Re-run `shrink_engine.py scan <target> --lane test --top 25` so test candidates reflect final production code.
-2. Keep every `LOCKED` suite untouched; triage flagged clusters into `KEEP`, table-driven `CONSOLIDATE`, or 3-question-gated `DELETE` per [TEST-PRUNING.md](TEST-PRUNING.md).
-3. For every deleted test covering a non-trivial function (CC >= 2), run `shrink_engine.py mutate-check <file> --func <name> --test-cmd "<cmd>"` (require exit `0` / `KILLED`; treat exit `2` as `ERROR`).
-4. Gate every logical cluster with `shrink_engine.py gate <target> --lane test --baseline .shrink/baseline.json --test-cmd "<cmd>" --hypothesis "<text>"`; commit on `KEEP` and refresh baseline, or revert on `REVERT`.
+2. *(Optional multi-model pre-triage)* For large test suites, pre-rank redundant tests via sibling `/fanout` (`fanout.py map --glob "tests/**/*.py" --system-file <skills-dir>/fanout/examples/scorers/redundant_tests.md --schema <skills-dir>/fanout/examples/scorers/scorer_schema.json --panel diverse-3 --all-models-per-item --disprove-model auto --budget-usd 0.10`) *before* deterministic verification—treat only Stage-2 confirmed items as candidates, never as edit authority on their own.
+3. Keep every `LOCKED` suite untouched; triage flagged clusters into `KEEP`, table-driven `CONSOLIDATE`, or 3-question-gated `DELETE` per [TEST-PRUNING.md](TEST-PRUNING.md).
+4. For every deleted test covering a non-trivial function (CC >= 2), run `shrink_engine.py mutate-check <file> --func <name> --test-cmd "<cmd>"` (require exit `0` / `KILLED`; treat exit `2` as `ERROR`).
+5. Gate every logical cluster with `shrink_engine.py gate <target> --lane test --baseline .shrink/baseline.json --test-cmd "<cmd>" --hypothesis "<text>"`; commit on `KEEP` and refresh baseline, or revert on `REVERT`.
 
 **Done when:** every flagged test cluster is triaged, every deleted non-trivial target returned `KILLED` from `mutate-check`, every kept cluster passed `gate --lane test` with zero production edits, and `LOCKED` counts are unchanged.
 
 ## Lane 3 — Fresh Contrastive Verification & Report
 
-1. Run a fresh-context audit (fresh subagent when available) over `git diff <baseline-sha>..HEAD` checking for silent behavior changes, dropped error/security guards, code-golf density, or god-file collapse. Fix or revert any defect and re-run the full local verification gate until green.
+1. Run a fresh-context audit (fresh subagent or cross-family `/fanout map --panel diverse-3 --all-models-per-item --disprove-model auto` over `git diff <baseline-sha>..HEAD`) checking for silent behavior changes, dropped error/security guards, code-golf density, or god-file collapse. Fix or revert any defect and re-run the full local verification gate until green.
 2. Keep all commits local on the working branch; leave pushing, merging to `main`, and PRs to the user.
 3. Run `shrink_engine.py report <target> --baseline .shrink/initial.json --ledger .shrink/results.tsv` and report: **Metrics table** (before/after deltas + plateau status), **kept commits**, **test-pruning ledger**, `.shrink/bugs.md` findings, and **Macro Feature-Cut Proposals (audit-only)** for any high-LOC/low-leverage subsystems or hand-rolled components where major reduction requires a human-approved feature cut or tool delegation.
 

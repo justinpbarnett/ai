@@ -142,6 +142,7 @@ class SpendGuard:
 class CallResult:
     status: str  # ok | error | budget_exceeded
     raw_output: str = ""
+    reasoning_content: str = ""
     prompt_tokens: int = 0
     cached_tokens: int = 0
     completion_tokens: int = 0
@@ -717,15 +718,23 @@ def build_provider_request(
     if seed is not None and "seed" not in stripped:
         payload["seed"] = int(seed)
 
+    eff_reasoning = (reasoning_effort or "none").strip().lower() or "none"
+
     if spec.provider == "openrouter":
         if session_key and "session_id" not in stripped:
             payload["session_id"] = session_key
         if session_key and "prompt_cache_key" not in stripped:
             payload["prompt_cache_key"] = session_key
-        if reasoning_effort != "auto" and "reasoning" not in stripped:
-            payload["reasoning"] = {"effort": reasoning_effort}
+        if eff_reasoning != "auto" and "reasoning" not in stripped:
+            payload["reasoning"] = {"effort": eff_reasoning}
         if openrouter_provider and "provider" not in stripped:
             payload["provider"] = openrouter_provider
+    elif spec.provider == "local":
+        if eff_reasoning == "none":
+            if "chat_template_kwargs" not in stripped:
+                payload["chat_template_kwargs"] = {"enable_thinking": False}
+        elif eff_reasoning != "auto" and "reasoning_effort" not in stripped:
+            payload["reasoning_effort"] = eff_reasoning
 
     return url, headers, payload
 
@@ -857,10 +866,29 @@ def parse_provider_response(
     return content, prompt_tokens, cached_tokens, completion_tokens, cost, routed_provider, finish_reason
 
 
+def _extract_reasoning_content(spec: ModelSpec, data: dict[str, Any]) -> str:
+    if spec.is_system_one or spec.provider == "anthropic":
+        return ""
+    choices = data.get("choices") or [{}]
+    first = choices[0] or {}
+    msg = first.get("message") or {}
+    return str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+
+
 def _detect_unsupported_fields(error_body: str) -> set[str]:
     low = error_body.lower()
     fields: set[str] = set()
-    for field in ("reasoning", "response_format", "session_id", "prompt_cache_key", "seed", "provider", "cache_control"):
+    for field in (
+        "reasoning",
+        "reasoning_effort",
+        "chat_template_kwargs",
+        "response_format",
+        "session_id",
+        "prompt_cache_key",
+        "seed",
+        "provider",
+        "cache_control",
+    ):
         if field in low:
             fields.add(field)
     return fields
@@ -902,6 +930,7 @@ async def execute_llm_call(
     est_in = estimate_tokens(system_prompt) + estimate_tokens(shared_context) + estimate_tokens(user_prompt) + 32
     est_cost = estimate_call_cost(spec, est_in, 0 if spec.is_system_one else max_tokens, cached_tokens=0)
     strip_fields: set[str] = shard_strip_fields if shard_strip_fields is not None else set()
+    eff_reasoning = (reasoning_effort or "none").strip().lower() or "none"
     last_error = ""
     last_http = 0
     t0 = time.monotonic()
@@ -917,7 +946,7 @@ async def execute_llm_call(
             temperature=temperature,
             session_key=session_key,
             expect_json=expect_json,
-            reasoning_effort=reasoning_effort,
+            reasoning_effort=eff_reasoning,
             seed=seed,
             openrouter_provider=eff_or_provider,
             strip_fields=strip_fields,
@@ -958,7 +987,7 @@ async def execute_llm_call(
                 temperature=temperature,
                 session_key=session_key,
                 expect_json=expect_json,
-                reasoning_effort=reasoning_effort,
+                reasoning_effort=eff_reasoning,
                 seed=seed,
                 openrouter_provider=eff_or_provider,
                 strip_fields=strip_fields,
@@ -987,12 +1016,14 @@ async def execute_llm_call(
                         data,
                         json_schema=json_schema,
                     )
+                    reasoning_txt = _extract_reasoning_content(spec, data)
                     await guard.commit(est_cost, cost, pt, out_t, ct, ok=True)
                     reserved = False
                     ok_call = True
                     return CallResult(
                         status="ok",
                         raw_output=content,
+                        reasoning_content=reasoning_txt,
                         prompt_tokens=pt,
                         cached_tokens=ct,
                         completion_tokens=out_t,
@@ -1026,23 +1057,36 @@ async def execute_llm_call(
                 await guard.release(est_cost, failed=False)
                 reserved = False
                 last_error = f"HTTP 400: {raw[:240]}"
-                if spec.is_system_one:
-                    newly_stripped: set[str] = set()
-                else:
-                    sent_fields = set(payload.keys()) | {"cache_control"}
-                    newly_stripped = (_detect_unsupported_fields(raw) & sent_fields) - strip_fields
-                if newly_stripped and attempt < max_retries:
-                    strip_fields.update(newly_stripped)
+                raw_low = raw.lower()
+                if (
+                    spec.provider == "local"
+                    and eff_reasoning == "medium"
+                    and payload.get("reasoning_effort") == "medium"
+                    and "supported levels" in raw_low
+                    and "low" in raw_low
+                    and attempt < max_retries
+                ):
+                    # Some local templates (e.g. Qwen4 llama.cpp) support low/high/xhigh but reject medium
+                    eff_reasoning = "low"
                     backoff = 0.05
                 else:
-                    await guard.release(0.0, failed=True)
-                    return CallResult(
-                        status="error",
-                        latency_ms=(time.monotonic() - t0) * 1000.0,
-                        http_status=status,
-                        retries=attempt,
-                        error=last_error,
-                    )
+                    if spec.is_system_one:
+                        newly_stripped: set[str] = set()
+                    else:
+                        sent_fields = set(payload.keys()) | {"cache_control"}
+                        newly_stripped = (_detect_unsupported_fields(raw) & sent_fields) - strip_fields
+                    if newly_stripped and attempt < max_retries:
+                        strip_fields.update(newly_stripped)
+                        backoff = 0.05
+                    else:
+                        await guard.release(0.0, failed=True)
+                        return CallResult(
+                            status="error",
+                            latency_ms=(time.monotonic() - t0) * 1000.0,
+                            http_status=status,
+                            retries=attempt,
+                            error=last_error,
+                        )
             elif (
                 status == 404
                 and any(tok in raw.lower() for tok in ("no longer available", "not a valid model", "model not found"))

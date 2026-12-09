@@ -121,7 +121,7 @@ class TraceStore:
         return {str(r["item_key"]): dict(r) for r in rows}
 
     def get_latest_run_id(self, mode: str | None = None) -> str | None:
-        if mode:
+        if mode is not None:
             row = self._conn.execute(
                 "SELECT run_id FROM runs WHERE mode = ? ORDER BY created_at DESC LIMIT 1",
                 (mode,),
@@ -200,7 +200,7 @@ class TraceStore:
         self._conn.commit()
 
     def fetch_traces(self, run_id: str | None = None) -> list[dict[str, Any]]:
-        if run_id:
+        if run_id is not None:
             rows = self._conn.execute(
                 "SELECT * FROM traces WHERE run_id = ? ORDER BY id ASC",
                 (run_id,),

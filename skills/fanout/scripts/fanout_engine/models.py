@@ -314,9 +314,11 @@ def estimate_call_cost(
 ) -> float:
     """Estimate call cost in USD from token counts and known pricing."""
     in_rate, out_rate, cache_rate = get_pricing(spec)
-    cached = max(0, min(cached_tokens, prompt_tokens))
-    uncached = max(0, prompt_tokens - cached)
-    return (uncached * in_rate + cached * cache_rate + completion_tokens * out_rate) / 1_000_000.0
+    prompt = max(0, prompt_tokens)
+    cached = max(0, min(cached_tokens, prompt))
+    uncached = max(0, prompt - cached)
+    completion = max(0, completion_tokens)
+    return (uncached * in_rate + cached * cache_rate + completion * out_rate) / 1_000_000.0
 
 
 def _split_trailing_weight(raw: str) -> tuple[str, float]:

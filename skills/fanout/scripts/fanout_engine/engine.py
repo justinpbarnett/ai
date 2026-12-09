@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import shlex
 import statistics
 import time
 import uuid
@@ -21,6 +22,55 @@ from .traces import TraceStore
 from .transport import AIMDLimiter, CallResult, SpendGuard, aiohttp, build_provider_request, execute_llm_call
 
 CallFn = Callable[..., Awaitable[CallResult]]
+
+_SHELL_OP_TOKENS = frozenset({"|", "||", "&", "&&", ";", ";;", "<", "<<", ">", ">>", "(", ")"})
+_SHELL_BINARIES = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
+_HEDGE_POLL_S = 1.0
+_HEDGE_MIN_WAIT_S = 12.0
+
+
+def parse_safe_command_argv(
+    raw_cmd: str,
+    *,
+    substitutions: dict[str, str] | None = None,
+    cmd_name: str = "command",
+) -> list[str]:
+    """Parse a command string into argv tokens for shell=False, rejecting shell pipelines/operators."""
+    stripped = raw_cmd.strip()
+    if not stripped:
+        raise ValueError(f"Empty {cmd_name}")
+    lexer = shlex.shlex(stripped, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    tokens = list(lexer)
+    if not tokens:
+        raise ValueError(f"Empty {cmd_name}")
+    for tok in tokens:
+        if tok in _SHELL_OP_TOKENS:
+            raise ValueError(
+                f"Unsupported shell operator {tok!r} in {cmd_name} (shell=False); "
+                "pass a direct executable command or wrapper script without pipelines or redirection"
+            )
+    subs = substitutions or {}
+    if Path(tokens[0]).name in _SHELL_BINARIES:
+        for idx, tok in enumerate(tokens[1:], start=1):
+            if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
+                script_tok = tokens[idx + 1] if idx + 1 < len(tokens) else ""
+                if any(ph in script_tok for ph in subs):
+                    raise ValueError(
+                        f"Refusing to interpolate placeholder inside inline {tokens[0]} -c script; "
+                        "pass placeholder as a separate positional argument instead"
+                    )
+                break
+    if not subs:
+        return tokens
+    out: list[str] = []
+    for tok in tokens:
+        replaced = tok
+        for ph, val in subs.items():
+            replaced = replaced.replace(ph, val)
+        out.append(replaced)
+    return out
 
 
 @dataclass
@@ -246,6 +296,13 @@ class SwarmEngine:
         status = res.status
         error = res.error
         if res.status == "ok" and (task.expect_json or task.json_schema is not None or task.spec.is_system_one):
+            if not res.raw_output.strip() and res.reasoning_content.strip():
+                return (
+                    "parse_error",
+                    None,
+                    False,
+                    "Empty model output (completion budget exhausted in reasoning_content; use --reasoning none or raise --max-tokens)",
+                )
             try:
                 expect_t = (dict, list) if (task.json_schema and task.json_schema.get("type") == "object") else None
                 parsed = extract_json(res.raw_output, expect_type=expect_t)
@@ -386,8 +443,18 @@ class SwarmEngine:
             ):
                 st, _, parse_ok, _ = self._evaluate_parse(task, res)
                 if not parse_ok and st == "parse_error":
+                    empty_from_reasoning = (
+                        task.spec.provider == "local"
+                        and not res.raw_output.strip()
+                        and (bool(res.reasoning_content.strip()) or self.reasoning_effort != "none")
+                    )
+                    retry_reasoning = "none" if empty_from_reasoning else self.reasoning_effort
                     expanded_tokens = min(4096, max(task.max_tokens + 256, int(task.max_tokens * 1.65)))
-                    if expanded_tokens > task.max_tokens:
+                    should_retry = expanded_tokens > task.max_tokens or (
+                        empty_from_reasoning and self.reasoning_effort != "none"
+                    )
+                    if should_retry:
+                        retry_tokens = max(task.max_tokens, expanded_tokens)
                         retry_res = await caller(
                             session=session,
                             limiter=limiter,
@@ -395,11 +462,11 @@ class SwarmEngine:
                             spec=task.spec,
                             system_prompt=task.system_prompt,
                             user_prompt=call_user_prompt,
-                            max_tokens=expanded_tokens,
+                            max_tokens=retry_tokens,
                             temperature=task.temperature,
                             session_key=session_key,
                             expect_json=True,
-                            reasoning_effort=self.reasoning_effort,
+                            reasoning_effort=retry_reasoning,
                             seed=task.seed,
                             timeout_s=self.timeout_s,
                             max_retries=self.max_retries,
@@ -410,6 +477,7 @@ class SwarmEngine:
                             return CallResult(
                                 status="ok",
                                 raw_output=retry_res.raw_output,
+                                reasoning_content=retry_res.reasoning_content or res.reasoning_content,
                                 prompt_tokens=res.prompt_tokens + retry_res.prompt_tokens,
                                 cached_tokens=res.cached_tokens + retry_res.cached_tokens,
                                 completion_tokens=res.completion_tokens + retry_res.completion_tokens,
@@ -456,6 +524,7 @@ class SwarmEngine:
 
                 in_flight_tasks: dict[str, tuple[AgentTask, asyncio.Task[CallResult], float]] = {}
                 hedged_keys: set[str] = set()
+                hedge_tasks: set[asyncio.Task[None]] = set()
                 done_event = asyncio.Event()
                 remaining = len(rest)
 
@@ -477,7 +546,13 @@ class SwarmEngine:
                                     latencies.append(res.latency_ms)
                                 outcomes[task.item_key] = self._parse_and_record(task, res)
                         except asyncio.CancelledError:
-                            pass
+                            current = asyncio.current_task()
+                            if current is not None and current.cancelling():
+                                if not coro_task.done():
+                                    coro_task.cancel()
+                                    with contextlib.suppress(asyncio.CancelledError):
+                                        await coro_task
+                                raise
                         finally:
                             in_flight_tasks.pop(task.item_key, None)
                             remaining -= 1
@@ -488,7 +563,7 @@ class SwarmEngine:
                 async def _hedge_monitor() -> None:
                     nonlocal hedges_fired
                     while not done_event.is_set():
-                        await asyncio.sleep(1.0)
+                        await asyncio.sleep(_HEDGE_POLL_S)
                         if not self.hedge_stragglers or len(shard_tasks) < 6:
                             continue
                         if not queue.empty() or len(in_flight_tasks) == 0 or len(in_flight_tasks) > 2:
@@ -496,7 +571,7 @@ class SwarmEngine:
                         if len(latencies) < 4:
                             continue
                         med_s = statistics.median(latencies) / 1000.0
-                        hedge_after = max(12.0, med_s * 2.5)
+                        hedge_after = max(_HEDGE_MIN_WAIT_S, med_s * 2.5)
                         now = time.monotonic()
                         for ikey, (task, orig_fut, started_at) in list(in_flight_tasks.items()):
                             if ikey in hedged_keys or (now - started_at) < hedge_after:
@@ -509,11 +584,15 @@ class SwarmEngine:
                             async def _fire_hedge(t: AgentTask = task, orig: asyncio.Task[CallResult] = orig_fut) -> None:
                                 h_res = await _execute_one(session, limiter, t, session_key, shard_strip_fields)
                                 if h_res.status == "ok" and t.item_key not in outcomes:
+                                    if h_res.latency_ms > 0:
+                                        latencies.append(h_res.latency_ms)
                                     outcomes[t.item_key] = self._parse_and_record(t, h_res)
                                     if not orig.done():
                                         orig.cancel()
 
-                            asyncio.create_task(_fire_hedge())
+                            ht = asyncio.create_task(_fire_hedge())
+                            hedge_tasks.add(ht)
+                            ht.add_done_callback(hedge_tasks.discard)
 
                 n_workers = min(max_c, len(rest))
                 workers = [asyncio.create_task(_worker()) for _ in range(n_workers)]
@@ -526,6 +605,22 @@ class SwarmEngine:
                         monitor.cancel()
                         with contextlib.suppress(asyncio.CancelledError):
                             await monitor
+                    for ht in list(hedge_tasks):
+                        if not ht.done():
+                            ht.cancel()
+                    if hedge_tasks:
+                        await asyncio.gather(*list(hedge_tasks), return_exceptions=True)
+                    for w in workers:
+                        if not w.done():
+                            w.cancel()
+                    if workers:
+                        await asyncio.gather(*workers, return_exceptions=True)
+                    pending_coros = [orig_fut for _, (_, orig_fut, _) in list(in_flight_tasks.items())]
+                    for orig_fut in pending_coros:
+                        if not orig_fut.done():
+                            orig_fut.cancel()
+                    if pending_coros:
+                        await asyncio.gather(*pending_coros, return_exceptions=True)
 
             self.shard_telemetry[f"{session_scope}:{shard_key}"] = {
                 "calls": len(shard_tasks),
@@ -535,6 +630,20 @@ class SwarmEngine:
                 "hedges_fired": hedges_fired,
             }
 
+        async def _run_shards_safely(session: Any) -> None:
+            shard_futs = [
+                asyncio.create_task(_run_shard(session, skey, stasks))
+                for skey, stasks in pending_by_shard.items()
+            ]
+            try:
+                await asyncio.gather(*shard_futs)
+            except BaseException:
+                for sf in shard_futs:
+                    if not sf.done():
+                        sf.cancel()
+                await asyncio.gather(*shard_futs, return_exceptions=True)
+                raise
+
         if self.call_fn is None and aiohttp is not None:
             connector = aiohttp.TCPConnector(
                 limit=max(64, self.concurrency * len(pending_by_shard) + 16),
@@ -542,12 +651,8 @@ class SwarmEngine:
                 ttl_dns_cache=300,
             )
             async with aiohttp.ClientSession(connector=connector) as session:
-                await asyncio.gather(
-                    *(_run_shard(session, skey, stasks) for skey, stasks in pending_by_shard.items())
-                )
+                await _run_shards_safely(session)
         else:
-            await asyncio.gather(
-                *(_run_shard(None, skey, stasks) for skey, stasks in pending_by_shard.items())
-            )
+            await _run_shards_safely(None)
 
         return [outcomes[t.item_key] for t in tasks]

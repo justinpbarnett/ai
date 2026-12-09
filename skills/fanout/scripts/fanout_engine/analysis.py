@@ -118,9 +118,9 @@ def analyze_disagreement(records: list[dict[str, Any]]) -> dict[str, Any]:
     models_seen: set[str] = set()
     families_seen: set[str] = set()
     for rec in records:
-        models_seen.add(str(rec.get("model", "")))
-        families_seen.add(str(rec.get("model_family", "")))
-        by_item[str(rec.get("item_id", "default"))].append(rec)
+        models_seen.add(str(rec.get("model") or "unknown"))
+        families_seen.add(str(rec.get("model_family") or "unknown"))
+        by_item[str(rec.get("item_id") or "default")].append(rec)
 
     shared_items = {k: v for k, v in by_item.items() if len(v) >= 2}
     if not shared_items:
@@ -222,13 +222,13 @@ def analyze_disagreement(records: list[dict[str, Any]]) -> dict[str, Any]:
     outlier_findings: list[dict[str, Any]] = []
     for item_id, item_recs in shared_items.items():
         clusters: list[dict[str, Any]] = []
-        item_families = {str(r["model_family"]) for r in item_recs}
+        item_families = {str(r.get("model_family") or "unknown") for r in item_recs}
         for r in item_recs:
             parsed = r.get("parsed")
             if not isinstance(parsed, dict):
                 continue
-            fam = str(r["model_family"])
-            mod = str(r["model"])
+            fam = str(r.get("model_family") or "unknown")
+            mod = str(r.get("model") or "unknown")
             for lf in _LIST_FIELDS:
                 entries = parsed.get(lf)
                 if not isinstance(entries, list):

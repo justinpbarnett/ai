@@ -8,7 +8,6 @@ import json
 import os
 import random
 import re
-import shlex
 import statistics
 import subprocess
 import tempfile
@@ -18,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .analysis import analyze_disagreement, dedupe_blackboard_entries, format_blackboard_block
-from .engine import AgentTask, SwarmEngine, TaskOutcome
+from .engine import AgentTask, SwarmEngine, TaskOutcome, parse_safe_command_argv
 from .models import ModelSpec, allocate_weighted_models, pick_cross_family_model
 
 
@@ -1245,21 +1244,24 @@ def apply_mutation_patch(parent_text: str, patch_text: str) -> tuple[str, bool]:
 
 
 def _run_eval_cmd(eval_cmd: str, candidate_text: str, timeout_s: float = 20.0) -> tuple[float, str]:
-    """Run deterministic shell evaluator safely via temp file ($FANOUT_CANDIDATE_FILE + {candidate_file}/{file}) AND stdin.
+    """Run deterministic evaluator safely via argv ($FANOUT_CANDIDATE_FILE + {candidate_file}/{file}) AND stdin.
 
-    NEVER shell-interpolates raw candidate content (immune to quotes, backticks, $(), newlines).
+    NEVER uses shell=True or shell-interpolates raw candidate content (immune to quotes, backticks, $(), newlines).
     """
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as tf:
         tf.write(candidate_text)
         tmp_path = Path(tf.name)
     try:
-        quoted_path = shlex.quote(str(tmp_path))
-        cmd = eval_cmd.replace("{candidate_file}", quoted_path).replace("{file}", quoted_path)
+        argv = parse_safe_command_argv(
+            eval_cmd,
+            substitutions={"{candidate_file}": str(tmp_path), "{file}": str(tmp_path)},
+            cmd_name="eval_cmd",
+        )
         env = dict(os.environ)
         env["FANOUT_CANDIDATE_FILE"] = str(tmp_path)
         proc = subprocess.run(
-            cmd,
-            shell=True,
+            argv,
+            shell=False,
             input=candidate_text,
             env=env,
             capture_output=True,
@@ -1286,8 +1288,12 @@ def _run_eval_cmd(eval_cmd: str, candidate_text: str, timeout_s: float = 20.0) -
             except ValueError:
                 pass
         return 0.0, f"Unparseable eval output: {stdout[:200]}"
+    except ValueError as exc:
+        return 0.0, str(exc)
     except subprocess.TimeoutExpired:
         return 0.0, f"Evaluator timed out after {timeout_s}s"
+    except OSError as exc:
+        return 0.0, f"Evaluator failed: {exc}"
     finally:
         tmp_path.unlink(missing_ok=True)
 

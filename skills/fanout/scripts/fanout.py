@@ -206,7 +206,7 @@ def _add_common_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--max-tokens", type=int, default=1024, help="Max completion tokens per call")
     p.add_argument("--timeout", type=float, default=60.0, help="Per-request HTTP timeout in seconds")
     p.add_argument("--max-retries", type=int, default=4, help="Max retries on 429/402-in-flight/5xx")
-    p.add_argument("--reasoning", choices=["none", "low", "medium", "high", "auto"], default="none", help="OpenRouter reasoning effort (default: none)")
+    p.add_argument("--reasoning", choices=["none", "low", "medium", "high", "auto"], default="none", help="Reasoning effort for OpenRouter and local endpoints (default: none)")
     p.add_argument("--no-warmup", action="store_true", help="Disable 1-call prefix-cache warmup per model shard")
     p.add_argument("--no-hedge", action="store_true", help="Disable straggler tail hedging")
     p.add_argument("--or-preset", choices=["default", "speed_fp8", "cheap"], default="default", help="OpenRouter routing preset for open-weight shards")

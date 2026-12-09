@@ -17,6 +17,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from fanout_engine import (  # noqa: E402
+    AgentTask,
     AIMDLimiter,
     CallResult,
     ModelSpec,
@@ -2167,3 +2168,360 @@ def test_opsec_no_personal_paths_or_secrets_in_skill() -> None:
             for m in forbidden.finditer(text):
                 hits.append(f"{path.relative_to(SKILL_DIR)}: {m.group(0)!r}")
     assert hits == [], f"OPSEC violations found: {hits}"
+
+
+def test_ast_security_no_shell_true_in_scripts() -> None:
+    """Permanent AST security guard: no script under skills/fanout/scripts/ may use shell=True or shell execution."""
+    import ast
+
+    violations: list[str] = []
+    for path in sorted(SCRIPTS_DIR.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        rel = path.relative_to(SKILL_DIR)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            for kw in node.keywords:
+                if kw.arg == "shell" and not (isinstance(kw.value, ast.Constant) and kw.value.value is False):
+                    violations.append(f"{rel}:{node.lineno} uses shell={ast.unparse(kw.value)}")
+            fn = node.func
+            if isinstance(fn, ast.Attribute) and fn.attr in ("create_subprocess_shell", "system", "popen"):
+                violations.append(f"{rel}:{node.lineno} calls .{fn.attr}()")
+            elif isinstance(fn, ast.Name) and fn.id in ("create_subprocess_shell", "system", "popen"):
+                violations.append(f"{rel}:{node.lineno} calls {fn.id}()")
+    assert violations == [], f"Forbidden shell execution in scripts: {violations}"
+
+
+def test_research_search_cmd_no_shell_injection_and_malformed_urls(tmp_path: Path) -> None:
+    """Regression: _run_search_cmd uses safe argv (no shell injection), rejects shell pipelines, and _canonicalize_url guards ValueError."""
+    from fanout_engine.modes import _run_eval_cmd
+    from fanout_engine.research import _canonicalize_url, _run_search_cmd, gather_sources
+
+    pwn_marker = tmp_path / "pwned.txt"
+    echo_script = tmp_path / "search.py"
+    echo_script.write_text(
+        "import json, sys\n"
+        "q = sys.argv[1] if len(sys.argv) > 1 else sys.stdin.read()\n"
+        "print(json.dumps([{'url': 'https://example.com/?q=safe'}]))\n"
+        "sys.stderr.write(q)\n",
+        encoding="utf-8",
+    )
+    evil_query = f"hello'; touch {pwn_marker}; $(touch {pwn_marker}) | cat # \"bar\""
+
+    # 1. Placeholder substitution directly into argv tokens (shell=False) prevents metacharacter execution
+    urls, files, err = _run_search_cmd(f"python3 {echo_script} {{query}}", evil_query)
+    assert err is None
+    assert urls == ["https://example.com/?q=safe"]
+    assert files == []
+    assert not pwn_marker.exists()
+
+    # 2. Without {query}, query flows safely via stdin
+    urls_stdin, _, err_stdin = _run_search_cmd(f"python3 {echo_script}", evil_query)
+    assert err_stdin is None
+    assert urls_stdin == ["https://example.com/?q=safe"]
+    assert not pwn_marker.exists()
+
+    # 3. Shell pipelines, chaining operators, and sh -c interpolation fail safely without executing commands
+    for bad_cmd in (
+        f"python3 {echo_script} {{query}} | head -n 1",
+        f"echo https://a.com; touch {pwn_marker}",
+        f"echo https://a.com && touch {pwn_marker}",
+        "sh -c 'echo {query}'",
+        "python3 'unclosed",
+        "definitely_missing_binary_fanout_test_xyz {query}",
+    ):
+        u_bad, f_bad, err_bad = _run_search_cmd(bad_cmd, evil_query)
+        assert u_bad == [] and f_bad == []
+        assert err_bad
+        assert not pwn_marker.exists()
+
+    # _run_eval_cmd also rejects shell operators and missing binaries cleanly
+    sc_bad, fb_bad = _run_eval_cmd("echo 1 | cat", "candidate")
+    assert sc_bad == 0.0 and "Unsupported shell operator" in fb_bad
+    sc_miss, fb_miss = _run_eval_cmd("definitely_missing_binary_fanout_test_xyz", "candidate")
+    assert sc_miss == 0.0 and "failed" in fb_miss.lower()
+
+    # 4. _canonicalize_url and gather_sources survive malformed URLs without raising ValueError
+    assert _canonicalize_url("http://[invalid") == ""
+    assert _canonicalize_url("http://example.com:badport/path") == ""
+    assert _canonicalize_url("http://example.com:99999/path") == ""
+    assert _canonicalize_url("   ") == ""
+    assert _canonicalize_url("HTTPS://Example.COM/docs/#sec") == "https://example.com/docs"
+
+    local_doc = tmp_path / "doc.md"
+    local_doc.write_text("# Valid\nEnough local text to index properly in source registry.", encoding="utf-8")
+    urls_file = tmp_path / "urls.bin"
+    urls_file.write_bytes(b"http://[broken-ipv6\n\xff\xfe\nhttp://example.com:99999/bad\n")
+    indexed, skipped = asyncio.run(
+        gather_sources(
+            query="test",
+            urls=["http://[bad", "http://example.com:bad/x"],
+            urls_file=urls_file,
+            globs=[str(local_doc)],
+        )
+    )
+    assert len(indexed) == 1
+    assert any(s["reason"] == "Malformed URL" for s in skipped)
+
+
+def test_local_reasoning_options_400_fallback_and_empty_reasoning_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression: local provider honors --reasoning none/low/medium/high/auto, handles 400s, and disables thinking on empty-content retry."""
+    from fanout_engine import transport as tr
+
+    local_spec = parse_model_spec("local:http://localhost:8080/v1|qwen4-35b-a3b", env={})
+
+    # 1. Payload mapping across all reasoning modes
+    _, _, p_none = build_provider_request(
+        spec=local_spec, api_key="", system_prompt="sys", user_prompt="usr",
+        max_tokens=256, temperature=0.2, session_key="s", reasoning_effort="none",
+    )
+    assert p_none["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "reasoning_effort" not in p_none
+    assert "reasoning" not in p_none
+
+    for lvl in ("low", "medium", "high"):
+        _, _, p_lvl = build_provider_request(
+            spec=local_spec, api_key="", system_prompt="sys", user_prompt="usr",
+            max_tokens=256, temperature=0.2, session_key="s", reasoning_effort=lvl,
+        )
+        assert p_lvl["reasoning_effort"] == lvl
+        assert "chat_template_kwargs" not in p_lvl
+
+    _, _, p_auto = build_provider_request(
+        spec=local_spec, api_key="", system_prompt="sys", user_prompt="usr",
+        max_tokens=256, temperature=0.2, session_key="s", reasoning_effort="auto",
+    )
+    assert "chat_template_kwargs" not in p_auto
+    assert "reasoning_effort" not in p_auto
+
+    # 2. HTTP 400 stripping for chat_template_kwargs and medium->low fallback on supported levels error
+    seen_payloads: list[dict[str, Any]] = []
+
+    async def fake_post_strip(session: Any, url: str, payload: dict[str, Any], headers: dict[str, str], timeout_s: float = 60.0) -> tuple[int, str, dict[str, str]]:
+        seen_payloads.append(dict(payload))
+        if "chat_template_kwargs" in payload:
+            return 400, '{"error":{"message":"Unknown field: chat_template_kwargs"}}', {}
+        if payload.get("reasoning_effort") == "medium":
+            return 400, '{"error":{"message":"reasoning_effort \\"medium\\" is not supported by the chat template, supported levels: low, high, xhigh"}}', {}
+        return 200, json.dumps({
+            "choices": [{"finish_reason": "stop", "message": {"content": "{\"ok\": true}", "reasoning_content": "checked"}}],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 5},
+        }), {}
+
+    monkeypatch.setattr(tr, "_http_post_json", fake_post_strip)
+    lim = AIMDLimiter(initial=2, min_conc=1, max_conc=2)
+    grd = SpendGuard(budget_usd=0.0)
+    shard_strips: set[str] = set()
+
+    r_strip = asyncio.run(
+        tr.execute_llm_call(
+            session=None, limiter=lim, guard=grd, spec=local_spec,
+            system_prompt="sys", user_prompt="u", max_tokens=64, temperature=0.2,
+            session_key="sl1", reasoning_effort="none", shard_strip_fields=shard_strips,
+        )
+    )
+    assert r_strip.status == "ok" and "chat_template_kwargs" in shard_strips
+    assert r_strip.reasoning_content == "checked"
+
+    seen_payloads.clear()
+    r_med = asyncio.run(
+        tr.execute_llm_call(
+            session=None, limiter=lim, guard=grd, spec=local_spec,
+            system_prompt="sys", user_prompt="u", max_tokens=64, temperature=0.2,
+            session_key="sl2", reasoning_effort="medium",
+        )
+    )
+    assert r_med.status == "ok"
+    assert seen_payloads[0]["reasoning_effort"] == "medium"
+    assert seen_payloads[1]["reasoning_effort"] == "low"
+
+    # 3. SwarmEngine empty-content-with-reasoning retry switches local retry to reasoning_effort="none" & improves diagnostic
+    seen_efforts: list[str] = []
+
+    async def mock_reasoning_exhaust(*, reasoning_effort: str, user_prompt: str, **_: Any) -> CallResult:
+        seen_efforts.append(reasoning_effort)
+        if "always_loop" in user_prompt or reasoning_effort != "none":
+            return CallResult(
+                status="ok",
+                raw_output="",
+                reasoning_content="Let me think endlessly...",
+                prompt_tokens=100,
+                completion_tokens=4096,
+                finish_reason="length",
+                http_status=200,
+            )
+        return CallResult(
+            status="ok",
+            raw_output='{"ok": true}',
+            prompt_tokens=100,
+            completion_tokens=8,
+            finish_reason="stop",
+            http_status=200,
+        )
+
+    eng_rec = SwarmEngine(budget_usd=0.0, reasoning_effort="high", warmup=False, call_fn=mock_reasoning_exhaust)
+    res_rec = asyncio.run(
+        eng_rec.run_batch(
+            [
+                AgentTask(
+                    item_key="k1",
+                    agent_id="a0",
+                    spec=local_spec,
+                    system_prompt="sys",
+                    user_prompt="recover",
+                    max_tokens=4096,
+                    expect_json=True,
+                ),
+                AgentTask(
+                    item_key="k2",
+                    agent_id="a0",
+                    spec=local_spec,
+                    system_prompt="sys",
+                    user_prompt="always_loop",
+                    max_tokens=4096,
+                    expect_json=True,
+                ),
+            ]
+        )
+    )
+    assert seen_efforts == ["high", "none", "high", "none"]
+    assert res_rec[0].status == "ok" and res_rec[0].parse_ok is True and res_rec[0].parsed == {"ok": True}
+    assert res_rec[1].status == "parse_error" and "reasoning_content" in res_rec[1].error
+
+
+def test_engine_hedge_tasks_cleaned_up_before_return(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression: tracked _fire_hedge tasks are cancelled and awaited before run_batch exits (preventing closed-session races)."""
+    from fanout_engine import engine as eng_mod
+
+    monkeypatch.setattr(eng_mod, "_HEDGE_POLL_S", 0.01)
+    monkeypatch.setattr(eng_mod, "_HEDGE_MIN_WAIT_S", 0.02)
+
+    hedge_started = asyncio.Event()
+    hedge_cancelled = False
+    hedge_finished = False
+    call_counts: dict[str, int] = {}
+
+    async def mock_hedge_call(*, user_prompt: str, **_: Any) -> CallResult:
+        nonlocal hedge_cancelled, hedge_finished
+        n = call_counts.get(user_prompt, 0) + 1
+        call_counts[user_prompt] = n
+        if "straggler" in user_prompt:
+            if n == 1:
+                # Wait until hedge spawns, then win just ahead of the hedge
+                await hedge_started.wait()
+                await asyncio.sleep(0.02)
+                return CallResult(status="ok", raw_output='{"won": "orig"}', prompt_tokens=50, completion_tokens=10, latency_ms=20.0, http_status=200)
+            # Hedge call stalls until cancelled during shard cleanup
+            hedge_started.set()
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                hedge_cancelled = True
+                raise
+            finally:
+                hedge_finished = True
+        return CallResult(status="ok", raw_output='{"ok": true}', prompt_tokens=50, completion_tokens=10, latency_ms=10.0, http_status=200)
+
+    spec = ModelSpec("local", "qwen4-35b-a3b")
+    tasks = [
+        AgentTask(item_key=f"k{i}", agent_id="a0", spec=spec, system_prompt="sys", user_prompt=f"fast_{i}", expect_json=True)
+        for i in range(5)
+    ]
+    tasks.append(AgentTask(item_key="k5", agent_id="a0", spec=spec, system_prompt="sys", user_prompt="straggler", expect_json=True))
+
+    eng = SwarmEngine(budget_usd=0.0, concurrency=6, warmup=False, hedge_stragglers=True, call_fn=mock_hedge_call)
+    outcomes = asyncio.run(asyncio.wait_for(eng.run_batch(tasks), timeout=5.0))
+    assert len(outcomes) == 6
+    assert all(o.status == "ok" for o in outcomes)
+    assert eng.shard_telemetry["default:local:qwen4-35b-a3b"]["hedges_fired"] >= 1
+    assert hedge_cancelled is True
+    assert hedge_finished is True
+
+    # Also verify sibling shard tasks are cancelled and awaited if one shard fails unexpectedly
+    sibling_cancelled = False
+    sibling_finished = False
+    sibling_started = asyncio.Event()
+
+    async def mock_shard_boom(*, spec: ModelSpec, **_: Any) -> CallResult:
+        nonlocal sibling_cancelled, sibling_finished
+        if spec.model == "boom":
+            await sibling_started.wait()
+            raise RuntimeError("shard boom")
+        sibling_started.set()
+        try:
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            sibling_cancelled = True
+            raise
+        finally:
+            sibling_finished = True
+        return CallResult(status="ok", raw_output="ok", http_status=200)
+
+    eng_boom = SwarmEngine(budget_usd=0.0, concurrency=2, warmup=False, hedge_stragglers=False, call_fn=mock_shard_boom)
+    with pytest.raises(RuntimeError, match="shard boom"):
+        asyncio.run(
+            asyncio.wait_for(
+                eng_boom.run_batch(
+                    [
+                        AgentTask(item_key="s1", agent_id="a0", spec=ModelSpec("local", "boom"), system_prompt="s", user_prompt="u"),
+                        AgentTask(item_key="s2", agent_id="a1", spec=ModelSpec("local", "sibling"), system_prompt="s", user_prompt="u"),
+                    ]
+                ),
+                timeout=5.0,
+            )
+        )
+    assert sibling_cancelled is True
+    assert sibling_finished is True
+
+
+def test_analysis_models_traces_edge_case_regressions(tmp_path: Path) -> None:
+    """Regressions: analysis.py missing-key resilience, models.py negative token clamping, traces.py empty-string filters."""
+    from fanout_engine.models import estimate_call_cost
+
+    # 1. analysis.py section 3 missing/empty model_family and model
+    recs = [
+        {"item_id": "a.py", "parsed": {"findings": [{"location": "fn1", "title": "Null pointer deref in fn1"}]}},
+        {"item_id": "a.py", "model": "", "model_family": "", "parsed": {"findings": [{"location": "fn2", "title": "Bounds bug in fn2"}]}},
+    ]
+    dis = analyze_disagreement(recs)
+    assert dis["items_compared"] == 1
+    assert dis["distinct_families"] == 1
+    assert dis["consensus_findings"] == []
+
+    recs_cross = [
+        {"item_id": "a.py", "model": "m1", "model_family": "deepseek", "parsed": {"findings": [{"location": "fn1", "title": "Null pointer deref in fn1"}]}},
+        {"item_id": "a.py", "parsed": {"findings": [{"location": "fn1", "title": "Null pointer dereference in fn1"}]}},
+    ]
+    dis_cross = analyze_disagreement(recs_cross)
+    assert len(dis_cross["consensus_findings"]) == 1
+
+    # 2. models.py negative token clamping
+    paid = ModelSpec("deepseek", "deepseek-chat")
+    assert estimate_call_cost(paid, prompt_tokens=-1000, completion_tokens=-500, cached_tokens=-100) == 0.0
+    assert estimate_call_cost(paid, prompt_tokens=1_000_000, completion_tokens=-500_000, cached_tokens=0) == pytest.approx(0.27)
+
+    # 3. traces.py empty-string filter handling (run_id="" and mode="" must NOT return all rows/runs)
+    db = tmp_path / "empty_filter.db"
+    with TraceStore(db) as store:
+        store.register_run("r1", "map", {})
+        store.record_trace(
+            {
+                "run_id": "r1",
+                "item_key": "k1",
+                "agent_id": "a0",
+                "provider": "deepseek",
+                "model": "deepseek-chat",
+                "model_family": "deepseek",
+                "status": "ok",
+                "parse_ok": True,
+            }
+        )
+        assert store.get_latest_run_id() == "r1"
+        assert store.get_latest_run_id(mode="map") == "r1"
+        assert store.get_latest_run_id(mode="") is None
+        assert len(store.fetch_traces()) == 1
+        assert len(store.fetch_traces(run_id="r1")) == 1
+        assert store.fetch_traces(run_id="") == []
+    assert audit_traces(db, run_id="")["total_calls"] == 0

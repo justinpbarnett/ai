@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from .analysis import _jaccard, _tokenize
-from .engine import AgentTask, SwarmEngine, TaskOutcome
+from .engine import AgentTask, SwarmEngine, TaskOutcome, parse_safe_command_argv
 from .models import ModelSpec, pick_cross_family_model
 from .transport import aiohttp
 
@@ -122,7 +122,14 @@ class SourceRecord:
 
 
 def _canonicalize_url(url: str) -> str:
-    parsed = urllib.parse.urlsplit(url.strip())
+    raw = url.strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        _ = parsed.port
+    except ValueError:
+        return ""
     # Drop fragment and trailing slash for clean deduplication
     path = parsed.path.rstrip("/") or "/"
     return urllib.parse.urlunsplit((parsed.scheme.lower(), parsed.netloc.lower(), path, parsed.query, ""))
@@ -193,12 +200,20 @@ async def _fetch_single_url(
 
 
 def _run_search_cmd(search_cmd: str, query: str, timeout_s: float = 20.0) -> tuple[list[str], list[Path], str | None]:
-    """Run an optional external search hook returning URLs/file paths (plain lines or JSON/JSONL)."""
-    cmd = search_cmd.replace("{query}", query)
+    """Run an optional external search hook returning URLs/file paths via safe argv execution (never shell=True)."""
+    try:
+        argv = parse_safe_command_argv(
+            search_cmd,
+            substitutions={"{query}": query},
+            cmd_name="search_cmd",
+        )
+    except ValueError as exc:
+        return [], [], str(exc)
+
     try:
         proc = subprocess.run(
-            cmd,
-            shell=True,
+            argv,
+            shell=False,
             input=query if "{query}" not in search_cmd else None,
             capture_output=True,
             text=True,
@@ -207,6 +222,8 @@ def _run_search_cmd(search_cmd: str, query: str, timeout_s: float = 20.0) -> tup
         )
     except subprocess.TimeoutExpired:
         return [], [], f"search_cmd timed out after {timeout_s}s"
+    except OSError as exc:
+        return [], [], f"search_cmd failed: {exc}"
     if proc.returncode != 0 and not proc.stdout.strip():
         return [], [], f"search_cmd exit={proc.returncode}: {proc.stderr.strip()[:160]}"
 
@@ -268,7 +285,7 @@ async def gather_sources(
     if urls_file:
         up = Path(urls_file).expanduser()
         if up.is_file():
-            for ln in up.read_text(encoding="utf-8").splitlines():
+            for ln in up.read_text(encoding="utf-8", errors="replace").splitlines():
                 s = ln.strip()
                 if s and not s.startswith("#"):
                     url_list.append(s)
@@ -297,10 +314,16 @@ async def gather_sources(
     dedup_urls: list[str] = []
     seen_urls: set[str] = set()
     for u in url_list:
-        canon = _canonicalize_url(u)
+        raw_u = u.strip()
+        if not raw_u:
+            continue
+        canon = _canonicalize_url(raw_u)
+        if not canon:
+            skipped.append({"uri": raw_u, "reason": "Malformed URL"})
+            continue
         if canon not in seen_urls:
             seen_urls.add(canon)
-            dedup_urls.append(u.strip())
+            dedup_urls.append(raw_u)
 
     dedup_files: list[Path] = []
     seen_files: set[Path] = set()

@@ -208,7 +208,7 @@ def _add_common_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--trace-db", default=None, help="Path to SQLite WAL trace DB (default: ./traces.db when --out is set or temp)")
     p.add_argument("--resume", default=None, help="Resume an existing SQLite WAL trace DB (skips completed items)")
     p.add_argument("--run-id", default=None, help="Explicit run_id (auto-detected from --resume DB if omitted)")
-    p.add_argument("--dry-run", action="store_true", help="Estimate tokens, cache hit %, and USD without calling APIs")
+    p.add_argument("--dry-run", action="store_true", help="Estimate tokens, cache hit %%, and USD without calling APIs")
     p.add_argument("--out", default=None, help="Write full JSON output to this file")
     p.add_argument("--env-file", default=None, help="Optional extra .env file to load API keys from")
 
@@ -328,7 +328,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_evo.add_argument("--plateau-eps", type=float, default=0.05, help="Minimum global_best gain to reset plateau counter (default: 0.05)")
     p_evo.add_argument("--baseline-model", default=None, help="Optional dedicated 1x single-call baseline model spec")
     p_evo.add_argument("--no-baseline-check", action="store_true", help="Disable 1x baseline vs swarm lift check")
-    p_evo.add_argument("--no-wind-down-cue", action="store_true", help="Disable append-only final-round/90%-budget wind-down cue")
+    p_evo.add_argument("--no-wind-down-cue", action="store_true", help="Disable append-only final-round/90%%-budget wind-down cue")
     p_evo.add_argument("--eval-cmd", default=None, help="Shell verifier (receives candidate via $FANOUT_CANDIDATE_FILE, {candidate_file}/{file}, AND stdin)")
     p_evo.add_argument("--judge-model", default=None, help="LLM judge model when --eval-cmd is not set")
     p_evo.add_argument("--rubric", default="", help="Rubric for LLM judge")
@@ -344,7 +344,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sim.add_argument("--system-file", default=None, help="Override simulation system prompt from file")
     p_sim.add_argument("--config-json", default=None, help="JSON string or file path passed as config to init_world")
     p_sim.add_argument("--blackboard-limit", type=int, default=0, help="Optional capped SQLite WAL blackboard entries shared across ticks")
-    p_sim.add_argument("--no-wind-down-cue", action="store_true", help="Disable append-only final-tick/90%-budget wind-down cue")
+    p_sim.add_argument("--no-wind-down-cue", action="store_true", help="Disable append-only final-tick/90%%-budget wind-down cue")
 
     # 5. research
     p_res = sub.add_parser("research", help="4-stage grounded multi-source evidence sweep with cross-family fact-check")

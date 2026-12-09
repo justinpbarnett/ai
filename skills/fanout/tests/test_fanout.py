@@ -1529,6 +1529,62 @@ def test_trace_audit_v43_regressions_scalar_order_array_coerce_and_404_failfast(
     assert isinstance(unwrapped, list)
 
 
+def test_fanout_argparse_help_all_subcommands_and_rules_disprover(tmp_path: Path) -> None:
+    """Bug 2 & 3 guard: Python 3.14/3.15 argparse help has no stray %, and Stage-2 disprover supports 'rules' key."""
+    import argparse as _argparse
+    import fanout as fanout_cli
+
+    parser = fanout_cli.build_parser()
+    assert parser.format_help()
+    sub_count = 0
+    for action in parser._actions:
+        if isinstance(action, _argparse._SubParsersAction):
+            for sp in action.choices.values():
+                sub_count += 1
+                assert sp.format_help()
+    assert sub_count >= 6
+
+    models = [
+        ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017"),
+        ModelSpec("openrouter", "qwen/qwen3.7-flash"),
+    ]
+    disprover = ModelSpec("openrouter", "google/gemini-2.5-flash-lite")
+
+    async def mock_rules_disprove(*, spec: ModelSpec, system_prompt: str, **_: Any) -> CallResult:
+        if "FALSIFICATION PROTOCOL" in system_prompt:
+            out = json.dumps({"verdict": "confirmed", "revised_severity": "medium", "evidence": "Rule restates CLI flag."})
+        else:
+            out = json.dumps({
+                "verdict": "TRIM",
+                "bloat_score": 6.0,
+                "rules": [
+                    {"bucket": "RESTATES_CODE", "quote": "Default is 150 lines", "replacement": "Delete prose"}
+                ],
+            })
+        return CallResult(status="ok", raw_output=out, prompt_tokens=100, completion_tokens=40, cost_usd=0.0001, http_status=200)
+
+    async def _run() -> None:
+        eng = SwarmEngine(budget_usd=0.2, trace_db=tmp_path / "rules_dp.db", call_fn=mock_rules_disprove, warmup=False)
+        try:
+            res = await run_map(
+                eng,
+                models=models,
+                prompt="Classify prose rules.",
+                items=[{"id": "skills/demo/SKILL.md", "content": "Default is 150 lines."}],
+                all_models_per_item=True,
+                disprove_model=disprover,
+                expect_json=True,
+            )
+            dr = res.get("disprover_report")
+            assert dr is not None
+            assert dr["checked"] >= 1
+            assert dr["confirmed_count"] >= 1
+        finally:
+            eng.close()
+
+    asyncio.run(_run())
+
+
 def test_opsec_no_personal_paths_or_secrets_in_skill() -> None:
     """Permanent regression guard ensuring this public skill contains zero personal paths or API secrets."""
     forbidden = re.compile(

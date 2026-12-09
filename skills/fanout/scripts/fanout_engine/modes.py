@@ -461,13 +461,13 @@ async def run_map(
             for rec in parsed_records:
                 p = rec["parsed"]
                 if isinstance(p, dict):
-                    for key in ("findings", "bugs", "issues", "vulnerabilities", "risks"):
+                    for key in ("findings", "bugs", "issues", "vulnerabilities", "risks", "defects", "rules", "evidence"):
                         if isinstance(p.get(key), list):
                             for ent in p[key]:
                                 candidates_to_check.append(
                                     {
                                         "item_id": rec["item_id"],
-                                        "summary": str(ent.get("title") or ent)[:180] if isinstance(ent, dict) else str(ent)[:180],
+                                        "summary": str(ent.get("title") or ent.get("quote") or ent)[:180] if isinstance(ent, dict) else str(ent)[:180],
                                         "families": [rec["model_family"]],
                                         "stage1_kind": "single_model",
                                         "raw_entry": ent,

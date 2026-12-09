@@ -10,7 +10,7 @@ from typing import Any
 
 _CAT_FIELDS = ("verdict", "severity", "decision", "action", "winner", "status", "category", "label", "risk_level")
 _NUM_FIELDS = ("score", "overall_score", "rating", "severity_score", "confidence", "quality", "rank")
-_LIST_FIELDS = ("findings", "bugs", "issues", "vulnerabilities", "risks", "defects")
+_LIST_FIELDS = ("findings", "bugs", "issues", "vulnerabilities", "risks", "defects", "rules", "evidence")
 _NORM_TOKEN_RE = re.compile(r"[^a-z0-9]+")
 _STOPWORDS = frozenset(
     {
@@ -52,11 +52,12 @@ def _extract_finding_features(entry: Any) -> dict[str, Any]:
             or entry.get("summary")
             or entry.get("description")
             or entry.get("message")
+            or entry.get("quote")
             or ""
         ).strip()
-        mech = str(entry.get("mechanism") or "").strip()
-        sev = str(entry.get("severity") or "").strip()
-        cat = str(entry.get("category") or entry.get("type") or "").strip().lower()
+        mech = str(entry.get("mechanism") or entry.get("replacement") or "").strip()
+        sev = str(entry.get("severity") or entry.get("bucket") or "").strip()
+        cat = str(entry.get("category") or entry.get("bucket") or entry.get("type") or "").strip().lower()
         prefix = f"[{sev}] " if sev else ""
         loc_part = f"({loc_raw}) " if loc_raw else ""
         summary = f"{prefix}{loc_part}{title}".strip()[:180]

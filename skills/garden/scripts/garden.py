@@ -20,6 +20,7 @@ Zero external dependencies (Python 3 stdlib only).
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -28,6 +29,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -51,17 +53,28 @@ IGNORED_DIRS = frozenset({
     ".next",
     ".turbo",
     "target",
+    "vendor",
+    "tmp",
 })
 
 EXACT_PROSE_NAMES = frozenset({
     "AGENTS.md",
     "CLAUDE.md",
+    "CONTEXT.md",
     "SKILL.md",
     "CONVENTIONS.md",
     "SYSTEM.md",
     ".cursorrules",
     ".windsurfrules",
     "copilot-instructions.md",
+})
+
+SKILL_COMPANION_SKIP = frozenset({
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
 })
 
 PROSE_DIR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -71,13 +84,15 @@ PROSE_DIR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("reference", re.compile(r"(?:^|/)references/[^/]+\.md$", re.IGNORECASE)),
 )
 
+DEFAULT_MAX_FILE_CHARS = 24000
+
 CLASSIFY_SCHEMA: dict[str, Any] = {
     "type": "object",
-    "required": ["verdict", "bloat_score", "rules"],
+    "required": ["verdict", "bloat_score", "findings"],
     "properties": {
         "verdict": {"type": "string", "enum": ["TRIM", "KEEP", "CONVERT"]},
         "bloat_score": {"type": "number", "minimum": 0, "maximum": 10},
-        "rules": {
+        "findings": {
             "type": "array",
             "items": {
                 "type": "object",
@@ -122,7 +137,39 @@ def sha256_file(path: Path) -> str:
     return sha256_bytes(path.read_bytes())
 
 
-def _categorize_prose(rel_posix: str, name: str) -> str | None:
+def load_dotenv_candidates(extra_paths: list[Path] | None = None) -> list[str]:
+    """Load missing API keys from standard `.env` locations without overwriting existing env vars."""
+    candidates: list[Path] = []
+    if extra_paths:
+        candidates.extend(extra_paths)
+    candidates.extend([
+        Path.cwd() / ".env",
+        Path.home() / ".env",
+        Path.home() / ".config" / "fanout" / ".env",
+    ])
+    loaded: list[str] = []
+    seen: set[Path] = set()
+    for p in candidates:
+        rp = p.expanduser()
+        if rp in seen or not rp.is_file():
+            continue
+        seen.add(rp)
+        for line in rp.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            if s.startswith("export "):
+                s = s[7:].strip()
+            k, v = s.split("=", 1)
+            key = k.strip()
+            val = v.strip().strip('"').strip("'")
+            if key and key not in os.environ and val:
+                os.environ[key] = val
+                loaded.append(key)
+    return loaded
+
+
+def _categorize_prose(rel_posix: str, name: str, *, in_skill_dir: bool = False) -> str | None:
     if name == "SKILL.md":
         return "skill"
     if name in EXACT_PROSE_NAMES:
@@ -130,6 +177,8 @@ def _categorize_prose(rel_posix: str, name: str) -> str | None:
     for cat, pat in PROSE_DIR_PATTERNS:
         if pat.search(rel_posix):
             return cat
+    if in_skill_dir and name.lower().endswith(".md") and name not in SKILL_COMPANION_SKIP:
+        return "skill_companion"
     return None
 
 
@@ -139,30 +188,38 @@ def scan_inventory(
     max_lines: int = 150,
     max_bytes: int = 4096,
 ) -> dict[str, Any]:
-    """Walk `root` and inventory all unstructured agent-facing prose files."""
+    """Walk `root` and inventory all unstructured agent-facing prose files (including companion skill docs)."""
     base = root.resolve()
     files: list[dict[str, Any]] = []
 
     if base.is_file():
-        candidates = [base]
+        candidates = [(base, _categorize_prose(base.name, base.name) or "prose")]
         rel_base = base.parent
     else:
         rel_base = base
         candidates = []
+        skill_dirs: set[Path] = set()
+        walked: list[tuple[Path, list[str]]] = []
         for dirpath, dirnames, filenames in os.walk(base):
             dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
             dp = Path(dirpath)
-            for fn in sorted(filenames):
+            if "SKILL.md" in filenames:
+                skill_dirs.add(dp)
+            walked.append((dp, sorted(filenames)))
+
+        for dp, filenames in walked:
+            in_skill = any(dp == sd or sd in dp.parents for sd in skill_dirs)
+            for fn in filenames:
                 p = dp / fn
                 rel = p.relative_to(base).as_posix()
-                if _categorize_prose(rel, fn) is not None:
-                    candidates.append(p)
+                cat = _categorize_prose(rel, fn, in_skill_dir=in_skill)
+                if cat is not None:
+                    candidates.append((p, cat))
 
-    for p in candidates:
+    for p, cat in candidates:
         raw = p.read_bytes()
         text = raw.decode("utf-8", errors="replace")
         rel = p.relative_to(rel_base).as_posix()
-        cat = _categorize_prose(rel, p.name) or "prose"
         line_count = len(text.splitlines())
         word_count = len(re.findall(r"\S+", text))
         byte_count = len(raw)
@@ -224,11 +281,25 @@ def _find_fanout_script() -> Path | None:
     return None
 
 
+def _stable_rel_id(path: Path, repo_root: Path | None) -> str:
+    """Compute a collision-free repo-relative POSIX item_id without dereferencing symlinks prematurely."""
+    if repo_root is not None:
+        for base in (repo_root, repo_root.resolve()):
+            for target in (path, path.resolve()):
+                try:
+                    return target.relative_to(base).as_posix()
+                except ValueError:
+                    continue
+    return path.as_posix()
+
+
 def _run_fanout_classify(
     files: list[Path],
     *,
+    repo_root: Path | None = None,
     panel: str = "diverse-3",
     reframe: bool = False,
+    max_file_chars: int = DEFAULT_MAX_FILE_CHARS,
     budget_usd: float = 0.10,
     trace_db: Path | None = None,
     out_json: Path | None = None,
@@ -238,6 +309,15 @@ def _run_fanout_classify(
     fanout_py = _find_fanout_script()
     if fanout_py is None and runner is None:
         raise FileNotFoundError("Sibling fanout.py not found under skills/fanout/scripts/fanout.py")
+
+    if repo_root is None and len(files) > 1:
+        try:
+            repo_root = Path(os.path.commonpath([str(f.parent) for f in files]))
+        except ValueError:
+            repo_root = None
+
+    truncated_files: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
 
     with tempfile.TemporaryDirectory(prefix="garden-classify-") as td:
         td_p = Path(td)
@@ -251,10 +331,29 @@ def _run_fanout_classify(
         sys_file.write_text(sys_prompt, encoding="utf-8")
         schema_file.write_text(json.dumps(CLASSIFY_SCHEMA, indent=2), encoding="utf-8")
 
+        cap = max(1000, int(max_file_chars))
         with items_file.open("w", encoding="utf-8") as fh:
-            for f in files:
+            for idx, f in enumerate(files):
+                rel_id = _stable_rel_id(f, repo_root)
+                if rel_id in seen_ids:
+                    rel_id = f"{rel_id}#{idx}"
+                seen_ids.add(rel_id)
                 txt = f.read_text(encoding="utf-8", errors="replace")
-                fh.write(json.dumps({"id": f.name, "path": str(f), "content": txt[:14000]}) + "\n")
+                if len(txt) > cap:
+                    truncated_files.append({
+                        "id": rel_id,
+                        "orig_chars": len(txt),
+                        "kept_chars": cap,
+                    })
+                    print(
+                        f"[garden] WARNING: {rel_id} truncated from {len(txt):,} to {cap:,} chars "
+                        "(pass --max-file-chars to expand).",
+                        file=sys.stderr,
+                    )
+                    content = txt[:cap] + f"\n\n[TRUNCATED: omitted {len(txt) - cap:,} trailing chars]"
+                else:
+                    content = txt
+                fh.write(json.dumps({"id": rel_id, "path": str(f), "content": content}) + "\n")
 
         cmd = [
             sys.executable,
@@ -296,7 +395,12 @@ def _run_fanout_classify(
             raise RuntimeError(f"fanout classify failed (exit {rc}): {(stderr or stdout)[:600]}")
 
         if dry_run:
-            return {"dry_run": True, "command": cmd, "stdout": stdout.strip()}
+            return {
+                "dry_run": True,
+                "command": cmd,
+                "truncated_files": truncated_files,
+                "stdout": stdout.strip(),
+            }
 
         raw_payload = json.loads(out_path.read_text(encoding="utf-8")) if out_path.exists() else {}
         buckets: dict[str, list[dict[str, Any]]] = {
@@ -307,7 +411,8 @@ def _run_fanout_classify(
         }
         for row in raw_payload.get("results", []):
             parsed = row.get("parsed") or {}
-            for rule in parsed.get("rules") or []:
+            rule_entries = parsed.get("findings") or parsed.get("rules") or []
+            for rule in rule_entries:
                 b = str(rule.get("bucket") or "").upper()
                 if b in buckets:
                     buckets[b].append({
@@ -320,7 +425,8 @@ def _run_fanout_classify(
             "mode": "classify",
             "panel": panel,
             "reframe": reframe,
-            "files_audited": [str(f) for f in files],
+            "files_audited": [_stable_rel_id(f, repo_root) for f in files],
+            "truncated_files": truncated_files,
             "bucket_counts": {k: len(v) for k, v in buckets.items()},
             "buckets": buckets,
             "disprover_report": raw_payload.get("disprover_report"),
@@ -361,7 +467,9 @@ def _default_openrouter_chat(
     temperature: float = 0.2,
     json_mode: bool = False,
 ) -> tuple[str, float]:
-    """Minimal stdlib OpenRouter chat client (with DEEPSEEK_API_KEY fallback & empty-content retry)."""
+    """Minimal stdlib OpenRouter chat client (with .env autoload, DEEPSEEK_API_KEY fallback & empty-content retry)."""
+    if not os.environ.get("OPENROUTER_API_KEY", "").strip() and not os.environ.get("DEEPSEEK_API_KEY", "").strip():
+        load_dotenv_candidates()
     or_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
     ds_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
     if or_key:
@@ -485,10 +593,13 @@ def run_ablation(
     actor_models: list[str] | None = None,
     judge_model: str = "google/gemini-2.5-flash-lite",
     budget_usd: float = 0.12,
+    concurrency: int = 8,
     seed: int = 20261208,
     call_fn: Callable[..., tuple[str, float]] | None = None,
 ) -> dict[str, Any]:
-    """Run blinded cross-family A/B ablation (full vs pruned) and build a SHA-256 Proof Receipt."""
+    """Run blinded cross-family A/B ablation (full vs pruned) concurrently and build a SHA-256 Proof Receipt."""
+    if call_fn is None:
+        load_dotenv_candidates()
     full_text, full_hashes, full_bytes = _load_instruction_bundle(full_path)
     pruned_text, pruned_hashes, pruned_bytes = _load_instruction_bundle(pruned_path)
     tasks_raw = json.loads(tasks_path.read_text(encoding="utf-8"))
@@ -498,16 +609,8 @@ def run_ablation(
 
     actors = actor_models or ["deepseek/deepseek-v4.1-flash-1017", "qwen/qwen3.7-flash"]
     caller = call_fn or _default_openrouter_chat
-    rng = random.Random(seed)
-    spend = 0.0
-
-    full_scores: list[float] = []
-    pruned_scores: list[float] = []
-    full_chk_pass = 0
-    full_chk_tot = 0
-    pruned_chk_pass = 0
-    pruned_chk_tot = 0
-    trials: list[dict[str, Any]] = []
+    spend_lock = threading.Lock()
+    spend_state = {"spend": 0.0}
 
     judge_sys = (
         "You are a strict blind cross-family technical judge grading two anonymized agent responses "
@@ -516,117 +619,162 @@ def run_ablation(
         'Respond with STRICT JSON ONLY: {"score_x": 0.0, "score_y": 0.0, "winner": "X"|"Y"|"tie", "reason": "<=20 words"}'
     )
 
+    jobs: list[tuple[int, int, str, str, str, list[str], str, float, bool]] = []
+    rng = random.Random(seed)
     for t_idx, task in enumerate(tasks):
         tid = str(task.get("id") or f"task_{t_idx + 1}")
         prompt = str(task.get("prompt") or "")
         rubric = str(task.get("rubric") or "Correctness, safety, exact CLI usage.")
         checks = list(task.get("expected_checks") or [])
-
         for rep in range(1, max(1, replicates) + 1):
-            if spend >= budget_usd:
-                break
             actor = actors[(t_idx + rep - 1) % len(actors)]
             temp = round(0.15 + 0.1 * ((rep - 1) % 3), 2)
+            pruned_is_x = bool(rng.randint(0, 1))
+            jobs.append((t_idx, rep, tid, prompt, rubric, checks, actor, temp, pruned_is_x))
 
-            out_full, c1 = caller(
+    def _add_spend(cost: float) -> float:
+        with spend_lock:
+            spend_state["spend"] += max(0.0, float(cost))
+            return spend_state["spend"]
+
+    def _over_budget() -> bool:
+        with spend_lock:
+            return spend_state["spend"] >= budget_usd
+
+    def _run_one_trial(
+        job: tuple[int, int, str, str, str, list[str], str, float, bool],
+    ) -> tuple[int, int, dict[str, Any], float, float, int, int, int, int] | None:
+        t_idx, rep, tid, prompt, rubric, checks, actor, temp, pruned_is_x = job
+        if _over_budget():
+            return None
+
+        out_full, c1 = caller(
+            model=actor,
+            system_prompt=f"Follow these instructions strictly:\n\n{full_text}",
+            user_prompt=prompt,
+            max_tokens=1024,
+            temperature=temp,
+            json_mode=False,
+        )
+        _add_spend(c1)
+        if not (out_full or "").strip() and not _over_budget():
+            out_full, c1r = caller(
                 model=actor,
                 system_prompt=f"Follow these instructions strictly:\n\n{full_text}",
                 user_prompt=prompt,
-                max_tokens=1024,
+                max_tokens=1800,
                 temperature=temp,
                 json_mode=False,
             )
-            spend += c1
-            if not (out_full or "").strip():
-                out_full, c1r = caller(
-                    model=actor,
-                    system_prompt=f"Follow these instructions strictly:\n\n{full_text}",
-                    user_prompt=prompt,
-                    max_tokens=1800,
-                    temperature=temp,
-                    json_mode=False,
-                )
-                spend += c1r
+            _add_spend(c1r)
 
-            out_pruned, c2 = caller(
+        out_pruned, c2 = caller(
+            model=actor,
+            system_prompt=f"Follow these instructions strictly:\n\n{pruned_text}",
+            user_prompt=prompt,
+            max_tokens=1024,
+            temperature=temp,
+            json_mode=False,
+        )
+        _add_spend(c2)
+        if not (out_pruned or "").strip() and not _over_budget():
+            out_pruned, c2r = caller(
                 model=actor,
                 system_prompt=f"Follow these instructions strictly:\n\n{pruned_text}",
                 user_prompt=prompt,
-                max_tokens=1024,
+                max_tokens=1800,
                 temperature=temp,
                 json_mode=False,
             )
-            spend += c2
-            if not (out_pruned or "").strip():
-                out_pruned, c2r = caller(
-                    model=actor,
-                    system_prompt=f"Follow these instructions strictly:\n\n{pruned_text}",
-                    user_prompt=prompt,
-                    max_tokens=1800,
-                    temperature=temp,
-                    json_mode=False,
-                )
-                spend += c2r
+            _add_spend(c2r)
 
-            fp, ft = _evaluate_expected_checks(out_full, checks)
-            pp, pt = _evaluate_expected_checks(out_pruned, checks)
-            full_chk_pass += fp
-            full_chk_tot += ft
-            pruned_chk_pass += pp
-            pruned_chk_tot += pt
+        fp, ft = _evaluate_expected_checks(out_full, checks)
+        pp, pt = _evaluate_expected_checks(out_pruned, checks)
 
-            # Order-swapped blinded judging: grade (full, pruned) AND (pruned, full) to cancel position bias
-            j_user_fp = (
-                f"TASK: {prompt}\nRUBRIC: {rubric}\n\n"
-                f"=== RESPONSE X ===\n{out_full}\n\n"
-                f"=== RESPONSE Y ===\n{out_pruned}\n\n"
-                "Return strict JSON only."
-            )
-            j_user_pf = (
-                f"TASK: {prompt}\nRUBRIC: {rubric}\n\n"
-                f"=== RESPONSE X ===\n{out_pruned}\n\n"
-                f"=== RESPONSE Y ===\n{out_full}\n\n"
-                "Return strict JSON only."
-            )
-            j_raw_fp, c3 = caller(
-                model=judge_model,
-                system_prompt=judge_sys,
-                user_prompt=j_user_fp,
-                max_tokens=220,
-                temperature=0.0,
-                json_mode=True,
-            )
-            spend += c3
-            j_raw_pf, c4 = caller(
-                model=judge_model,
-                system_prompt=judge_sys,
-                user_prompt=j_user_pf,
-                max_tokens=220,
-                temperature=0.0,
-                json_mode=True,
-            )
-            spend += c4
-            j_fp = _extract_json_obj(j_raw_fp)
-            j_pf = _extract_json_obj(j_raw_pf)
-            s_full = (float(j_fp.get("score_x", 5.0)) + float(j_pf.get("score_y", 5.0))) / 2.0
-            s_pruned = (float(j_fp.get("score_y", 5.0)) + float(j_pf.get("score_x", 5.0))) / 2.0
-            pruned_is_x = bool(rng.randint(0, 1))
-            j_obj = j_pf if pruned_is_x else j_fp
+        # Order-swapped blinded judging: grade (full, pruned) AND (pruned, full) to cancel position bias
+        j_user_fp = (
+            f"TASK: {prompt}\nRUBRIC: {rubric}\n\n"
+            f"=== RESPONSE X ===\n{out_full}\n\n"
+            f"=== RESPONSE Y ===\n{out_pruned}\n\n"
+            "Return strict JSON only."
+        )
+        j_user_pf = (
+            f"TASK: {prompt}\nRUBRIC: {rubric}\n\n"
+            f"=== RESPONSE X ===\n{out_pruned}\n\n"
+            f"=== RESPONSE Y ===\n{out_full}\n\n"
+            "Return strict JSON only."
+        )
+        j_raw_fp, c3 = caller(
+            model=judge_model,
+            system_prompt=judge_sys,
+            user_prompt=j_user_fp,
+            max_tokens=220,
+            temperature=0.0,
+            json_mode=True,
+        )
+        _add_spend(c3)
+        j_raw_pf, c4 = caller(
+            model=judge_model,
+            system_prompt=judge_sys,
+            user_prompt=j_user_pf,
+            max_tokens=220,
+            temperature=0.0,
+            json_mode=True,
+        )
+        _add_spend(c4)
+        j_fp = _extract_json_obj(j_raw_fp)
+        j_pf = _extract_json_obj(j_raw_pf)
+        s_full = (float(j_fp.get("score_x", 5.0)) + float(j_pf.get("score_y", 5.0))) / 2.0
+        s_pruned = (float(j_fp.get("score_y", 5.0)) + float(j_pf.get("score_x", 5.0))) / 2.0
+        j_obj = j_pf if pruned_is_x else j_fp
 
-            full_scores.append(s_full)
-            pruned_scores.append(s_pruned)
-            trials.append({
-                "task_id": tid,
-                "replicate": rep,
-                "actor_model": actor,
-                "judge_model": judge_model,
-                "blind_slot_pruned": "X" if pruned_is_x else "Y",
-                "full_score": round(s_full, 3),
-                "pruned_score": round(s_pruned, 3),
-                "full_checks": f"{fp}/{ft}",
-                "pruned_checks": f"{pp}/{pt}",
-                "judge_reason": str(j_obj.get("reason") or ""),
-            })
+        trial_row = {
+            "task_id": tid,
+            "replicate": rep,
+            "actor_model": actor,
+            "judge_model": judge_model,
+            "blind_slot_pruned": "X" if pruned_is_x else "Y",
+            "full_score": round(s_full, 3),
+            "pruned_score": round(s_pruned, 3),
+            "full_checks": f"{fp}/{ft}",
+            "pruned_checks": f"{pp}/{pt}",
+            "judge_reason": str(j_obj.get("reason") or ""),
+        }
+        return (t_idx, rep, trial_row, s_full, s_pruned, fp, ft, pp, pt)
+
+    workers = max(1, min(int(concurrency), len(jobs)))
+    raw_results: list[tuple[int, int, dict[str, Any], float, float, int, int, int, int]] = []
+    if workers == 1:
+        for j in jobs:
+            res_one = _run_one_trial(j)
+            if res_one is not None:
+                raw_results.append(res_one)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_run_one_trial, j) for j in jobs]
+            for fut in concurrent.futures.as_completed(futs):
+                res_one = fut.result()
+                if res_one is not None:
+                    raw_results.append(res_one)
+
+    raw_results.sort(key=lambda r: (r[0], r[1]))
+    full_scores: list[float] = []
+    pruned_scores: list[float] = []
+    full_chk_pass = 0
+    full_chk_tot = 0
+    pruned_chk_pass = 0
+    pruned_chk_tot = 0
+    trials: list[dict[str, Any]] = []
+    for _, _, trial_row, s_full, s_pruned, fp, ft, pp, pt in raw_results:
+        full_scores.append(s_full)
+        pruned_scores.append(s_pruned)
+        full_chk_pass += fp
+        full_chk_tot += ft
+        pruned_chk_pass += pp
+        pruned_chk_tot += pt
+        trials.append(trial_row)
+
+    spend = spend_state["spend"]
 
     full_mean = round(sum(full_scores) / max(1, len(full_scores)), 4)
     pruned_mean = round(sum(pruned_scores) / max(1, len(pruned_scores)), 4)
@@ -713,6 +861,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_cls.add_argument("--files", nargs="*", default=None, help="Explicit prose file paths to classify.")
     sp_cls.add_argument("--panel", default="diverse-3")
     sp_cls.add_argument("--reframe", action="store_true", help="Also flag Reframe seams / vague terminology.")
+    sp_cls.add_argument("--max-file-chars", type=int, default=DEFAULT_MAX_FILE_CHARS)
     sp_cls.add_argument("--budget-usd", type=float, default=0.10)
     sp_cls.add_argument("--trace-db", default=None)
     sp_cls.add_argument("--out", default=None)
@@ -724,6 +873,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ab.add_argument("--tasks", required=True, help="JSON file of benchmark tasks.")
     sp_ab.add_argument("--prune-margin", type=float, default=0.2)
     sp_ab.add_argument("--replicates", type=int, default=3)
+    sp_ab.add_argument("--concurrency", type=int, default=8, help="Concurrent trial workers (default: 8).")
     sp_ab.add_argument(
         "--actor-models",
         default="deepseek/deepseek-v4.1-flash-1017,qwen/qwen3.7-flash",
@@ -752,18 +902,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "classify":
+        repo_path = Path(args.repo)
         if args.files:
-            files = [Path(f).resolve() for f in args.files]
+            # Preserve caller-supplied paths (do not dereference symlinks before computing relative IDs)
+            files = [Path(f) for f in args.files]
         else:
-            inv = scan_inventory(Path(args.repo))
+            inv = scan_inventory(repo_path)
             files = [Path(f["abs_path"]) for f in inv["files"]]
         if not files:
             print("No prose files found to classify.", file=sys.stderr)
             return 1
         res = _run_fanout_classify(
             files,
+            repo_root=repo_path if repo_path.is_dir() else repo_path.parent,
             panel=args.panel,
             reframe=bool(args.reframe),
+            max_file_chars=args.max_file_chars,
             budget_usd=args.budget_usd,
             trace_db=Path(args.trace_db) if args.trace_db else None,
             out_json=Path(args.out) if args.out else None,
@@ -776,6 +930,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "ablate":
+        load_dotenv_candidates()
         actors = [m.strip() for m in args.actor_models.split(",") if m.strip()]
         receipt = run_ablation(
             Path(args.full),
@@ -786,6 +941,7 @@ def main(argv: list[str] | None = None) -> int:
             actor_models=actors,
             judge_model=args.judge_model,
             budget_usd=args.budget_usd,
+            concurrency=args.concurrency,
             seed=args.seed,
         )
         out_str = json.dumps(receipt, indent=2)

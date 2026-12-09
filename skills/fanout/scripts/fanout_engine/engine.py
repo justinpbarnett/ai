@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .models import ModelSpec, estimate_call_cost, estimate_tokens
-from .parsing import extract_json, validate_json_schema
+from .parsing import coerce_array_to_schema_object, extract_json, validate_json_schema
 from .traces import TraceStore
 from .transport import AIMDLimiter, CallResult, SpendGuard, aiohttp, execute_llm_call
 
@@ -228,9 +228,10 @@ class SwarmEngine:
         error = res.error
         if res.status == "ok" and (task.expect_json or task.json_schema is not None):
             try:
-                expect_t = dict if (task.json_schema and task.json_schema.get("type") == "object") else None
+                expect_t = (dict, list) if (task.json_schema and task.json_schema.get("type") == "object") else None
                 parsed = extract_json(res.raw_output, expect_type=expect_t)
                 if task.json_schema:
+                    parsed = coerce_array_to_schema_object(parsed, task.json_schema)
                     schema_errs = validate_json_schema(parsed, task.json_schema)
                     if schema_errs:
                         parse_ok = False

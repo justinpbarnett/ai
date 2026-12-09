@@ -242,6 +242,43 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def message_mirror_path(msg_id: int, *, db_path: Path | None = None) -> Path:
+    """Plain-text Markdown mirror path (`<state_dir>/messages/<id>.md`) for direct 1ms `read_file` access."""
+    base = (Path(db_path) if db_path is not None else default_db_path()).parent
+    return base / "messages" / f"{int(msg_id)}.md"
+
+
+def write_message_mirror(msg: dict[str, Any], *, db_path: Path | None = None) -> Path:
+    """Atomically write a plain-text Markdown mirror of an envelope next to `bus.db`."""
+    dest = message_mirror_path(int(msg["id"]), db_path=db_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "---",
+        f"id: {int(msg['id'])}",
+        f"ts: {msg['ts']}",
+        f"from: {msg['from_agent']}",
+        f"to: {msg['to_agent']}",
+        f"task_id: {msg['task_id']}",
+        f"state: {msg['state']}",
+        f"delivery_policy: {msg.get('delivery_policy', 'steer')}",
+        f"reply_to: {msg['reply_to'] if msg.get('reply_to') is not None else ''}",
+        f"needs_decision: {msg.get('needs_decision', '')}",
+        f"artifacts: {json.dumps(msg.get('artifacts') or [])}",
+        "---",
+        "",
+        f"# [{msg['state']}] {msg['from_agent']} -> {msg['to_agent']}: {msg['summary']}",
+        "",
+    ]
+    body = str(msg.get("body") or "").strip()
+    if body:
+        lines.append(body)
+        lines.append("")
+    tmp_path = dest.with_suffix(f".md.tmp.{os.getpid()}")
+    tmp_path.write_text("\n".join(lines), encoding="utf-8")
+    os.replace(tmp_path, dest)
+    return dest
+
+
 def send_message(
     *,
     to_agent: str,
@@ -302,7 +339,10 @@ def send_message(
             msg_id = int(cur.lastrowid or 0)
         row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
         assert row is not None
-        return _row_to_dict(row)
+        out = _row_to_dict(row)
+        mirror = write_message_mirror(out, db_path=db_path)
+        out["mirror_path"] = str(mirror)
+        return out
 
 
 def read_message(
@@ -322,7 +362,12 @@ def read_message(
                 conn.execute("UPDATE messages SET read_at = ? WHERE id = ? AND read_at IS NULL", (now, int(msg_id)))
             row = conn.execute("SELECT * FROM messages WHERE id = ?", (int(msg_id),)).fetchone()
             assert row is not None
-        return _row_to_dict(row)
+        out = _row_to_dict(row)
+        mirror = message_mirror_path(int(out["id"]), db_path=db_path)
+        if not mirror.exists():
+            write_message_mirror(out, db_path=db_path)
+        out["mirror_path"] = str(mirror)
+        return out
 
 
 def list_inbox(

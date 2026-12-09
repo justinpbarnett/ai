@@ -847,3 +847,33 @@ def test_rex_bus_pause_resume_global_and_per_tab_blocks_bridge_deliveries(tmp_pa
     p2 = subprocess.run([sys.executable, str(BUS_SCRIPT), "resume", "all", "--json"], text=True, capture_output=True, env=env, check=True)
     assert json.loads(p2.stdout)["paused"] is False
 
+
+def test_send_and_read_write_plain_text_markdown_mirror(tmp_path: Path) -> None:
+    """Every rex-bus send atomically mirrors `<state_dir>/messages/<id>.md` for direct 1ms read_file access."""
+    bus_mod = _load_script("rex_bus_mirror", BUS_SCRIPT)
+    db_path = tmp_path / "bus.db"
+    env = bus_mod.send_message(
+        to_agent="chief",
+        from_agent="worker-z",
+        state="done",
+        summary="Finished trace audit",
+        body="Full markdown report body line 1\n- finding A",
+        artifacts=["tmp/report.md"],
+        db_path=db_path,
+    )
+    mirror = Path(env["mirror_path"])
+    assert mirror == tmp_path / "messages" / "1.md"
+    assert mirror.exists()
+    content = mirror.read_text(encoding="utf-8")
+    assert "from: worker-z" in content
+    assert "to: chief" in content
+    assert "Finished trace audit" in content
+    assert "Full markdown report body line 1" in content
+
+    # Deleting mirror and calling read_message lazily backfills it
+    mirror.unlink()
+    got = bus_mod.read_message(1, db_path=db_path)
+    assert got is not None
+    assert Path(got["mirror_path"]).exists()
+
+

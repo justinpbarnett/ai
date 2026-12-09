@@ -511,6 +511,19 @@ async def execute_llm_call(
                     )
             elif (
                 status == 404
+                and any(tok in raw.lower() for tok in ("no longer available", "not a valid model", "model not found"))
+            ):
+                # Retired or unknown model slug: fail fast immediately with actionable hint
+                await guard.release(est_cost, failed=True)
+                return CallResult(
+                    status="error",
+                    latency_ms=(time.monotonic() - t0) * 1000.0,
+                    http_status=status,
+                    retries=attempt,
+                    error=f"Model unavailable HTTP 404 ({spec.model}): {raw[:180]} (check `fanout.py --list-presets`)",
+                )
+            elif (
+                status == 404
                 and "provider" in payload
                 and "provider" not in strip_fields
                 and any(tok in raw.lower() for tok in ("no endpoints found", "quantization", "provider routing"))

@@ -249,10 +249,10 @@ async def run_map(
     norm_personas = personas or []
 
     # Auto-inject compact JSON schema contract into static system_prompt when --schema is supplied
-    # (stays inside cached system prefix and prevents models from inventing mismatched keys!)
+    # (preserve exact property insertion order so scalar-first verdict/score keys are never reordered!)
     effective_system = system_prompt
     if json_schema is not None and "REQUIRED JSON SCHEMA" not in effective_system:
-        schema_compact = json.dumps(json_schema, separators=(",", ":"), sort_keys=True)
+        schema_compact = json.dumps(json_schema, separators=(",", ":"))
         schema_note = (
             "\n\n=== REQUIRED JSON SCHEMA ===\n"
             "Return STRICT JSON ONLY matching this exact schema (put scalar keys like verdict/score FIRST; "

@@ -256,3 +256,29 @@ def check_schema_scalar_first(schema: dict[str, Any]) -> list[str]:
                 "move scalar verdicts/scores first so truncation cannot drop them"
             )
     return warnings
+
+
+def coerce_array_to_schema_object(parsed: Any, schema: dict[str, Any] | None) -> Any:
+    """Wrap a bare JSON array `[...]` into `{array_key: [...]}` if schema expects an object wrapping that array.
+
+    Recovers clean model outputs (e.g., Gemini Flash-Lite emitting a top-level list of findings)
+    ONLY when wrapping satisfies the schema with zero validation errors.
+    """
+    if not isinstance(parsed, list) or not isinstance(schema, dict) or schema.get("type") != "object":
+        return parsed
+    props = schema.get("properties")
+    if not isinstance(props, dict):
+        return parsed
+    array_keys = [
+        k for k, sub in props.items()
+        if isinstance(sub, dict) and sub.get("type") == "array"
+    ]
+    if not array_keys:
+        return parsed
+    preferred = [k for k in ("findings", "items", "claims", "rules", "evidence", "results") if k in array_keys]
+    candidates = preferred if preferred else (array_keys if len(array_keys) == 1 else [])
+    for key in candidates:
+        wrapped = {key: parsed}
+        if not validate_json_schema(wrapped, schema):
+            return wrapped
+    return parsed

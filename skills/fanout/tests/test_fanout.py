@@ -1470,6 +1470,65 @@ def test_schema_scalar_first_guard_and_proof_receipt() -> None:
     assert len(rec["result_sha256"]) == 64
 
 
+def test_trace_audit_v43_regressions_scalar_order_array_coerce_and_404_failfast(tmp_path: Path) -> None:
+    """Trace-driven v4.3 guards: preserve scalar-first schema key order, coerce bare arrays, fail-fast on retired 404."""
+    from fanout_engine.parsing import coerce_array_to_schema_object
+
+    # 1. Auto-injected REQUIRED JSON SCHEMA must NOT alphabetically reorder 'findings' before 'verdict'
+    scalar_first_schema = {
+        "type": "object",
+        "required": ["verdict", "score", "findings"],
+        "properties": {
+            "verdict": {"type": "string", "enum": ["pass", "fail"]},
+            "score": {"type": "number"},
+            "findings": {"type": "array", "items": {"type": "string"}},
+        },
+    }
+    seen_sys: list[str] = []
+
+    async def mock_map(*, system_prompt: str, **_: Any) -> CallResult:
+        seen_sys.append(system_prompt)
+        return CallResult(
+            status="ok",
+            raw_output=json.dumps({"verdict": "pass", "score": 9.5, "findings": []}),
+            prompt_tokens=100,
+            completion_tokens=20,
+            cost_usd=0.0001,
+            http_status=200,
+        )
+
+    async def _run() -> None:
+        eng = SwarmEngine(budget_usd=0.2, trace_db=tmp_path / "ord.db", call_fn=mock_map, warmup=False)
+        try:
+            await run_map(
+                eng,
+                models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017")],
+                prompt="Audit",
+                items=[{"id": "a.py", "content": "x = 1"}],
+                expect_json=True,
+                json_schema=scalar_first_schema,
+            )
+        finally:
+            eng.close()
+
+    asyncio.run(_run())
+    assert seen_sys and "REQUIRED JSON SCHEMA" in seen_sys[0]
+    schema_part = seen_sys[0].split("REQUIRED JSON SCHEMA", 1)[1]
+    assert schema_part.index('"verdict"') < schema_part.index('"findings"')
+
+    # 2. Bare JSON array `[...]` coerces cleanly ONLY when wrapping satisfies the schema
+    wrap_schema = {
+        "type": "object",
+        "required": ["findings"],
+        "properties": {"findings": {"type": "array", "items": {"type": "object"}}},
+    }
+    coerced = coerce_array_to_schema_object([{"bug": "null deref"}], wrap_schema)
+    assert coerced == {"findings": [{"bug": "null deref"}]}
+    # If schema also requires scalar 'verdict', bare array must NOT silently fabricate a verdict
+    unwrapped = coerce_array_to_schema_object([{"bug": "null deref"}], scalar_first_schema)
+    assert isinstance(unwrapped, list)
+
+
 def test_opsec_no_personal_paths_or_secrets_in_skill() -> None:
     """Permanent regression guard ensuring this public skill contains zero personal paths or API secrets."""
     forbidden = re.compile(

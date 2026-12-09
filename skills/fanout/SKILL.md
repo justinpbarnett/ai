@@ -88,7 +88,25 @@ uv run <skill-dir>/scripts/fanout.py research \
 
 **Done when:** `--report-md` contains clickable `[S#]` citations, verified consensus vs single-family outlier findings, disputed/weakly-supported claims, and explicit evidence gaps / quarantined claims.
 
-## 6. `trace-audit` & Crash-Safe Resume
+## 6. Single-Dimension Scorers & Observer Ratchet
+
+Grade PR test diffs or agent run traces on one crisp dimension (`examples/scorers/redundant_tests.md`, `efficiency.md`, `procedure_compliance.md`) with Stage-2 cross-family disproving, then funnel ONLY confirmed findings into evidence-cited ratchet proposals gated by hard deterministic checks (`pytest`/`ruff`):
+
+```bash
+uv run <skill-dir>/scripts/fanout.py map \
+  --glob "tests/test_*.py" --system-file <skill-dir>/examples/scorers/redundant_tests.md \
+  --prompt "Score this test file strictly on real defect-detection value." \
+  --panel diverse-3 --all-models-per-item --disprove-model auto --or-preset speed_fp8 \
+  --json --schema <skill-dir>/examples/scorers/scorer_schema.json \
+  --budget-usd 0.10 --trace-db tmp/score.db --out tmp/score.json
+
+python3 <skill-dir>/examples/observer_ratchet.py tmp/score.json \
+  --gate-cmd "pytest -q && ruff check" --out-md tmp/ratchet.md
+```
+
+**Done when:** `tmp/ratchet.md` lists only Stage-2 confirmed proposals (zero refuted false positives) and `--gate-cmd` passes before any automated or human follow-up edit.
+
+## 7. `trace-audit` & Crash-Safe Resume
 
 Inspect any SQLite WAL trace DB for per-model cache hit %, p50/p95 latency, accurate HTTP-completed JSON parse %, truncation count (`finish_reason == length`), retry rate, routed upstream providers, cost breakdown, and inter-model disagreement:
 

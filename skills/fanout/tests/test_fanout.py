@@ -1014,6 +1014,102 @@ def test_research_mode_html_citation_quarantine_and_cross_family_audit(tmp_path:
     assert "`[S1]`" in md_body
 
 
+def test_single_dimension_scorers_and_observer_ratchet(tmp_path: Path) -> None:
+    """Verify all curated single-dimension scorer templates, shared schema, and observer ratchet gating."""
+    import importlib.util
+
+    scorers_dir = SKILL_DIR / "examples" / "scorers"
+    schema_path = scorers_dir / "scorer_schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    assert schema["required"][:2] == ["verdict", "score"]
+
+    for name in ("redundant_tests.md", "efficiency.md", "procedure_compliance.md"):
+        rubric_text = (scorers_dir / name).read_text(encoding="utf-8")
+        assert len(rubric_text) >= 2800, f"{name} should be rich enough for reliable KV prefix caching"
+        assert "STRICT JSON OUTPUT CONTRACT" in rubric_text
+        assert "EXPLICIT EXEMPTIONS" in rubric_text
+
+    sample_out = json.dumps(
+        {
+            "verdict": "warn",
+            "score": 7.5,
+            "dimension": "redundant_tests",
+            "rationale": "Most tests pin real contracts, but test_const_copy only restates a static literal.",
+            "exemptions_respected": ["test_budget_cap: COLLABORATOR_INVARIANT"],
+            "findings": [
+                {
+                    "location": "test_const_copy",
+                    "severity": "medium",
+                    "category": "RESTATED_LITERAL",
+                    "title": "Asserts static timeout literal without exercising consumer",
+                    "mechanism": "Checks DEFAULT_TIMEOUT == 30 directly without invoking timeout logic.",
+                    "fix": "Assert timeout propagation into client call instead.",
+                }
+            ],
+        }
+    )
+    parsed = extract_json(sample_out, expect_type=dict)
+    assert validate_json_schema(parsed, schema) == []
+
+    # Load observer_ratchet.py and verify it excludes refuted FPs and enforces --gate-cmd
+    ratchet_path = SKILL_DIR / "examples" / "observer_ratchet.py"
+    spec = importlib.util.spec_from_file_location("observer_ratchet", ratchet_path)
+    assert spec is not None and spec.loader is not None
+    ratchet = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ratchet)
+
+    score_payload = {
+        "results": [{"item_id": "tests/test_a.py", "model_family": "deepseek", "parsed": parsed}],
+        "disprover_report": {
+            "confirmed_count": 1,
+            "refuted_count": 2,
+            "uncertain_count": 1,
+            "confirmed_findings": [
+                {
+                    "item_id": "tests/test_a.py",
+                    "location": "test_const_copy",
+                    "summary": "[medium] (test_const_copy) Asserts static literal",
+                    "revised_severity": "medium",
+                    "stage1_kind": "consensus",
+                    "families": ["deepseek", "qwen"],
+                    "disprover_verdict": "confirmed",
+                    "disprover_evidence": "Confirmed: test only checks DEFAULT_TIMEOUT == 30.",
+                }
+            ],
+            "refuted_false_positives": [
+                {
+                    "item_id": "tests/test_a.py",
+                    "location": "test_budget_cap",
+                    "summary": "False positive on collaborator invariant",
+                    "revised_severity": "none",
+                    "disprover_verdict": "refuted",
+                }
+            ],
+            "uncertain_findings": [],
+        },
+    }
+
+    # Passing hard gate -> status 'ready', 1 confirmed proposal, 2 refuted FPs excluded
+    gate_ok = ratchet.run_hard_gate("python3 -c 'import sys; sys.exit(0)'")
+    rep_ok = ratchet.build_ratchet_proposals([score_payload], gate_result=gate_ok)
+    assert rep_ok["ratchet_status"] == "ready"
+    assert len(rep_ok["proposals"]) == 1
+    assert rep_ok["proposals"][0]["location"] == "test_const_copy"
+    assert rep_ok["refuted_false_positives_excluded"] == 2
+    md = ratchet.render_ratchet_markdown(rep_ok)
+    assert "test_const_copy" in md
+    assert "test_budget_cap" not in md
+
+    # Failing hard gate -> status 'blocked_by_hard_gate'
+    gate_fail = ratchet.run_hard_gate("python3 -c 'import sys; sys.exit(1)'")
+    rep_fail = ratchet.build_ratchet_proposals([score_payload], gate_result=gate_fail)
+    assert rep_fail["ratchet_status"] == "blocked_by_hard_gate"
+
+    # Missing disprover_report must raise so unverified findings never enter the ratchet
+    with pytest.raises(ValueError, match="disprover_report"):
+        ratchet.build_ratchet_proposals([{"results": []}])
+
+
 def test_opsec_no_personal_paths_or_secrets_in_skill() -> None:
     """Permanent regression guard ensuring this public skill contains zero personal paths or API secrets."""
     forbidden = re.compile(

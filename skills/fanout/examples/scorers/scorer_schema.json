@@ -1,0 +1,42 @@
+{
+  "type": "object",
+  "required": ["verdict", "score", "dimension", "rationale", "findings"],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["pass", "warn", "fail"]
+    },
+    "score": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 10
+    },
+    "dimension": {
+      "type": "string"
+    },
+    "rationale": {
+      "type": "string"
+    },
+    "exemptions_respected": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["location", "severity", "category", "title", "mechanism", "fix"],
+        "properties": {
+          "location": {"type": "string"},
+          "severity": {"type": "string", "enum": ["high", "medium", "low"]},
+          "category": {"type": "string"},
+          "title": {"type": "string"},
+          "mechanism": {"type": "string"},
+          "fix": {"type": "string"}
+        }
+      }
+    }
+  }
+}

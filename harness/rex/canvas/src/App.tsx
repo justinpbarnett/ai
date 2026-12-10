@@ -922,7 +922,12 @@ export function RexCanvasApp({
             {node.children.map((child, idx) => {
               const weight = child.type === "column" ? (child.flex ?? 1) : 1;
               const grow = child.type === "column" ? (child.flex ?? 1) : child.type === "kpi" || child.type === "card" || child.type === "table" ? 1 : 0;
-              const basis = child.type === "kpi" ? 14 : undefined;
+              const basis =
+                child.type === "kpi"
+                  ? 14
+                  : child.type === "column" || child.type === "card" || child.type === "table"
+                    ? 0
+                    : undefined;
               const minW = child.type === "kpi" ? 14 : child.type === "button" ? undefined : 0;
               const shrink = child.type === "button" ? 1 : child.type === "kpi" ? 0 : 1;
               const childWidth = allButtons
@@ -1159,7 +1164,7 @@ export function RexCanvasApp({
               formatCompactFilePath(activeFile.path, Math.max(12, innerWidth - 16)),
               node.show_line_numbers !== false,
               innerWidth,
-              isNarrow
+              true
             )}
           </box>
         );

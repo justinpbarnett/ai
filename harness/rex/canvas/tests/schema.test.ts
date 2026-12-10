@@ -152,4 +152,55 @@ describe("schema validation", () => {
     });
     expect(badUrl.ok).toBe(false);
   });
+
+  test("validates diff_files nodes, filter_file on diff, and hide_narrow on table columns", () => {
+    const okSpec = validateSpec({
+      title: "PR Diff Review",
+      initial_form: { selected_file: "src/a.ts" },
+      body: [
+        {
+          type: "table",
+          id: "files",
+          columns: [
+            { key: "op", label: "Op", width: 4, hide_narrow: true },
+            { key: "path", label: "File" },
+          ],
+          rows: [{ op: "MOD", path: "src/a.ts" }],
+        },
+        {
+          type: "diff_files",
+          id: "pr_diff",
+          title: "Files",
+          bind_form: "selected_file",
+          files: [
+            { path: "src/a.ts", diff: "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-old\n+new\n", added: 1, removed: 1 },
+            { path: "src/b.ts", diff: "--- a/src/b.ts\n+++ b/src/b.ts\n@@ -2 +2 @@\n-foo\n+bar\n" },
+          ],
+        },
+        {
+          type: "diff",
+          diff: "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-a\n+b\n",
+          filter_file: "{{form.selected_file}}",
+        },
+      ],
+    });
+    expect(okSpec.ok).toBe(true);
+
+    const emptyDiffFiles = validateSpec({
+      title: "Invalid diff_files",
+      body: [{ type: "diff_files", title: "Empty" }],
+    });
+    expect(emptyDiffFiles.ok).toBe(false);
+
+    const evilDiffFileKey = validateSpec({
+      title: "Forbidden key in diff_files",
+      body: [
+        {
+          type: "diff_files",
+          files: [{ path: "x.ts", diff: "@@ -1 +1 @@\n+x\n", eval: "1+1" }],
+        },
+      ],
+    });
+    expect(evilDiffFileKey.ok).toBe(false);
+  });
 });

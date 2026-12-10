@@ -1181,7 +1181,7 @@ def test_opsec_hygiene_in_public_files() -> None:
         p
         for p in REX_DIR.rglob("*")
         if p.is_file()
-        and not ({"__pycache__", "node_modules"} & set(p.parts))
+        and not ({"__pycache__", "node_modules", ".ruff_cache", ".pytest_cache", ".git", "dist"} & set(p.parts))
         and p != Path(__file__).resolve()
     ]
     targets.append(CHIEF_MD)

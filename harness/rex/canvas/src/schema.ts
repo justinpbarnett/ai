@@ -37,11 +37,21 @@ export interface TableColumnSpec {
   label: string;
   width?: number;
   align?: "left" | "right";
+  hide_narrow?: boolean;
 }
 
 export interface SelectOptionSpec {
   label: string;
   value: string;
+}
+
+export interface DiffFileSpec {
+  path: string;
+  diff: string;
+  status?: string;
+  added?: number;
+  removed?: number;
+  filetype?: string;
 }
 
 export type RexNode =
@@ -66,6 +76,16 @@ export type RexNode =
       filetype?: string;
       view?: "unified" | "split";
       show_line_numbers?: boolean;
+      filter_file?: string;
+    }
+  | {
+      type: "diff_files";
+      id?: string;
+      title?: string;
+      diff?: string;
+      files?: DiffFileSpec[];
+      show_line_numbers?: boolean;
+      bind_form?: string;
     }
   | {
       type: "table";
@@ -447,6 +467,9 @@ function validateNode(raw: unknown, path: string, errors: string[]): RexNode | n
       if (raw.show_line_numbers !== undefined && typeof raw.show_line_numbers !== "boolean") {
         errors.push(`${path}.show_line_numbers: must be a boolean`);
       }
+      if (raw.filter_file !== undefined && typeof raw.filter_file !== "string") {
+        errors.push(`${path}.filter_file: must be a string`);
+      }
       return {
         type: "diff",
         diff: typeof diffText === "string" ? diffText : "",
@@ -454,6 +477,86 @@ function validateNode(raw: unknown, path: string, errors: string[]): RexNode | n
         filetype: typeof raw.filetype === "string" ? raw.filetype : undefined,
         view: raw.view === "split" ? "split" : "unified",
         show_line_numbers: typeof raw.show_line_numbers === "boolean" ? raw.show_line_numbers : true,
+        filter_file: typeof raw.filter_file === "string" ? raw.filter_file : undefined,
+      };
+    }
+
+    case "diff_files": {
+      if (raw.id !== undefined && (typeof raw.id !== "string" || !SAFE_IDENT_RE.test(raw.id))) {
+        errors.push(`${path}.id: must be a safe non-empty identifier [A-Za-z0-9_-]+`);
+      }
+      if (raw.title !== undefined && typeof raw.title !== "string") {
+        errors.push(`${path}.title: must be a string`);
+      }
+      if (raw.show_line_numbers !== undefined && typeof raw.show_line_numbers !== "boolean") {
+        errors.push(`${path}.show_line_numbers: must be a boolean`);
+      }
+      if (raw.bind_form !== undefined && (typeof raw.bind_form !== "string" || !SAFE_IDENT_RE.test(raw.bind_form))) {
+        errors.push(`${path}.bind_form: must be a safe non-empty identifier [A-Za-z0-9_-]+`);
+      }
+      const hasRawDiff = raw.diff !== undefined;
+      if (hasRawDiff && (typeof raw.diff !== "string" || !raw.diff.trim())) {
+        errors.push(`${path}.diff: must be a non-empty unified diff string`);
+      }
+      let files: DiffFileSpec[] | undefined;
+      if (raw.files !== undefined) {
+        if (!Array.isArray(raw.files) || raw.files.length === 0) {
+          errors.push(`${path}.files: must be a non-empty array`);
+        } else {
+          files = [];
+          raw.files.forEach((f, idx) => {
+            const fPath = `${path}.files[${idx}]`;
+            if (!isPlainObject(f)) {
+              errors.push(`${fPath}: entry must be an object`);
+              return;
+            }
+            checkForbiddenKeys(f, fPath, errors);
+            if (typeof f.path !== "string" || !f.path.trim()) {
+              errors.push(`${fPath}.path: must be a non-empty string`);
+            }
+            if (typeof f.diff !== "string") {
+              errors.push(`${fPath}.diff: must be a string`);
+            }
+            if (f.status !== undefined && typeof f.status !== "string") {
+              errors.push(`${fPath}.status: must be a string`);
+            }
+            if (f.filetype !== undefined && typeof f.filetype !== "string") {
+              errors.push(`${fPath}.filetype: must be a string`);
+            }
+            const added =
+              f.added !== undefined
+                ? typeof f.added === "number" && Number.isInteger(f.added) && f.added >= 0
+                  ? f.added
+                  : (errors.push(`${fPath}.added: must be a non-negative integer`), undefined)
+                : undefined;
+            const removed =
+              f.removed !== undefined
+                ? typeof f.removed === "number" && Number.isInteger(f.removed) && f.removed >= 0
+                  ? f.removed
+                  : (errors.push(`${fPath}.removed: must be a non-negative integer`), undefined)
+                : undefined;
+            files!.push({
+              path: typeof f.path === "string" ? f.path : "",
+              diff: typeof f.diff === "string" ? f.diff : "",
+              status: typeof f.status === "string" ? f.status : undefined,
+              added,
+              removed,
+              filetype: typeof f.filetype === "string" ? f.filetype : undefined,
+            });
+          });
+        }
+      }
+      if (!hasRawDiff && (!files || files.length === 0)) {
+        errors.push(`${path}: diff_files requires 'diff' or non-empty 'files'`);
+      }
+      return {
+        type: "diff_files",
+        id: typeof raw.id === "string" ? raw.id : "diff_files",
+        title: typeof raw.title === "string" ? raw.title : undefined,
+        diff: typeof raw.diff === "string" ? raw.diff : undefined,
+        files,
+        show_line_numbers: typeof raw.show_line_numbers === "boolean" ? raw.show_line_numbers : true,
+        bind_form: typeof raw.bind_form === "string" ? raw.bind_form : undefined,
       };
     }
 
@@ -485,11 +588,18 @@ function validateNode(raw: unknown, path: string, errors: string[]): RexNode | n
                 ? col.align
                 : (errors.push(`${path}.columns[${idx}].align: must be 'left' or 'right'`), undefined)
               : undefined;
+          const hideNarrow =
+            col.hide_narrow !== undefined
+              ? typeof col.hide_narrow === "boolean"
+                ? col.hide_narrow
+                : (errors.push(`${path}.columns[${idx}].hide_narrow: must be a boolean`), undefined)
+              : undefined;
           columns.push({
             key: col.key,
             label: typeof col.label === "string" && col.label ? col.label : col.key,
             width,
             align,
+            hide_narrow: hideNarrow,
           });
         } else {
           errors.push(`${path}.columns[${idx}]: must be a non-empty string or { key, label? }`);

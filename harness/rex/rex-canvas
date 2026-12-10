@@ -16,6 +16,11 @@ from pathlib import Path
 from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import rex_canvas_views as canvas_views  # noqa: E402
+
 CANVAS_DIR = SCRIPT_DIR / "canvas"
 INDEX_ENTRY = CANVAS_DIR / "src" / "index.tsx"
 VALIDATE_ENTRY = CANVAS_DIR / "src" / "validate.ts"
@@ -266,67 +271,94 @@ def cmd_update(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_open(args: argparse.Namespace) -> int:
-    if args.ratio < 1 or args.ratio > 99:
-        print("Error: --ratio must be between 1 and 99.", file=sys.stderr)
-        return 2
+def _find_chief_block_id() -> tuple[str | None, str | None]:
+    rex = _rex_bin()
+    chief_win = os.environ.get("REX_CHIEF_WINDOW", "chief").strip() or "chief"
+    with contextlib.suppress(Exception):
+        sessions = _run_json([rex, "ls", "--json"]).get("sessions") or []
+        for sess in sessions:
+            sid = str(sess.get("session_id") or "")
+            if not sid:
+                continue
+            view = _run_json([rex, "session", "inspect", sid, "--json"])
+            for win in view.get("windows") or []:
+                if str(win.get("label") or "") != chief_win:
+                    continue
+                for layer in win.get("layers") or []:
+                    for blk in layer.get("blocks") or []:
+                        bid = str(blk.get("block_id") or "")
+                        if bid and str(blk.get("label") or "") != DEFAULT_LABEL:
+                            return bid, sid
+    return None, None
 
-    dest = default_spec_path(args.name)
-    if args.spec is not None:
-        try:
-            raw_text = _read_spec_input(args.spec)
-        except (OSError, ValueError) as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return 1
+
+def _open_spec_payload(
+    raw_text: str | None,
+    *,
+    name: str,
+    label: str,
+    ratio: int,
+    beside: str | None,
+    float_pane: bool,
+) -> tuple[int, dict[str, Any] | None, list[str]]:
+    if ratio < 1 or ratio > 99:
+        return 2, None, ["--ratio must be between 1 and 99."]
+
+    dest = default_spec_path(name)
+    if raw_text is not None:
         res = validate_spec_text(raw_text)
         if not res.get("ok"):
-            for err in res.get("errors") or ["Invalid canvas spec"]:
-                print(f"Error: {err}", file=sys.stderr)
-            return 1
+            return 1, None, list(res.get("errors") or ["Invalid canvas spec"])
         atomic_write_text(dest, json.dumps(json.loads(raw_text), indent=2) + "\n")
     elif dest.is_file():
         res = validate_spec_text(dest.read_text(encoding="utf-8"))
         if not res.get("ok"):
-            for err in res.get("errors") or ["Invalid existing spec"]:
-                print(f"Error: {err}", file=sys.stderr)
-            return 1
+            return 1, None, list(res.get("errors") or ["Invalid existing spec"])
     else:
-        starter = _default_starter_spec(args.name)
+        starter = _default_starter_spec(name)
         res = validate_spec_text(starter)
         atomic_write_text(dest, starter)
 
-    beside = args.beside or os.environ.get("REX_BLOCK", "").strip() or None
-    target_session = _resolve_beside_session(beside)
+    anchor = beside or os.environ.get("REX_BLOCK", "").strip() or None
+    target_session = _resolve_beside_session(anchor)
 
-    existing = [b for b in _find_blocks_by_label(args.label, session_id=target_session) if b.get("alive")]
+    existing = [b for b in _find_blocks_by_label(label, session_id=target_session) if b.get("alive")]
     if existing:
         blk = existing[0]
-        payload = {
-            "ok": True,
-            "action": "reused",
-            "block_id": blk["block_id"],
-            "window_id": blk["window_id"],
-            "session_id": blk["session_id"],
-            "label": args.label,
-            "spec_path": str(dest),
-            "title": res.get("title"),
-        }
-        print(json.dumps(payload, indent=2))
-        return 0
+        return (
+            0,
+            {
+                "ok": True,
+                "action": "reused",
+                "block_id": blk["block_id"],
+                "window_id": blk["window_id"],
+                "session_id": blk["session_id"],
+                "label": label,
+                "spec_path": str(dest),
+                "title": res.get("title"),
+            },
+            [],
+        )
+
+    if not anchor:
+        chief_bid, chief_sid = _find_chief_block_id()
+        if chief_bid:
+            anchor = chief_bid
+            target_session = target_session or chief_sid
 
     rex = _rex_bin()
     bun = _bun_bin()
     split_cmd = [rex, "split"]
     if target_session:
         split_cmd += ["-s", target_session]
-    if beside:
-        split_cmd += ["-b", beside]
+    if anchor:
+        split_cmd += ["-b", anchor]
     split_cmd += [
         "--split=right",
         "--ratio",
-        str(args.ratio),
+        str(ratio),
         "--label",
-        args.label,
+        label,
         "--focus=false",
         "--shell=none",
         "-c",
@@ -362,7 +394,7 @@ def cmd_open(args: argparse.Namespace) -> int:
             win_id = win_id or (inspected.get("block") or {}).get("window_id")
 
     layer_id: str | None = None
-    if args.float and sess_id:
+    if float_pane and sess_id:
         float_res = _run_json(
             [
                 rex,
@@ -376,21 +408,122 @@ def cmd_open(args: argparse.Namespace) -> int:
         )
         layer_id = float_res.get("layer_id")
 
-    payload = {
+    payload: dict[str, Any] = {
         "ok": True,
         "action": "opened",
         "block_id": block_id,
         "window_id": win_id,
         "session_id": sess_id,
-        "label": args.label,
+        "label": label,
         "spec_path": str(dest),
         "title": res.get("title"),
-        "floated": bool(args.float),
+        "floated": bool(float_pane),
     }
     if layer_id:
         payload["layer_id"] = layer_id
+    return 0, payload, []
+
+
+def cmd_open(args: argparse.Namespace) -> int:
+    raw_text: str | None = None
+    if args.spec is not None:
+        try:
+            raw_text = _read_spec_input(args.spec)
+        except (OSError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+    rc, payload, errors = _open_spec_payload(
+        raw_text,
+        name=args.name,
+        label=args.label,
+        ratio=args.ratio,
+        beside=args.beside,
+        float_pane=bool(args.float),
+    )
+    if rc != 0:
+        for err in errors:
+            print(f"Error: {err}", file=sys.stderr)
+        return rc
     print(json.dumps(payload, indent=2))
     return 0
+
+
+def _emit_generated_spec(spec: dict[str, Any], args: argparse.Namespace) -> int:
+    raw_text = json.dumps(spec, indent=2) + "\n"
+    res = validate_spec_text(raw_text)
+    if not res.get("ok"):
+        for err in res.get("errors") or ["Generated spec failed validation"]:
+            print(f"Error: {err}", file=sys.stderr)
+        return 1
+
+    if args.out:
+        out_path = Path(args.out).expanduser()
+        atomic_write_text(out_path, raw_text)
+
+    if args.open:
+        rc, payload, errors = _open_spec_payload(
+            raw_text,
+            name=args.name,
+            label=args.label,
+            ratio=args.ratio,
+            beside=args.beside,
+            float_pane=bool(args.float),
+        )
+        if rc != 0:
+            for err in errors:
+                print(f"Error: {err}", file=sys.stderr)
+            return rc
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if args.update:
+        dest = default_spec_path(args.name)
+        atomic_write_text(dest, raw_text)
+        out = {"ok": True, "action": "updated", "spec_path": str(dest), "title": res.get("title")}
+        print(json.dumps(out, indent=2))
+        return 0
+
+    if args.out:
+        out_path = Path(args.out).expanduser()
+        if args.json:
+            print(json.dumps({"ok": True, "action": "written", "spec_path": str(out_path), "title": res.get("title")}, indent=2))
+        else:
+            print(f"Wrote {out_path} ({res.get('title')})")
+        return 0
+
+    sys.stdout.write(raw_text)
+    return 0
+
+
+def cmd_pr(args: argparse.Namespace) -> int:
+    data = canvas_views.load_pr_data(
+        args.target,
+        repo_dir=args.repo_dir,
+        contrib_dir=args.contrib,
+        base=args.base,
+    )
+    return _emit_generated_spec(canvas_views.build_pr_spec(data), args)
+
+
+def cmd_approve(args: argparse.Namespace) -> int:
+    raw = canvas_views.load_json_input_arg(args.input, sys.stdin.isatty(), sys.stdin.read)
+    return _emit_generated_spec(canvas_views.build_approve_spec(raw), args)
+
+
+def cmd_fleet(args: argparse.Namespace) -> int:
+    data = canvas_views.load_fleet_data(SCRIPT_DIR, host=args.host)
+    return _emit_generated_spec(canvas_views.build_fleet_spec(data), args)
+
+
+def cmd_decide(args: argparse.Namespace) -> int:
+    raw = canvas_views.load_json_input_arg(args.input, sys.stdin.isatty(), sys.stdin.read)
+    return _emit_generated_spec(canvas_views.build_decide_spec(raw), args)
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    raw = canvas_views.load_json_input_arg(args.input, sys.stdin.isatty(), sys.stdin.read)
+    return _emit_generated_spec(canvas_views.build_audit_spec(raw), args)
 
 
 def cmd_close(args: argparse.Namespace) -> int:
@@ -408,6 +541,18 @@ def cmd_close(args: argparse.Namespace) -> int:
     else:
         print(f"No live blocks found with label '{args.label}'.")
     return 0
+
+
+def _add_output_flags(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--open", action="store_true", help="Open or hot-reload the docked canvas pane.")
+    p.add_argument("--update", action="store_true", help="Atomically write to the live canvas state spec.")
+    p.add_argument("--out", "-o", help="Write generated JSON spec to FILE.")
+    p.add_argument("--beside", help="Anchor block ID to split beside (defaults to $REX_BLOCK).")
+    p.add_argument("--ratio", type=int, default=DEFAULT_RATIO, help=f"Right split width %% (default: {DEFAULT_RATIO}).")
+    p.add_argument("--label", default=DEFAULT_LABEL, help=f"Rex block label (default: {DEFAULT_LABEL}).")
+    p.add_argument("--name", default=DEFAULT_NAME, help=f"Canvas state spec name (default: {DEFAULT_NAME}).")
+    p.add_argument("--float", action="store_true", help="Float newly opened canvas pane.")
+    p.add_argument("--json", action="store_true", help="Emit JSON metadata when writing --out.")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -440,6 +585,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_close.add_argument("--session", help="Optional Rex session ID filter.")
     p_close.add_argument("--json", action="store_true", help="Emit JSON output.")
 
+    p_pr = sub.add_parser("pr", help="Render a PR review canvas from GH PR, local repo, or /contribute dir.")
+    p_pr.add_argument("target", nargs="?", help="owner/repo#N, GitHub PR URL, or local directory.")
+    p_pr.add_argument("--dir", dest="repo_dir", help="Local git repository path.")
+    p_pr.add_argument("--contrib", help="Path to a /contribute workdir (fix.diff + draft.md + contrib_receipt.json).")
+    p_pr.add_argument("--base", help="Base branch for local --dir git diff.")
+    _add_output_flags(p_pr)
+
+    p_approve = sub.add_parser("approve", help="Render a batch sign-off deck from JSON items.")
+    p_approve.add_argument("--input", "-i", default="-", help="Input JSON path or '-' for stdin.")
+    _add_output_flags(p_approve)
+
+    p_fleet = sub.add_parser("fleet", help="Render live watchtower from rex-spawn-track and rex-bus.")
+    p_fleet.add_argument("--host", help="Optional Rex host label filter.")
+    _add_output_flags(p_fleet)
+
+    p_decide = sub.add_parser("decide", help="Render an interactive decision matrix with safe calc KPIs.")
+    p_decide.add_argument("--input", "-i", default="-", help="Input JSON path or '-' for stdin.")
+    _add_output_flags(p_decide)
+
+    p_audit = sub.add_parser("audit", help="Render a severity-sorted security/fuzz findings triage panel.")
+    p_audit.add_argument("--input", "-i", default="-", help="Input JSON path or '-' for stdin.")
+    _add_output_flags(p_audit)
+
     return parser
 
 
@@ -455,6 +623,16 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_open(args)
         if args.cmd == "close":
             return cmd_close(args)
+        if args.cmd == "pr":
+            return cmd_pr(args)
+        if args.cmd == "approve":
+            return cmd_approve(args)
+        if args.cmd == "fleet":
+            return cmd_fleet(args)
+        if args.cmd == "decide":
+            return cmd_decide(args)
+        if args.cmd == "audit":
+            return cmd_audit(args)
     except (RuntimeError, ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

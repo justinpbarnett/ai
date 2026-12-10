@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import json
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -14,22 +15,30 @@ import pytest
 
 REX_DIR = Path(__file__).resolve().parents[1]
 CANVAS_SCRIPT = REX_DIR / "rex-canvas"
+VIEWS_SCRIPT = REX_DIR / "rex_canvas_views.py"
 
 
-def _load_canvas_mod() -> ModuleType:
-    existing = sys.modules.get("rex_canvas")
+def _load_mod(name: str, path: Path) -> ModuleType:
+    existing = sys.modules.get(name)
     if existing is not None:
         return existing
-    loader = importlib.machinery.SourceFileLoader("rex_canvas", str(CANVAS_SCRIPT))
-    spec = importlib.util.spec_from_loader("rex_canvas", loader)
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
     assert spec is not None
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["rex_canvas"] = mod
+    sys.modules[name] = mod
     loader.exec_module(mod)
     return mod
 
 
-canvas_mod = _load_canvas_mod()
+views_mod = _load_mod("rex_canvas_views", VIEWS_SCRIPT)
+canvas_mod = _load_mod("rex_canvas", CANVAS_SCRIPT)
+
+
+def _assert_spec_validates_cleanly(raw_json: str) -> dict[str, Any]:
+    res = canvas_mod.validate_spec_text(raw_json)
+    assert res.get("ok") is True, f"Spec validation failed: {res}"
+    return json.loads(raw_json)
 
 
 def _valid_spec(title: str = "Demo Canvas") -> dict[str, Any]:
@@ -207,3 +216,289 @@ def test_close_canvas_and_no_shell_true(
 
     source = CANVAS_SCRIPT.read_text(encoding="utf-8")
     assert "shell=True" not in source
+    views_source = VIEWS_SCRIPT.read_text(encoding="utf-8")
+    assert "shell=True" not in views_source
+    assert "eval(" not in source and "eval(" not in views_source
+
+
+def test_pr_primitive_from_mocked_github_and_validate(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gh_meta = {
+        "number": 84,
+        "title": "skills remove: honor --tool filter",
+        "body": "## Summary\nPreserve other tools when --tool is specified.",
+        "url": "https://github.com/example/cli/pull/84",
+        "headRefName": "fix/tool-filter",
+        "baseRefName": "main",
+        "state": "OPEN",
+        "isDraft": False,
+        "author": {"login": "octocat"},
+        "additions": 12,
+        "deletions": 2,
+        "changedFiles": 2,
+        "files": [
+            {"path": "cmd/remove.go", "additions": 2, "deletions": 2, "changeType": "MODIFIED"},
+            {"path": "cmd/remove_test.go", "additions": 10, "deletions": 0, "changeType": "ADDED"},
+        ],
+        "statusCheckRollup": [
+            {"name": "unit-tests", "conclusion": "SUCCESS", "status": "COMPLETED"},
+            {"name": "lint", "conclusion": "SUCCESS", "status": "COMPLETED"},
+        ],
+    }
+    gh_diff = (
+        "diff --git a/cmd/remove.go b/cmd/remove.go\n"
+        "--- a/cmd/remove.go\n"
+        "+++ b/cmd/remove.go\n"
+        "@@ -10,2 +10,2 @@\n"
+        "-runRemove()\n"
+        "+runRemoveWithFilter(tool)\n"
+        "diff --git a/cmd/remove_test.go b/cmd/remove_test.go\n"
+        "--- /dev/null\n"
+        "+++ b/cmd/remove_test.go\n"
+        "@@ -0,0 +1,2 @@\n"
+        "+func TestFilter(t *testing.T) {}\n"
+    )
+
+    def fake_run_cmd(cmd: list[str], *, cwd: Path | None = None, timeout: int = 20) -> tuple[int, str, str]:
+        if cmd[1:3] == ["pr", "view"]:
+            return 0, json.dumps(gh_meta), ""
+        if cmd[1:3] == ["pr", "diff"]:
+            return 0, gh_diff, ""
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(views_mod, "_run_cmd", fake_run_cmd)
+
+    assert canvas_mod.main(["pr", "example/cli#84"]) == 0
+    spec = _assert_spec_validates_cleanly(capsys.readouterr().out)
+    assert [t["label"] for t in spec["tabs"]] == ["PR", "Diff", "Act"]
+    assert spec["badge"]["text"] == "OPEN"
+
+    diff_tab = spec["tabs"][1]["body"]
+    assert diff_tab[0]["type"] == "diff_files"
+    assert [f["path"] for f in diff_tab[0]["files"]] == ["cmd/remove.go", "cmd/remove_test.go"]
+
+    act_buttons = [n["label"] for n in spec["tabs"][2]["body"][-1]["children"]]
+    assert "Approve -> Chief" in act_buttons
+    assert "Request Changes -> Chief" in act_buttons
+    assert "Open in Browser" in act_buttons
+
+    # URL input form also works
+    assert canvas_mod.main(["pr", "https://github.com/example/cli/pull/84"]) == 0
+    _assert_spec_validates_cleanly(capsys.readouterr().out)
+
+
+def test_pr_primitive_from_local_git_repo_and_contrib_workdir(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "sample-repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=repo, check=True, capture_output=True)
+
+    app_py = repo / "app.py"
+    app_py.write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    subprocess.run(["git", "checkout", "-b", "feat/hello"], cwd=repo, check=True, capture_output=True)
+    app_py.write_text("def greet(name='world'):\n    return f'hi {name}'\n", encoding="utf-8")
+    (repo / "test_app.py").write_text("def test_greet():\n    assert True\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "feat: add name arg"], cwd=repo, check=True, capture_output=True)
+
+    assert canvas_mod.main(["pr", "--dir", str(repo)]) == 0
+    local_spec = _assert_spec_validates_cleanly(capsys.readouterr().out)
+    assert local_spec["badge"]["text"] == "LOCAL"
+    diff_files = local_spec["tabs"][1]["body"][0]["files"]
+    assert len(diff_files) == 2
+
+    # /contribute workdir mode
+    contrib = tmp_path / "contrib-wd"
+    contrib.mkdir()
+    (contrib / "draft.md").write_text("# Fix flag handling\n\nPasses tool filter cleanly.\n", encoding="utf-8")
+    (contrib / "fix.diff").write_text(
+        "diff --git a/pkg/foo.py b/pkg/foo.py\n"
+        "--- a/pkg/foo.py\n"
+        "+++ b/pkg/foo.py\n"
+        "@@ -1,1 +1,2 @@\n"
+        "-x = 1\n"
+        "+x = 2\n"
+        "+y = 3\n",
+        encoding="utf-8",
+    )
+    (contrib / "contrib_receipt.json").write_text(
+        json.dumps(
+            {
+                "repo": "example/tool",
+                "candidate_slug": "fix-flag",
+                "submission_path": "DIRECT_PR",
+                "verified": True,
+                "receipt_sha256": "abc123def4567890",
+                "checks": {
+                    "ci_checks": [{"cmd": "pytest -q", "exit_code": 0, "ok": True}],
+                    "ste_lint": {"passed": True},
+                    "opsec_hits": [],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert canvas_mod.main(["pr", "--contrib", str(contrib)]) == 0
+    contrib_spec = _assert_spec_validates_cleanly(capsys.readouterr().out)
+    assert contrib_spec["badge"]["text"] == "VERIFIED"
+    assert contrib_spec["tabs"][1]["body"][0]["files"][0]["path"] == "pkg/foo.py"
+
+
+def test_approve_fleet_decide_audit_primitives_and_open_update(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_dir = tmp_path / "state"
+    monkeypatch.setenv("REX_CANVAS_STATE_DIR", str(state_dir))
+
+    # 1. approve
+    approve_in = tmp_path / "approve.json"
+    approve_in.write_text(
+        json.dumps(
+            {
+                "title": "Staging Sign-offs",
+                "items": [
+                    {"id": "deploy-1", "title": "Promote API v2", "risk": "high", "preview": "Image digest sha256:aaa", "approved": True},
+                    {"id": "cleanup-2", "title": "Prune old branches", "risk": "low", "preview": "Delete 3 merged refs", "approved": False},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert canvas_mod.main(["approve", "--input", str(approve_in)]) == 0
+    approve_spec = _assert_spec_validates_cleanly(capsys.readouterr().out)
+    assert approve_spec["badge"]["text"] == "APPROVE"
+    assert len(approve_spec["tabs"][0]["body"][1]["children"][0]["children"][0]["rows"]) == 2
+
+    # Test --update on approve writes atomically to default_spec_path
+    assert canvas_mod.main(["approve", "--input", str(approve_in), "--update", "--name", "batch"]) == 0
+    upd = json.loads(capsys.readouterr().out)
+    assert upd["action"] == "updated"
+    assert (state_dir / "batch.json").is_file()
+
+    # 2. fleet (read-only rex-spawn-track --status + rex-bus inbox)
+    fleet_cmds: list[list[str]] = []
+
+    def fake_fleet_run(cmd: list[str], *, cwd: Path | None = None, timeout: int = 20) -> tuple[int, str, str]:
+        fleet_cmds.append(cmd)
+        if "--status" in cmd:
+            return (
+                0,
+                json.dumps(
+                    [
+                        {
+                            "host": "local",
+                            "session": "work",
+                            "window": "api-fix",
+                            "block_id": "block:b1",
+                            "state": "blocked",
+                            "app": "claude",
+                            "msg": "Need approval",
+                        },
+                        {
+                            "host": "local",
+                            "session": "work",
+                            "window": "tests",
+                            "block_id": "block:b2",
+                            "state": "working",
+                            "app": "pytest",
+                            "msg": "Running suite",
+                        },
+                    ]
+                ),
+                "",
+            )
+        if "inbox" in cmd:
+            assert "--mark-read" not in cmd
+            return (
+                0,
+                json.dumps(
+                    [
+                        {
+                            "id": 42,
+                            "from_agent": "api-fix",
+                            "state": "blocked",
+                            "summary": "Wait on schema check",
+                            "ts": "2026-12-10T20:00:00Z",
+                            "needs_decision": "Allow migration?",
+                        }
+                    ]
+                ),
+                "",
+            )
+        raise AssertionError(f"Unexpected fleet cmd: {cmd}")
+
+    monkeypatch.setattr(views_mod, "_run_cmd", fake_fleet_run)
+    assert canvas_mod.main(["fleet"]) == 0
+    fleet_spec = _assert_spec_validates_cleanly(capsys.readouterr().out)
+    assert fleet_spec["badge"]["text"] == "1 ALERT"
+    assert [t["label"] for t in fleet_spec["tabs"]] == ["Panes", "Inbox"]
+    assert len(fleet_cmds) == 2
+
+    # 3. decide
+    decide_in = tmp_path / "decide.json"
+    decide_in.write_text(
+        json.dumps(
+            {
+                "title": "Queue Rollout",
+                "question": "Pick worker concurrency strategy",
+                "options": [
+                    {"id": "bounded", "label": "Bounded 4-Slot", "score": 92, "cost": 100, "risk": "low", "recommended": True, "pros": "Zero OOM"},
+                    {"id": "burst", "label": "Burst 8-Slot", "score": 78, "cost": 250, "risk": "high", "cons": "VRAM pressure"},
+                ],
+                "inputs": [
+                    {"name": "buffer_pct", "label": "Buffer %", "type": "input", "value": 20},
+                    {"name": "confirm_ready", "label": "Ready", "type": "toggle", "default_value": True},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert canvas_mod.main(["decide", "--input", str(decide_in)]) == 0
+    decide_spec = _assert_spec_validates_cleanly(capsys.readouterr().out)
+    assert decide_spec["badge"]["text"] == "DECIDE"
+    assert any(n.get("type") == "kpi" and "calc" in n for n in decide_spec["body"][1]["children"])
+
+    # 4. audit (severity sorting + proof tab + 3 chief callbacks)
+    audit_in = tmp_path / "audit.json"
+    audit_in.write_text(
+        json.dumps(
+            {
+                "target": "example/api",
+                "findings": [
+                    {"id": "F-LOW", "severity": "low", "title": "Verbose error", "file": "err.py", "line": 12, "proof": "GET /err -> 500"},
+                    {"id": "F-CRIT", "severity": "critical", "title": "Auth bypass on token", "file": "auth.py", "line": 44, "cwe": "CWE-287", "proof": "curl -H 'X-Role: admin' /admin -> 200"},
+                    {"id": "F-HIGH", "severity": "high", "title": "SSRF via webhook", "file": "hook.py", "line": 89, "cwe": "CWE-918", "proof": "POST /hook url=http://127.0.0.1"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert canvas_mod.main(["audit", "--input", str(audit_in)]) == 0
+    audit_spec = _assert_spec_validates_cleanly(capsys.readouterr().out)
+    assert audit_spec["badge"]["text"] == "AUDIT"
+    findings_table = audit_spec["tabs"][0]["body"][1]["children"][0]["children"][0]
+    assert [r["id"] for r in findings_table["rows"]] == ["F-CRIT", "F-HIGH", "F-LOW"]
+    assert findings_table["rows"][0]["loc"] == "auth.py:44"
+    audit_btns = [b["label"] for b in audit_spec["tabs"][0]["body"][-1]["children"]]
+    assert audit_btns == ["Submit Private -> Chief", "Fix Locally -> Chief", "Mark FP -> Chief"]
+
+    # Test --open on primitive reuses live pane cleanly
+    monkeypatch.setattr(
+        canvas_mod,
+        "_find_blocks_by_label",
+        lambda label, session_id=None: [
+            {"session_id": "s1", "window_id": "w1", "block_id": "block:c9", "label": label, "alive": True}
+        ],
+    )
+    assert canvas_mod.main(["audit", "--input", str(audit_in), "--open", "--name", "audit"]) == 0
+    open_out = json.loads(capsys.readouterr().out)
+    assert open_out["action"] == "reused"
+    assert open_out["block_id"] == "block:c9"

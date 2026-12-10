@@ -415,4 +415,273 @@ describe("RexCanvasApp OpenTUI rendering & interactions", () => {
       await setup.dispose();
     }
   });
+
+  test("narrow 44x30 iPhone portrait auto-stacks rows, hides hide_narrow columns, and avoids overflow while keeping 96x30 desktop rich", async () => {
+    const responsiveSpec: RexCanvasSpec = {
+      title: "PR #84: honor --tool filter in interactive mode with very long title",
+      subtitle: "fix/skills-remove-tool-filter -> main · @contributor",
+      badge: { text: "OPEN", tone: "accent" },
+      initial_form: {},
+      tabs: [
+        {
+          id: "pr",
+          label: "PR",
+          body: [
+            {
+              type: "row",
+              children: [
+                { type: "kpi", label: "Files", value: 3, delta: "+102/-2", tone: "info" },
+                { type: "kpi", label: "CI", value: "2/2 pass", delta: "green", tone: "success" },
+                { type: "kpi", label: "Status", value: "OPEN", tone: "accent" },
+              ],
+            },
+            {
+              type: "row",
+              children: [
+                {
+                  type: "column",
+                  flex: 3,
+                  children: [
+                    {
+                      type: "table",
+                      id: "files",
+                      title: "Changed Files",
+                      columns: [
+                        { key: "op", label: "Op", width: 4, hide_narrow: true },
+                        { key: "file", label: "File" },
+                        { key: "delta", label: "+/-", width: 8, align: "right" },
+                      ],
+                      rows: [
+                        { op: "MOD", file: "cmd/skillsremove.go", delta: "+1/-1" },
+                        { op: "ADD", file: "cmd/skillsremove_test.go", delta: "+82/-0" },
+                      ],
+                    },
+                  ],
+                },
+                {
+                  type: "column",
+                  flex: 2,
+                  children: [
+                    {
+                      type: "card",
+                      title: "Right Summary Panel",
+                      children: [{ type: "text", content: "Sidepanel Details Here" }],
+                    },
+                  ],
+                },
+              ],
+            },
+            {
+              type: "row",
+              children: [
+                {
+                  type: "button",
+                  label: "Approve -> Chief",
+                  tone: "success",
+                  action: { type: "reload" },
+                },
+                {
+                  type: "button",
+                  label: "Request Changes -> Chief",
+                  tone: "warning",
+                  action: { type: "reload" },
+                },
+              ],
+            },
+          ],
+        },
+        {
+          id: "diff",
+          label: "Diff",
+          badge: "3",
+          body: [{ type: "text", content: "Diff Tab" }],
+        },
+        {
+          id: "act",
+          label: "Act",
+          body: [{ type: "text", content: "Act Tab" }],
+        },
+      ],
+    };
+
+    // 1. Mobile 44x30 portrait check
+    const mobile = await testRender(<RexCanvasApp initialSpec={responsiveSpec} />, {
+      width: 44,
+      height: 30,
+    });
+    try {
+      await act(async () => {
+        await mobile.renderOnce();
+      });
+      const mFrame = mobile.captureCharFrame();
+      const mLines = mFrame.split("\n");
+      for (const ln of mLines) {
+        expect(ln.length).toBeLessThanOrEqual(44);
+      }
+      expect(mFrame).toContain("1:PR");
+      expect(mFrame).toContain("2:Diff(3)");
+      expect(mFrame).toContain("3:Act");
+      // hide_narrow 'Op' header should be omitted on 44-col mobile
+      expect(mFrame).not.toContain("  Op   ");
+      // Left table and Right summary panel must auto-stack vertically (Right Summary below Changed Files)
+      const filesRow = mLines.findIndex((ln) => ln.includes("Changed Files"));
+      const summaryRow = mLines.findIndex((ln) => ln.includes("Right Summary Panel"));
+      expect(filesRow).toBeGreaterThan(0);
+      expect(summaryRow).toBeGreaterThan(filesRow);
+    } finally {
+      await mobile.dispose();
+    }
+
+    // 2. Desktop 96x30 wide check: side-by-side columns & hide_narrow column visible
+    const desktop = await testRender(<RexCanvasApp initialSpec={responsiveSpec} />, {
+      width: 96,
+      height: 30,
+    });
+    try {
+      await act(async () => {
+        await desktop.renderOnce();
+      });
+      const dFrame = desktop.captureCharFrame();
+      const dLines = dFrame.split("\n");
+      for (const ln of dLines) {
+        expect(ln.length).toBeLessThanOrEqual(96);
+      }
+      expect(dFrame).toContain("Op");
+      const filesRow = dLines.findIndex((ln) => ln.includes("Changed Files"));
+      const summaryRow = dLines.findIndex((ln) => ln.includes("Right Summary Panel"));
+      expect(filesRow).toBeGreaterThan(0);
+      expect(summaryRow).toBe(filesRow);
+    } finally {
+      await desktop.dispose();
+    }
+  });
+
+  test("diff_files pill switcher and diff filter_file isolate a single file diff at 44x30", async () => {
+    const multiDiff = [
+      "diff --git a/cmd/skillsremove.go b/cmd/skillsremove.go",
+      "--- a/cmd/skillsremove.go",
+      "+++ b/cmd/skillsremove.go",
+      "@@ -59,3 +59,3 @@ func run() {",
+      "-oldLineCmd()",
+      "+newLineCmdWithFilter()",
+      "diff --git a/pkg/tui/views/skillsremove.go b/pkg/tui/views/skillsremove.go",
+      "--- a/pkg/tui/views/skillsremove.go",
+      "+++ b/pkg/tui/views/skillsremove.go",
+      "@@ -86,2 +86,5 @@ func New() {",
+      "+func WithToolFilter() {}",
+      "diff --git a/cmd/skillsremove_test.go b/cmd/skillsremove_test.go",
+      "--- /dev/null",
+      "+++ b/cmd/skillsremove_test.go",
+      "@@ -0,0 +1,4 @@",
+      "+func TestSkillsRemove_Interactive() {}",
+    ].join("\n");
+
+    const spec: RexCanvasSpec = {
+      title: "Per-File Diff Switcher",
+      initial_form: { picked_file: "cmd/skillsremove.go" },
+      tabs: [
+        {
+          id: "files",
+          label: "Diff",
+          badge: "3",
+          body: [
+            {
+              type: "diff_files",
+              id: "pr_diff",
+              title: "Files",
+              diff: multiDiff,
+            },
+          ],
+        },
+        {
+          id: "filtered",
+          label: "Bound",
+          body: [
+            {
+              type: "select",
+              name: "picked_file",
+              options: [
+                { label: "cmd", value: "cmd/skillsremove.go" },
+                { label: "view", value: "pkg/tui/views/skillsremove.go" },
+              ],
+            },
+            {
+              type: "diff",
+              diff: multiDiff,
+              filter_file: "{{form.picked_file}}",
+            },
+          ],
+        },
+      ],
+    };
+
+    const setup = await testRender(<RexCanvasApp initialSpec={spec} />, { width: 44, height: 30 });
+    try {
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      let frame = setup.captureCharFrame();
+      for (const ln of frame.split("\n")) {
+        expect(ln.length).toBeLessThanOrEqual(44);
+      }
+      // Initially shows only file 1 hunks
+      expect(frame).toContain("Files (1/3)");
+      expect(frame).toContain("+newLineCmdWithFilter()");
+      expect(frame).not.toContain("+func WithToolFilter()");
+      expect(frame).not.toContain("+func TestSkillsRemove_Interactive()");
+
+      // Tap the second file pill (pkg/tui/views/skillsremove.go compacted to …/views/skillsremove.go)
+      const lines = frame.split("\n");
+      const pillRow = lines.findIndex((ln) => ln.includes("views/skillsremove.go"));
+      expect(pillRow).toBeGreaterThan(0);
+      await act(async () => {
+        await setup.mockMouse.click(4, pillRow);
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      frame = setup.captureCharFrame();
+      expect(frame).toContain("Files (2/3)");
+      expect(frame).toContain("+func WithToolFilter()");
+      expect(frame).not.toContain("+newLineCmdWithFilter()");
+
+      // Press 'n' to advance to file 3
+      await act(async () => {
+        setup.mockInput.pressKey("n");
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      frame = setup.captureCharFrame();
+      expect(frame).toContain("Files (3/3)");
+      expect(frame).toContain("+func TestSkillsRemove_Interactive");
+      expect(frame).toContain("() {}");
+      expect(frame).not.toContain("+func WithToolFilter()");
+
+      // Switch to tab 2 (Bound diff using filter_file + select pill)
+      await act(async () => {
+        setup.mockInput.pressKey("2");
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      frame = setup.captureCharFrame();
+      expect(frame).toContain("+newLineCmdWithFilter()");
+      expect(frame).not.toContain("+func WithToolFilter()");
+
+      const viewRow = frame.split("\n").findIndex((ln) => ln.includes("view"));
+      const viewCol = frame.split("\n")[viewRow]!.indexOf("view");
+      await act(async () => {
+        await setup.mockMouse.click(viewCol + 1, viewRow);
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      frame = setup.captureCharFrame();
+      expect(frame).toContain("+func WithToolFilter()");
+      expect(frame).not.toContain("+newLineCmdWithFilter()");
+    } finally {
+      await setup.dispose();
+    }
+  });
 });

@@ -1,0 +1,418 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { testRender } from "@opentui/react/test-utils";
+import { act } from "react";
+import { RexCanvasApp } from "../src/App.tsx";
+import type { RexCanvasSpec } from "../src/schema.ts";
+
+(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+
+const tempDirs: string[] = [];
+
+async function waitForRenderedText(
+  setup: Awaited<ReturnType<typeof testRender>>,
+  needle: string,
+  timeoutMs = 1200
+): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await act(async () => {
+      await setup.renderOnce();
+    });
+    const frame = setup.captureCharFrame();
+    if (frame.includes(needle)) {
+      return frame;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  return setup.captureCharFrame();
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const d = tempDirs.pop()!;
+    rmSync(d, { recursive: true, force: true });
+  }
+});
+
+function makeSpec(): RexCanvasSpec {
+  return {
+    title: "Test Canvas",
+    subtitle: "Interactive verification",
+    badge: { text: "LIVE", tone: "success" },
+    initial_form: {
+      base: 200000,
+      include_bonus: false,
+      mode: "standard",
+    },
+    tabs: [
+      {
+        id: "calc",
+        label: "Comp",
+        body: [
+          {
+            type: "row",
+            children: [
+              {
+                type: "kpi",
+                label: "Total Comp",
+                calc: "fmt_usd(form.base + (form.include_bonus ? 50000 : 0))",
+                tone: "accent",
+              },
+              {
+                type: "kpi",
+                label: "Mode",
+                calc: "form.mode == 'boost' ? '2x' : '1x'",
+                tone: "info",
+              },
+            ],
+          },
+          { type: "toggle", name: "include_bonus", label: "Add $50k Bonus" },
+          {
+            type: "select",
+            name: "mode",
+            label: "Multiplier",
+            options: [
+              { label: "Standard", value: "standard" },
+              { label: "Boost", value: "boost" },
+            ],
+          },
+          {
+            type: "button",
+            label: "High Preset",
+            tone: "success",
+            action: { type: "set_form", values: { base: 300000, include_bonus: true } },
+          },
+          {
+            type: "button",
+            label: "Send Bus",
+            tone: "accent",
+            action: {
+              type: "rex_bus",
+              to: "chief",
+              state: "done",
+              summary: "Base={{form.base}}",
+            },
+          },
+        ],
+      },
+      {
+        id: "oss",
+        label: "OSS",
+        badge: "2",
+        body: [
+          {
+            type: "table",
+            id: "oss",
+            title: "Tracked PRs",
+            columns: [
+              { key: "repo", label: "Repo" },
+              { key: "status", label: "Status" },
+            ],
+            rows: [
+              { repo: "alpha/one", status: "open", url: "https://example.com/1" },
+              { repo: "beta/two", status: "ready", url: "https://example.com/2" },
+            ],
+          },
+          {
+            type: "text",
+            content: "Selected URL: {{selected.oss.url}}",
+          },
+        ],
+      },
+      {
+        id: "diff",
+        label: "Diff",
+        body: [
+          {
+            type: "diff",
+            title: "src/app.ts",
+            diff: "--- a/src/app.ts\n+++ b/src/app.ts\n@@ -10,2 +10,2 @@\n-const x = 1;\n+const x = 2;\n",
+          },
+        ],
+      },
+    ],
+  };
+}
+
+describe("RexCanvasApp OpenTUI rendering & interactions", () => {
+  test("renders tabs, evaluates live calc on toggle/preset/bus click, and switches tabs in 58-col split", async () => {
+    const spawned: string[][] = [];
+    const setup = await testRender(
+      <RexCanvasApp
+        initialSpec={makeSpec()}
+        spawnFn={async (argv) => {
+          spawned.push(argv);
+          return { exitCode: 0, stdout: JSON.stringify({ id: 91 }), stderr: "" };
+        }}
+      />,
+      { width: 58, height: 34 }
+    );
+
+    try {
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      let frame = setup.captureCharFrame();
+      expect(frame).toContain("Test Canvas");
+      expect(frame).toContain("Total Comp");
+      expect(frame).toContain("$200,000");
+
+      // Click toggle & preset buttons by locating their coordinates in frame
+      const lines = frame.split("\n");
+      const toggleRow = lines.findIndex((ln) => ln.includes("Add $50k Bonus"));
+      expect(toggleRow).toBeGreaterThan(0);
+      await act(async () => {
+        await setup.mockMouse.click(4, toggleRow);
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      frame = setup.captureCharFrame();
+      expect(frame).toContain("$250,000");
+
+      const presetRow = frame.split("\n").findIndex((ln) => ln.includes("High Preset"));
+      expect(presetRow).toBeGreaterThan(0);
+      await act(async () => {
+        await setup.mockMouse.click(4, presetRow);
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      frame = setup.captureCharFrame();
+      expect(frame).toContain("$350,000");
+
+      // Trigger rex-bus callback button
+      const busRow = frame.split("\n").findIndex((ln) => ln.includes("Send Bus"));
+      expect(busRow).toBeGreaterThan(0);
+      await act(async () => {
+        await setup.mockMouse.click(4, busRow);
+      });
+      await act(async () => {
+        await setup.flush();
+        await setup.renderOnce();
+      });
+      frame = setup.captureCharFrame();
+      expect(spawned).toHaveLength(1);
+      expect(spawned[0]!).toContain("Base=300000");
+      expect(frame).toContain("sent rex-bus #91 -> chief");
+
+      // Switch to tab 2 (OSS) and move table selection down
+      await act(async () => {
+        setup.mockInput.pressKey("2");
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      frame = setup.captureCharFrame();
+      expect(frame).toContain("Tracked PRs");
+      expect(frame).toContain("Selected URL: https://example.com/1");
+
+      await act(async () => {
+        setup.mockInput.pressKey("j");
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      frame = setup.captureCharFrame();
+      expect(frame).toContain("Selected URL: https://example.com/2");
+
+      // Switch to tab 3 (Diff)
+      await act(async () => {
+        setup.mockInput.pressKey("3");
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      frame = setup.captureCharFrame();
+      expect(frame).toContain("@@ -10,2 +10,2 @@");
+      expect(frame).toContain("-const x = 1;");
+      expect(frame).toContain("+const x = 2;");
+
+      // Switch back to tab 1 and click Boost select pill -> KPI flips to 2x
+      await act(async () => {
+        setup.mockInput.pressKey("1");
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      frame = setup.captureCharFrame();
+      const boostRow = frame.split("\n").findIndex((ln) => ln.includes("Boost"));
+      const boostCol = frame.split("\n")[boostRow]!.indexOf("Boost");
+      expect(boostRow).toBeGreaterThan(0);
+      await act(async () => {
+        await setup.mockMouse.click(boostCol + 1, boostRow);
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      expect(setup.captureCharFrame()).toContain("2x");
+    } finally {
+      await setup.dispose();
+    }
+  });
+
+  test("focused input captures digits/letters without triggering tab or quit shortcuts", async () => {
+    let quitCalled = false;
+    const setup = await testRender(
+      <RexCanvasApp
+        initialSpec={{
+          title: "Input Focus Test",
+          initial_form: { salary: "100" },
+          tabs: [
+            {
+              id: "t1",
+              label: "Main",
+              body: [
+                { type: "kpi", label: "Double", calc: "fmt_usd(form.salary * 2)" },
+                { type: "input", name: "salary", label: "Salary" },
+              ],
+            },
+            {
+              id: "t2",
+              label: "Other",
+              body: [{ type: "text", content: "Second Tab Content" }],
+            },
+          ],
+        }}
+        onQuit={() => {
+          quitCalled = true;
+        }}
+      />,
+      { width: 56, height: 22 }
+    );
+
+    try {
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      let frame = setup.captureCharFrame();
+      expect(frame).toContain("$200");
+
+      const inputRow = frame.split("\n").findIndex((ln) => ln.includes("100"));
+      expect(inputRow).toBeGreaterThan(0);
+      await act(async () => {
+        await setup.mockMouse.click(6, inputRow);
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      await act(async () => {
+        await setup.mockInput.typeText("2");
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      frame = setup.captureCharFrame();
+      expect(frame).toContain("$2,004");
+      expect(frame).not.toContain("Second Tab Content");
+
+      // Typing 'q' inside focused input must not quit
+      await act(async () => {
+        await setup.mockInput.typeText("q");
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      expect(quitCalled).toBe(false);
+
+      // Escape blurs input (wait briefly for raw-mode ESC disambiguation timer) so '2' switches tab
+      await act(async () => {
+        setup.mockInput.pressEscape();
+        await new Promise((resolve) => setTimeout(resolve, 90));
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      await act(async () => {
+        setup.mockInput.pressKey("2");
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      expect(setup.captureCharFrame()).toContain("Second Tab Content");
+
+      // Switch back to tab 1, click input, press Enter -> blurs immediately and 'q' quits
+      await act(async () => {
+        setup.mockInput.pressKey("1");
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      await act(async () => {
+        await setup.mockMouse.click(6, inputRow);
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      await act(async () => {
+        setup.mockInput.pressEnter();
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      await act(async () => {
+        setup.mockInput.pressKey("q");
+      });
+      expect(quitCalled).toBe(true);
+    } finally {
+      await setup.dispose();
+    }
+  });
+
+  test("atomic hot-reload updates canvas and shows inline error card on invalid spec", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "rex-canvas-test-"));
+    tempDirs.push(dir);
+    const specFile = path.join(dir, "live.json");
+    const tmpFile = path.join(dir, "live.json.tmp");
+
+    const v1 = {
+      title: "Canvas V1",
+      body: [{ type: "text", content: "Version One" }],
+    };
+    writeFileSync(specFile, JSON.stringify(v1), "utf8");
+
+    const setup = await testRender(<RexCanvasApp specPath={specFile} pollIntervalMs={20} />, {
+      width: 64,
+      height: 18,
+    });
+
+    try {
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      expect(setup.captureCharFrame()).toContain("Version One");
+
+      // Atomic swap to V2
+      const v2 = {
+        title: "Canvas V2",
+        body: [{ type: "text", content: "Version Two Hot" }],
+      };
+      writeFileSync(tmpFile, JSON.stringify(v2), "utf8");
+      renameSync(tmpFile, specFile);
+
+      const frame2 = await waitForRenderedText(setup, "Version Two Hot");
+      expect(frame2).toContain("Canvas V2");
+
+      // Write broken JSON -> inline error card instead of crash
+      writeFileSync(tmpFile, "{broken json", "utf8");
+      renameSync(tmpFile, specFile);
+      const errFrame = await waitForRenderedText(setup, "Spec Validation Error");
+      expect(errFrame).toContain("Invalid JSON");
+
+      // Recover atomically to V3
+      const v3 = {
+        title: "Canvas V3",
+        body: [{ type: "text", content: "Recovered Cleanly" }],
+      };
+      writeFileSync(tmpFile, JSON.stringify(v3), "utf8");
+      renameSync(tmpFile, specFile);
+      const okFrame = await waitForRenderedText(setup, "Recovered Cleanly");
+      expect(okFrame).not.toContain("Spec Validation Error");
+    } finally {
+      await setup.dispose();
+    }
+  });
+});

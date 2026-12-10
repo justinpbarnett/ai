@@ -1177,7 +1177,13 @@ def test_opsec_hygiene_in_public_files() -> None:
         "/home" + "/",
         "justin." + "barnett",
     )
-    targets = [p for p in REX_DIR.rglob("*") if p.is_file() and "__pycache__" not in p.parts and p != Path(__file__).resolve()]
+    targets = [
+        p
+        for p in REX_DIR.rglob("*")
+        if p.is_file()
+        and not ({"__pycache__", "node_modules"} & set(p.parts))
+        and p != Path(__file__).resolve()
+    ]
     targets.append(CHIEF_MD)
     for path in targets:
         lower = path.read_text(encoding="utf-8", errors="ignore").lower()

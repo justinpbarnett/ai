@@ -1,0 +1,155 @@
+import { describe, expect, test } from "bun:test";
+import { parseAndValidateSpec, validateSpec } from "../src/schema.ts";
+
+describe("schema validation", () => {
+  test("accepts full declarative spec with tabs and all node types", () => {
+    const raw = {
+      title: "Chief Command Canvas",
+      subtitle: "Live workspace overview",
+      badge: { text: "LIVE", tone: "emerald" },
+      footer: "1-4 tabs · q quit",
+      initial_form: { salary: 250000, bonus_on: true, region: "east" },
+      tabs: [
+        {
+          id: "fleet",
+          label: "Fleet",
+          badge: "3",
+          body: [
+            {
+              type: "row",
+              gap: 1,
+              children: [
+                { type: "kpi", label: "Comp", calc: "fmt_usd(form.salary)", tone: "cyan" },
+                { type: "kpi", label: "Active", value: 4, format: "number", tone: "success" },
+              ],
+            },
+            {
+              type: "card",
+              title: "Summary",
+              tone: "info",
+              children: [
+                { type: "text", content: "Region: {{form.region}}", bold: true },
+                { type: "markdown", content: "- **Ready**\n- `ok`" },
+              ],
+            },
+            {
+              type: "input",
+              name: "salary",
+              label: "Base Salary",
+              placeholder: "250000",
+            },
+            { type: "toggle", name: "bonus_on", label: "Include bonus" },
+            {
+              type: "select",
+              name: "region",
+              label: "Region",
+              options: ["east", { label: "West", value: "west" }],
+            },
+            {
+              type: "table",
+              id: "oss",
+              title: "OSS PRs",
+              columns: ["repo", { key: "status", label: "Status" }],
+              rows: [{ repo: "fastapi", status: "open", url: "https://github.com/fastapi/fastapi/pull/1" }],
+            },
+            {
+              type: "row",
+              children: [
+                {
+                  type: "button",
+                  label: "Open PR",
+                  tone: "accent",
+                  action: { type: "open_url", url: "{{selected.oss.url}}" },
+                },
+                {
+                  type: "button",
+                  label: "Notify Chief",
+                  tone: "success",
+                  action: {
+                    type: "rex_bus",
+                    to: "chief",
+                    state: "info",
+                    summary: "Selected {{selected.oss.repo}}",
+                  },
+                },
+                {
+                  type: "button",
+                  label: "Preset",
+                  action: { type: "set_form", values: { salary: 300000 } },
+                },
+                {
+                  type: "button",
+                  label: "Reload",
+                  action: { type: "reload" },
+                },
+              ],
+            },
+          ],
+        },
+        {
+          label: "Diff",
+          body: [
+            {
+              type: "diff",
+              title: "patch.diff",
+              content: "--- a/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n-old\n+new\n",
+            },
+          ],
+        },
+      ],
+    };
+
+    const res = validateSpec(raw);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.spec.badge?.tone).toBe("success");
+      expect(res.spec.tabs).toHaveLength(2);
+    }
+  });
+
+  test("rejects missing title, missing body/tabs, and invalid JSON", () => {
+    expect(parseAndValidateSpec("{not json").ok).toBe(false);
+    const noTitle = validateSpec({ body: [{ type: "text", content: "hi" }] });
+    expect(noTitle.ok).toBe(false);
+    const emptyBody = validateSpec({ title: "Demo" });
+    expect(emptyBody.ok).toBe(false);
+  });
+
+  test("rejects dangerous keys and unsupported action or node types", () => {
+    const badAction = validateSpec({
+      title: "Evil",
+      body: [
+        {
+          type: "button",
+          label: "Run",
+          action: { type: "shell", command: "rm -rf /" },
+        },
+      ],
+    });
+    expect(badAction.ok).toBe(false);
+
+    const badKey = validateSpec({
+      title: "Evil",
+      body: [{ type: "text", content: "ok", eval: "process.exit(1)" }],
+    });
+    expect(badKey.ok).toBe(false);
+
+    const badCalc = validateSpec({
+      title: "Bad Calc",
+      body: [{ type: "kpi", label: "X", calc: "process.exit(1)" }],
+    });
+    expect(badCalc.ok).toBe(false);
+
+    const badUrl = validateSpec({
+      title: "Bad URL",
+      body: [
+        {
+          type: "button",
+          label: "XSS",
+          action: { type: "open_url", url: "javascript:alert(1)" },
+        },
+      ],
+    });
+    expect(badUrl.ok).toBe(false);
+  });
+});

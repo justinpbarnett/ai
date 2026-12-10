@@ -1,0 +1,1211 @@
+import { existsSync, readFileSync, statSync, watch, type FSWatcher } from "node:fs";
+import path from "node:path";
+import { SyntaxStyle, TextAttributes, type KeyEvent } from "@opentui/core";
+import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  CalcError,
+  evaluateCalc,
+  executeAction,
+  fmtUsd,
+  interpolateTemplate,
+  type ActionCallbacks,
+  type ActionFeedback,
+  type SpawnFn,
+} from "./actions.ts";
+import {
+  parseAndValidateSpec,
+  type RexCanvasSpec,
+  type RexNode,
+  type Scalar,
+  type Tone,
+} from "./schema.ts";
+import { MARKDOWN_SYNTAX_STYLES, THEME, toneStyle } from "./theme.ts";
+
+export interface AppProps {
+  specPath?: string;
+  initialSpec?: RexCanvasSpec;
+  onQuit?: () => void;
+  spawnFn?: SpawnFn;
+  pollIntervalMs?: number;
+}
+
+interface TableCollection {
+  id: string;
+  rows: Record<string, Scalar>[];
+}
+
+function collectNodes(nodes: RexNode[] | undefined, out: RexNode[] = []): RexNode[] {
+  if (!nodes) return out;
+  for (const node of nodes) {
+    out.push(node);
+    if (node.type === "row" || node.type === "column" || node.type === "card") {
+      collectNodes(node.children, out);
+    }
+  }
+  return out;
+}
+
+function collectSpecTables(spec: RexCanvasSpec): TableCollection[] {
+  const allNodes: RexNode[] = [];
+  collectNodes(spec.body, allNodes);
+  for (const tab of spec.tabs ?? []) {
+    collectNodes(tab.body, allNodes);
+  }
+  const tables: TableCollection[] = [];
+  for (const node of allNodes) {
+    if (node.type === "table") {
+      tables.push({ id: node.id, rows: node.rows });
+    }
+  }
+  return tables;
+}
+
+function collectActiveInputNames(nodes: RexNode[]): string[] {
+  return collectNodes(nodes)
+    .filter((n): n is Extract<RexNode, { type: "input" }> => n.type === "input")
+    .map((n) => n.name);
+}
+
+function collectActiveSelectableTableIds(nodes: RexNode[]): string[] {
+  return collectNodes(nodes)
+    .filter((n): n is Extract<RexNode, { type: "table" }> => n.type === "table" && n.selectable !== false && n.rows.length > 0)
+    .map((n) => n.id);
+}
+
+function extractInlineDefaults(spec: RexCanvasSpec): Record<string, Scalar> {
+  const defaults: Record<string, Scalar> = { ...spec.initial_form };
+  const allNodes: RexNode[] = [];
+  collectNodes(spec.body, allNodes);
+  for (const tab of spec.tabs ?? []) {
+    collectNodes(tab.body, allNodes);
+  }
+  for (const node of allNodes) {
+    if (node.type === "input" && node.value !== undefined && !(node.name in defaults)) {
+      defaults[node.name] = node.value;
+    } else if (node.type === "toggle" && !(node.name in defaults)) {
+      defaults[node.name] = node.default_value ?? false;
+    } else if (node.type === "select" && !(node.name in defaults) && node.options.length > 0) {
+      defaults[node.name] = node.options[0]!.value;
+    }
+  }
+  return defaults;
+}
+
+function formatKpiValue(
+  node: Extract<RexNode, { type: "kpi" }>,
+  form: Record<string, Scalar>,
+  selected: Record<string, Record<string, Scalar>>
+): { text: string; isError: boolean } {
+  if (node.calc !== undefined) {
+    try {
+      const raw = evaluateCalc(node.calc, { form, selected });
+      if (typeof raw === "string") {
+        return { text: raw, isError: false };
+      }
+      if (typeof raw === "boolean") {
+        return { text: raw ? "YES" : "NO", isError: false };
+      }
+      if (node.format === "usd") {
+        return { text: fmtUsd(raw), isError: false };
+      }
+      if (node.format === "pct") {
+        return { text: `${raw.toFixed(1)}%`, isError: false };
+      }
+      if (node.format === "number") {
+        return { text: new Intl.NumberFormat("en-US").format(raw), isError: false };
+      }
+      const rounded = Math.abs(raw - Math.round(raw)) < 1e-6 ? Math.round(raw) : Number(raw.toFixed(2));
+      return {
+        text: Math.abs(rounded) >= 1000 ? new Intl.NumberFormat("en-US").format(rounded) : String(rounded),
+        isError: false,
+      };
+    } catch (err) {
+      const msg = err instanceof CalcError ? err.message : String(err);
+      return { text: `ERR: ${msg}`, isError: true };
+    }
+  }
+  if (node.value !== undefined) {
+    if (typeof node.value === "number") {
+      if (node.format === "usd") return { text: fmtUsd(node.value), isError: false };
+      if (node.format === "pct") return { text: `${node.value.toFixed(1)}%`, isError: false };
+      return { text: String(node.value), isError: false };
+    }
+    return { text: interpolateTemplate(node.value, { form, selected }), isError: false };
+  }
+  return { text: "-", isError: false };
+}
+
+function fitCell(raw: Scalar | undefined, width: number, align: "left" | "right" = "left"): string {
+  const s = raw === undefined ? "" : String(raw).replace(/[\r\n\t]+/g, " ");
+  if (width <= 0) return "";
+  const clipped = s.length > width ? (width === 1 ? "…" : s.slice(0, width - 1) + "…") : s;
+  return align === "right" ? clipped.padStart(width, " ") : clipped.padEnd(width, " ");
+}
+
+function computeColumnWidths(
+  node: Extract<RexNode, { type: "table" }>,
+  availableWidth: number
+): number[] {
+  const cols = node.columns;
+  const gaps = Math.max(0, cols.length - 1);
+  const indicatorWidth = node.selectable !== false ? 2 : 0;
+  const usable = Math.max(cols.length * 4, availableWidth - indicatorWidth - gaps);
+
+  const desired = cols.map((col) => {
+    if (col.width) return col.width;
+    let maxLen = col.label.length;
+    for (const row of node.rows.slice(0, 30)) {
+      const len = String(row[col.key] ?? "").length;
+      if (len > maxLen) maxLen = len;
+    }
+    return Math.min(28, Math.max(4, maxLen));
+  });
+
+  const totalDesired = desired.reduce((a, b) => a + b, 0);
+  if (totalDesired <= usable) {
+    // Expand the widest flexible column slightly or return desired
+    return desired;
+  }
+
+  // Scale down proportionally while keeping >= 4 chars per column
+  const widths = desired.map((d) => Math.max(4, Math.floor((d / totalDesired) * usable)));
+  let sum = widths.reduce((a, b) => a + b, 0);
+  let guard = 0;
+  while (sum > usable && guard < 100) {
+    let widestIdx = -1;
+    let widestVal = 4;
+    for (let i = 0; i < widths.length; i++) {
+      if (widths[i]! > widestVal) {
+        widestVal = widths[i]!;
+        widestIdx = i;
+      }
+    }
+    if (widestIdx < 0) break;
+    widths[widestIdx] = widths[widestIdx]! - 1;
+    sum--;
+    guard++;
+  }
+  return widths;
+}
+
+interface ParsedDiffLine {
+  kind: "meta" | "hunk" | "add" | "del" | "ctx";
+  oldLn: string;
+  newLn: string;
+  text: string;
+}
+
+const HUNK_HEADER_RE = /^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@(.*)$/;
+
+function parseUnifiedDiffLines(raw: string): { lines: ParsedDiffLine[]; added: number; removed: number } {
+  const out: ParsedDiffLine[] = [];
+  let oldLine = 0;
+  let newLine = 0;
+  let inHunk = false;
+  let added = 0;
+  let removed = 0;
+
+  for (const line of raw.replace(/\r\n/g, "\n").split("\n")) {
+    if (
+      line.startsWith("diff --git") ||
+      line.startsWith("index ") ||
+      line.startsWith("--- ") ||
+      line.startsWith("+++ ") ||
+      line.startsWith("new file mode") ||
+      line.startsWith("deleted file mode")
+    ) {
+      inHunk = false;
+      out.push({ kind: "meta", oldLn: "", newLn: "", text: line });
+      continue;
+    }
+
+    const hunkMatch = HUNK_HEADER_RE.exec(line);
+    if (hunkMatch) {
+      inHunk = true;
+      oldLine = Number(hunkMatch[1]);
+      newLine = Number(hunkMatch[2]);
+      out.push({ kind: "hunk", oldLn: "@@", newLn: "@@", text: line });
+      continue;
+    }
+
+    if (line.startsWith("@@")) {
+      inHunk = true;
+      out.push({ kind: "hunk", oldLn: "@@", newLn: "@@", text: line });
+      continue;
+    }
+
+    if (line.startsWith("+")) {
+      added++;
+      out.push({
+        kind: "add",
+        oldLn: "",
+        newLn: inHunk ? String(newLine++) : "",
+        text: line,
+      });
+      continue;
+    }
+
+    if (line.startsWith("-")) {
+      removed++;
+      out.push({
+        kind: "del",
+        oldLn: inHunk ? String(oldLine++) : "",
+        newLn: "",
+        text: line,
+      });
+      continue;
+    }
+
+    if (line === "" && out.length > 0 && !inHunk) continue;
+    out.push({
+      kind: "ctx",
+      oldLn: inHunk ? String(oldLine++) : "",
+      newLn: inHunk ? String(newLine++) : "",
+      text: line,
+    });
+  }
+
+  return { lines: out, added, removed };
+}
+
+function actionBadgeIcon(actionType: string): string {
+  switch (actionType) {
+    case "rex_bus":
+      return "⚡";
+    case "open_url":
+      return "↗";
+    case "set_form":
+      return "◈";
+    case "reload":
+      return "↺";
+    default:
+      return "•";
+  }
+}
+
+export function RexCanvasApp({
+  specPath,
+  initialSpec,
+  onQuit,
+  spawnFn,
+  pollIntervalMs = 250,
+}: AppProps) {
+  const renderer = useRenderer();
+  const { width: rawTermWidth } = useTerminalDimensions();
+  const termWidth = Math.max(36, rawTermWidth || 80);
+  const isNarrow = termWidth < 68;
+  const isCompact = termWidth < 52;
+
+  const [spec, setSpec] = useState<RexCanvasSpec | null>(() => initialSpec ?? null);
+  const [specErrors, setSpecErrors] = useState<string[] | null>(null);
+  const [reloadCount, setReloadCount] = useState<number>(0);
+  const [lastReloadMs, setLastReloadMs] = useState<number>(0);
+  const [activeTabIdx, setActiveTabIdx] = useState<number>(0);
+  const [focusedInput, setFocusedInput] = useState<string | null>(null);
+
+  const [form, setForm] = useState<Record<string, Scalar>>(() =>
+    initialSpec ? extractInlineDefaults(initialSpec) : {}
+  );
+  const prevDefaultsRef = useRef<Record<string, Scalar>>(
+    initialSpec ? extractInlineDefaults(initialSpec) : {}
+  );
+
+  const [selectedRowByTable, setSelectedRowByTable] = useState<Record<string, number>>(() => {
+    if (!initialSpec) return {};
+    const init: Record<string, number> = {};
+    for (const tbl of collectSpecTables(initialSpec)) {
+      if (tbl.rows.length > 0) init[tbl.id] = 0;
+    }
+    return init;
+  });
+
+  const [toast, setToast] = useState<{ tone: Tone; message: string } | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastStatSigRef = useRef<string>("");
+
+  const showToast = useCallback((tone: Tone, message: string) => {
+    setToast({ tone, message });
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      setToast(null);
+    }, 5000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  const markdownStyle = useMemo(() => {
+    const owner = renderer?.nativeScene;
+    if (!owner) return null;
+    try {
+      return SyntaxStyle.fromStyles(MARKDOWN_SYNTAX_STYLES, owner);
+    } catch {
+      return null;
+    }
+  }, [renderer?.nativeScene]);
+
+  const applyNewSpec = useCallback((nextSpec: RexCanvasSpec, elapsedMs: number) => {
+    const nextDefaults = extractInlineDefaults(nextSpec);
+    const prevDefaults = prevDefaultsRef.current;
+
+    setSpec(nextSpec);
+    setSpecErrors(null);
+    setLastReloadMs(Math.max(1, Math.round(elapsedMs)));
+    setReloadCount((c) => c + 1);
+
+    setForm((current) => {
+      const merged: Record<string, Scalar> = {};
+      for (const [k, defVal] of Object.entries(nextDefaults)) {
+        const hadPrev = Object.hasOwn(prevDefaults, k);
+        const hadCurrent = Object.hasOwn(current, k);
+        if (!hadPrev || !hadCurrent || prevDefaults[k] !== defVal) {
+          merged[k] = defVal;
+        } else {
+          merged[k] = current[k]!;
+        }
+      }
+      // Keep user-edited keys that still exist in current
+      for (const [k, v] of Object.entries(current)) {
+        if (!Object.hasOwn(merged, k) && Object.hasOwn(nextDefaults, k)) {
+          merged[k] = v;
+        }
+      }
+      return merged;
+    });
+    prevDefaultsRef.current = nextDefaults;
+
+    const tables = collectSpecTables(nextSpec);
+    setSelectedRowByTable((prev) => {
+      const next: Record<string, number> = {};
+      for (const tbl of tables) {
+        if (tbl.rows.length === 0) continue;
+        const oldIdx = prev[tbl.id] ?? 0;
+        next[tbl.id] = Math.min(Math.max(0, oldIdx), tbl.rows.length - 1);
+      }
+      return next;
+    });
+
+    if (nextSpec.tabs && nextSpec.tabs.length > 0) {
+      setActiveTabIdx((idx) => Math.min(idx, nextSpec.tabs!.length - 1));
+    } else {
+      setActiveTabIdx(0);
+    }
+  }, []);
+
+  const loadFromDisk = useCallback(
+    (forceToast = false) => {
+      if (!specPath) return;
+      const t0 = performance.now();
+      try {
+        if (!existsSync(specPath)) {
+          setSpecErrors([`Spec file not found: ${specPath}`]);
+          return;
+        }
+        const raw = readFileSync(specPath, "utf8");
+        const st = statSync(specPath);
+        lastStatSigRef.current = `${st.ino}:${st.mtimeMs}:${st.size}`;
+        const result = parseAndValidateSpec(raw);
+        const elapsed = performance.now() - t0;
+        if (!result.ok) {
+          setSpecErrors(result.errors);
+          return;
+        }
+        applyNewSpec(result.spec, elapsed);
+        if (forceToast) {
+          showToast("info", `Reloaded spec (${Math.max(1, Math.round(elapsed))}ms)`);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setSpecErrors([`Failed reading spec: ${msg}`]);
+      }
+    },
+    [specPath, applyNewSpec, showToast]
+  );
+
+  useEffect(() => {
+    if (!specPath) return;
+    loadFromDisk(false);
+
+    const dir = path.dirname(specPath);
+    const base = path.basename(specPath);
+    let watcher: FSWatcher | null = null;
+    try {
+      if (existsSync(dir)) {
+        watcher = watch(dir, (_eventType, filename) => {
+          if (!filename || String(filename) === base) {
+            loadFromDisk(false);
+          }
+        });
+      }
+    } catch {
+      // Fallback polling timer handles environments where fs.watch is unavailable
+    }
+
+    const timer = setInterval(() => {
+      try {
+        if (!existsSync(specPath)) return;
+        const st = statSync(specPath);
+        const sig = `${st.ino}:${st.mtimeMs}:${st.size}`;
+        if (sig !== lastStatSigRef.current) {
+          loadFromDisk(false);
+        }
+      } catch {
+        // Ignore transient stat race during atomic rename
+      }
+    }, pollIntervalMs);
+
+    return () => {
+      clearInterval(timer);
+      watcher?.close();
+    };
+  }, [specPath, pollIntervalMs, loadFromDisk]);
+
+  const selectedContext = useMemo(() => {
+    const map: Record<string, Record<string, Scalar>> = {};
+    if (!spec) return map;
+    for (const tbl of collectSpecTables(spec)) {
+      if (tbl.rows.length === 0) continue;
+      const idx = Math.min(selectedRowByTable[tbl.id] ?? 0, tbl.rows.length - 1);
+      const row = tbl.rows[idx];
+      if (row) map[tbl.id] = row;
+    }
+    return map;
+  }, [spec, selectedRowByTable]);
+
+  const activeNodes = useMemo(() => {
+    if (!spec) return [];
+    const nodes: RexNode[] = [];
+    if (spec.body) nodes.push(...spec.body);
+    if (spec.tabs && spec.tabs.length > 0) {
+      const tab = spec.tabs[Math.min(activeTabIdx, spec.tabs.length - 1)];
+      if (tab) nodes.push(...tab.body);
+    }
+    return nodes;
+  }, [spec, activeTabIdx]);
+
+  const activeInputNames = useMemo(() => collectActiveInputNames(activeNodes), [activeNodes]);
+  const activeTableIds = useMemo(() => collectActiveSelectableTableIds(activeNodes), [activeNodes]);
+
+  const handleAction = useCallback(
+    async (action: Extract<RexNode, { type: "button" }>["action"]) => {
+      const callbacks: ActionCallbacks = {
+        setFormValues: (values) => {
+          setForm((prev) => ({ ...prev, ...values }));
+        },
+        reloadSpec: () => {
+          loadFromDisk(true);
+        },
+        spawn: spawnFn,
+      };
+      if (action.type === "rex_bus") {
+        showToast("info", `Sending to ${action.to}...`);
+      }
+      const res: ActionFeedback = await executeAction(
+        action,
+        { form, selected: selectedContext },
+        callbacks
+      );
+      showToast(res.tone, res.message);
+    },
+    [form, selectedContext, loadFromDisk, spawnFn, showToast]
+  );
+
+  const quitApp = useCallback(() => {
+    if (onQuit) {
+      onQuit();
+      return;
+    }
+    try {
+      renderer.destroy();
+    } catch {
+      // Ignore already-destroyed renderer
+    }
+    process.exit(0);
+  }, [onQuit, renderer]);
+
+  useKeyboard((key: KeyEvent) => {
+    if (key.eventType === "release") return;
+
+    if (focusedInput !== null) {
+      if (key.name === "escape" || key.name === "return" || key.name === "enter") {
+        setFocusedInput(null);
+        return;
+      }
+      if (key.name === "tab") {
+        const idx = activeInputNames.indexOf(focusedInput);
+        if (idx >= 0 && activeInputNames.length > 1) {
+          const nextIdx = key.shift
+            ? (idx - 1 + activeInputNames.length) % activeInputNames.length
+            : (idx + 1) % activeInputNames.length;
+          setFocusedInput(activeInputNames[nextIdx] ?? null);
+        } else {
+          setFocusedInput(null);
+        }
+      }
+      return;
+    }
+
+    if (key.ctrl || key.meta || key.option) return;
+
+    if (key.name === "q") {
+      quitApp();
+      return;
+    }
+    if (key.name === "r") {
+      loadFromDisk(true);
+      return;
+    }
+
+    if (spec?.tabs && spec.tabs.length > 0) {
+      const num = Number(key.name);
+      if (Number.isInteger(num) && num >= 1 && num <= Math.min(9, spec.tabs.length)) {
+        setActiveTabIdx(num - 1);
+        setFocusedInput(null);
+        return;
+      }
+      if (key.name === "left" || key.name === "[") {
+        setActiveTabIdx((i) => (i - 1 + spec.tabs!.length) % spec.tabs!.length);
+        setFocusedInput(null);
+        return;
+      }
+      if (key.name === "right" || key.name === "]") {
+        setActiveTabIdx((i) => (i + 1) % spec.tabs!.length);
+        setFocusedInput(null);
+        return;
+      }
+    }
+
+    if ((key.name === "up" || key.name === "k" || key.name === "down" || key.name === "j") && activeTableIds.length > 0) {
+      const tableId = activeTableIds[0]!;
+      const tbl = spec ? collectSpecTables(spec).find((t) => t.id === tableId) : undefined;
+      if (tbl && tbl.rows.length > 0) {
+        const delta = key.name === "up" || key.name === "k" ? -1 : 1;
+        setSelectedRowByTable((prev) => {
+          const cur = prev[tableId] ?? 0;
+          const next = (cur + delta + tbl.rows.length) % tbl.rows.length;
+          return { ...prev, [tableId]: next };
+        });
+      }
+    }
+  });
+
+  const renderNode = (node: RexNode, key: string, innerWidth: number): React.ReactNode => {
+    switch (node.type) {
+      case "row": {
+        const hasHeavyChild = node.children.some(
+          (c) => c.type === "card" || c.type === "column" || c.type === "table" || c.type === "diff" || c.type === "markdown"
+        );
+        const stackVertically = hasHeavyChild && isNarrow;
+        const wrapButtonsOrKpis = !stackVertically;
+        const gap = node.gap ?? 1;
+
+        if (stackVertically) {
+          return (
+            <box key={key} flexDirection="column" flexShrink={0} gap={gap} width="100%">
+              {node.children.map((child, idx) => renderNode(child, `${key}.r${idx}`, innerWidth))}
+            </box>
+          );
+        }
+
+        const childApproxWidth = Math.max(
+          16,
+          Math.floor((innerWidth - gap * (node.children.length - 1)) / Math.max(1, node.children.length))
+        );
+        return (
+          <box
+            key={key}
+            flexDirection="row"
+            flexWrap={wrapButtonsOrKpis ? "wrap" : "no-wrap"}
+            flexShrink={0}
+            gap={gap}
+            width="100%"
+          >
+            {node.children.map((child, idx) => {
+              const grow = child.type === "column" ? (child.flex ?? 1) : child.type === "kpi" || child.type === "card" || child.type === "table" ? 1 : 0;
+              const basis = child.type === "kpi" ? (isCompact ? 18 : 16) : undefined;
+              const minW = child.type === "kpi" ? 16 : undefined;
+              return (
+                <box key={`${key}.w${idx}`} flexGrow={grow} flexShrink={0} flexBasis={basis} minWidth={minW}>
+                  {renderNode(child, `${key}.c${idx}`, childApproxWidth)}
+                </box>
+              );
+            })}
+          </box>
+        );
+      }
+
+      case "column":
+        return (
+          <box
+            key={key}
+            flexDirection="column"
+            flexShrink={0}
+            gap={node.gap ?? 1}
+            flexGrow={node.flex ?? 1}
+            width="100%"
+          >
+            {node.children.map((child, idx) => renderNode(child, `${key}.col${idx}`, innerWidth))}
+          </box>
+        );
+
+      case "card": {
+        const pal = toneStyle(node.tone);
+        return (
+          <box
+            key={key}
+            border
+            borderStyle="rounded"
+            borderColor={pal.border}
+            backgroundColor={THEME.bgPanel}
+            title={node.title ? ` ${node.title} ` : undefined}
+            titleColor={pal.fg}
+            paddingX={1}
+            paddingY={0}
+            flexDirection="column"
+            flexShrink={0}
+            gap={node.gap ?? 0}
+            width="100%"
+          >
+            {node.subtitle ? (
+              <text fg={THEME.textSecondary} wrapMode="word">
+                {interpolateTemplate(node.subtitle, { form, selected: selectedContext })}
+              </text>
+            ) : null}
+            {node.children.map((child, idx) =>
+              renderNode(child, `${key}.card${idx}`, Math.max(20, innerWidth - 4))
+            )}
+          </box>
+        );
+      }
+
+      case "kpi": {
+        const pal = toneStyle(node.tone);
+        const { text: valText, isError } = formatKpiValue(node, form, selectedContext);
+        const resolvedDelta = node.delta
+          ? interpolateTemplate(node.delta, { form, selected: selectedContext })
+          : undefined;
+        return (
+          <box
+            key={key}
+            border
+            borderStyle="rounded"
+            borderColor={isError ? toneStyle("danger").border : pal.border}
+            backgroundColor={isError ? toneStyle("danger").bg : pal.bg}
+            paddingX={1}
+            paddingY={0}
+            flexDirection="column"
+            flexShrink={0}
+            width="100%"
+          >
+            <text fg={THEME.textSecondary} wrapMode="none" truncate>
+              {node.label}
+            </text>
+            <text fg={isError ? toneStyle("danger").fg : THEME.textBright} attributes={TextAttributes.BOLD} wrapMode="none" truncate>
+              {valText}
+            </text>
+            {resolvedDelta ? (
+              <text fg={pal.fg} wrapMode="none" truncate>
+                {resolvedDelta}
+              </text>
+            ) : null}
+          </box>
+        );
+      }
+
+      case "text": {
+        const pal = node.tone ? toneStyle(node.tone) : null;
+        const attrs =
+          (node.bold ? TextAttributes.BOLD : 0) | (node.dim ? TextAttributes.DIM : 0);
+        const resolved = interpolateTemplate(node.content, { form, selected: selectedContext });
+        return (
+          <text
+            key={key}
+            fg={pal ? pal.fg : node.dim ? THEME.textSecondary : THEME.textPrimary}
+            attributes={attrs}
+            wrapMode="word"
+          >
+            {resolved}
+          </text>
+        );
+      }
+
+      case "markdown": {
+        const resolved = interpolateTemplate(node.content, { form, selected: selectedContext });
+        if (!markdownStyle) {
+          return (
+            <text key={key} fg={THEME.textPrimary} wrapMode="word">
+              {resolved}
+            </text>
+          );
+        }
+        return (
+          <markdown
+            key={key}
+            content={resolved}
+            syntaxStyle={markdownStyle}
+            conceal={node.conceal ?? true}
+            fg={THEME.textPrimary}
+            width="100%"
+          />
+        );
+      }
+
+      case "diff": {
+        const parsed = parseUnifiedDiffLines(node.diff);
+        const titleLabel = node.title
+          ? ` ${node.title} (+${parsed.added} / -${parsed.removed}) `
+          : ` Diff (+${parsed.added} / -${parsed.removed}) `;
+        return (
+          <box
+            key={key}
+            border
+            borderStyle="rounded"
+            borderColor={THEME.borderSubtle}
+            backgroundColor={THEME.bgPanel}
+            title={titleLabel}
+            titleColor={toneStyle("info").fg}
+            paddingX={1}
+            flexDirection="column"
+            flexShrink={0}
+            width="100%"
+          >
+            {parsed.lines.map((ln, idx) => {
+              const fg =
+                ln.kind === "add"
+                  ? THEME.diffAddedFg
+                  : ln.kind === "del"
+                    ? THEME.diffRemovedFg
+                    : ln.kind === "hunk"
+                      ? THEME.diffHunkFg
+                      : ln.kind === "meta"
+                        ? THEME.diffMetaFg
+                        : THEME.diffContextFg;
+              const bg =
+                ln.kind === "add"
+                  ? THEME.diffAddedBg
+                  : ln.kind === "del"
+                    ? THEME.diffRemovedBg
+                    : ln.kind === "hunk"
+                      ? THEME.diffHunkBg
+                      : ln.kind === "meta"
+                        ? THEME.diffMetaBg
+                        : THEME.bgPanel;
+              const showNums = node.show_line_numbers !== false && ln.kind !== "meta";
+              const prefix = showNums
+                ? `${ln.oldLn.padStart(3, " ")} ${ln.newLn.padStart(3, " ")} │ `
+                : "";
+              return (
+                <box key={`${key}.d${idx}`} backgroundColor={bg} width="100%">
+                  <text
+                    fg={fg}
+                    attributes={ln.kind === "hunk" || ln.kind === "meta" ? TextAttributes.BOLD : 0}
+                    wrapMode="char"
+                  >
+                    {prefix}
+                    {ln.text}
+                  </text>
+                </box>
+              );
+            })}
+          </box>
+        );
+      }
+
+      case "table": {
+        const widths = computeColumnWidths(node, innerWidth - 4);
+        const visibleRows = node.max_rows ? node.rows.slice(0, node.max_rows) : node.rows;
+        const selectedIdx = selectedRowByTable[node.id] ?? 0;
+        const headerLine = node.columns
+          .map((col, idx) => fitCell(col.label, widths[idx]!, col.align))
+          .join(" ");
+
+        return (
+          <box
+            key={key}
+            border
+            borderStyle="rounded"
+            borderColor={THEME.borderSubtle}
+            backgroundColor={THEME.bgPanel}
+            title={node.title ? ` ${node.title} ` : undefined}
+            titleColor={THEME.textBright}
+            paddingX={1}
+            flexDirection="column"
+            flexShrink={0}
+            width="100%"
+          >
+            <box backgroundColor={THEME.bgElevated} width="100%">
+              <text fg={THEME.textSecondary} attributes={TextAttributes.BOLD} selectable={false} wrapMode="none" truncate>
+                {node.selectable !== false ? "  " : ""}
+                {headerLine}
+              </text>
+            </box>
+            {visibleRows.length === 0 ? (
+              <text fg={THEME.textMuted} selectable={false}>(empty)</text>
+            ) : (
+              visibleRows.map((row, rIdx) => {
+                const isSelected = node.selectable !== false && rIdx === selectedIdx;
+                const rowText = node.columns
+                  .map((col, cIdx) => fitCell(row[col.key], widths[cIdx]!, col.align))
+                  .join(" ");
+                const rowBg = isSelected
+                  ? THEME.bgRowSelected
+                  : rIdx % 2 === 1
+                    ? THEME.bgRowAlt
+                    : THEME.bgPanel;
+                return (
+                  <box
+                    key={`${key}.row${rIdx}`}
+                    backgroundColor={rowBg}
+                    width="100%"
+                    onMouseDown={(e) => {
+                      e.stopPropagation();
+                      setFocusedInput(null);
+                      if (node.selectable !== false) {
+                        setSelectedRowByTable((prev) => ({ ...prev, [node.id]: rIdx }));
+                      }
+                    }}
+                  >
+                    <text
+                      fg={isSelected ? toneStyle("accent").fg : THEME.textPrimary}
+                      attributes={isSelected ? TextAttributes.BOLD : 0}
+                      selectable={false}
+                      wrapMode="none"
+                      truncate
+                    >
+                      {node.selectable !== false ? (isSelected ? "▸ " : "  ") : ""}
+                      {rowText}
+                    </text>
+                  </box>
+                );
+              })
+            )}
+          </box>
+        );
+      }
+
+      case "input": {
+        const isFocused = focusedInput === node.name;
+        const val = String(form[node.name] ?? node.value ?? "");
+        return (
+          <box
+            key={key}
+            flexDirection="column"
+            flexShrink={0}
+            width="100%"
+            onMouseDown={(e) => {
+              e.stopPropagation();
+              setFocusedInput(node.name);
+            }}
+          >
+            {node.label ? (
+              <text fg={isFocused ? THEME.borderFocused : THEME.textSecondary} selectable={false}>
+                {node.label}
+              </text>
+            ) : null}
+            <box
+              border
+              borderStyle="single"
+              borderColor={isFocused ? THEME.borderFocused : THEME.borderSubtle}
+              backgroundColor={isFocused ? THEME.bgInputFocused : THEME.bgInput}
+              paddingX={1}
+              height={3}
+              flexShrink={0}
+              width="100%"
+            >
+              <input
+                value={val}
+                placeholder={node.placeholder ?? ""}
+                focused={isFocused}
+                width="100%"
+                backgroundColor={isFocused ? THEME.bgInputFocused : THEME.bgInput}
+                focusedBackgroundColor={THEME.bgInputFocused}
+                textColor={THEME.textBright}
+                focusedTextColor={THEME.textBright}
+                placeholderColor={THEME.textMuted}
+                onInput={(nextVal: string) => {
+                  setForm((prev) => ({ ...prev, [node.name]: nextVal }));
+                }}
+                onSubmit={() => {
+                  setFocusedInput(null);
+                }}
+              />
+            </box>
+          </box>
+        );
+      }
+
+      case "toggle": {
+        const active = Boolean(form[node.name] ?? node.default_value ?? false);
+        const pal = toneStyle(active ? "success" : "neutral");
+        return (
+          <box
+            key={key}
+            flexDirection="row"
+            flexShrink={0}
+            gap={1}
+            alignItems="center"
+            onMouseDown={(e) => {
+              e.stopPropagation();
+              setFocusedInput(null);
+              setForm((prev) => ({ ...prev, [node.name]: !active }));
+            }}
+          >
+            <box
+              border
+              borderStyle="rounded"
+              borderColor={pal.border}
+              backgroundColor={pal.pillBg}
+              paddingX={1}
+              flexShrink={0}
+            >
+              <text fg={pal.fg} attributes={TextAttributes.BOLD} selectable={false}>
+                {active ? "● ON " : "○ OFF"}
+              </text>
+            </box>
+            <text fg={THEME.textPrimary} selectable={false}>{node.label}</text>
+          </box>
+        );
+      }
+
+      case "select": {
+        const current = String(form[node.name] ?? node.options[0]?.value ?? "");
+        return (
+          <box key={key} flexDirection="column" flexShrink={0} gap={0} width="100%">
+            {node.label ? <text fg={THEME.textSecondary} selectable={false}>{node.label}</text> : null}
+            <box flexDirection="row" flexWrap="wrap" flexShrink={0} gap={1} width="100%">
+              {node.options.map((opt, idx) => {
+                const selected = current === opt.value;
+                const pal = toneStyle(selected ? "accent" : "neutral");
+                return (
+                  <box
+                    key={`${key}.opt${idx}`}
+                    border
+                    borderStyle="rounded"
+                    borderColor={pal.border}
+                    backgroundColor={pal.pillBg}
+                    paddingX={1}
+                    flexShrink={0}
+                    onMouseDown={(e) => {
+                      e.stopPropagation();
+                      setFocusedInput(null);
+                      setForm((prev) => ({ ...prev, [node.name]: opt.value }));
+                    }}
+                  >
+                    <text
+                      fg={selected ? pal.fg : THEME.textSecondary}
+                      attributes={selected ? TextAttributes.BOLD : 0}
+                      selectable={false}
+                    >
+                      {selected ? "● " : ""}
+                      {opt.label}
+                    </text>
+                  </box>
+                );
+              })}
+            </box>
+          </box>
+        );
+      }
+
+      case "button": {
+        const pal = toneStyle(node.tone ?? "accent");
+        const icon = actionBadgeIcon(node.action.type);
+        return (
+          <box
+            key={key}
+            border
+            borderStyle="rounded"
+            borderColor={pal.border}
+            backgroundColor={pal.pillBg}
+            paddingX={1}
+            flexShrink={0}
+            onMouseDown={(e) => {
+              e.stopPropagation();
+              setFocusedInput(null);
+              void handleAction(node.action);
+            }}
+          >
+            <text fg={pal.fg} attributes={TextAttributes.BOLD} selectable={false}>
+              {icon} {node.label}
+            </text>
+          </box>
+        );
+      }
+    }
+  };
+
+  const title = spec?.title ?? "rex-canvas";
+  const badge = spec?.badge;
+  const badgePal = toneStyle(badge?.tone ?? "accent");
+  const tabs = spec?.tabs ?? [];
+  const activeTab = tabs.length > 0 ? tabs[Math.min(activeTabIdx, tabs.length - 1)] : undefined;
+  const innerViewportWidth = Math.max(32, termWidth - 4);
+
+  return (
+    <box
+      flexDirection="column"
+      width="100%"
+      height="100%"
+      backgroundColor={THEME.bgRoot}
+      paddingX={1}
+      paddingY={0}
+      onMouseDown={() => setFocusedInput(null)}
+    >
+      {/* Header Bar */}
+      <box
+        flexDirection="column"
+        flexShrink={0}
+        border={["bottom"]}
+        borderColor={THEME.borderMuted}
+        backgroundColor={THEME.bgRoot}
+        paddingBottom={0}
+        width="100%"
+      >
+        <box flexDirection="row" justifyContent="space-between" alignItems="center" width="100%">
+          <box flexDirection="row" gap={1} alignItems="center">
+            <text fg={toneStyle("accent").fg} attributes={TextAttributes.BOLD} selectable={false}>
+              ◆
+            </text>
+            <text fg={THEME.textBright} attributes={TextAttributes.BOLD} wrapMode="none" truncate>
+              {title}
+            </text>
+            {badge ? (
+              <box backgroundColor={badgePal.pillBg} paddingX={1} flexShrink={0}>
+                <text fg={badgePal.fg} attributes={TextAttributes.BOLD} selectable={false}>
+                  {badge.text}
+                </text>
+              </box>
+            ) : null}
+          </box>
+          <text fg={specErrors ? toneStyle("danger").fg : THEME.textMuted} selectable={false} flexShrink={0}>
+            {specErrors
+              ? "● err"
+              : reloadCount > 0
+                ? `● ${lastReloadMs}ms`
+                : "● live"}
+          </text>
+        </box>
+        {spec?.subtitle ? (
+          <text fg={THEME.textSecondary} wrapMode="none" truncate>
+            {spec.subtitle}
+          </text>
+        ) : null}
+      </box>
+
+      {/* Tab Strip */}
+      {tabs.length > 0 ? (
+        <box flexDirection="row" flexWrap="wrap" flexShrink={0} gap={1} paddingTop={1} paddingBottom={0} width="100%">
+          {tabs.map((tab, idx) => {
+            const active = idx === activeTabIdx;
+            const pal = toneStyle(active ? "accent" : "neutral");
+            return (
+              <box
+                key={tab.id}
+                border
+                borderStyle="rounded"
+                borderColor={active ? pal.border : THEME.borderMuted}
+                backgroundColor={active ? pal.pillBg : THEME.bgElevated}
+                paddingX={1}
+                flexShrink={0}
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  setFocusedInput(null);
+                  setActiveTabIdx(idx);
+                }}
+              >
+                <text
+                  fg={active ? pal.fg : THEME.textSecondary}
+                  attributes={active ? TextAttributes.BOLD : 0}
+                  selectable={false}
+                >
+                  {idx < 9 ? `${idx + 1}:` : ""}
+                  {tab.label}
+                  {tab.badge ? ` (${tab.badge})` : ""}
+                </text>
+              </box>
+            );
+          })}
+        </box>
+      ) : null}
+
+      {/* Inline Spec Validation Error Card */}
+      {specErrors ? (
+        <box
+          border
+          borderStyle="rounded"
+          borderColor={toneStyle("danger").border}
+          backgroundColor={toneStyle("danger").bg}
+          title=" Spec Validation Error (watching for fix) "
+          titleColor={toneStyle("danger").fg}
+          paddingX={1}
+          marginTop={1}
+          flexDirection="column"
+          flexShrink={0}
+          width="100%"
+        >
+          {specErrors.slice(0, 8).map((err, idx) => (
+            <text key={`err.${idx}`} fg={toneStyle("danger").fg} wrapMode="word">
+              • {err}
+            </text>
+          ))}
+        </box>
+      ) : null}
+
+      {/* Main Scrollable Viewport */}
+      <scrollbox
+        scrollY
+        flexGrow={1}
+        width="100%"
+        backgroundColor={THEME.bgRoot}
+      >
+        <box flexDirection="column" gap={1} paddingTop={1} paddingBottom={1} width="100%">
+          {spec?.body?.map((node, idx) => renderNode(node, `body.${idx}`, innerViewportWidth))}
+          {activeTab?.body.map((node, idx) =>
+            renderNode(node, `tab.${activeTab.id}.${idx}`, innerViewportWidth)
+          )}
+        </box>
+      </scrollbox>
+
+      {/* Toast Bar */}
+      {toast ? (
+        <box
+          border
+          borderStyle="single"
+          borderColor={toneStyle(toast.tone).border}
+          backgroundColor={toneStyle(toast.tone).bg}
+          paddingX={1}
+          flexShrink={0}
+          width="100%"
+        >
+          <text fg={toneStyle(toast.tone).fg} attributes={TextAttributes.BOLD} selectable={false} wrapMode="none" truncate>
+            {toast.tone === "success" ? "✓ " : toast.tone === "danger" ? "⚠ " : "● "}
+            {toast.message}
+          </text>
+        </box>
+      ) : null}
+
+      {/* Footer Hint Bar */}
+      <box
+        flexDirection="row"
+        justifyContent="space-between"
+        gap={1}
+        flexShrink={0}
+        border={["top"]}
+        borderColor={THEME.borderMuted}
+        backgroundColor={THEME.bgRoot}
+        width="100%"
+      >
+        <text fg={THEME.textMuted} selectable={false} flexShrink={1} wrapMode="none" truncate>
+          {focusedInput !== null
+            ? `typing in ${focusedInput} · Esc/Enter done · Tab next`
+            : spec?.footer ?? "1-9 tabs · ↑↓ rows · r reload · q quit"}
+        </text>
+        <text fg={THEME.textMuted} selectable={false} flexShrink={0}>rex-canvas</text>
+      </box>
+    </box>
+  );
+}

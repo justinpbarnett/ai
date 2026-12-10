@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""Open, hot-reload, validate, and close OpenTUI generative UI canvases in Rex."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+CANVAS_DIR = SCRIPT_DIR / "canvas"
+INDEX_ENTRY = CANVAS_DIR / "src" / "index.tsx"
+VALIDATE_ENTRY = CANVAS_DIR / "src" / "validate.ts"
+SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+DEFAULT_RATIO = 42
+DEFAULT_LABEL = "canvas"
+DEFAULT_NAME = "default"
+DEFAULT_FLOAT_BOUNDS = [0.56, 0.05, 0.42, 0.90]
+
+
+def _safe_name(raw: str) -> str:
+    return SAFE_NAME_RE.sub("-", (raw or "").strip()).strip("-._") or DEFAULT_NAME
+
+
+def default_spec_path(name: str = DEFAULT_NAME) -> Path:
+    """Return `~/.local/state/rex/canvas/<name>.json` (respecting `$REX_CANVAS_STATE_DIR`/`$XDG_STATE_HOME`)."""
+    override = os.environ.get("REX_CANVAS_STATE_DIR", "").strip()
+    if override:
+        base = Path(override).expanduser()
+    else:
+        xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+        state_home = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "state"
+        base = state_home / "rex" / "canvas"
+    return base / f"{_safe_name(name)}.json"
+
+
+def _bun_bin() -> str:
+    override = os.environ.get("REX_CANVAS_BUN", "").strip()
+    if override:
+        return override
+    found = shutil.which("bun")
+    if found:
+        return found
+    home_bun = Path.home() / ".bun" / "bin" / "bun"
+    if home_bun.exists():
+        return str(home_bun)
+    raise RuntimeError("`bun` executable not found on PATH or at ~/.bun/bin/bun.")
+
+
+def _rex_bin() -> str:
+    override = os.environ.get("REX_BIN", "").strip()
+    if override:
+        return override
+    found = shutil.which("rex")
+    if found:
+        return found
+    mac_bundled = (
+        Path.home()
+        / "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+    )
+    return str(mac_bundled) if mac_bundled.exists() else "rex"
+
+
+def _run_json(cmd: list[str], *, timeout: int = 12) -> Any:
+    proc = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"Command failed: {' '.join(cmd)}")
+    return json.loads(proc.stdout) if proc.stdout.strip() else {}
+
+
+def _run_text(cmd: list[str], *, timeout: int = 12) -> str:
+    proc = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"Command failed: {' '.join(cmd)}")
+    return proc.stdout
+
+
+def validate_spec_text(raw_text: str) -> dict[str, Any]:
+    """Validate declarative canvas JSON using the canonical TypeScript schema validator."""
+    bun = _bun_bin()
+    proc = subprocess.run(
+        [bun, "run", str(VALIDATE_ENTRY), "--json", "-"],
+        input=raw_text,
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    raw_out = proc.stdout.strip()
+    if raw_out:
+        try:
+            parsed = json.loads(raw_out)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    err = proc.stderr.strip() or raw_out or f"Validation failed (exit {proc.returncode})"
+    return {"ok": False, "errors": [err]}
+
+
+def atomic_write_text(dest: Path, content: str) -> None:
+    """Write `content` to `dest` atomically via same-directory temp file + os.replace."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=dest.parent,
+            prefix=f".{dest.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, dest)
+    except Exception:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+        raise
+
+
+def _read_spec_input(file_arg: str | None) -> str:
+    if file_arg is None or file_arg == "-":
+        if sys.stdin.isatty():
+            raise ValueError("Provide a spec file path or pipe JSON via stdin.")
+        return sys.stdin.read()
+    path = Path(file_arg).expanduser()
+    if not path.is_file():
+        raise FileNotFoundError(f"Spec file not found: {path}")
+    return path.read_text(encoding="utf-8")
+
+
+def _default_starter_spec(name: str) -> str:
+    payload = {
+        "title": f"rex-canvas ({name})",
+        "subtitle": "Waiting for declarative UI spec updates",
+        "badge": {"text": "READY", "tone": "accent"},
+        "body": [
+            {
+                "type": "card",
+                "title": "Live Canvas Ready",
+                "tone": "info",
+                "children": [
+                    {
+                        "type": "markdown",
+                        "content": (
+                            "Push updates atomically with:\n\n"
+                            f"`rex-canvas update spec.json --name {name}`"
+                        ),
+                    }
+                ],
+            }
+        ],
+    }
+    return json.dumps(payload, indent=2) + "\n"
+
+
+def _find_blocks_by_label(label: str, *, session_id: str | None = None) -> list[dict[str, Any]]:
+    rex = _rex_bin()
+    sessions = _run_json([rex, "ls", "--json"]).get("sessions") or []
+    matches: list[dict[str, Any]] = []
+    for sess in sessions:
+        sid = str(sess.get("session_id") or "")
+        if not sid or (session_id and sid != session_id):
+            continue
+        view = _run_json([rex, "session", "inspect", sid, "--json"])
+        for win in view.get("windows") or []:
+            wid = str(win.get("window_id") or "")
+            wlabel = str(win.get("label") or "")
+            for layer in win.get("layers") or []:
+                for blk in layer.get("blocks") or []:
+                    if str(blk.get("label") or "") == label:
+                        bid = str(blk.get("block_id") or "")
+                        alive = False
+                        with contextlib.suppress(Exception):
+                            proc = _run_json([rex, "block", "call", "-s", sid, "-b", bid, "process"])
+                            fg = (proc.get("foreground") or {}).get("name")
+                            alive = bool(fg) or proc.get("last_exit") is None
+                        matches.append(
+                            {
+                                "session_id": sid,
+                                "window_id": wid,
+                                "window": wlabel,
+                                "block_id": bid,
+                                "label": label,
+                                "placement": blk.get("placement") or layer.get("kind") or "tiled",
+                                "alive": alive,
+                            }
+                        )
+    return matches
+
+
+def _resolve_beside_session(beside: str | None) -> str | None:
+    if not beside:
+        return None
+    rex = _rex_bin()
+    with contextlib.suppress(Exception):
+        info = _run_json([rex, "block", "inspect", beside, "--json"])
+        sid = info.get("session_id")
+        if isinstance(sid, str) and sid:
+            return sid
+    return None
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    try:
+        raw_text = _read_spec_input(args.file)
+    except (OSError, ValueError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "errors": [str(exc)]}, indent=2))
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    res = validate_spec_text(raw_text)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif res.get("ok"):
+        print(f"VALID: {res.get('title')} (tabs={res.get('tabs', 0)}, body={res.get('body_nodes', 0)})")
+    else:
+        for err in res.get("errors") or ["Invalid canvas spec"]:
+            print(f"Error: {err}", file=sys.stderr)
+    return 0 if res.get("ok") else 1
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    try:
+        raw_text = _read_spec_input(args.file)
+    except (OSError, ValueError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "errors": [str(exc)]}, indent=2))
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    res = validate_spec_text(raw_text)
+    if not res.get("ok"):
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            for err in res.get("errors") or ["Invalid canvas spec"]:
+                print(f"Error: {err}", file=sys.stderr)
+        return 1
+
+    dest = default_spec_path(args.name)
+    formatted = json.dumps(json.loads(raw_text), indent=2) + "\n"
+    atomic_write_text(dest, formatted)
+
+    out = {"ok": True, "action": "updated", "spec_path": str(dest), "title": res.get("title")}
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        print(f"Updated {dest} ({res.get('title')})")
+    return 0
+
+
+def cmd_open(args: argparse.Namespace) -> int:
+    if args.ratio < 1 or args.ratio > 99:
+        print("Error: --ratio must be between 1 and 99.", file=sys.stderr)
+        return 2
+
+    dest = default_spec_path(args.name)
+    if args.spec is not None:
+        try:
+            raw_text = _read_spec_input(args.spec)
+        except (OSError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        res = validate_spec_text(raw_text)
+        if not res.get("ok"):
+            for err in res.get("errors") or ["Invalid canvas spec"]:
+                print(f"Error: {err}", file=sys.stderr)
+            return 1
+        atomic_write_text(dest, json.dumps(json.loads(raw_text), indent=2) + "\n")
+    elif dest.is_file():
+        res = validate_spec_text(dest.read_text(encoding="utf-8"))
+        if not res.get("ok"):
+            for err in res.get("errors") or ["Invalid existing spec"]:
+                print(f"Error: {err}", file=sys.stderr)
+            return 1
+    else:
+        starter = _default_starter_spec(args.name)
+        res = validate_spec_text(starter)
+        atomic_write_text(dest, starter)
+
+    beside = args.beside or os.environ.get("REX_BLOCK", "").strip() or None
+    target_session = _resolve_beside_session(beside)
+
+    existing = [b for b in _find_blocks_by_label(args.label, session_id=target_session) if b.get("alive")]
+    if existing:
+        blk = existing[0]
+        payload = {
+            "ok": True,
+            "action": "reused",
+            "block_id": blk["block_id"],
+            "window_id": blk["window_id"],
+            "session_id": blk["session_id"],
+            "label": args.label,
+            "spec_path": str(dest),
+            "title": res.get("title"),
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    rex = _rex_bin()
+    bun = _bun_bin()
+    split_cmd = [rex, "split"]
+    if target_session:
+        split_cmd += ["-s", target_session]
+    if beside:
+        split_cmd += ["-b", beside]
+    split_cmd += [
+        "--split=right",
+        "--ratio",
+        str(args.ratio),
+        "--label",
+        args.label,
+        "--focus=false",
+        "--shell=none",
+        "-c",
+        str(CANVAS_DIR),
+        "--env",
+        "PATH",
+    ]
+    for env_key in ("REX_BUS_DB", "REX_BUS_BIN", "REX_BIN", "REX_CANVAS_FROM", "XDG_STATE_HOME"):
+        if os.environ.get(env_key):
+            split_cmd += ["--env", env_key]
+    split_cmd += [
+        "--json",
+        "--",
+        bun,
+        "run",
+        str(INDEX_ENTRY),
+        "--spec",
+        str(dest),
+    ]
+
+    created = _run_json(split_cmd, timeout=20)
+    block_ids = created.get("block_ids") or []
+    block_id = block_ids[0] if block_ids else created.get("block_id")
+    if not block_id:
+        raise RuntimeError(f"rex split did not return a block_id: {created}")
+
+    sess_id = target_session
+    win_id = created.get("window_id")
+    if not sess_id or not win_id:
+        with contextlib.suppress(Exception):
+            inspected = _run_json([rex, "block", "inspect", block_id, "--json"])
+            sess_id = sess_id or inspected.get("session_id")
+            win_id = win_id or (inspected.get("block") or {}).get("window_id")
+
+    layer_id: str | None = None
+    if args.float and sess_id:
+        float_res = _run_json(
+            [
+                rex,
+                "api",
+                "call",
+                "-s",
+                sess_id,
+                "session.float_block",
+                json.dumps({"block_id": block_id, "bounds": DEFAULT_FLOAT_BOUNDS}),
+            ]
+        )
+        layer_id = float_res.get("layer_id")
+
+    payload = {
+        "ok": True,
+        "action": "opened",
+        "block_id": block_id,
+        "window_id": win_id,
+        "session_id": sess_id,
+        "label": args.label,
+        "spec_path": str(dest),
+        "title": res.get("title"),
+        "floated": bool(args.float),
+    }
+    if layer_id:
+        payload["layer_id"] = layer_id
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def cmd_close(args: argparse.Namespace) -> int:
+    rex = _rex_bin()
+    matches = _find_blocks_by_label(args.label, session_id=args.session)
+    closed: list[str] = []
+    for blk in matches:
+        bid = blk["block_id"]
+        _run_text([rex, "block", "close", "-s", blk["session_id"], bid])
+        closed.append(bid)
+    if args.json:
+        print(json.dumps({"ok": True, "closed": closed, "label": args.label}, indent=2))
+    elif closed:
+        print(f"Closed {len(closed)} canvas block(s): {', '.join(closed)}")
+    else:
+        print(f"No live blocks found with label '{args.label}'.")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="rex-canvas",
+        description="Launch, hot-reload, validate, and close OpenTUI generative canvases in Rex.",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_open = sub.add_parser("open", help="Open (or hot-reload existing) OpenTUI canvas pane.")
+    p_open.add_argument("--beside", help="Anchor block ID to split beside (defaults to $REX_BLOCK).")
+    p_open.add_argument("--ratio", type=int, default=DEFAULT_RATIO, help=f"Right split width %% (default: {DEFAULT_RATIO}).")
+    p_open.add_argument("--label", default=DEFAULT_LABEL, help=f"Rex block label (default: {DEFAULT_LABEL}).")
+    p_open.add_argument("--name", default=DEFAULT_NAME, help=f"Canvas state spec name (default: {DEFAULT_NAME}).")
+    p_open.add_argument("--spec", help="Path to declarative JSON spec (or '-' for stdin).")
+    p_open.add_argument("--float", action="store_true", help="Float the spawned canvas pane as an overlay layer.")
+    p_open.add_argument("--json", action="store_true", help="Emit JSON output (default for open).")
+
+    p_update = sub.add_parser("update", help="Validate and atomically swap the live canvas spec.")
+    p_update.add_argument("file", nargs="?", default="-", help="Spec JSON file path or '-' for stdin.")
+    p_update.add_argument("--name", default=DEFAULT_NAME, help=f"Canvas state spec name (default: {DEFAULT_NAME}).")
+    p_update.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_validate = sub.add_parser("validate", help="Validate a declarative JSON canvas spec.")
+    p_validate.add_argument("file", help="Spec JSON file path or '-' for stdin.")
+    p_validate.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_close = sub.add_parser("close", help="Close live canvas block(s) matching --label.")
+    p_close.add_argument("--label", default=DEFAULT_LABEL, help=f"Rex block label to close (default: {DEFAULT_LABEL}).")
+    p_close.add_argument("--session", help="Optional Rex session ID filter.")
+    p_close.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.cmd == "validate":
+            return cmd_validate(args)
+        if args.cmd == "update":
+            return cmd_update(args)
+        if args.cmd == "open":
+            return cmd_open(args)
+        if args.cmd == "close":
+            return cmd_close(args)
+    except (RuntimeError, ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -63,6 +63,7 @@ Choose invisible `worker` subagents for quick `<2 min` jobs, audits, and paralle
 - Steer pane safely (refuses `working` unless `--enqueue` or `--force`; `--enqueue` queues in `rex-bus` for automatic 1-line doorbell on `done`; multiline/`>180`-char/`--via-bus` steers offload via `rex-bus`): `rex-spawn-track --steer <BLOCK_OR_WINDOW> "<TEXT>" [--enqueue]`
 - Shared leases & kill switch: `rex-bus claim <RESOURCE> [--ttl 300]` / `release` / `claims`; `rex-bus pause [all|<TAB>]` / `resume` / `status` (halts bridge auto-deliveries & doorbells while keeping silent logs).
 - Peer-to-peer worker messaging: workers identify via `$REX_TRACK_NAME` and exchange structured threads with `rex-bus send --to <TRACK|chief|broadcast> --state <STATE> --summary "..." [--reply-to <ID>]` and `rex-bus thread <ID>`.
+- **Generative Canvas (`rex-canvas`)**: Launch or `<50ms` hot-reload an interactive OpenTUI split pane (`tabs`, `kpi`/`calc`, `table`, `diff`, `markdown`, forms) with `rex-canvas open [--beside <BLOCK>] [--ratio 42] [--spec <FILE>] [--float]`, `rex-canvas update [<FILE>|-]`, `validate <FILE>`, and `close`. Interactive buttons and table selections (`{{form.*}}`, `{{selected.*.*}}`) trigger safe two-way `rex-bus` callbacks back to Chief or open `https://` URLs via `rex open`.
 
 Record active Rex `anchor` / `block_id` in `flight-board.md` so you can peek or steer on request.
 

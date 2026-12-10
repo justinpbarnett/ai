@@ -502,3 +502,15 @@ def test_approve_fleet_decide_audit_primitives_and_open_update(
     open_out = json.loads(capsys.readouterr().out)
     assert open_out["action"] == "reused"
     assert open_out["block_id"] == "block:c9"
+
+    # Optional --theme flag attaches validated theme override (pattern26 | slate)
+    assert canvas_mod.main(["decide", "--input", str(decide_in), "--theme", "slate"]) == 0
+    slate_spec = _assert_spec_validates_cleanly(capsys.readouterr().out)
+    assert slate_spec["theme"] == "slate"
+
+    assert canvas_mod.main(["decide", "--input", str(decide_in), "--theme", "pattern26"]) == 0
+    p26_spec = _assert_spec_validates_cleanly(capsys.readouterr().out)
+    assert p26_spec["theme"] == "pattern26"
+
+    with pytest.raises(ValueError, match="Unsupported theme"):
+        views_mod.apply_theme({"title": "X"}, "neon")

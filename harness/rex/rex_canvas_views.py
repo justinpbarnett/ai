@@ -55,6 +55,19 @@ SEVERITY_SHORT = {
 }
 
 STATE_PRIORITY = {"blocked": 0, "error": 1, "done": 2, "working": 3, "idle": 4, "": 5}
+VALID_THEMES = ("pattern26", "slate")
+
+
+def apply_theme(spec: dict[str, Any], theme: str | None = None) -> dict[str, Any]:
+    """Attach a validated optional theme ('pattern26' | 'slate') to a canvas spec."""
+    if theme is None:
+        return spec
+    clean = str(theme).strip().lower()
+    if not clean:
+        return spec
+    if clean not in VALID_THEMES:
+        raise ValueError(f"Unsupported theme '{theme}' (expected pattern26 or slate).")
+    return {**spec, "theme": clean}
 
 
 def _clip(text: str, max_len: int) -> str:
@@ -508,7 +521,7 @@ def load_pr_data(
     return load_pr_from_local_git(Path("."), base=base)
 
 
-def build_pr_spec(data: dict[str, Any]) -> dict[str, Any]:
+def build_pr_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[str, Any]:
     """Build a mobile-first 3-tab PR review canvas spec (1:PR, 2:Diff, 3:Act)."""
     state = str(data.get("state") or "OPEN").upper()
     badge_tone = (
@@ -778,22 +791,25 @@ def build_pr_spec(data: dict[str, Any]) -> dict[str, Any]:
         {"type": "row", "children": action_buttons},
     ]
 
-    return {
-        "title": str(data.get("header_title") or ref),
-        "subtitle": str(data.get("subtitle") or ""),
-        "badge": {"text": state, "tone": badge_tone},
-        "initial_form": {"review_note": ""},
-        "tabs": [
-            {"id": "pr", "label": "PR", "body": tab1_body},
-            {
-                "id": "diff",
-                "label": "Diff",
-                **({"badge": str(len(diff_file_nodes))} if diff_file_nodes else {}),
-                "body": tab2_body,
-            },
-            {"id": "act", "label": "Act", "body": tab3_body},
-        ],
-    }
+    return apply_theme(
+        {
+            "title": str(data.get("header_title") or ref),
+            "subtitle": str(data.get("subtitle") or ""),
+            "badge": {"text": state, "tone": badge_tone},
+            "initial_form": {"review_note": ""},
+            "tabs": [
+                {"id": "pr", "label": "PR", "body": tab1_body},
+                {
+                    "id": "diff",
+                    "label": "Diff",
+                    **({"badge": str(len(diff_file_nodes))} if diff_file_nodes else {}),
+                    "body": tab2_body,
+                },
+                {"id": "act", "label": "Act", "body": tab3_body},
+            ],
+        },
+        theme,
+    )
 
 
 def build_approve_spec(raw_input: Any) -> dict[str, Any]:
@@ -988,16 +1004,19 @@ def build_approve_spec(raw_input: Any) -> dict[str, Any]:
         }
     ]
 
-    return {
-        "title": str(cfg.get("title") or "Batch Sign-off"),
-        "subtitle": str(cfg.get("subtitle") or f"{len(rows)} pending decisions"),
-        "badge": {"text": "APPROVE", "tone": "accent"},
-        "initial_form": initial_form,
-        "tabs": [
-            {"id": "queue", "label": "Queue", "badge": str(len(rows)), "body": tab1_body},
-            {"id": "preview", "label": "Preview", "body": tab2_body},
-        ],
-    }
+    return apply_theme(
+        {
+            "title": str(cfg.get("title") or "Batch Sign-off"),
+            "subtitle": str(cfg.get("subtitle") or f"{len(rows)} pending decisions"),
+            "badge": {"text": "APPROVE", "tone": "accent"},
+            "initial_form": initial_form,
+            "tabs": [
+                {"id": "queue", "label": "Queue", "badge": str(len(rows)), "body": tab1_body},
+                {"id": "preview", "label": "Preview", "body": tab2_body},
+            ],
+        },
+        cfg.get("theme"),
+    )
 
 
 def load_fleet_data(script_dir: Path, *, host: str | None = None) -> dict[str, Any]:
@@ -1030,7 +1049,7 @@ def load_fleet_data(script_dir: Path, *, host: str | None = None) -> dict[str, A
     return {"panes": panes, "inbox": inbox, "warning": status_warning}
 
 
-def build_fleet_spec(data: dict[str, Any]) -> dict[str, Any]:
+def build_fleet_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[str, Any]:
     """Build live watchtower canvas spec from rex-spawn-track --status + rex-bus unread inbox."""
     panes = list(data.get("panes") or [])
     inbox = list(data.get("inbox") or [])
@@ -1247,15 +1266,18 @@ def build_fleet_spec(data: dict[str, Any]) -> dict[str, Any]:
         ),
     ]
 
-    return {
-        "title": "Rex Fleet Watchtower",
-        "subtitle": f"{len(pane_rows)} panes · {alerts_cnt} alerts · {unread_cnt} unread",
-        "badge": {"text": badge_text, "tone": badge_tone},
-        "tabs": [
-            {"id": "panes", "label": "Panes", "badge": str(len(pane_rows)), "body": tab1_body},
-            {"id": "inbox", "label": "Inbox", "badge": str(unread_cnt), "body": tab2_body},
-        ],
-    }
+    return apply_theme(
+        {
+            "title": "Rex Fleet Watchtower",
+            "subtitle": f"{len(pane_rows)} panes · {alerts_cnt} alerts · {unread_cnt} unread",
+            "badge": {"text": badge_text, "tone": badge_tone},
+            "tabs": [
+                {"id": "panes", "label": "Panes", "badge": str(len(pane_rows)), "body": tab1_body},
+                {"id": "inbox", "label": "Inbox", "badge": str(unread_cnt), "body": tab2_body},
+            ],
+        },
+        theme,
+    )
 
 
 def build_decide_spec(raw_input: Any) -> dict[str, Any]:
@@ -1486,13 +1508,16 @@ def build_decide_spec(raw_input: Any) -> dict[str, Any]:
         },
     ]
 
-    return {
-        "title": str(raw_input.get("title") or "Decision Matrix"),
-        "subtitle": str(raw_input.get("subtitle") or f"{len(option_rows)} options"),
-        "badge": {"text": "DECIDE", "tone": "accent"},
-        "initial_form": initial_form,
-        "body": body_tab1,
-    }
+    return apply_theme(
+        {
+            "title": str(raw_input.get("title") or "Decision Matrix"),
+            "subtitle": str(raw_input.get("subtitle") or f"{len(option_rows)} options"),
+            "badge": {"text": "DECIDE", "tone": "accent"},
+            "initial_form": initial_form,
+            "body": body_tab1,
+        },
+        raw_input.get("theme"),
+    )
 
 
 def build_audit_spec(raw_input: Any) -> dict[str, Any]:
@@ -1718,16 +1743,19 @@ def build_audit_spec(raw_input: Any) -> dict[str, Any]:
         },
     ]
 
-    return {
-        "title": str(cfg.get("title") or (f"Audit · {target_label}" if target_label else "Security Audit Triage")),
-        "subtitle": str(cfg.get("subtitle") or f"{len(rows)} findings · {crit_high} crit/high"),
-        "badge": {"text": "AUDIT", "tone": top_tone},
-        "initial_form": {"triage_note": str(cfg.get("note") or "")},
-        "tabs": [
-            {"id": "triage", "label": "Triage", "badge": str(len(rows)), "body": tab1_body},
-            {"id": "proof", "label": "Proof", "body": tab2_body},
-        ],
-    }
+    return apply_theme(
+        {
+            "title": str(cfg.get("title") or (f"Audit · {target_label}" if target_label else "Security Audit Triage")),
+            "subtitle": str(cfg.get("subtitle") or f"{len(rows)} findings · {crit_high} crit/high"),
+            "badge": {"text": "AUDIT", "tone": top_tone},
+            "initial_form": {"triage_note": str(cfg.get("note") or "")},
+            "tabs": [
+                {"id": "triage", "label": "Triage", "badge": str(len(rows)), "body": tab1_body},
+                {"id": "proof", "label": "Proof", "body": tab2_body},
+            ],
+        },
+        cfg.get("theme"),
+    )
 
 
 def load_json_input_arg(input_arg: str | None, stdin_isatty: bool, stdin_read: Any) -> Any:

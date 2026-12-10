@@ -2,6 +2,7 @@ import { CalcError, validateCalc } from "./calc.ts";
 import { validateOpenUrlSpec } from "./url.ts";
 
 export type Tone = "neutral" | "accent" | "success" | "warning" | "danger" | "info";
+export type ThemeName = "pattern26" | "slate";
 export type Scalar = string | number | boolean;
 
 export type BusState = "working" | "done" | "blocked" | "error" | "info" | "steer";
@@ -117,6 +118,7 @@ export interface RexCanvasSpec {
   title: string;
   subtitle?: string;
   badge?: BadgeSpec;
+  theme?: ThemeName;
   footer?: string;
   initial_form: Record<string, Scalar>;
   tabs?: RexTabSpec[];
@@ -146,6 +148,7 @@ const TONE_MAP: Record<string, Tone> = {
 const VALID_BUS_STATES = new Set<BusState>(["working", "done", "blocked", "error", "info", "steer"]);
 const VALID_BUS_POLICIES = new Set<BusPolicy>(["steer", "enqueue"]);
 const VALID_KPI_FORMATS = new Set(["usd", "number", "pct", "text"]);
+const VALID_THEMES = new Set<ThemeName>(["pattern26", "slate"]);
 const SAFE_IDENT_RE = /^[A-Za-z0-9_-]+$/;
 const FORBIDDEN_KEYS = new Set([
   "eval",
@@ -778,6 +781,20 @@ export function validateSpec(raw: unknown): SchemaValidationResult {
     errors.push("spec.footer: must be a string");
   }
 
+  let theme: ThemeName | undefined;
+  if (raw.theme !== undefined) {
+    if (typeof raw.theme !== "string") {
+      errors.push("spec.theme: must be 'pattern26' or 'slate'");
+    } else {
+      const normalizedTheme = raw.theme.trim().toLowerCase();
+      if (!VALID_THEMES.has(normalizedTheme as ThemeName)) {
+        errors.push(`spec.theme: unsupported theme '${raw.theme}' (allowed: pattern26, slate)`);
+      } else {
+        theme = normalizedTheme as ThemeName;
+      }
+    }
+  }
+
   let badge: BadgeSpec | undefined;
   if (raw.badge !== undefined) {
     if (typeof raw.badge === "string") {
@@ -871,6 +888,7 @@ export function validateSpec(raw: unknown): SchemaValidationResult {
       title: String(raw.title).trim(),
       subtitle: typeof raw.subtitle === "string" ? raw.subtitle : undefined,
       badge,
+      ...(theme ? { theme } : {}),
       footer: typeof raw.footer === "string" ? raw.footer : undefined,
       initial_form: initialForm,
       tabs,

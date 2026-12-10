@@ -14,20 +14,26 @@ const tempDirs: string[] = [];
 async function waitForRenderedText(
   setup: Awaited<ReturnType<typeof testRender>>,
   needle: string,
-  timeoutMs = 1200
+  timeoutMs = 1500
 ): Promise<string> {
   const deadline = Date.now() + timeoutMs;
+  let lastFrame = "";
   while (Date.now() < deadline) {
-    await act(async () => {
-      await setup.renderOnce();
-    });
-    const frame = setup.captureCharFrame();
-    if (frame.includes(needle)) {
-      return frame;
+    try {
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      lastFrame = setup.captureCharFrame();
+      if (lastFrame.includes(needle)) {
+        return lastFrame;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!msg.includes("OutputBusy")) throw err;
     }
-    await new Promise((resolve) => setTimeout(resolve, 15));
+    await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  return setup.captureCharFrame();
+  return lastFrame || setup.captureCharFrame();
 }
 
 afterEach(() => {

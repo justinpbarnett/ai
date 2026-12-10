@@ -450,6 +450,8 @@ def cmd_open(args: argparse.Namespace) -> int:
 
 
 def _emit_generated_spec(spec: dict[str, Any], args: argparse.Namespace) -> int:
+    if getattr(args, "theme", None):
+        spec = canvas_views.apply_theme(spec, args.theme)
     raw_text = json.dumps(spec, indent=2) + "\n"
     res = validate_spec_text(raw_text)
     if not res.get("ok"):
@@ -552,6 +554,7 @@ def _add_output_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--label", default=DEFAULT_LABEL, help=f"Rex block label (default: {DEFAULT_LABEL}).")
     p.add_argument("--name", default=DEFAULT_NAME, help=f"Canvas state spec name (default: {DEFAULT_NAME}).")
     p.add_argument("--float", action="store_true", help="Float newly opened canvas pane.")
+    p.add_argument("--theme", choices=list(canvas_views.VALID_THEMES), default=None, help="Optional canvas theme override (default: pattern26).")
     p.add_argument("--json", action="store_true", help="Emit JSON metadata when writing --out.")
 
 

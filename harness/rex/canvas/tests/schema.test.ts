@@ -203,4 +203,29 @@ describe("schema validation", () => {
     });
     expect(evilDiffFileKey.ok).toBe(false);
   });
+
+  test("accepts optional theme ('pattern26' | 'slate') and rejects unsupported themes", () => {
+    const p26 = validateSpec({
+      title: "Themed Canvas",
+      theme: "pattern26",
+      body: [{ type: "text", content: "hi" }],
+    });
+    expect(p26.ok).toBe(true);
+    if (p26.ok) expect(p26.spec.theme).toBe("pattern26");
+
+    const slate = validateSpec({
+      title: "Slate Canvas",
+      theme: "SLATE",
+      body: [{ type: "text", content: "hi" }],
+    });
+    expect(slate.ok).toBe(true);
+    if (slate.ok) expect(slate.spec.theme).toBe("slate");
+
+    const badTheme = validateSpec({
+      title: "Bad Theme",
+      theme: "neon-pink",
+      body: [{ type: "text", content: "hi" }],
+    });
+    expect(badTheme.ok).toBe(false);
+  });
 });

@@ -3,7 +3,7 @@ import path from "node:path";
 import { createCliRenderer } from "@opentui/core";
 import { createRoot } from "@opentui/react";
 import { RexCanvasApp } from "./App.tsx";
-import { THEME } from "./theme.ts";
+import { DEFAULT_THEME, getTheme } from "./theme.ts";
 
 function defaultSpecPath(name = "default"): string {
   const base = process.env.XDG_STATE_HOME?.trim() || path.join(os.homedir(), ".local", "state");
@@ -55,7 +55,7 @@ async function main() {
     useMouse: true,
     enableMouseMovement: false,
     screenMode: "alternate-screen",
-    backgroundColor: THEME.bgRoot,
+    backgroundColor: getTheme(DEFAULT_THEME).bgRoot,
   });
 
   const root = createRoot(renderer);

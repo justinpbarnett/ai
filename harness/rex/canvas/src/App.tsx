@@ -21,7 +21,7 @@ import {
   type Scalar,
   type Tone,
 } from "./schema.ts";
-import { MARKDOWN_SYNTAX_STYLES, THEME, toneStyle } from "./theme.ts";
+import { getMarkdownSyntaxStyles, getTheme, toneStyle } from "./theme.ts";
 
 export interface AppProps {
   specPath?: string;
@@ -475,6 +475,17 @@ export function RexCanvasApp({
   const [toast, setToast] = useState<{ tone: Tone; message: string } | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastStatSigRef = useRef<string>("");
+  const theme = useMemo(() => getTheme(spec?.theme), [spec?.theme]);
+
+  useEffect(() => {
+    if (renderer && typeof renderer.setBackgroundColor === "function") {
+      try {
+        renderer.setBackgroundColor(theme.bgRoot);
+      } catch {
+        // Ignore when renderer does not support runtime background updates
+      }
+    }
+  }, [renderer, theme.bgRoot]);
 
   const showToast = useCallback((tone: Tone, message: string) => {
     setToast({ tone, message });
@@ -494,11 +505,11 @@ export function RexCanvasApp({
     const owner = renderer?.nativeScene;
     if (!owner) return null;
     try {
-      return SyntaxStyle.fromStyles(MARKDOWN_SYNTAX_STYLES, owner);
+      return SyntaxStyle.fromStyles(getMarkdownSyntaxStyles(theme), owner);
     } catch {
       return null;
     }
-  }, [renderer?.nativeScene]);
+  }, [renderer?.nativeScene, theme]);
 
   const applyNewSpec = useCallback((nextSpec: RexCanvasSpec, elapsedMs: number) => {
     const nextDefaults = extractInlineDefaults(nextSpec);
@@ -802,42 +813,42 @@ export function RexCanvasApp({
       <box
         key={key}
         border
-        borderStyle="rounded"
-        borderColor={THEME.borderSubtle}
-        backgroundColor={THEME.bgPanel}
+        borderStyle={theme.borderStyle}
+        borderColor={theme.borderSubtle}
+        backgroundColor={theme.bgPanel}
         title={titleLabel}
-        titleColor={toneStyle("info").fg}
+        titleColor={theme.diffTitleFg}
         paddingX={1}
         flexDirection="column"
         flexShrink={0}
         width="100%"
       >
         {visibleLines.length === 0 ? (
-          <text fg={THEME.textMuted} wrapMode="word">
+          <text fg={theme.textMuted} wrapMode="word">
             (no textual diff lines)
           </text>
         ) : (
           visibleLines.map((ln, idx) => {
             const fg =
               ln.kind === "add"
-                ? THEME.diffAddedFg
+                ? theme.diffAddedFg
                 : ln.kind === "del"
-                  ? THEME.diffRemovedFg
+                  ? theme.diffRemovedFg
                   : ln.kind === "hunk"
-                    ? THEME.diffHunkFg
+                    ? theme.diffHunkFg
                     : ln.kind === "meta"
-                      ? THEME.diffMetaFg
-                      : THEME.diffContextFg;
+                      ? theme.diffMetaFg
+                      : theme.diffContextFg;
             const bg =
               ln.kind === "add"
-                ? THEME.diffAddedBg
+                ? theme.diffAddedBg
                 : ln.kind === "del"
-                  ? THEME.diffRemovedBg
+                  ? theme.diffRemovedBg
                   : ln.kind === "hunk"
-                    ? THEME.diffHunkBg
+                    ? theme.diffHunkBg
                     : ln.kind === "meta"
-                      ? THEME.diffMetaBg
-                      : THEME.bgPanel;
+                      ? theme.diffMetaBg
+                      : theme.bgPanel;
             const showNums = showLineNumbers && ln.kind !== "meta" && !(isNarrow && ln.kind === "hunk");
             const prefix = showNums
               ? isNarrow
@@ -965,15 +976,15 @@ export function RexCanvasApp({
         );
 
       case "card": {
-        const pal = toneStyle(node.tone);
+        const pal = toneStyle(node.tone, theme);
         const cardTitle = node.title ? ` ${clipText(node.title, Math.max(10, innerWidth - 6))} ` : undefined;
         return (
           <box
             key={key}
             border
-            borderStyle="rounded"
+            borderStyle={theme.borderStyle}
             borderColor={pal.border}
-            backgroundColor={THEME.bgPanel}
+            backgroundColor={theme.bgPanel}
             title={cardTitle}
             titleColor={pal.fg}
             paddingX={1}
@@ -984,7 +995,7 @@ export function RexCanvasApp({
             width="100%"
           >
             {node.subtitle ? (
-              <text fg={THEME.textSecondary} wrapMode="word">
+              <text fg={theme.textSecondary} wrapMode="word">
                 {interpolateTemplate(node.subtitle, { form, selected: selectedContext })}
               </text>
             ) : null}
@@ -996,7 +1007,8 @@ export function RexCanvasApp({
       }
 
       case "kpi": {
-        const pal = toneStyle(node.tone);
+        const pal = toneStyle(node.tone, theme);
+        const dangerPal = toneStyle("danger", theme);
         const { text: valText, isError } = formatKpiValue(node, form, selectedContext);
         const resolvedDelta = node.delta
           ? interpolateTemplate(node.delta, { form, selected: selectedContext })
@@ -1005,19 +1017,19 @@ export function RexCanvasApp({
           <box
             key={key}
             border
-            borderStyle="rounded"
-            borderColor={isError ? toneStyle("danger").border : pal.border}
-            backgroundColor={isError ? toneStyle("danger").bg : pal.bg}
+            borderStyle={theme.borderStyle}
+            borderColor={isError ? dangerPal.border : pal.border}
+            backgroundColor={isError ? dangerPal.bg : pal.bg}
             paddingX={1}
             paddingY={0}
             flexDirection="column"
             flexShrink={0}
             width="100%"
           >
-            <text fg={THEME.textSecondary} wrapMode="none" truncate>
+            <text fg={theme.textSecondary} wrapMode="none" truncate>
               {node.label}
             </text>
-            <text fg={isError ? toneStyle("danger").fg : THEME.textBright} attributes={TextAttributes.BOLD} wrapMode="none" truncate>
+            <text fg={isError ? dangerPal.fg : theme.textBright} attributes={TextAttributes.BOLD} wrapMode="none" truncate>
               {valText}
             </text>
             {resolvedDelta ? (
@@ -1030,14 +1042,14 @@ export function RexCanvasApp({
       }
 
       case "text": {
-        const pal = node.tone ? toneStyle(node.tone) : null;
+        const pal = node.tone ? toneStyle(node.tone, theme) : null;
         const attrs =
           (node.bold ? TextAttributes.BOLD : 0) | (node.dim ? TextAttributes.DIM : 0);
         const resolved = interpolateTemplate(node.content, { form, selected: selectedContext });
         return (
           <text
             key={key}
-            fg={pal ? pal.fg : node.dim ? THEME.textSecondary : THEME.textPrimary}
+            fg={pal ? pal.fg : node.dim ? theme.textSecondary : theme.textPrimary}
             attributes={attrs}
             wrapMode="word"
           >
@@ -1050,7 +1062,7 @@ export function RexCanvasApp({
         const resolved = interpolateTemplate(node.content, { form, selected: selectedContext });
         if (!markdownStyle) {
           return (
-            <text key={key} fg={THEME.textPrimary} wrapMode="word">
+            <text key={key} fg={theme.textPrimary} wrapMode="word">
               {resolved}
             </text>
           );
@@ -1061,7 +1073,7 @@ export function RexCanvasApp({
             content={resolved}
             syntaxStyle={markdownStyle}
             conceal={node.conceal ?? true}
-            fg={THEME.textPrimary}
+            fg={theme.textPrimary}
             width="100%"
           />
         );
@@ -1090,7 +1102,7 @@ export function RexCanvasApp({
         const files = normalizeDiffFiles(node);
         if (files.length === 0) {
           return (
-            <text key={key} fg={THEME.textMuted}>
+            <text key={key} fg={theme.textMuted}>
               (empty diff)
             </text>
           );
@@ -1111,11 +1123,11 @@ export function RexCanvasApp({
         return (
           <box key={key} flexDirection="column" flexShrink={0} gap={1} width="100%">
             <box flexDirection="row" justifyContent="space-between" alignItems="center" width="100%">
-              <text fg={THEME.textSecondary} attributes={TextAttributes.BOLD} wrapMode="none" truncate flexShrink={1}>
+              <text fg={theme.textSecondary} attributes={TextAttributes.BOLD} wrapMode="none" truncate flexShrink={1}>
                 {headerLabel}
               </text>
               {files.length > 1 ? (
-                <text fg={THEME.textMuted} wrapMode="none" flexShrink={0}>
+                <text fg={theme.textMuted} wrapMode="none" flexShrink={0}>
                   {isNarrow ? "tap · p/n" : "tap file · p/n prev/next"}
                 </text>
               ) : null}
@@ -1123,14 +1135,14 @@ export function RexCanvasApp({
             <box flexDirection="row" flexWrap="wrap" flexShrink={0} gap={1} width="100%">
               {files.map((file, idx) => {
                 const isSelected = idx === selectedIdx;
-                const pal = toneStyle(isSelected ? "accent" : "neutral");
+                const pal = toneStyle(isSelected ? "accent" : "neutral", theme);
                 const shortPath = formatCompactFilePath(file.path, maxPillPath);
                 const pillText = `${isSelected ? "● " : ""}${shortPath} +${file.added}/-${file.removed}`;
                 return (
                   <box
                     key={`${key}.df${idx}`}
                     border
-                    borderStyle="rounded"
+                    borderStyle={isSelected ? theme.activeBorderStyle : theme.borderStyle}
                     borderColor={pal.border}
                     backgroundColor={pal.pillBg}
                     paddingX={1}
@@ -1146,7 +1158,7 @@ export function RexCanvasApp({
                     }}
                   >
                     <text
-                      fg={isSelected ? pal.fg : THEME.textSecondary}
+                      fg={isSelected ? pal.fg : theme.textSecondary}
                       attributes={isSelected ? TextAttributes.BOLD : 0}
                       selectable={false}
                       wrapMode="none"
@@ -1190,24 +1202,24 @@ export function RexCanvasApp({
           <box
             key={key}
             border
-            borderStyle="rounded"
-            borderColor={THEME.borderSubtle}
-            backgroundColor={THEME.bgPanel}
+            borderStyle={theme.borderStyle}
+            borderColor={theme.borderSubtle}
+            backgroundColor={theme.bgPanel}
             title={tableTitle}
-            titleColor={THEME.textBright}
+            titleColor={theme.textBright}
             paddingX={1}
             flexDirection="column"
             flexShrink={0}
             width="100%"
           >
-            <box backgroundColor={THEME.bgElevated} width="100%">
-              <text fg={THEME.textSecondary} attributes={TextAttributes.BOLD} selectable={false} wrapMode="none" truncate>
+            <box backgroundColor={theme.bgElevated} width="100%">
+              <text fg={theme.textSecondary} attributes={TextAttributes.BOLD} selectable={false} wrapMode="none" truncate>
                 {node.selectable !== false ? "  " : ""}
                 {headerLine}
               </text>
             </box>
             {visibleRows.length === 0 ? (
-              <text fg={THEME.textMuted} selectable={false}>(empty)</text>
+              <text fg={theme.textMuted} selectable={false}>(empty)</text>
             ) : (
               visibleRows.map((row, rIdx) => {
                 const isSelected = node.selectable !== false && rIdx === selectedIdx;
@@ -1216,10 +1228,10 @@ export function RexCanvasApp({
                   maxLineChars
                 );
                 const rowBg = isSelected
-                  ? THEME.bgRowSelected
+                  ? theme.bgRowSelected
                   : rIdx % 2 === 1
-                    ? THEME.bgRowAlt
-                    : THEME.bgPanel;
+                    ? theme.bgRowAlt
+                    : theme.bgPanel;
                 return (
                   <box
                     key={`${key}.row${rIdx}`}
@@ -1234,7 +1246,7 @@ export function RexCanvasApp({
                     }}
                   >
                     <text
-                      fg={isSelected ? toneStyle("accent").fg : THEME.textPrimary}
+                      fg={isSelected ? toneStyle("accent", theme).fg : theme.textPrimary}
                       attributes={isSelected ? TextAttributes.BOLD : 0}
                       selectable={false}
                       wrapMode="none"
@@ -1266,15 +1278,15 @@ export function RexCanvasApp({
             }}
           >
             {node.label ? (
-              <text fg={isFocused ? THEME.borderFocused : THEME.textSecondary} selectable={false}>
+              <text fg={isFocused ? theme.borderFocused : theme.textSecondary} selectable={false}>
                 {node.label}
               </text>
             ) : null}
             <box
               border
-              borderStyle="single"
-              borderColor={isFocused ? THEME.borderFocused : THEME.borderSubtle}
-              backgroundColor={isFocused ? THEME.bgInputFocused : THEME.bgInput}
+              borderStyle={isFocused ? theme.activeBorderStyle : theme.borderStyle}
+              borderColor={isFocused ? theme.borderFocused : theme.borderInput}
+              backgroundColor={isFocused ? theme.bgInputFocused : theme.bgInput}
               paddingX={1}
               height={3}
               flexShrink={0}
@@ -1285,11 +1297,11 @@ export function RexCanvasApp({
                 placeholder={node.placeholder ?? ""}
                 focused={isFocused}
                 width="100%"
-                backgroundColor={isFocused ? THEME.bgInputFocused : THEME.bgInput}
-                focusedBackgroundColor={THEME.bgInputFocused}
-                textColor={THEME.textBright}
-                focusedTextColor={THEME.textBright}
-                placeholderColor={THEME.textMuted}
+                backgroundColor={isFocused ? theme.bgInputFocused : theme.bgInput}
+                focusedBackgroundColor={theme.bgInputFocused}
+                textColor={theme.textBright}
+                focusedTextColor={theme.textBright}
+                placeholderColor={theme.textMuted}
                 onInput={(nextVal: string) => {
                   setForm((prev) => ({ ...prev, [node.name]: nextVal }));
                 }}
@@ -1304,7 +1316,7 @@ export function RexCanvasApp({
 
       case "toggle": {
         const active = Boolean(form[node.name] ?? node.default_value ?? false);
-        const pal = toneStyle(active ? "success" : "neutral");
+        const pal = toneStyle(active ? "success" : "neutral", theme);
         return (
           <box
             key={key}
@@ -1321,7 +1333,7 @@ export function RexCanvasApp({
           >
             <box
               border
-              borderStyle="rounded"
+              borderStyle={theme.borderStyle}
               borderColor={pal.border}
               backgroundColor={pal.pillBg}
               paddingX={1}
@@ -1331,7 +1343,7 @@ export function RexCanvasApp({
                 {active ? "● ON " : "○ OFF"}
               </text>
             </box>
-            <text fg={THEME.textPrimary} selectable={false} flexShrink={1} wrapMode="word">
+            <text fg={theme.textPrimary} selectable={false} flexShrink={1} wrapMode="word">
               {node.label}
             </text>
           </box>
@@ -1342,16 +1354,16 @@ export function RexCanvasApp({
         const current = String(form[node.name] ?? node.options[0]?.value ?? "");
         return (
           <box key={key} flexDirection="column" flexShrink={0} gap={0} width="100%">
-            {node.label ? <text fg={THEME.textSecondary} selectable={false}>{node.label}</text> : null}
+            {node.label ? <text fg={theme.textSecondary} selectable={false}>{node.label}</text> : null}
             <box flexDirection="row" flexWrap="wrap" flexShrink={0} gap={1} width="100%">
               {node.options.map((opt, idx) => {
                 const selected = current === opt.value;
-                const pal = toneStyle(selected ? "accent" : "neutral");
+                const pal = toneStyle(selected ? "accent" : "neutral", theme);
                 return (
                   <box
                     key={`${key}.opt${idx}`}
                     border
-                    borderStyle="rounded"
+                    borderStyle={selected ? theme.activeBorderStyle : theme.borderStyle}
                     borderColor={pal.border}
                     backgroundColor={pal.pillBg}
                     paddingX={1}
@@ -1364,7 +1376,7 @@ export function RexCanvasApp({
                     }}
                   >
                     <text
-                      fg={selected ? pal.fg : THEME.textSecondary}
+                      fg={selected ? pal.fg : theme.textSecondary}
                       attributes={selected ? TextAttributes.BOLD : 0}
                       selectable={false}
                       wrapMode="none"
@@ -1382,13 +1394,14 @@ export function RexCanvasApp({
       }
 
       case "button": {
-        const pal = toneStyle(node.tone ?? "accent");
+        const resolvedTone = node.tone ?? "accent";
+        const pal = toneStyle(resolvedTone, theme);
         const icon = actionBadgeIcon(node.action.type);
         return (
           <box
             key={key}
             border
-            borderStyle="rounded"
+            borderStyle={resolvedTone === "accent" ? theme.activeBorderStyle : theme.borderStyle}
             borderColor={pal.border}
             backgroundColor={pal.pillBg}
             paddingX={1}
@@ -1411,7 +1424,9 @@ export function RexCanvasApp({
 
   const title = spec?.title ?? "rex-canvas";
   const badge = spec?.badge;
-  const badgePal = toneStyle(badge?.tone ?? "accent");
+  const badgePal = toneStyle(badge?.tone ?? "accent", theme);
+  const dangerPal = toneStyle("danger", theme);
+  const toastPal = toast ? toneStyle(toast.tone, theme) : null;
   const tabs = spec?.tabs ?? [];
   const activeTab = tabs.length > 0 ? tabs[Math.min(activeTabIdx, tabs.length - 1)] : undefined;
   const innerViewportWidth = Math.max(28, termWidth - 4);
@@ -1422,7 +1437,7 @@ export function RexCanvasApp({
       flexDirection="column"
       width="100%"
       height="100%"
-      backgroundColor={THEME.bgRoot}
+      backgroundColor={theme.bgRoot}
       paddingX={1}
       paddingY={0}
       onMouseDown={() => setFocusedInput(null)}
@@ -1432,28 +1447,28 @@ export function RexCanvasApp({
         flexDirection="column"
         flexShrink={0}
         border={["bottom"]}
-        borderColor={THEME.borderMuted}
-        backgroundColor={THEME.bgRoot}
+        borderColor={theme.borderSubtle}
+        backgroundColor={theme.bgRoot}
         paddingBottom={0}
         width="100%"
       >
         <box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1} width="100%">
           <box flexDirection="row" gap={1} alignItems="center" flexGrow={1} flexShrink={1} minWidth={0}>
-            <text fg={toneStyle("accent").fg} attributes={TextAttributes.BOLD} selectable={false} flexShrink={0}>
-              ◆
+            <text fg={toneStyle("accent", theme).fg} attributes={TextAttributes.BOLD} selectable={false} flexShrink={0}>
+              {theme.brandMark}
             </text>
-            <text fg={THEME.textBright} attributes={TextAttributes.BOLD} wrapMode="none" truncate flexShrink={1}>
+            <text fg={theme.textBright} attributes={TextAttributes.BOLD} wrapMode="none" truncate flexShrink={1}>
               {title}
             </text>
             {badge ? (
-              <box backgroundColor={badgePal.pillBg} paddingX={1} flexShrink={0}>
-                <text fg={badgePal.fg} attributes={TextAttributes.BOLD} selectable={false} wrapMode="none">
+              <box backgroundColor={badgePal.badgeBg} paddingX={1} flexShrink={0}>
+                <text fg={badgePal.badgeFg} attributes={TextAttributes.BOLD} selectable={false} wrapMode="none">
                   {badgeText}
                 </text>
               </box>
             ) : null}
           </box>
-          <text fg={specErrors ? toneStyle("danger").fg : THEME.textMuted} selectable={false} flexShrink={0}>
+          <text fg={specErrors ? dangerPal.fg : theme.textMuted} selectable={false} flexShrink={0}>
             {specErrors
               ? "● err"
               : reloadCount > 0
@@ -1462,7 +1477,7 @@ export function RexCanvasApp({
           </text>
         </box>
         {spec?.subtitle ? (
-          <text fg={THEME.textSecondary} wrapMode="none" truncate width="100%">
+          <text fg={theme.textSecondary} wrapMode="none" truncate width="100%">
             {spec.subtitle}
           </text>
         ) : null}
@@ -1473,15 +1488,15 @@ export function RexCanvasApp({
         <box flexDirection="row" flexWrap="wrap" flexShrink={0} gap={1} paddingTop={1} paddingBottom={0} width="100%">
           {tabs.map((tab, idx) => {
             const active = idx === activeTabIdx;
-            const pal = toneStyle(active ? "accent" : "neutral");
+            const pal = toneStyle(active ? "accent" : "neutral", theme);
             const badgeSuffix = tab.badge ? (isNarrow ? `(${tab.badge})` : ` (${tab.badge})`) : "";
             return (
               <box
                 key={tab.id}
                 border
-                borderStyle="rounded"
-                borderColor={active ? pal.border : THEME.borderMuted}
-                backgroundColor={active ? pal.pillBg : THEME.bgElevated}
+                borderStyle={active ? theme.activeBorderStyle : theme.borderStyle}
+                borderColor={active ? pal.border : theme.borderSubtle}
+                backgroundColor={active ? pal.pillBg : theme.bgElevated}
                 paddingX={1}
                 flexShrink={0}
                 maxWidth={innerViewportWidth}
@@ -1492,7 +1507,7 @@ export function RexCanvasApp({
                 }}
               >
                 <text
-                  fg={active ? pal.fg : THEME.textSecondary}
+                  fg={active ? pal.fg : theme.textSecondary}
                   attributes={active ? TextAttributes.BOLD : 0}
                   selectable={false}
                   wrapMode="none"
@@ -1512,11 +1527,11 @@ export function RexCanvasApp({
       {specErrors ? (
         <box
           border
-          borderStyle="rounded"
-          borderColor={toneStyle("danger").border}
-          backgroundColor={toneStyle("danger").bg}
+          borderStyle={theme.activeBorderStyle}
+          borderColor={dangerPal.border}
+          backgroundColor={dangerPal.bg}
           title=" Spec Validation Error (watching for fix) "
-          titleColor={toneStyle("danger").fg}
+          titleColor={dangerPal.fg}
           paddingX={1}
           marginTop={1}
           flexDirection="column"
@@ -1524,7 +1539,7 @@ export function RexCanvasApp({
           width="100%"
         >
           {specErrors.slice(0, 8).map((err, idx) => (
-            <text key={`err.${idx}`} fg={toneStyle("danger").fg} wrapMode="word">
+            <text key={`err.${idx}`} fg={dangerPal.fg} wrapMode="word">
               • {err}
             </text>
           ))}
@@ -1536,7 +1551,7 @@ export function RexCanvasApp({
         scrollY
         flexGrow={1}
         width="100%"
-        backgroundColor={THEME.bgRoot}
+        backgroundColor={theme.bgRoot}
       >
         <box flexDirection="column" gap={1} paddingTop={1} paddingBottom={1} width="100%">
           {spec?.body?.map((node, idx) => renderNode(node, `body.${idx}`, innerViewportWidth))}
@@ -1547,17 +1562,17 @@ export function RexCanvasApp({
       </scrollbox>
 
       {/* Toast Bar */}
-      {toast ? (
+      {toast && toastPal ? (
         <box
           border
-          borderStyle="single"
-          borderColor={toneStyle(toast.tone).border}
-          backgroundColor={toneStyle(toast.tone).bg}
+          borderStyle={theme.borderStyle}
+          borderColor={toastPal.border}
+          backgroundColor={toastPal.bg}
           paddingX={1}
           flexShrink={0}
           width="100%"
         >
-          <text fg={toneStyle(toast.tone).fg} attributes={TextAttributes.BOLD} selectable={false} wrapMode="none" truncate>
+          <text fg={toastPal.fg} attributes={TextAttributes.BOLD} selectable={false} wrapMode="none" truncate>
             {toast.tone === "success" ? "✓ " : toast.tone === "danger" ? "⚠ " : "● "}
             {toast.message}
           </text>
@@ -1571,11 +1586,11 @@ export function RexCanvasApp({
         gap={1}
         flexShrink={0}
         border={["top"]}
-        borderColor={THEME.borderMuted}
-        backgroundColor={THEME.bgRoot}
+        borderColor={theme.borderSubtle}
+        backgroundColor={theme.bgRoot}
         width="100%"
       >
-        <text fg={THEME.textMuted} selectable={false} flexShrink={1} wrapMode="none" truncate>
+        <text fg={theme.textMuted} selectable={false} flexShrink={1} wrapMode="none" truncate>
           {focusedInput !== null
             ? isNarrow
               ? `${focusedInput} · Esc/Enter done`
@@ -1583,7 +1598,9 @@ export function RexCanvasApp({
             : spec?.footer ?? (isNarrow ? "1-9 tab · ↑↓ row · r · q" : "1-9 tabs · ↑↓ rows · r reload · q quit")}
         </text>
         {!isCompact ? (
-          <text fg={THEME.textMuted} selectable={false} flexShrink={0}>rex-canvas</text>
+          <text fg={theme.textMuted} selectable={false} flexShrink={0}>
+            {isNarrow ? "rex-canvas" : theme.footerTag}
+          </text>
         ) : null}
       </box>
     </box>

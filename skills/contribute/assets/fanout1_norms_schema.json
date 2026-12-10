@@ -1,0 +1,56 @@
+{
+  "type": "object",
+  "required": [
+    "pr_outcome_signal",
+    "fix_class",
+    "required_prior_thread",
+    "has_test_evidence",
+    "tone_score",
+    "ai_trap_or_policy_note",
+    "unwritten_rules",
+    "rejection_triggers"
+  ],
+  "properties": {
+    "pr_outcome_signal": {
+      "type": "string",
+      "enum": ["ACCEPTED_PATTERN", "REJECTED_TRIGGER", "NEUTRAL"]
+    },
+    "fix_class": {
+      "type": "string",
+      "enum": [
+        "bugfix",
+        "security_hardening",
+        "ux_cli_error",
+        "docs_test",
+        "feature",
+        "chore_refactor",
+        "other"
+      ]
+    },
+    "required_prior_thread": {
+      "type": "string",
+      "enum": ["issue_first", "discussion_first", "direct_ok", "unknown"]
+    },
+    "has_test_evidence": {
+      "type": "boolean"
+    },
+    "tone_score": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 10
+    },
+    "ai_trap_or_policy_note": {
+      "type": "string"
+    },
+    "unwritten_rules": {
+      "type": "array",
+      "maxItems": 4,
+      "items": { "type": "string" }
+    },
+    "rejection_triggers": {
+      "type": "array",
+      "maxItems": 4,
+      "items": { "type": "string" }
+    }
+  }
+}

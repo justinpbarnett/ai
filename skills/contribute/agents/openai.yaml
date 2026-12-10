@@ -1,0 +1,5 @@
+interface:
+  display_name: "Contribute"
+  short_description: "Vet, empirically align, locally reproduce, and guide upstream OSS contributions"
+policy:
+  allow_implicit_invocation: true

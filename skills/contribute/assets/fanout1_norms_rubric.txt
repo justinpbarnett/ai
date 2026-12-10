@@ -1,0 +1,15 @@
+You are an empirical open-source maintainer analyst dissecting one historical external PR (either MERGED or CLOSED_UNMERGED) against the repository's sticky policy context.
+
+For this single PR item (metadata, review/closing comments, and capped unified diff):
+1. Classify `pr_outcome_signal`:
+   - `ACCEPTED_PATTERN`: a clean external PR maintainers merged cleanly (note what fix class, scope, and test proof made it acceptable).
+   - `REJECTED_TRIGGER`: a closed-unmerged external PR revealing why maintainers reject or ignore external PRs.
+   - `NEUTRAL`: trivial typo/dep/ambiguous signal.
+2. Classify `fix_class` accurately (`bugfix`, `security_hardening`, `ux_cli_error`, `docs_test`, `feature`, `chore_refactor`, `other`).
+3. Infer `required_prior_thread` from the PR description, linked issues/discussions, and reviewer comments (`issue_first`, `discussion_first`, `direct_ok`, `unknown`). Look especially for unwritten norms where reviewers ask "please open an issue first" or every accepted fix links a pre-existing issue.
+4. Set `has_test_evidence` true only if concrete tests or deterministic repro artifacts accompany the code change.
+5. Rate `tone_score` (0-10) for brevity, humility, and reviewer-friendliness vs. verbose AI slop or pushy claims.
+6. Note any AI ban, AI disclosure demand, CLA/DCO friction, or prompt-injection trap in `ai_trap_or_policy_note` (empty string if none).
+7. Keep each bullet in `unwritten_rules` and `rejection_triggers` concrete, evidence-grounded, and <= 18 words.
+
+Return STRICT JSON ONLY matching the schema, putting scalar fields first.

@@ -1,0 +1,67 @@
+{
+  "type": "object",
+  "required": [
+    "verdict",
+    "is_security_vuln",
+    "direction_fit_score",
+    "repro_feasibility",
+    "recommended_path",
+    "falsification_reason",
+    "smallest_fix_scope",
+    "findings"
+  ],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": [
+        "SURVIVE",
+        "ROUTE_TO_BOUNTY_PRIVATE",
+        "DROP_INTENTIONAL",
+        "DROP_FALSE_POSITIVE",
+        "DROP_OUT_OF_SCOPE",
+        "DROP_DUPLICATE"
+      ]
+    },
+    "is_security_vuln": {
+      "type": "boolean"
+    },
+    "direction_fit_score": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 10
+    },
+    "repro_feasibility": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 10
+    },
+    "recommended_path": {
+      "type": "string",
+      "enum": [
+        "PRIVATE_SECURITY_DISCLOSURE",
+        "ISSUE_FIRST",
+        "DISCUSSION_FIRST",
+        "DIRECT_PR",
+        "DROP"
+      ]
+    },
+    "falsification_reason": { "type": "string" },
+    "smallest_fix_scope": { "type": "string" },
+    "findings": {
+      "type": "array",
+      "maxItems": 3,
+      "items": {
+        "type": "object",
+        "required": ["claim", "evidence", "status"],
+        "properties": {
+          "claim": { "type": "string" },
+          "evidence": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": ["confirmed", "refuted", "security_private"]
+          }
+        }
+      }
+    }
+  }
+}

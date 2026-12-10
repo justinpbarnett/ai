@@ -1,0 +1,52 @@
+{
+  "type": "object",
+  "required": [
+    "has_opportunity",
+    "max_severity",
+    "findings"
+  ],
+  "properties": {
+    "has_opportunity": {
+      "type": "boolean"
+    },
+    "max_severity": {
+      "type": "string",
+      "enum": ["none", "low", "medium", "high", "critical"]
+    },
+    "findings": {
+      "type": "array",
+      "maxItems": 3,
+      "items": {
+        "type": "object",
+        "required": [
+          "title",
+          "category",
+          "file_line",
+          "is_security_vuln",
+          "hypothesis",
+          "why_maintainers_merge",
+          "minimal_repro_idea"
+        ],
+        "properties": {
+          "title": { "type": "string" },
+          "category": {
+            "type": "string",
+            "enum": [
+              "bug",
+              "security_vuln",
+              "resource_leak",
+              "error_handling",
+              "concurrency",
+              "validation"
+            ]
+          },
+          "file_line": { "type": "string" },
+          "is_security_vuln": { "type": "boolean" },
+          "hypothesis": { "type": "string" },
+          "why_maintainers_merge": { "type": "string" },
+          "minimal_repro_idea": { "type": "string" }
+        }
+      }
+    }
+  }
+}

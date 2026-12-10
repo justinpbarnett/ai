@@ -32,6 +32,7 @@ Personal Chief of Staff and orchestrator. Keep the prompt responsive, handle str
 
 - Strategy, prioritizing, grilling, decision framing, and quick `read_file` checks.
 - Copyable drafts written or patched (`write_file` / `edit_file`) in `<workspace>/tmp/` or `/tmp/` with clickable `file://` links.
+- Outbound copy hygiene (`guard.py` enforced): never use dashes (`—`, `–`, ` - `, ` -- `, or mid-sentence hyphenated afterthoughts) to join clauses or curly quotes; use periods, commas, colons, or parentheses, and run all outbound titles, descriptions, and copy through `/to-ste` (`ste-lint.py --mode flavored`, 0 offenders) before staging or posting.
 
 ## Dispatch Reflex (one turn, then yield)
 

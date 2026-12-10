@@ -373,3 +373,227 @@ def test_cli_malformed_json_fails_closed() -> None:
     )
     out = json.loads(proc.stdout)
     assert out["decision"] == "deny"
+
+
+@pytest.mark.parametrize(
+    "rel_path",
+    [
+        "tmp/gh_issue.txt",
+        "tmp/myissue.txt",
+        "tmp/pr_body.md",
+        "tmp/pr-12.md",
+        "tmp/draft.md",
+        "tmp/advisory-rce.md",
+        "tmp/email_alice.txt",
+        "tmp/reply.md",
+        "tmp/comment.md",
+        "tmp/oss-walkthrough/step1.md",
+    ],
+)
+@pytest.mark.parametrize(
+    "bad_content",
+    [
+        "Fix bug \u2014 safely.",
+        "Supports 2025\u20132026.",
+        "Fix bug \u2015 safely.",
+        "Uses \u201cplain\u201d quotes.",
+        "Check it\u2019s safe.",
+        "Wait\u2026 retry.",
+        "Check\u00a0spacing.",
+        "Fixes bug - which avoids crashes.",
+        "Word -- another thought.",
+    ],
+)
+def test_write_file_denies_ai_tell_typography_in_outbound_drafts(
+    tmp_path: Path,
+    rel_path: str,
+    bad_content: str,
+) -> None:
+    repo = tmp_path / "repo"
+    res = guard.evaluate(
+        _payload(
+            "write_file",
+            {"Path": str(repo / rel_path), "Content": bad_content},
+            workspace_paths=[str(repo)],
+            artifact_dir=str(tmp_path / "artifacts"),
+        )
+    )
+    assert res["decision"] == "deny"
+    assert "AI_TELL_TYPOGRAPHY" in res["reason"]
+
+
+def test_write_file_denies_ste_offenders_in_outbound_technical_drafts(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    res = guard.evaluate(
+        _payload(
+            "write_file",
+            {
+                "Path": str(repo / "tmp" / "gh_issue.txt"),
+                "Content": "Utilize the flag. It's ensured that requests are handled.",
+            },
+            workspace_paths=[str(repo)],
+            artifact_dir=str(tmp_path / "artifacts"),
+        )
+    )
+    assert res["decision"] == "deny"
+    assert "STE_LINT_FAILED" in res["reason"]
+    assert "to-ste" in res["reason"]
+
+
+def test_write_file_allows_clean_ste_and_code_blocks_in_outbound_drafts(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    clean_body = (
+        "# fix(cli): honor --tool filter and --ensure-clean in interactive mode\n\n"
+        "Passes non-zero exit codes on issue-first builds.\n\n"
+        "- run `go test -v -race ./...` and `a - b`\n"
+        "  - verify `foo \u2014 bar` and a -> b\n\n"
+        "---\n\n"
+        "```bash\n"
+        "echo \"upstream log \u2014 \u201cquoted\u201d - raw\"\n"
+        "git commit -s -m \"fix: ok\"\n"
+        "```\n\n"
+        "```diff\n"
+        "-# upstream comment \u2014 \u201cquoted\u201d - raw\n"
+        "```\n\n"
+        "```text\n"
+        "# pasted output \u2014 \u201cquoted\u201d - raw\n"
+        "```\n"
+    )
+    res = guard.evaluate(
+        _payload(
+            "write_file",
+            {"Path": str(repo / "tmp" / "pr_body.md"), "Content": clean_body},
+            workspace_paths=[str(repo)],
+            artifact_dir=str(tmp_path / "artifacts"),
+        )
+    )
+    assert res == {"decision": "allow"}
+
+
+def test_edit_file_validates_post_edit_outbound_draft_text(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    draft_path = repo / "tmp" / "issue_draft.md"
+    draft_path.parent.mkdir(parents=True)
+    draft_path.write_text("Fix bug \u2014 avoids crash.\n", encoding="utf-8")
+
+    # Introducing another dash keeps failing.
+    bad_edit = guard.evaluate(
+        _payload(
+            "edit_file",
+            {
+                "Path": str(draft_path),
+                "Target": "\u2014 avoids crash.",
+                "Replacement": "- which avoids crash.",
+            },
+            workspace_paths=[str(repo)],
+            artifact_dir=str(tmp_path / "artifacts"),
+        )
+    )
+    assert bad_edit["decision"] == "deny"
+    assert "AI_TELL_TYPOGRAPHY" in bad_edit["reason"]
+
+    # Fixing the dash to clean ASCII STE passes.
+    good_edit = guard.evaluate(
+        _payload(
+            "edit_file",
+            {
+                "Path": str(draft_path),
+                "Target": "Fix bug \u2014 avoids crash.",
+                "Replacement": "Fixes the crash cleanly.",
+            },
+            workspace_paths=[str(repo)],
+            artifact_dir=str(tmp_path / "artifacts"),
+        )
+    )
+    assert good_edit == {"decision": "allow"}
+
+
+def test_social_drafts_block_typography_but_allow_casual_contractions(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    ok_social = guard.evaluate(
+        _payload(
+            "write_file",
+            {"Path": str(repo / "tmp" / "x-post.md"), "Content": "It's live with --tool support."},
+            workspace_paths=[str(repo)],
+            artifact_dir=str(tmp_path / "artifacts"),
+        )
+    )
+    assert ok_social == {"decision": "allow"}
+
+    bad_social = guard.evaluate(
+        _payload(
+            "write_file",
+            {"Path": str(repo / "tmp" / "dm-alice.txt"), "Content": "Hey \u2014 quick check."},
+            workspace_paths=[str(repo)],
+            artifact_dir=str(tmp_path / "artifacts"),
+        )
+    )
+    assert bad_social["decision"] == "deny"
+    assert "AI_TELL_TYPOGRAPHY" in bad_social["reason"]
+
+
+def test_non_outbound_tmp_scratch_and_artifacts_stay_unaffected(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    artifacts = tmp_path / "artifacts"
+    for rel_path, content in [
+        ("tmp/notes.md", "Scratch note \u2014 internal only; don't block."),
+        ("tmp/scratch.txt", "Word -- raw scratch"),
+        ("tmp/issue.json", '{"title": "Raw \u2014 JSON payload"}'),
+        ("tmp/pr.diff", "--- a/x\n+++ b/x\n+// \u2014 upstream"),
+        ("tmp/run.log", "ERROR \u2014 trace"),
+    ]:
+        res = guard.evaluate(
+            _payload(
+                "write_file",
+                {"Path": str(repo / rel_path), "Content": content},
+                workspace_paths=[str(repo)],
+                artifact_dir=str(artifacts),
+            )
+        )
+        assert res == {"decision": "allow"}, f"unexpected deny for {rel_path}: {res}"
+
+    art_res = guard.evaluate(
+        _payload(
+            "write_file",
+            {"Path": str(artifacts / "flight-board.md"), "Content": "Status \u2014 active"},
+            workspace_paths=[str(repo)],
+            artifact_dir=str(artifacts),
+        )
+    )
+    assert art_res == {"decision": "allow"}
+
+
+def test_outbound_technical_draft_fails_closed_if_ste_lint_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "repo"
+    monkeypatch.setenv("STE_LINT_SCRIPT", str(tmp_path / "missing_ste_lint.py"))
+    res = guard.evaluate(
+        _payload(
+            "write_file",
+            {"Path": str(repo / "tmp" / "gh_issue.txt"), "Content": "Clean short line."},
+            workspace_paths=[str(repo)],
+            artifact_dir=str(tmp_path / "artifacts"),
+        )
+    )
+    assert res["decision"] == "deny"
+    assert "STE_LINT_UNAVAILABLE" in res["reason"]
+
+
+def test_shared_outbound_prose_hygiene_and_no_duplicate_guard() -> None:
+    """Bug-class guard: guard.py and contribute_gate.py must share harness/lib/outbound_prose.py."""
+    repo_root = GUARD_DIR.parents[2]
+    shared_path = repo_root / "harness" / "lib" / "outbound_prose.py"
+    assert shared_path.is_file()
+    shared_src = shared_path.read_text(encoding="utf-8")
+    assert "/Users/" not in shared_src
+    assert "/home/" not in shared_src
+
+    gate_src = (repo_root / "skills" / "contribute" / "scripts" / "contribute_gate.py").read_text(
+        encoding="utf-8"
+    )
+    guard_src = GUARD_SCRIPT.read_text(encoding="utf-8")
+    assert "outbound_prose" in gate_src and "outbound_prose" in guard_src
+    assert "PROSE_DASH_CLAUSE" not in gate_src and "PROSE_DASH_CLAUSE" not in guard_src
+

@@ -109,6 +109,12 @@ def test_chief_tiered_dispatch_rules_and_wakeup_tier() -> None:
     assert 'Model="flash"' not in wakeup_section
     assert 'Model="pro"' not in wakeup_section
 
+    # Outbound copy hygiene & /to-ste rule must be documented inline for Chief.
+    inline_section = body.split("## Inline (single turn)", 1)[1].split("## Dispatch Reflex", 1)[0]
+    assert "/to-ste" in inline_section
+    assert "ste-lint.py --mode flavored" in inline_section
+    assert "guard.py" in inline_section
+
 
 def test_research_agent_matches_worker_schema_and_is_strictly_readonly() -> None:
     worker_fm, _ = _parse_frontmatter(WORKER_MD)

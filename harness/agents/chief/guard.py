@@ -11,11 +11,29 @@ decision to stdout:
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import sys
 from pathlib import Path
 from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _load_outbound_prose() -> Any:
+    mod_path = _REPO_ROOT / "harness" / "lib" / "outbound_prose.py"
+    if not mod_path.is_file():
+        raise FileNotFoundError(f"Missing shared outbound prose module: {mod_path}")
+    spec = importlib.util.spec_from_file_location("_dev_ai_outbound_prose", mod_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load outbound prose module from {mod_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+outbound_prose = _load_outbound_prose()
 
 RUN_COMMAND_DENY_REASON = (
     "Chief mode never runs shell commands inline. "
@@ -63,19 +81,28 @@ def _is_subagent_transcript(transcript_path: Any) -> bool:
     return isinstance(content, str) and "[Message]" in content and "sender=" in content
 
 
-def _allowed_write_roots(payload: dict[str, Any]) -> list[Path]:
-    roots: list[Path] = [_resolve_dir("/tmp")]
-
+def _resolve_artifact_dir(payload: dict[str, Any]) -> Path | None:
     artifact_dir = payload.get("artifactDirectoryPath")
     if isinstance(artifact_dir, str) and artifact_dir.strip():
-        roots.append(_resolve_dir(artifact_dir))
+        return _resolve_dir(artifact_dir)
+    return None
 
+
+def _tmp_write_roots(payload: dict[str, Any]) -> list[Path]:
+    roots: list[Path] = [_resolve_dir("/tmp")]
     workspace_paths = payload.get("workspacePaths")
     if isinstance(workspace_paths, list):
         for ws in workspace_paths:
             if isinstance(ws, str) and ws.strip():
                 roots.append((_resolve_dir(ws) / "tmp").resolve(strict=False))
+    return roots
 
+
+def _allowed_write_roots(payload: dict[str, Any]) -> list[Path]:
+    roots = _tmp_write_roots(payload)
+    artifact_dir = _resolve_artifact_dir(payload)
+    if artifact_dir is not None:
+        roots.append(artifact_dir)
     return roots
 
 
@@ -100,21 +127,92 @@ def _resolve_target_path(raw_path: str, payload: dict[str, Any]) -> Path | None:
     return (_resolve_dir(base) / expanded).resolve(strict=False)
 
 
-def _is_allowed_path(args: dict[str, Any], payload: dict[str, Any]) -> bool:
+def _resolve_allowed_target(args: dict[str, Any], payload: dict[str, Any]) -> Path | None:
     raw_path = args.get("Path")
     if raw_path is None:
         raw_path = args.get("path")
     if not isinstance(raw_path, str) or not raw_path.strip():
-        return False
+        return None
 
     target = _resolve_target_path(raw_path, payload)
     if target is None:
-        return False
+        return None
 
     for root in _allowed_write_roots(payload):
         if target != root and target.is_relative_to(root):
-            return True
-    return False
+            return target
+    return None
+
+
+def _extract_candidate_text(name: str, args: dict[str, Any], target: Path) -> str | None:
+    if name == "write_file":
+        content = args.get("Content") if args.get("Content") is not None else args.get("content")
+        if not isinstance(content, str):
+            return None
+        if args.get("Append") and target.is_file():
+            existing = target.read_text(encoding="utf-8", errors="replace")
+            sep = "\n" if existing and not existing.endswith("\n") else ""
+            return existing + sep + content
+        return content
+
+    if name == "edit_file":
+        replacement = args.get("Replacement") if args.get("Replacement") is not None else args.get("replacement")
+        old_target = args.get("Target") if args.get("Target") is not None else args.get("target")
+        if not isinstance(replacement, str):
+            return None
+        if target.is_file():
+            existing = target.read_text(encoding="utf-8", errors="replace")
+            if isinstance(old_target, str) and old_target and old_target in existing:
+                return existing.replace(old_target, replacement)
+        return replacement
+
+    return None
+
+
+def _validate_outbound_draft(
+    name: str,
+    args: dict[str, Any],
+    target: Path,
+    payload: dict[str, Any],
+) -> str | None:
+    kind = outbound_prose.classify_tmp_outbound_target(
+        target,
+        _tmp_write_roots(payload),
+        artifact_dir=_resolve_artifact_dir(payload),
+    )
+    if kind == "none":
+        return None
+
+    text = _extract_candidate_text(name, args, target)
+    if text is None:
+        return None
+
+    hits = outbound_prose.scan_ai_typography(text)
+    if hits:
+        return (
+            f"AI_TELL_TYPOGRAPHY in outbound draft {target.name}: "
+            f"{outbound_prose.format_typography_failure(hits)}. "
+            "Rewrite prose outside code blocks using plain ASCII "
+            "(- only in compounds/flags/bullets, commas, colons, parentheses, periods, straight quotes) "
+            "and zero clause-joining dashes."
+        )
+
+    if kind == "technical":
+        ste = outbound_prose.run_ste_lint(text, mode="flavored", repo_root=_REPO_ROOT)
+        if not ste.get("ok"):
+            return (
+                f"Outbound technical draft {target.name} failed fail-closed /to-ste gate: "
+                f"{outbound_prose.format_ste_failure(ste)}"
+            )
+        if not ste.get("passed"):
+            return (
+                f"STE_LINT_FAILED for outbound technical draft {target.name}: "
+                f"{outbound_prose.format_ste_failure(ste)}. "
+                "Run `/to-ste` (`ste-lint.py --mode flavored`, 0 offenders and em_dash=0) "
+                "before staging outbound copy."
+            )
+
+    return None
 
 
 def evaluate(payload: dict[str, Any]) -> dict[str, str]:
@@ -133,17 +231,17 @@ def evaluate(payload: dict[str, Any]) -> dict[str, str]:
     if name == "run_command":
         return {"decision": "deny", "reason": RUN_COMMAND_DENY_REASON}
 
-    if name == "edit_file":
+    if name in {"edit_file", "write_file"}:
         args = tool_call.get("args")
-        if isinstance(args, dict) and _is_allowed_path(args, payload):
-            return {"decision": "allow"}
-        return {"decision": "deny", "reason": EDIT_FILE_DENY_REASON}
-
-    if name == "write_file":
-        args = tool_call.get("args")
-        if isinstance(args, dict) and _is_allowed_path(args, payload):
-            return {"decision": "allow"}
-        return {"decision": "deny", "reason": WRITE_FILE_DENY_REASON}
+        target = _resolve_allowed_target(args, payload) if isinstance(args, dict) else None
+        if target is None:
+            reason = EDIT_FILE_DENY_REASON if name == "edit_file" else WRITE_FILE_DENY_REASON
+            return {"decision": "deny", "reason": reason}
+        assert isinstance(args, dict)
+        draft_err = _validate_outbound_draft(name, args, target, payload)
+        if draft_err:
+            return {"decision": "deny", "reason": draft_err}
+        return {"decision": "allow"}
 
     return {"decision": "allow"}
 

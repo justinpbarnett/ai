@@ -1230,5 +1230,226 @@ def test_open_prs_mined_into_context_and_gate_catches_overlap(tmp_path: Path) ->
     assert "pkg/handler.go" in info_only["checks"]["overlapping_open_prs"][0]["shared_files"]
 
 
+@pytest.mark.parametrize(
+    ("bad_body", "expected_kind"),
+    [
+        ("# fix(pkg): guard nil\n\nFixes nil panic \u2014 safely.\n", "EM_DASH"),
+        ("# fix(pkg): guard nil\n\nSupports 2025\u20132026 builds.\n", "EN_DASH"),
+        ("# fix(pkg): guard nil\n\nFixes nil panic \u2015 safely.\n", "HORIZONTAL_BAR"),
+        ("# fix(pkg): guard nil\n\nUses \u201cplain\u201d inputs.\n", "CURLY_QUOTE"),
+        ("# fix(pkg): guard nil\n\nCheck it\u2019s valid.\n", "CURLY_QUOTE"),
+        ("# fix(pkg): guard nil\n\nWait\u2026 retry.\n", "ELLIPSIS_CHAR"),
+        ("# fix(pkg): guard nil\n\nCheck\u00a0spacing.\n", "NBSP"),
+        ("# fix(pkg): guard nil\n\nFixes bug - which avoids crashes.\n", "PROSE_DASH_CLAUSE"),
+        ("# fix(pkg): guard nil\n\nFixes bug -- another thought.\n", "PROSE_DASH_CLAUSE"),
+    ],
+)
+def test_gate_blocks_ai_tell_typography_in_draft(
+    tmp_path: Path,
+    bad_body: str,
+    expected_kind: str,
+) -> None:
+    wd = tmp_path / "work"
+    repo_dir = wd / "repo"
+    _init_git_repo(repo_dir, remote_url="https://github.com/acme/widget.git")
+    subprocess.run(["git", "-C", str(repo_dir), "checkout", "-b", "fix/typo"], check=True, capture_output=True)
+    (wd / "norm_packet.json").write_text(json.dumps({
+        "gate_status": "PASS",
+        "repo": {"name_with_owner": "acme/widget", "default_branch": "main"},
+        "workspace": {"workdir": str(wd), "repo_dir": str(repo_dir)},
+        "policy": {"ai_policy": "ALLOWED", "requires_cla": False, "requires_dco": False, "ai_trap_hits": []},
+        "fingerprint": {
+            "recommended_submission_path": "DIRECT_PR",
+            "p75_changed_files": 4.0,
+            "p75_churn": 60.0,
+            "test_file_inclusion_pct": 0.0,
+            "conventional_commits_pct": 0.0,
+        },
+    }), encoding="utf-8")
+
+    draft = wd / "draft.md"
+    draft.write_text(bad_body, encoding="utf-8")
+    diff = wd / "fix.diff"
+    diff.write_text("--- a/pkg/handler.go\n+++ b/pkg/handler.go\n@@ -1 +1 @@\n+if ok {}\n", encoding="utf-8")
+    red = wd / "red.log"
+    red.write_text("FAIL TestHandle panic\n", encoding="utf-8")
+    green = wd / "green.log"
+    green.write_text("PASS TestHandle ok\n", encoding="utf-8")
+
+    rec = gate.evaluate_gate(
+        workdir=wd,
+        candidate_slug="typo-guard",
+        submission_path="DIRECT_PR",
+        draft_file=draft,
+        diff_file=diff,
+        red_log=red,
+        green_log=green,
+        ci_cmds=["go test ./..."],
+        shell_fn=lambda cmd, cwd: (0, "ok", ""),
+    )
+    assert rec["verified"] is False
+    assert any("AI_TELL_TYPOGRAPHY" in e for e in rec["errors"])
+    assert any(h["kind"] == expected_kind and h.get("source") == "draft" for h in rec["checks"]["ai_tell_hits"])
+
+
+def test_gate_blocks_commit_message_ai_tells_and_ste_offenders(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wd = tmp_path / "work"
+    repo_dir = wd / "repo"
+    _init_git_repo(repo_dir, remote_url="https://github.com/acme/widget.git")
+    subprocess.run(["git", "-C", str(repo_dir), "checkout", "-b", "fix/ste-guard"], check=True, capture_output=True)
+    (repo_dir / "pkg" / "handler.go").write_text("package pkg\nfunc Handle() error { return nil }\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo_dir), "add", "."], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "commit", "-m", "fix(pkg): guard nil - which avoids crashes"],
+        check=True,
+        capture_output=True,
+    )
+
+    (wd / "norm_packet.json").write_text(json.dumps({
+        "gate_status": "PASS",
+        "repo": {"name_with_owner": "acme/widget", "default_branch": "main"},
+        "workspace": {"workdir": str(wd), "repo_dir": str(repo_dir)},
+        "policy": {"ai_policy": "ALLOWED", "requires_cla": False, "requires_dco": False, "ai_trap_hits": []},
+        "fingerprint": {
+            "recommended_submission_path": "DIRECT_PR",
+            "p75_changed_files": 4.0,
+            "p75_churn": 60.0,
+            "test_file_inclusion_pct": 0.0,
+            "conventional_commits_pct": 0.0,
+        },
+    }), encoding="utf-8")
+
+    draft = wd / "draft.md"
+    draft.write_text("# fix(pkg): guard nil input\n\nGuards nil inputs cleanly.\n", encoding="utf-8")
+    diff = wd / "fix.diff"
+    diff.write_text("--- a/pkg/handler.go\n+++ b/pkg/handler.go\n@@ -1 +1 @@\n+return nil\n", encoding="utf-8")
+    red = wd / "red.log"
+    red.write_text("FAIL TestHandle panic\n", encoding="utf-8")
+    green = wd / "green.log"
+    green.write_text("PASS TestHandle ok\n", encoding="utf-8")
+
+    commit_fail = gate.evaluate_gate(
+        workdir=wd,
+        candidate_slug="commit-dash",
+        submission_path="DIRECT_PR",
+        draft_file=draft,
+        diff_file=diff,
+        red_log=red,
+        green_log=green,
+        ci_cmds=["go test ./..."],
+        shell_fn=lambda cmd, cwd: (0, "ok", ""),
+    )
+    assert commit_fail["verified"] is False
+    assert any("AI_TELL_TYPOGRAPHY" in e for e in commit_fail["errors"])
+    assert any(h.get("source") == "commit_message" for h in commit_fail["checks"]["ai_tell_hits"])
+
+    # Clean commit message, but draft fails /to-ste (banned word + passive voice + contraction).
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "commit", "--amend", "-m", "fix(pkg): guard nil input"],
+        check=True,
+        capture_output=True,
+    )
+    draft.write_text("# fix(pkg): utilize guard\n\nIt's ensured that nil inputs are handled.\n", encoding="utf-8")
+    ste_fail = gate.evaluate_gate(
+        workdir=wd,
+        candidate_slug="ste-fail",
+        submission_path="DIRECT_PR",
+        draft_file=draft,
+        diff_file=diff,
+        red_log=red,
+        green_log=green,
+        ci_cmds=["go test ./..."],
+        shell_fn=lambda cmd, cwd: (0, "ok", ""),
+    )
+    assert ste_fail["verified"] is False
+    assert any("STE_LINT_FAILED" in e for e in ste_fail["errors"])
+    assert ste_fail["checks"]["ste_lint"]["passed"] is False
+    assert ste_fail["checks"]["ste_lint"]["total_per100w"] > 0
+
+    # Missing ste-lint.py fails closed.
+    draft.write_text("# fix(pkg): guard nil input\n\nGuards nil inputs cleanly.\n", encoding="utf-8")
+    monkeypatch.setenv("STE_LINT_SCRIPT", str(tmp_path / "missing_ste_lint.py"))
+    unavail = gate.evaluate_gate(
+        workdir=wd,
+        candidate_slug="ste-missing",
+        submission_path="DIRECT_PR",
+        draft_file=draft,
+        diff_file=diff,
+        red_log=red,
+        green_log=green,
+        ci_cmds=["go test ./..."],
+        shell_fn=lambda cmd, cwd: (0, "ok", ""),
+    )
+    assert unavail["verified"] is False
+    assert any("STE_LINT_UNAVAILABLE" in e for e in unavail["errors"])
+
+
+def test_gate_allows_ascii_flags_compounds_bullets_and_code_block_unicode(tmp_path: Path) -> None:
+    wd = tmp_path / "work"
+    repo_dir = wd / "repo"
+    _init_git_repo(repo_dir, remote_url="https://github.com/acme/widget.git")
+    subprocess.run(["git", "-C", str(repo_dir), "checkout", "-b", "fix/cli-flags"], check=True, capture_output=True)
+    (repo_dir / "pkg" / "handler.go").write_text("package pkg\nfunc Handle() error { return nil }\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo_dir), "add", "."], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "commit", "-m", "fix(cli): honor --tool filter in interactive mode"],
+        check=True,
+        capture_output=True,
+    )
+
+    (wd / "norm_packet.json").write_text(json.dumps({
+        "gate_status": "PASS",
+        "repo": {"name_with_owner": "acme/widget", "default_branch": "main"},
+        "workspace": {"workdir": str(wd), "repo_dir": str(repo_dir)},
+        "policy": {"ai_policy": "ALLOWED", "requires_cla": False, "requires_dco": False, "ai_trap_hits": []},
+        "fingerprint": {
+            "recommended_submission_path": "DIRECT_PR",
+            "p75_changed_files": 4.0,
+            "p75_churn": 60.0,
+            "test_file_inclusion_pct": 0.0,
+            "conventional_commits_pct": 80.0,
+        },
+    }), encoding="utf-8")
+
+    draft = wd / "draft.md"
+    draft.write_text(
+        "# fix(cli): honor --tool filter and --ensure-clean in interactive mode\n\n"
+        "Passes non-zero status on issue-first builds.\n\n"
+        "- run `go test -v -race ./...` and `a - b`\n"
+        "  - check `foo \u2014 bar` and a -> b\n\n"
+        "---\n\n"
+        "```diff\n"
+        "-// upstream comment \u2014 \u201cquoted\u201d - kept\n"
+        "+// clean fix\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    diff = wd / "fix.diff"
+    diff.write_text("--- a/pkg/handler.go\n+++ b/pkg/handler.go\n@@ -1 +1 @@\n+return nil\n", encoding="utf-8")
+    red = wd / "red.log"
+    red.write_text("FAIL TestHandle panic\n", encoding="utf-8")
+    green = wd / "green.log"
+    green.write_text("PASS TestHandle ok\n", encoding="utf-8")
+
+    ok = gate.evaluate_gate(
+        workdir=wd,
+        candidate_slug="cli-flags",
+        submission_path="DIRECT_PR",
+        draft_file=draft,
+        diff_file=diff,
+        red_log=red,
+        green_log=green,
+        ci_cmds=["go test -v -race ./..."],
+        shell_fn=lambda cmd, cwd: (0, "ok", ""),
+    )
+    assert ok["verified"] is True, ok["errors"]
+    assert ok["checks"]["ai_tell_hits"] == []
+    assert ok["checks"]["ste_lint"]["passed"] is True
+
+
+
 
 

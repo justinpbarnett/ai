@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -27,6 +28,23 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _load_outbound_prose() -> Any:
+    mod_path = _REPO_ROOT / "harness" / "lib" / "outbound_prose.py"
+    if not mod_path.is_file():
+        raise FileNotFoundError(f"Missing shared outbound prose module: {mod_path}")
+    spec = importlib.util.spec_from_file_location("_dev_ai_outbound_prose", mod_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load outbound prose module from {mod_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+outbound_prose = _load_outbound_prose()
 
 TEST_PATH_RE = re.compile(
     r"(?:^|/)(?:tests?|__tests__|spec|fixtures|testdata)/|_test\.[^/]+$|\.test\.[^/]+$|\.spec\.[^/]+$|test_[^/]+\.py$",
@@ -486,7 +504,29 @@ def evaluate_gate(
             ai_ok = False
             errors.append(f"AI_TRAP_ECHOED: draft contains trap phrase {m_phrase.group(1)!r}")
 
-    # 9. OPSEC leak check over draft + added diff lines
+    # 9. AI typography, /to-ste prose quality, and OPSEC leak checks
+    commit_messages = ""
+    if (repo_dir / ".git").exists():
+        rc_msg, msg_out, _ = git_fn(["git", "-C", str(repo_dir), "log", "--format=%B", f"{default_branch}..HEAD"])
+        if rc_msg != 0:
+            rc_msg, msg_out, _ = git_fn(
+                ["git", "-C", str(repo_dir), "log", "--format=%B", f"origin/{default_branch}..HEAD"]
+            )
+        if rc_msg == 0:
+            commit_messages = msg_out
+
+    ai_tell_hits = outbound_prose.scan_ai_typography(draft_text, source="draft")
+    if commit_messages.strip():
+        ai_tell_hits.extend(outbound_prose.scan_ai_typography(commit_messages, source="commit_message"))
+    if ai_tell_hits:
+        errors.append(f"AI_TELL_TYPOGRAPHY: {outbound_prose.format_typography_failure(ai_tell_hits)}")
+
+    ste_lint_report = outbound_prose.run_ste_lint(draft_text, mode="flavored", repo_root=_REPO_ROOT)
+    if not ste_lint_report.get("ok"):
+        errors.append(outbound_prose.format_ste_failure(ste_lint_report))
+    elif not ste_lint_report.get("passed"):
+        errors.append(f"STE_LINT_FAILED: {outbound_prose.format_ste_failure(ste_lint_report)}")
+
     opsec_hits = scan_opsec_leaks(draft_text + "\n" + diff_stats["added_text"], extra_terms=opsec_terms)
     if opsec_hits:
         errors.append(f"OPSEC_OR_PLACEHOLDER_LEAK: {opsec_hits}")
@@ -532,6 +572,8 @@ def evaluate_gate(
             "p75_limits": {"files": p75_files_limit, "churn": p75_churn_limit},
             "size_within_norm_ok": size_ok,
             "ai_policy_ok": ai_ok,
+            "ai_tell_hits": ai_tell_hits,
+            "ste_lint": ste_lint_report,
             "opsec_hits": opsec_hits,
             "overlapping_open_prs": overlapping_open_prs,
             "open_pr_dedupe_ok": open_pr_dedupe_ok,

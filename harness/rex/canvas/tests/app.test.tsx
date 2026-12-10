@@ -202,7 +202,7 @@ describe("RexCanvasApp OpenTUI rendering & interactions", () => {
       });
       frame = setup.captureCharFrame();
       expect(spawned).toHaveLength(1);
-      expect(spawned[0]!).toContain("Base=300000");
+      expect(spawned[0]!).toContain("--summary=Base=300000");
       expect(frame).toContain("sent rex-bus #91 -> chief");
 
       // Switch to tab 2 (OSS) and move table selection down

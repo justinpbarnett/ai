@@ -1,17 +1,41 @@
+import { existsSync, lstatSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createCliRenderer } from "@opentui/core";
 import { createRoot } from "@opentui/react";
 import { RexCanvasApp } from "./App.tsx";
+import { isSafeStateName } from "./sanitize.ts";
 import { DEFAULT_THEME, getTheme } from "./theme.ts";
 
-function defaultSpecPath(name = "default"): string {
-  const base = process.env.XDG_STATE_HOME?.trim() || path.join(os.homedir(), ".local", "state");
-  const safeName = name.replace(/[^A-Za-z0-9._-]+/g, "-") || "default";
-  return path.join(base, "rex", "canvas", `${safeName}.json`);
+export function defaultSpecPath(name = "default"): string {
+  if (!isSafeStateName(name)) {
+    throw new Error(
+      `Invalid canvas state name '${name}': expected [A-Za-z0-9][A-Za-z0-9._-]{0,63} without '..'`
+    );
+  }
+  const explicitDir = process.env.REX_CANVAS_STATE_DIR?.trim();
+  const baseDir = explicitDir
+    ? path.resolve(explicitDir.startsWith("~/") ? path.join(os.homedir(), explicitDir.slice(2)) : explicitDir)
+    : path.join(
+        process.env.XDG_STATE_HOME?.trim() || path.join(os.homedir(), ".local", "state"),
+        "rex",
+        "canvas"
+      );
+
+  if (existsSync(baseDir) && lstatSync(baseDir).isSymbolicLink()) {
+    throw new Error(`Refusing symlink canvas state directory: ${baseDir}`);
+  }
+  const dest = path.resolve(baseDir, `${name}.json`);
+  if (path.dirname(dest) !== path.resolve(baseDir)) {
+    throw new Error(`Path traversal rejected for canvas state name '${name}'`);
+  }
+  if (existsSync(dest) && lstatSync(dest).isSymbolicLink()) {
+    throw new Error(`Refusing symlink canvas spec file: ${dest}`);
+  }
+  return dest;
 }
 
-function parseCliArgs(argv: string[]): { specPath: string } {
+export function parseCliArgs(argv: string[]): { specPath: string } {
   let specPath = "";
   let name = "default";
 
@@ -21,15 +45,22 @@ function parseCliArgs(argv: string[]): { specPath: string } {
       console.log("Usage: bun run src/index.tsx [--spec <FILE> | --name <NAME>]");
       process.exit(0);
     }
-    if (arg === "--spec" && i + 1 < argv.length) {
+    if (arg === "--spec") {
+      if (i + 1 >= argv.length) {
+        throw new Error("--spec requires a file path");
+      }
       specPath = argv[++i]!;
       continue;
     }
     if (arg.startsWith("--spec=")) {
       specPath = arg.slice("--spec=".length);
+      if (!specPath) throw new Error("--spec= requires a non-empty file path");
       continue;
     }
-    if (arg === "--name" && i + 1 < argv.length) {
+    if (arg === "--name") {
+      if (i + 1 >= argv.length) {
+        throw new Error("--name requires a state name");
+      }
       name = argv[++i]!;
       continue;
     }
@@ -37,7 +68,10 @@ function parseCliArgs(argv: string[]): { specPath: string } {
       name = arg.slice("--name=".length);
       continue;
     }
-    if (!arg.startsWith("-") && !specPath) {
+    if (arg.startsWith("-")) {
+      throw new Error(`Unknown flag '${arg}'`);
+    }
+    if (!specPath) {
       specPath = arg;
     }
   }
@@ -49,7 +83,14 @@ function parseCliArgs(argv: string[]): { specPath: string } {
 }
 
 async function main() {
-  const { specPath } = parseCliArgs(process.argv.slice(2));
+  let specPath: string;
+  try {
+    ({ specPath } = parseCliArgs(process.argv.slice(2)));
+  } catch (err) {
+    console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(2);
+  }
+
   const renderer = await createCliRenderer({
     exitOnCtrlC: true,
     useMouse: true,
@@ -86,4 +127,6 @@ async function main() {
   root.render(<RexCanvasApp specPath={specPath} onQuit={() => void shutdown()} />);
 }
 
-void main();
+if (import.meta.main) {
+  void main();
+}

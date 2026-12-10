@@ -1,4 +1,13 @@
 import { CalcError, validateCalc } from "./calc.ts";
+import {
+  clampString,
+  FORBIDDEN_KEYS,
+  isSafeIdentifier,
+  MAX_LABEL_FIELD_LEN,
+  MAX_SPEC_BYTES,
+  MAX_TEXT_FIELD_LEN,
+  stripTerminalEscapes,
+} from "./sanitize.ts";
 import { validateOpenUrlSpec } from "./url.ts";
 
 export type Tone = "neutral" | "accent" | "success" | "warning" | "danger" | "info";
@@ -7,6 +16,16 @@ export type Scalar = string | number | boolean;
 
 export type BusState = "working" | "done" | "blocked" | "error" | "info" | "steer";
 export type BusPolicy = "steer" | "enqueue";
+
+export const MAX_TREE_DEPTH = 24;
+export const MAX_NODE_COUNT = 1500;
+export const MAX_TABS = 20;
+export const MAX_TABLE_COLUMNS = 32;
+export const MAX_TABLE_ROWS = 2000;
+export const MAX_DIFF_FILES = 250;
+export const MAX_SELECT_OPTIONS = 100;
+export const MAX_ARTIFACTS = 32;
+const MAX_ERRORS = 64;
 
 export type RexAction =
   | {
@@ -58,7 +77,15 @@ export interface DiffFileSpec {
 export type RexNode =
   | { type: "row"; gap?: number; children: RexNode[] }
   | { type: "column"; gap?: number; flex?: number; children: RexNode[] }
-  | { type: "card"; title?: string; subtitle?: string; tone?: Tone; gap?: number; children: RexNode[] }
+  | {
+      type: "card";
+      title?: string;
+      subtitle?: string;
+      tone?: Tone;
+      gap?: number;
+      interpolate?: boolean;
+      children: RexNode[];
+    }
   | {
       type: "kpi";
       label: string;
@@ -67,9 +94,10 @@ export type RexNode =
       tone?: Tone;
       calc?: string;
       format?: "usd" | "number" | "pct" | "text";
+      interpolate?: boolean;
     }
-  | { type: "text"; content: string; tone?: Tone; bold?: boolean; dim?: boolean }
-  | { type: "markdown"; content: string; conceal?: boolean }
+  | { type: "text"; content: string; tone?: Tone; bold?: boolean; dim?: boolean; interpolate?: boolean }
+  | { type: "markdown"; content: string; conceal?: boolean; interpolate?: boolean }
   | {
       type: "diff";
       diff: string;
@@ -149,21 +177,38 @@ const VALID_BUS_STATES = new Set<BusState>(["working", "done", "blocked", "error
 const VALID_BUS_POLICIES = new Set<BusPolicy>(["steer", "enqueue"]);
 const VALID_KPI_FORMATS = new Set(["usd", "number", "pct", "text"]);
 const VALID_THEMES = new Set<ThemeName>(["pattern26", "slate"]);
-const SAFE_IDENT_RE = /^[A-Za-z0-9_-]+$/;
-const FORBIDDEN_KEYS = new Set([
-  "eval",
-  "exec",
-  "command",
-  "cmd",
-  "shell",
-  "script",
-  "code",
-  "handler",
-  "onClick",
-  "__proto__",
-  "constructor",
-  "prototype",
-]);
+
+interface ValidationCtx {
+  errors: string[];
+  nodeCount: number;
+  limitReported: boolean;
+}
+
+function pushError(ctx: ValidationCtx, msg: string): void {
+  if (ctx.errors.length < MAX_ERRORS) {
+    ctx.errors.push(stripTerminalEscapes(msg, { singleLine: true }));
+  }
+}
+
+function consumeNodeQuota(ctx: ValidationCtx): boolean {
+  ctx.nodeCount++;
+  if (ctx.nodeCount > MAX_NODE_COUNT) {
+    if (!ctx.limitReported) {
+      ctx.limitReported = true;
+      pushError(ctx, `spec: total node count exceeds limit (${MAX_NODE_COUNT})`);
+    }
+    return false;
+  }
+  return true;
+}
+
+function sanitizeSingle(raw: string, maxLen: number = MAX_LABEL_FIELD_LEN): string {
+  return clampString(stripTerminalEscapes(raw, { singleLine: true }), maxLen);
+}
+
+function sanitizeMulti(raw: string, maxLen: number = MAX_TEXT_FIELD_LEN): string {
+  return clampString(stripTerminalEscapes(raw, { singleLine: false }), maxLen);
+}
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   return typeof val === "object" && val !== null && !Array.isArray(val);
@@ -174,46 +219,46 @@ function isScalar(val: unknown): val is Scalar {
   return typeof val === "number" && Number.isFinite(val);
 }
 
-function checkForbiddenKeys(obj: Record<string, unknown>, path: string, errors: string[]): void {
+function checkForbiddenKeys(obj: Record<string, unknown>, path: string, ctx: ValidationCtx): void {
   for (const key of Object.keys(obj)) {
     if (FORBIDDEN_KEYS.has(key)) {
-      errors.push(`${path}.${key}: disallowed key '${key}'`);
+      pushError(ctx, `${path}.${key}: disallowed key '${key}'`);
     }
   }
 }
 
-function parseTone(raw: unknown, path: string, errors: string[], fallback?: Tone): Tone | undefined {
+function parseTone(raw: unknown, path: string, ctx: ValidationCtx, fallback?: Tone): Tone | undefined {
   if (raw === undefined) return fallback;
   if (typeof raw !== "string") {
-    errors.push(`${path}: tone must be a string`);
+    pushError(ctx, `${path}: tone must be a string`);
     return fallback;
   }
   const mapped = TONE_MAP[raw.trim().toLowerCase()];
   if (!mapped) {
-    errors.push(`${path}: unsupported tone '${raw}'`);
+    pushError(ctx, `${path}: unsupported tone '${raw}'`);
     return fallback;
   }
   return mapped;
 }
 
-function parseNonNegativeNum(raw: unknown, path: string, errors: string[]): number | undefined {
+function parseNonNegativeNum(raw: unknown, path: string, ctx: ValidationCtx): number | undefined {
   if (raw === undefined) return undefined;
   if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
-    errors.push(`${path}: must be a non-negative finite number`);
+    pushError(ctx, `${path}: must be a non-negative finite number`);
     return undefined;
   }
   return raw;
 }
 
-function validateAction(raw: unknown, path: string, errors: string[]): RexAction | null {
+function validateAction(raw: unknown, path: string, ctx: ValidationCtx): RexAction | null {
   if (!isPlainObject(raw)) {
-    errors.push(`${path}: action must be an object`);
+    pushError(ctx, `${path}: action must be an object`);
     return null;
   }
-  checkForbiddenKeys(raw, path, errors);
+  checkForbiddenKeys(raw, path, ctx);
   const type = raw.type;
   if (typeof type !== "string" || !type) {
-    errors.push(`${path}.type: missing action type`);
+    pushError(ctx, `${path}.type: missing action type`);
     return null;
   }
 
@@ -223,12 +268,12 @@ function validateAction(raw: unknown, path: string, errors: string[]): RexAction
 
     case "open_url": {
       if (typeof raw.url !== "string" || !raw.url.trim()) {
-        errors.push(`${path}.url: must be a non-empty string`);
+        pushError(ctx, `${path}.url: must be a non-empty string`);
         return null;
       }
       const urlCheck = validateOpenUrlSpec(raw.url);
       if (!urlCheck.ok) {
-        errors.push(`${path}.url: ${urlCheck.error}`);
+        pushError(ctx, `${path}.url: ${urlCheck.error}`);
         return null;
       }
       return { type: "open_url", url: raw.url };
@@ -236,86 +281,118 @@ function validateAction(raw: unknown, path: string, errors: string[]): RexAction
 
     case "set_form": {
       if (!isPlainObject(raw.values) || Object.keys(raw.values).length === 0) {
-        errors.push(`${path}.values: must be a non-empty object of scalar values`);
+        pushError(ctx, `${path}.values: must be a non-empty object of scalar values`);
         return null;
       }
+      checkForbiddenKeys(raw.values, `${path}.values`, ctx);
       const values: Record<string, Scalar> = {};
       for (const [k, v] of Object.entries(raw.values)) {
-        if (!SAFE_IDENT_RE.test(k)) {
-          errors.push(`${path}.values.${k}: invalid form field name`);
+        if (!isSafeIdentifier(k)) {
+          pushError(ctx, `${path}.values.${k}: invalid or forbidden form field name`);
           continue;
         }
         if (!isScalar(v)) {
-          errors.push(`${path}.values.${k}: value must be string, number, or boolean`);
+          pushError(ctx, `${path}.values.${k}: value must be string, number, or boolean`);
           continue;
         }
-        values[k] = v;
+        values[k] = typeof v === "string" ? sanitizeMulti(v, 65536) : v;
       }
       return { type: "set_form", values };
     }
 
     case "rex_bus": {
-      if (typeof raw.summary !== "string" || !raw.summary.trim()) {
-        errors.push(`${path}.summary: must be a non-empty string`);
+      let summary = "";
+      if (typeof raw.summary !== "string") {
+        pushError(ctx, `${path}.summary: must be a non-empty string`);
+      } else {
+        summary = sanitizeSingle(raw.summary, 256).trim();
+        if (!summary) {
+          pushError(ctx, `${path}.summary: must be a non-empty string`);
+        }
       }
-      const to = raw.to === undefined ? "chief" : raw.to;
-      if (typeof to !== "string" || !to.trim()) {
-        errors.push(`${path}.to: must be a non-empty string`);
+      const rawTo = raw.to === undefined ? "chief" : raw.to;
+      let to = "chief";
+      if (typeof rawTo !== "string") {
+        pushError(ctx, `${path}.to: must be a non-empty string`);
+      } else {
+        to = sanitizeSingle(rawTo, 128).trim();
+        if (!to || to.startsWith("-") || /\s/.test(to)) {
+          pushError(ctx, `${path}.to: must be a valid non-empty recipient without whitespace or leading '-'`);
+        }
       }
       const state = raw.state === undefined ? "info" : raw.state;
       if (typeof state !== "string" || !VALID_BUS_STATES.has(state as BusState)) {
-        errors.push(`${path}.state: must be one of ${Array.from(VALID_BUS_STATES).join(", ")}`);
+        pushError(ctx, `${path}.state: must be one of ${Array.from(VALID_BUS_STATES).join(", ")}`);
       }
       if (raw.body !== undefined && typeof raw.body !== "string") {
-        errors.push(`${path}.body: must be a string`);
+        pushError(ctx, `${path}.body: must be a string`);
       }
       if (raw.task_id !== undefined && typeof raw.task_id !== "string") {
-        errors.push(`${path}.task_id: must be a string`);
+        pushError(ctx, `${path}.task_id: must be a string`);
       }
       if (raw.needs_decision !== undefined && typeof raw.needs_decision !== "string") {
-        errors.push(`${path}.needs_decision: must be a string`);
+        pushError(ctx, `${path}.needs_decision: must be a string`);
       }
+      let artifacts: string[] | undefined;
       if (raw.artifacts !== undefined) {
         if (!Array.isArray(raw.artifacts) || raw.artifacts.some((a) => typeof a !== "string")) {
-          errors.push(`${path}.artifacts: must be an array of strings`);
+          pushError(ctx, `${path}.artifacts: must be an array of strings`);
+        } else if (raw.artifacts.length > MAX_ARTIFACTS) {
+          pushError(ctx, `${path}.artifacts: exceeds max count (${MAX_ARTIFACTS})`);
+        } else {
+          artifacts = raw.artifacts.map((a) => sanitizeSingle(a, 2048).trim()).filter(Boolean);
         }
       }
-      if (raw.reply_to !== undefined && (typeof raw.reply_to !== "number" || !Number.isInteger(raw.reply_to) || raw.reply_to <= 0)) {
-        errors.push(`${path}.reply_to: must be a positive integer`);
+      if (
+        raw.reply_to !== undefined &&
+        (typeof raw.reply_to !== "number" || !Number.isInteger(raw.reply_to) || raw.reply_to <= 0)
+      ) {
+        pushError(ctx, `${path}.reply_to: must be a positive integer`);
       }
-      if (raw.policy !== undefined && (typeof raw.policy !== "string" || !VALID_BUS_POLICIES.has(raw.policy as BusPolicy))) {
-        errors.push(`${path}.policy: must be 'steer' or 'enqueue'`);
+      if (
+        raw.policy !== undefined &&
+        (typeof raw.policy !== "string" || !VALID_BUS_POLICIES.has(raw.policy as BusPolicy))
+      ) {
+        pushError(ctx, `${path}.policy: must be 'steer' or 'enqueue'`);
       }
       return {
         type: "rex_bus",
-        to: typeof to === "string" ? to.trim() : "chief",
+        to,
         state: (typeof state === "string" && VALID_BUS_STATES.has(state as BusState) ? state : "info") as BusState,
-        summary: typeof raw.summary === "string" ? raw.summary : "",
-        body: typeof raw.body === "string" ? raw.body : undefined,
-        task_id: typeof raw.task_id === "string" ? raw.task_id : undefined,
-        needs_decision: typeof raw.needs_decision === "string" ? raw.needs_decision : undefined,
-        artifacts: Array.isArray(raw.artifacts) ? raw.artifacts.filter((a): a is string => typeof a === "string") : undefined,
+        summary,
+        body: typeof raw.body === "string" ? sanitizeMulti(raw.body, 65536) : undefined,
+        task_id: typeof raw.task_id === "string" ? sanitizeSingle(raw.task_id, 256) : undefined,
+        needs_decision:
+          typeof raw.needs_decision === "string" ? sanitizeSingle(raw.needs_decision, 512) : undefined,
+        artifacts,
         reply_to: typeof raw.reply_to === "number" ? raw.reply_to : undefined,
         policy: raw.policy === "steer" || raw.policy === "enqueue" ? raw.policy : undefined,
       };
     }
 
     default:
-      errors.push(`${path}.type: unsupported action '${type}' (allowed: rex_bus, open_url, set_form, reload)`);
+      pushError(ctx, `${path}.type: unsupported action '${type}' (allowed: rex_bus, open_url, set_form, reload)`);
       return null;
   }
 }
 
-function validateNode(raw: unknown, path: string, errors: string[]): RexNode | null {
-  if (!isPlainObject(raw)) {
-    errors.push(`${path}: node must be an object`);
+function validateNode(raw: unknown, path: string, ctx: ValidationCtx, depth: number): RexNode | null {
+  if (depth > MAX_TREE_DEPTH) {
+    pushError(ctx, `${path}: node tree exceeds max nesting depth (${MAX_TREE_DEPTH})`);
     return null;
   }
-  checkForbiddenKeys(raw, path, errors);
+  if (!consumeNodeQuota(ctx)) {
+    return null;
+  }
+  if (!isPlainObject(raw)) {
+    pushError(ctx, `${path}: node must be an object`);
+    return null;
+  }
+  checkForbiddenKeys(raw, path, ctx);
 
   const type = raw.type;
   if (typeof type !== "string" || !type) {
-    errors.push(`${path}.type: missing node type`);
+    pushError(ctx, `${path}.type: missing node type`);
     return null;
   }
 
@@ -323,22 +400,23 @@ function validateNode(raw: unknown, path: string, errors: string[]): RexNode | n
     case "row":
     case "column": {
       if (!Array.isArray(raw.children) || raw.children.length === 0) {
-        errors.push(`${path}.children: must be a non-empty array`);
+        pushError(ctx, `${path}.children: must be a non-empty array`);
         return null;
       }
       const children: RexNode[] = [];
-      raw.children.forEach((child, idx) => {
-        const parsed = validateNode(child, `${path}.children[${idx}]`, errors);
+      for (let idx = 0; idx < raw.children.length; idx++) {
+        if (ctx.limitReported) break;
+        const parsed = validateNode(raw.children[idx], `${path}.children[${idx}]`, ctx, depth + 1);
         if (parsed) children.push(parsed);
-      });
-      const gap = parseNonNegativeNum(raw.gap, `${path}.gap`, errors);
+      }
+      const gap = parseNonNegativeNum(raw.gap, `${path}.gap`, ctx);
       if (type === "row") {
         return { type: "row", gap, children };
       }
       let flex: number | undefined;
       if (raw.flex !== undefined) {
         if (typeof raw.flex !== "number" || !Number.isFinite(raw.flex) || raw.flex <= 0) {
-          errors.push(`${path}.flex: must be a positive number`);
+          pushError(ctx, `${path}.flex: must be a positive number`);
         } else {
           flex = raw.flex;
         }
@@ -348,215 +426,247 @@ function validateNode(raw: unknown, path: string, errors: string[]): RexNode | n
 
     case "card": {
       if (!Array.isArray(raw.children)) {
-        errors.push(`${path}.children: must be an array`);
+        pushError(ctx, `${path}.children: must be an array`);
         return null;
       }
       if (raw.title !== undefined && typeof raw.title !== "string") {
-        errors.push(`${path}.title: must be a string`);
+        pushError(ctx, `${path}.title: must be a string`);
       }
       if (raw.subtitle !== undefined && typeof raw.subtitle !== "string") {
-        errors.push(`${path}.subtitle: must be a string`);
+        pushError(ctx, `${path}.subtitle: must be a string`);
       }
-      const tone = parseTone(raw.tone, `${path}.tone`, errors, "neutral");
-      const gap = parseNonNegativeNum(raw.gap, `${path}.gap`, errors);
+      if (raw.interpolate !== undefined && typeof raw.interpolate !== "boolean") {
+        pushError(ctx, `${path}.interpolate: must be a boolean`);
+      }
+      const tone = parseTone(raw.tone, `${path}.tone`, ctx, "neutral");
+      const gap = parseNonNegativeNum(raw.gap, `${path}.gap`, ctx);
       const children: RexNode[] = [];
-      raw.children.forEach((child, idx) => {
-        const parsed = validateNode(child, `${path}.children[${idx}]`, errors);
+      for (let idx = 0; idx < raw.children.length; idx++) {
+        if (ctx.limitReported) break;
+        const parsed = validateNode(raw.children[idx], `${path}.children[${idx}]`, ctx, depth + 1);
         if (parsed) children.push(parsed);
-      });
+      }
       return {
         type: "card",
-        title: typeof raw.title === "string" ? raw.title : undefined,
-        subtitle: typeof raw.subtitle === "string" ? raw.subtitle : undefined,
+        title: typeof raw.title === "string" ? sanitizeSingle(raw.title, 512) : undefined,
+        subtitle: typeof raw.subtitle === "string" ? sanitizeSingle(raw.subtitle, 1024) : undefined,
         tone,
         gap,
+        interpolate: typeof raw.interpolate === "boolean" ? raw.interpolate : undefined,
         children,
       };
     }
 
     case "kpi": {
-      if (typeof raw.label !== "string" || !raw.label.trim()) {
-        errors.push(`${path}.label: must be a non-empty string`);
+      const label = typeof raw.label === "string" ? sanitizeSingle(raw.label, 256) : "";
+      if (!label.trim()) {
+        pushError(ctx, `${path}.label: must be a non-empty string`);
       }
       const hasValue = raw.value !== undefined;
       const hasCalc = raw.calc !== undefined;
       if (!hasValue && !hasCalc) {
-        errors.push(`${path}: kpi requires 'value' or 'calc'`);
+        pushError(ctx, `${path}: kpi requires 'value' or 'calc'`);
       }
-      if (hasValue && typeof raw.value !== "string" && (typeof raw.value !== "number" || !Number.isFinite(raw.value))) {
-        errors.push(`${path}.value: must be a string or finite number`);
+      if (
+        hasValue &&
+        typeof raw.value !== "string" &&
+        (typeof raw.value !== "number" || !Number.isFinite(raw.value))
+      ) {
+        pushError(ctx, `${path}.value: must be a string or finite number`);
       }
       if (hasCalc) {
         if (typeof raw.calc !== "string" || !raw.calc.trim()) {
-          errors.push(`${path}.calc: must be a non-empty expression string`);
+          pushError(ctx, `${path}.calc: must be a non-empty expression string`);
         } else {
           try {
             validateCalc(raw.calc);
           } catch (err) {
             const msg = err instanceof CalcError ? err.message : String(err);
-            errors.push(`${path}.calc: ${msg}`);
+            pushError(ctx, `${path}.calc: ${msg}`);
           }
         }
       }
       if (raw.delta !== undefined && typeof raw.delta !== "string") {
-        errors.push(`${path}.delta: must be a string`);
+        pushError(ctx, `${path}.delta: must be a string`);
       }
       if (raw.format !== undefined && (typeof raw.format !== "string" || !VALID_KPI_FORMATS.has(raw.format))) {
-        errors.push(`${path}.format: must be usd, number, pct, or text`);
+        pushError(ctx, `${path}.format: must be usd, number, pct, or text`);
       }
-      const tone = parseTone(raw.tone, `${path}.tone`, errors, "neutral");
+      if (raw.interpolate !== undefined && typeof raw.interpolate !== "boolean") {
+        pushError(ctx, `${path}.interpolate: must be a boolean`);
+      }
+      const tone = parseTone(raw.tone, `${path}.tone`, ctx, "neutral");
       return {
         type: "kpi",
-        label: typeof raw.label === "string" ? raw.label : "",
-        value: typeof raw.value === "string" || typeof raw.value === "number" ? raw.value : undefined,
-        delta: typeof raw.delta === "string" ? raw.delta : undefined,
+        label,
+        value:
+          typeof raw.value === "string"
+            ? sanitizeSingle(raw.value, 512)
+            : typeof raw.value === "number" && Number.isFinite(raw.value)
+              ? raw.value
+              : undefined,
+        delta: typeof raw.delta === "string" ? sanitizeSingle(raw.delta, 512) : undefined,
         tone,
         calc: typeof raw.calc === "string" ? raw.calc : undefined,
         format:
           raw.format === "usd" || raw.format === "number" || raw.format === "pct" || raw.format === "text"
             ? raw.format
             : undefined,
+        interpolate: typeof raw.interpolate === "boolean" ? raw.interpolate : undefined,
       };
     }
 
     case "text": {
       if (typeof raw.content !== "string") {
-        errors.push(`${path}.content: must be a string`);
+        pushError(ctx, `${path}.content: must be a string`);
       }
       if (raw.bold !== undefined && typeof raw.bold !== "boolean") {
-        errors.push(`${path}.bold: must be a boolean`);
+        pushError(ctx, `${path}.bold: must be a boolean`);
       }
       if (raw.dim !== undefined && typeof raw.dim !== "boolean") {
-        errors.push(`${path}.dim: must be a boolean`);
+        pushError(ctx, `${path}.dim: must be a boolean`);
       }
-      const tone = parseTone(raw.tone, `${path}.tone`, errors);
+      if (raw.interpolate !== undefined && typeof raw.interpolate !== "boolean") {
+        pushError(ctx, `${path}.interpolate: must be a boolean`);
+      }
+      const tone = parseTone(raw.tone, `${path}.tone`, ctx);
       return {
         type: "text",
-        content: typeof raw.content === "string" ? raw.content : "",
+        content: typeof raw.content === "string" ? sanitizeMulti(raw.content, MAX_TEXT_FIELD_LEN) : "",
         tone,
         bold: typeof raw.bold === "boolean" ? raw.bold : undefined,
         dim: typeof raw.dim === "boolean" ? raw.dim : undefined,
+        interpolate: typeof raw.interpolate === "boolean" ? raw.interpolate : undefined,
       };
     }
 
     case "markdown": {
       if (typeof raw.content !== "string") {
-        errors.push(`${path}.content: must be a string`);
+        pushError(ctx, `${path}.content: must be a string`);
       }
       if (raw.conceal !== undefined && typeof raw.conceal !== "boolean") {
-        errors.push(`${path}.conceal: must be a boolean`);
+        pushError(ctx, `${path}.conceal: must be a boolean`);
+      }
+      if (raw.interpolate !== undefined && typeof raw.interpolate !== "boolean") {
+        pushError(ctx, `${path}.interpolate: must be a boolean`);
       }
       return {
         type: "markdown",
-        content: typeof raw.content === "string" ? raw.content : "",
+        content: typeof raw.content === "string" ? sanitizeMulti(raw.content, MAX_TEXT_FIELD_LEN) : "",
         conceal: typeof raw.conceal === "boolean" ? raw.conceal : true,
+        interpolate: typeof raw.interpolate === "boolean" ? raw.interpolate : undefined,
       };
     }
 
     case "diff": {
-      const diffText = raw.diff !== undefined ? raw.diff : raw.content;
-      if (typeof diffText !== "string" || !diffText.trim()) {
-        errors.push(`${path}.diff: must be a non-empty unified diff string`);
+      const rawDiff = raw.diff !== undefined ? raw.diff : raw.content;
+      const diffClean = typeof rawDiff === "string" ? sanitizeMulti(rawDiff, MAX_TEXT_FIELD_LEN) : "";
+      if (typeof rawDiff !== "string" || !diffClean.trim()) {
+        pushError(ctx, `${path}.diff: must be a non-empty unified diff string`);
       }
       if (raw.title !== undefined && typeof raw.title !== "string") {
-        errors.push(`${path}.title: must be a string`);
+        pushError(ctx, `${path}.title: must be a string`);
       }
       if (raw.filetype !== undefined && typeof raw.filetype !== "string") {
-        errors.push(`${path}.filetype: must be a string`);
+        pushError(ctx, `${path}.filetype: must be a string`);
       }
       if (raw.view !== undefined && raw.view !== "unified" && raw.view !== "split") {
-        errors.push(`${path}.view: must be 'unified' or 'split'`);
+        pushError(ctx, `${path}.view: must be 'unified' or 'split'`);
       }
       if (raw.show_line_numbers !== undefined && typeof raw.show_line_numbers !== "boolean") {
-        errors.push(`${path}.show_line_numbers: must be a boolean`);
+        pushError(ctx, `${path}.show_line_numbers: must be a boolean`);
       }
       if (raw.filter_file !== undefined && typeof raw.filter_file !== "string") {
-        errors.push(`${path}.filter_file: must be a string`);
+        pushError(ctx, `${path}.filter_file: must be a string`);
       }
       return {
         type: "diff",
-        diff: typeof diffText === "string" ? diffText : "",
-        title: typeof raw.title === "string" ? raw.title : undefined,
-        filetype: typeof raw.filetype === "string" ? raw.filetype : undefined,
+        diff: diffClean,
+        title: typeof raw.title === "string" ? sanitizeSingle(raw.title, 1024) : undefined,
+        filetype: typeof raw.filetype === "string" ? sanitizeSingle(raw.filetype, 64) : undefined,
         view: raw.view === "split" ? "split" : "unified",
         show_line_numbers: typeof raw.show_line_numbers === "boolean" ? raw.show_line_numbers : true,
-        filter_file: typeof raw.filter_file === "string" ? raw.filter_file : undefined,
+        filter_file: typeof raw.filter_file === "string" ? sanitizeSingle(raw.filter_file, 1024) : undefined,
       };
     }
 
     case "diff_files": {
-      if (raw.id !== undefined && (typeof raw.id !== "string" || !SAFE_IDENT_RE.test(raw.id))) {
-        errors.push(`${path}.id: must be a safe non-empty identifier [A-Za-z0-9_-]+`);
+      if (raw.id !== undefined && !isSafeIdentifier(raw.id)) {
+        pushError(ctx, `${path}.id: must be a safe non-empty identifier [A-Za-z0-9_-]+`);
       }
       if (raw.title !== undefined && typeof raw.title !== "string") {
-        errors.push(`${path}.title: must be a string`);
+        pushError(ctx, `${path}.title: must be a string`);
       }
       if (raw.show_line_numbers !== undefined && typeof raw.show_line_numbers !== "boolean") {
-        errors.push(`${path}.show_line_numbers: must be a boolean`);
+        pushError(ctx, `${path}.show_line_numbers: must be a boolean`);
       }
-      if (raw.bind_form !== undefined && (typeof raw.bind_form !== "string" || !SAFE_IDENT_RE.test(raw.bind_form))) {
-        errors.push(`${path}.bind_form: must be a safe non-empty identifier [A-Za-z0-9_-]+`);
+      if (raw.bind_form !== undefined && !isSafeIdentifier(raw.bind_form)) {
+        pushError(ctx, `${path}.bind_form: must be a safe non-empty identifier [A-Za-z0-9_-]+`);
       }
       const hasRawDiff = raw.diff !== undefined;
-      if (hasRawDiff && (typeof raw.diff !== "string" || !raw.diff.trim())) {
-        errors.push(`${path}.diff: must be a non-empty unified diff string`);
+      const rawDiffClean = typeof raw.diff === "string" ? sanitizeMulti(raw.diff, MAX_TEXT_FIELD_LEN) : "";
+      if (hasRawDiff && (typeof raw.diff !== "string" || !rawDiffClean.trim())) {
+        pushError(ctx, `${path}.diff: must be a non-empty unified diff string`);
       }
       let files: DiffFileSpec[] | undefined;
       if (raw.files !== undefined) {
         if (!Array.isArray(raw.files) || raw.files.length === 0) {
-          errors.push(`${path}.files: must be a non-empty array`);
+          pushError(ctx, `${path}.files: must be a non-empty array`);
+        } else if (raw.files.length > MAX_DIFF_FILES) {
+          pushError(ctx, `${path}.files: exceeds max file count (${MAX_DIFF_FILES})`);
         } else {
           files = [];
           raw.files.forEach((f, idx) => {
             const fPath = `${path}.files[${idx}]`;
             if (!isPlainObject(f)) {
-              errors.push(`${fPath}: entry must be an object`);
+              pushError(ctx, `${fPath}: entry must be an object`);
               return;
             }
-            checkForbiddenKeys(f, fPath, errors);
-            if (typeof f.path !== "string" || !f.path.trim()) {
-              errors.push(`${fPath}.path: must be a non-empty string`);
+            checkForbiddenKeys(f, fPath, ctx);
+            const cleanFilePath = typeof f.path === "string" ? sanitizeSingle(f.path, 1024).trim() : "";
+            if (!cleanFilePath) {
+              pushError(ctx, `${fPath}.path: must be a non-empty string`);
             }
             if (typeof f.diff !== "string") {
-              errors.push(`${fPath}.diff: must be a string`);
+              pushError(ctx, `${fPath}.diff: must be a string`);
             }
             if (f.status !== undefined && typeof f.status !== "string") {
-              errors.push(`${fPath}.status: must be a string`);
+              pushError(ctx, `${fPath}.status: must be a string`);
             }
             if (f.filetype !== undefined && typeof f.filetype !== "string") {
-              errors.push(`${fPath}.filetype: must be a string`);
+              pushError(ctx, `${fPath}.filetype: must be a string`);
             }
             const added =
               f.added !== undefined
                 ? typeof f.added === "number" && Number.isInteger(f.added) && f.added >= 0
                   ? f.added
-                  : (errors.push(`${fPath}.added: must be a non-negative integer`), undefined)
+                  : (pushError(ctx, `${fPath}.added: must be a non-negative integer`), undefined)
                 : undefined;
             const removed =
               f.removed !== undefined
                 ? typeof f.removed === "number" && Number.isInteger(f.removed) && f.removed >= 0
                   ? f.removed
-                  : (errors.push(`${fPath}.removed: must be a non-negative integer`), undefined)
+                  : (pushError(ctx, `${fPath}.removed: must be a non-negative integer`), undefined)
                 : undefined;
             files!.push({
-              path: typeof f.path === "string" ? f.path : "",
-              diff: typeof f.diff === "string" ? f.diff : "",
-              status: typeof f.status === "string" ? f.status : undefined,
+              path: cleanFilePath,
+              diff: typeof f.diff === "string" ? sanitizeMulti(f.diff, MAX_TEXT_FIELD_LEN) : "",
+              status: typeof f.status === "string" ? sanitizeSingle(f.status, 32) : undefined,
               added,
               removed,
-              filetype: typeof f.filetype === "string" ? f.filetype : undefined,
+              filetype: typeof f.filetype === "string" ? sanitizeSingle(f.filetype, 64) : undefined,
             });
           });
         }
       }
       if (!hasRawDiff && (!files || files.length === 0)) {
-        errors.push(`${path}: diff_files requires 'diff' or non-empty 'files'`);
+        pushError(ctx, `${path}: diff_files requires 'diff' or non-empty 'files'`);
       }
       return {
         type: "diff_files",
         id: typeof raw.id === "string" ? raw.id : "diff_files",
-        title: typeof raw.title === "string" ? raw.title : undefined,
-        diff: typeof raw.diff === "string" ? raw.diff : undefined,
+        title: typeof raw.title === "string" ? sanitizeSingle(raw.title, 512) : undefined,
+        diff: hasRawDiff ? rawDiffClean : undefined,
         files,
         show_line_numbers: typeof raw.show_line_numbers === "boolean" ? raw.show_line_numbers : true,
         bind_form: typeof raw.bind_form === "string" ? raw.bind_form : undefined,
@@ -564,53 +674,76 @@ function validateNode(raw: unknown, path: string, errors: string[]): RexNode | n
     }
 
     case "table": {
-      if (typeof raw.id !== "string" || !SAFE_IDENT_RE.test(raw.id)) {
-        errors.push(`${path}.id: must be a safe non-empty identifier [A-Za-z0-9_-]+`);
+      if (!isSafeIdentifier(raw.id)) {
+        pushError(ctx, `${path}.id: must be a safe non-empty identifier [A-Za-z0-9_-]+`);
       }
       if (raw.title !== undefined && typeof raw.title !== "string") {
-        errors.push(`${path}.title: must be a string`);
+        pushError(ctx, `${path}.title: must be a string`);
       }
       if (!Array.isArray(raw.columns) || raw.columns.length === 0) {
-        errors.push(`${path}.columns: must be a non-empty array`);
+        pushError(ctx, `${path}.columns: must be a non-empty array`);
+        return null;
+      }
+      if (raw.columns.length > MAX_TABLE_COLUMNS) {
+        pushError(ctx, `${path}.columns: exceeds max columns (${MAX_TABLE_COLUMNS})`);
         return null;
       }
       const columns: TableColumnSpec[] = [];
       raw.columns.forEach((col, idx) => {
         if (typeof col === "string" && col.trim()) {
-          columns.push({ key: col, label: col });
+          const cleanKey = sanitizeSingle(col, 128).trim();
+          if (!cleanKey || FORBIDDEN_KEYS.has(cleanKey)) {
+            pushError(ctx, `${path}.columns[${idx}]: invalid or disallowed column key '${col}'`);
+            return;
+          }
+          columns.push({ key: cleanKey, label: cleanKey });
         } else if (isPlainObject(col) && typeof col.key === "string" && col.key.trim()) {
+          checkForbiddenKeys(col, `${path}.columns[${idx}]`, ctx);
+          const cleanKey = sanitizeSingle(col.key, 128).trim();
+          if (!cleanKey || FORBIDDEN_KEYS.has(cleanKey)) {
+            pushError(ctx, `${path}.columns[${idx}].key: invalid or disallowed key '${col.key}'`);
+            return;
+          }
           const width =
             col.width !== undefined
               ? typeof col.width === "number" && Number.isFinite(col.width) && col.width > 0
-                ? Math.trunc(col.width)
-                : (errors.push(`${path}.columns[${idx}].width: must be a positive integer`), undefined)
+                ? Math.min(200, Math.trunc(col.width))
+                : (pushError(ctx, `${path}.columns[${idx}].width: must be a positive integer`), undefined)
               : undefined;
           const align =
             col.align !== undefined
               ? col.align === "left" || col.align === "right"
                 ? col.align
-                : (errors.push(`${path}.columns[${idx}].align: must be 'left' or 'right'`), undefined)
+                : (pushError(ctx, `${path}.columns[${idx}].align: must be 'left' or 'right'`), undefined)
               : undefined;
           const hideNarrow =
             col.hide_narrow !== undefined
               ? typeof col.hide_narrow === "boolean"
                 ? col.hide_narrow
-                : (errors.push(`${path}.columns[${idx}].hide_narrow: must be a boolean`), undefined)
+                : (pushError(ctx, `${path}.columns[${idx}].hide_narrow: must be a boolean`), undefined)
               : undefined;
+          const label =
+            typeof col.label === "string" && sanitizeSingle(col.label, 256).trim()
+              ? sanitizeSingle(col.label, 256)
+              : cleanKey;
           columns.push({
-            key: col.key,
-            label: typeof col.label === "string" && col.label ? col.label : col.key,
+            key: cleanKey,
+            label,
             width,
             align,
             hide_narrow: hideNarrow,
           });
         } else {
-          errors.push(`${path}.columns[${idx}]: must be a non-empty string or { key, label? }`);
+          pushError(ctx, `${path}.columns[${idx}]: must be a non-empty string or { key, label? }`);
         }
       });
 
       if (!Array.isArray(raw.rows)) {
-        errors.push(`${path}.rows: must be an array`);
+        pushError(ctx, `${path}.rows: must be an array`);
+        return null;
+      }
+      if (raw.rows.length > MAX_TABLE_ROWS) {
+        pushError(ctx, `${path}.rows: exceeds max row count (${MAX_TABLE_ROWS})`);
         return null;
       }
       const rows: Record<string, Scalar>[] = [];
@@ -618,42 +751,53 @@ function validateNode(raw: unknown, path: string, errors: string[]): RexNode | n
         if (Array.isArray(row)) {
           const obj: Record<string, Scalar> = {};
           columns.forEach((col, cIdx) => {
+            if (FORBIDDEN_KEYS.has(col.key)) return;
             const cell = row[cIdx];
-            obj[col.key] = isScalar(cell) ? cell : cell === undefined ? "" : String(cell);
+            if (typeof cell === "string") {
+              obj[col.key] = sanitizeSingle(cell, MAX_LABEL_FIELD_LEN);
+            } else if (isScalar(cell)) {
+              obj[col.key] = cell;
+            } else if (cell === undefined) {
+              obj[col.key] = "";
+            } else {
+              obj[col.key] = sanitizeSingle(String(cell), MAX_LABEL_FIELD_LEN);
+            }
           });
           rows.push(obj);
         } else if (isPlainObject(row)) {
-          checkForbiddenKeys(row, `${path}.rows[${rIdx}]`, errors);
+          checkForbiddenKeys(row, `${path}.rows[${rIdx}]`, ctx);
           const obj: Record<string, Scalar> = {};
           for (const [k, v] of Object.entries(row)) {
+            if (FORBIDDEN_KEYS.has(k)) continue;
             if (!isScalar(v)) {
-              errors.push(`${path}.rows[${rIdx}].${k}: cell must be string, number, or boolean`);
+              pushError(ctx, `${path}.rows[${rIdx}].${k}: cell must be string, number, or boolean`);
             } else {
-              obj[k] = v;
+              // Keep multiline preview/proof cells clean of escapes while preserving \n in non-displayed fields
+              obj[k] = typeof v === "string" ? sanitizeMulti(v, 65536) : v;
             }
           }
           rows.push(obj);
         } else {
-          errors.push(`${path}.rows[${rIdx}]: row must be an object or array`);
+          pushError(ctx, `${path}.rows[${rIdx}]: row must be an object or array`);
         }
       });
 
       let maxRows: number | undefined;
       if (raw.max_rows !== undefined) {
         if (typeof raw.max_rows !== "number" || !Number.isInteger(raw.max_rows) || raw.max_rows <= 0) {
-          errors.push(`${path}.max_rows: must be a positive integer`);
+          pushError(ctx, `${path}.max_rows: must be a positive integer`);
         } else {
-          maxRows = raw.max_rows;
+          maxRows = Math.min(MAX_TABLE_ROWS, raw.max_rows);
         }
       }
       if (raw.selectable !== undefined && typeof raw.selectable !== "boolean") {
-        errors.push(`${path}.selectable: must be a boolean`);
+        pushError(ctx, `${path}.selectable: must be a boolean`);
       }
 
       return {
         type: "table",
         id: typeof raw.id === "string" ? raw.id : "table",
-        title: typeof raw.title === "string" ? raw.title : undefined,
+        title: typeof raw.title === "string" ? sanitizeSingle(raw.title, 512) : undefined,
         columns,
         rows,
         max_rows: maxRows,
@@ -662,133 +806,150 @@ function validateNode(raw: unknown, path: string, errors: string[]): RexNode | n
     }
 
     case "input": {
-      if (typeof raw.name !== "string" || !SAFE_IDENT_RE.test(raw.name)) {
-        errors.push(`${path}.name: must be a safe non-empty identifier [A-Za-z0-9_-]+`);
+      if (!isSafeIdentifier(raw.name)) {
+        pushError(ctx, `${path}.name: must be a safe non-empty identifier [A-Za-z0-9_-]+`);
       }
       if (raw.label !== undefined && typeof raw.label !== "string") {
-        errors.push(`${path}.label: must be a string`);
+        pushError(ctx, `${path}.label: must be a string`);
       }
       if (raw.placeholder !== undefined && typeof raw.placeholder !== "string") {
-        errors.push(`${path}.placeholder: must be a string`);
+        pushError(ctx, `${path}.placeholder: must be a string`);
       }
-      if (raw.value !== undefined && typeof raw.value !== "string" && typeof raw.value !== "number") {
-        errors.push(`${path}.value: must be a string or number`);
+      if (
+        raw.value !== undefined &&
+        typeof raw.value !== "string" &&
+        (typeof raw.value !== "number" || !Number.isFinite(raw.value))
+      ) {
+        pushError(ctx, `${path}.value: must be a string or finite number`);
       }
       return {
         type: "input",
         name: typeof raw.name === "string" ? raw.name : "",
-        label: typeof raw.label === "string" ? raw.label : undefined,
-        placeholder: typeof raw.placeholder === "string" ? raw.placeholder : undefined,
-        value: raw.value !== undefined ? String(raw.value) : undefined,
+        label: typeof raw.label === "string" ? sanitizeSingle(raw.label, 256) : undefined,
+        placeholder: typeof raw.placeholder === "string" ? sanitizeSingle(raw.placeholder, 256) : undefined,
+        value: raw.value !== undefined ? sanitizeSingle(String(raw.value), 65536) : undefined,
       };
     }
 
     case "toggle": {
-      if (typeof raw.name !== "string" || !SAFE_IDENT_RE.test(raw.name)) {
-        errors.push(`${path}.name: must be a safe non-empty identifier [A-Za-z0-9_-]+`);
+      if (!isSafeIdentifier(raw.name)) {
+        pushError(ctx, `${path}.name: must be a safe non-empty identifier [A-Za-z0-9_-]+`);
       }
-      if (typeof raw.label !== "string" || !raw.label.trim()) {
-        errors.push(`${path}.label: must be a non-empty string`);
+      const label = typeof raw.label === "string" ? sanitizeSingle(raw.label, 256) : "";
+      if (!label.trim()) {
+        pushError(ctx, `${path}.label: must be a non-empty string`);
       }
       if (raw.default_value !== undefined && typeof raw.default_value !== "boolean") {
-        errors.push(`${path}.default_value: must be a boolean`);
+        pushError(ctx, `${path}.default_value: must be a boolean`);
       }
       return {
         type: "toggle",
         name: typeof raw.name === "string" ? raw.name : "",
-        label: typeof raw.label === "string" ? raw.label : "",
+        label,
         default_value: typeof raw.default_value === "boolean" ? raw.default_value : undefined,
       };
     }
 
     case "select": {
-      if (typeof raw.name !== "string" || !SAFE_IDENT_RE.test(raw.name)) {
-        errors.push(`${path}.name: must be a safe non-empty identifier [A-Za-z0-9_-]+`);
+      if (!isSafeIdentifier(raw.name)) {
+        pushError(ctx, `${path}.name: must be a safe non-empty identifier [A-Za-z0-9_-]+`);
       }
       if (raw.label !== undefined && typeof raw.label !== "string") {
-        errors.push(`${path}.label: must be a string`);
+        pushError(ctx, `${path}.label: must be a string`);
       }
       if (!Array.isArray(raw.options) || raw.options.length === 0) {
-        errors.push(`${path}.options: must be a non-empty array`);
+        pushError(ctx, `${path}.options: must be a non-empty array`);
+        return null;
+      }
+      if (raw.options.length > MAX_SELECT_OPTIONS) {
+        pushError(ctx, `${path}.options: exceeds max options (${MAX_SELECT_OPTIONS})`);
         return null;
       }
       const options: SelectOptionSpec[] = [];
       raw.options.forEach((opt, idx) => {
         if (typeof opt === "string" && opt.length > 0) {
-          options.push({ label: opt, value: opt });
+          const clean = sanitizeSingle(opt, 512);
+          options.push({ label: clean, value: clean });
         } else if (isPlainObject(opt) && typeof opt.label === "string" && isScalar(opt.value)) {
-          options.push({ label: opt.label, value: String(opt.value) });
+          checkForbiddenKeys(opt, `${path}.options[${idx}]`, ctx);
+          options.push({
+            label: sanitizeSingle(opt.label, 512),
+            value: sanitizeSingle(String(opt.value), 512),
+          });
         } else {
-          errors.push(`${path}.options[${idx}]: must be a non-empty string or { label, value }`);
+          pushError(ctx, `${path}.options[${idx}]: must be a non-empty string or { label, value }`);
         }
       });
       return {
         type: "select",
         name: typeof raw.name === "string" ? raw.name : "",
-        label: typeof raw.label === "string" ? raw.label : undefined,
+        label: typeof raw.label === "string" ? sanitizeSingle(raw.label, 256) : undefined,
         options,
       };
     }
 
     case "button": {
-      if (typeof raw.label !== "string" || !raw.label.trim()) {
-        errors.push(`${path}.label: must be a non-empty string`);
+      const label = typeof raw.label === "string" ? sanitizeSingle(raw.label, 256) : "";
+      if (!label.trim()) {
+        pushError(ctx, `${path}.label: must be a non-empty string`);
       }
-      const tone = parseTone(raw.tone, `${path}.tone`, errors, "accent");
-      const action = validateAction(raw.action, `${path}.action`, errors);
+      const tone = parseTone(raw.tone, `${path}.tone`, ctx, "accent");
+      const action = validateAction(raw.action, `${path}.action`, ctx);
       if (!action) return null;
       return {
         type: "button",
-        label: typeof raw.label === "string" ? raw.label : "",
+        label,
         tone,
         action,
       };
     }
 
     default:
-      errors.push(`${path}.type: unknown node type '${type}'`);
+      pushError(ctx, `${path}.type: unknown node type '${type}'`);
       return null;
   }
 }
 
-function validateNodeList(raw: unknown, path: string, errors: string[]): RexNode[] {
+function validateNodeList(raw: unknown, path: string, ctx: ValidationCtx, depth: number): RexNode[] {
   if (!Array.isArray(raw)) {
-    errors.push(`${path}: must be an array`);
+    pushError(ctx, `${path}: must be an array`);
     return [];
   }
   const nodes: RexNode[] = [];
-  raw.forEach((item, idx) => {
-    const parsed = validateNode(item, `${path}[${idx}]`, errors);
+  for (let idx = 0; idx < raw.length; idx++) {
+    if (ctx.limitReported) break;
+    const parsed = validateNode(raw[idx], `${path}[${idx}]`, ctx, depth);
     if (parsed) nodes.push(parsed);
-  });
+  }
   return nodes;
 }
 
 export function validateSpec(raw: unknown): SchemaValidationResult {
-  const errors: string[] = [];
+  const ctx: ValidationCtx = { errors: [], nodeCount: 0, limitReported: false };
   if (!isPlainObject(raw)) {
     return { ok: false, errors: ["spec root must be a JSON object"] };
   }
-  checkForbiddenKeys(raw, "spec", errors);
+  checkForbiddenKeys(raw, "spec", ctx);
 
-  if (typeof raw.title !== "string" || !raw.title.trim()) {
-    errors.push("spec.title: must be a non-empty string");
+  const cleanTitle = typeof raw.title === "string" ? sanitizeSingle(raw.title, 512).trim() : "";
+  if (!cleanTitle) {
+    pushError(ctx, "spec.title: must be a non-empty string");
   }
   if (raw.subtitle !== undefined && typeof raw.subtitle !== "string") {
-    errors.push("spec.subtitle: must be a string");
+    pushError(ctx, "spec.subtitle: must be a string");
   }
   if (raw.footer !== undefined && typeof raw.footer !== "string") {
-    errors.push("spec.footer: must be a string");
+    pushError(ctx, "spec.footer: must be a string");
   }
 
   let theme: ThemeName | undefined;
   if (raw.theme !== undefined) {
     if (typeof raw.theme !== "string") {
-      errors.push("spec.theme: must be 'pattern26' or 'slate'");
+      pushError(ctx, "spec.theme: must be 'pattern26' or 'slate'");
     } else {
       const normalizedTheme = raw.theme.trim().toLowerCase();
       if (!VALID_THEMES.has(normalizedTheme as ThemeName)) {
-        errors.push(`spec.theme: unsupported theme '${raw.theme}' (allowed: pattern26, slate)`);
+        pushError(ctx, `spec.theme: unsupported theme '${raw.theme}' (allowed: pattern26, slate)`);
       } else {
         theme = normalizedTheme as ThemeName;
       }
@@ -798,32 +959,40 @@ export function validateSpec(raw: unknown): SchemaValidationResult {
   let badge: BadgeSpec | undefined;
   if (raw.badge !== undefined) {
     if (typeof raw.badge === "string") {
-      if (raw.badge.trim()) {
-        badge = { text: raw.badge.trim(), tone: "accent" };
+      const cleaned = sanitizeSingle(raw.badge, 64).trim();
+      if (cleaned) {
+        badge = { text: cleaned, tone: "accent" };
       }
-    } else if (isPlainObject(raw.badge) && typeof raw.badge.text === "string" && raw.badge.text.trim()) {
-      const tone = parseTone(raw.badge.tone, "spec.badge.tone", errors, "accent") ?? "accent";
-      badge = { text: raw.badge.text.trim(), tone };
+    } else if (isPlainObject(raw.badge) && typeof raw.badge.text === "string") {
+      checkForbiddenKeys(raw.badge, "spec.badge", ctx);
+      const cleaned = sanitizeSingle(raw.badge.text, 64).trim();
+      if (!cleaned) {
+        pushError(ctx, "spec.badge: text must be non-empty");
+      } else {
+        const tone = parseTone(raw.badge.tone, "spec.badge.tone", ctx, "accent") ?? "accent";
+        badge = { text: cleaned, tone };
+      }
     } else {
-      errors.push("spec.badge: must be a string or { text, tone? }");
+      pushError(ctx, "spec.badge: must be a string or { text, tone? }");
     }
   }
 
   const initialForm: Record<string, Scalar> = {};
   if (raw.initial_form !== undefined) {
     if (!isPlainObject(raw.initial_form)) {
-      errors.push("spec.initial_form: must be an object of scalar values");
+      pushError(ctx, "spec.initial_form: must be an object of scalar values");
     } else {
+      checkForbiddenKeys(raw.initial_form, "spec.initial_form", ctx);
       for (const [k, v] of Object.entries(raw.initial_form)) {
-        if (!SAFE_IDENT_RE.test(k)) {
-          errors.push(`spec.initial_form.${k}: invalid field name`);
+        if (!isSafeIdentifier(k)) {
+          pushError(ctx, `spec.initial_form.${k}: invalid or forbidden field name`);
           continue;
         }
         if (!isScalar(v)) {
-          errors.push(`spec.initial_form.${k}: value must be string, number, or boolean`);
+          pushError(ctx, `spec.initial_form.${k}: value must be string, number, or boolean`);
           continue;
         }
-        initialForm[k] = v;
+        initialForm[k] = typeof v === "string" ? sanitizeMulti(v, 65536) : v;
       }
     }
   }
@@ -831,39 +1000,42 @@ export function validateSpec(raw: unknown): SchemaValidationResult {
   const hasTabs = raw.tabs !== undefined;
   const hasBody = raw.body !== undefined;
   if (!hasTabs && !hasBody) {
-    errors.push("spec: must define either 'tabs' (non-empty array) or 'body' (array of nodes)");
+    pushError(ctx, "spec: must define either 'tabs' (non-empty array) or 'body' (array of nodes)");
   }
 
   let tabs: RexTabSpec[] | undefined;
   if (hasTabs) {
     if (!Array.isArray(raw.tabs) || raw.tabs.length === 0) {
-      errors.push("spec.tabs: must be a non-empty array");
+      pushError(ctx, "spec.tabs: must be a non-empty array");
+    } else if (raw.tabs.length > MAX_TABS) {
+      pushError(ctx, `spec.tabs: exceeds max tab count (${MAX_TABS})`);
     } else {
       tabs = [];
       raw.tabs.forEach((t, idx) => {
         const tPath = `spec.tabs[${idx}]`;
         if (!isPlainObject(t)) {
-          errors.push(`${tPath}: tab must be an object`);
+          pushError(ctx, `${tPath}: tab must be an object`);
           return;
         }
-        checkForbiddenKeys(t, tPath, errors);
-        if (typeof t.label !== "string" || !t.label.trim()) {
-          errors.push(`${tPath}.label: must be a non-empty string`);
+        checkForbiddenKeys(t, tPath, ctx);
+        const tabLabel = typeof t.label === "string" ? sanitizeSingle(t.label, 128).trim() : "";
+        if (!tabLabel) {
+          pushError(ctx, `${tPath}.label: must be a non-empty string`);
         }
-        if (t.id !== undefined && (typeof t.id !== "string" || !SAFE_IDENT_RE.test(t.id))) {
-          errors.push(`${tPath}.id: must be a safe identifier [A-Za-z0-9_-]+`);
+        if (t.id !== undefined && !isSafeIdentifier(t.id)) {
+          pushError(ctx, `${tPath}.id: must be a safe identifier [A-Za-z0-9_-]+`);
         }
         if (t.badge !== undefined && typeof t.badge !== "string") {
-          errors.push(`${tPath}.badge: must be a string`);
+          pushError(ctx, `${tPath}.badge: must be a string`);
         }
-        const body = validateNodeList(t.body, `${tPath}.body`, errors);
+        const body = validateNodeList(t.body, `${tPath}.body`, ctx, 1);
         if (body.length === 0) {
-          errors.push(`${tPath}.body: tab body must contain at least one node`);
+          pushError(ctx, `${tPath}.body: tab body must contain at least one node`);
         }
         tabs!.push({
           id: typeof t.id === "string" ? t.id : `tab-${idx + 1}`,
-          label: typeof t.label === "string" ? t.label : `Tab ${idx + 1}`,
-          badge: typeof t.badge === "string" ? t.badge : undefined,
+          label: tabLabel || `Tab ${idx + 1}`,
+          badge: typeof t.badge === "string" ? sanitizeSingle(t.badge, 32) : undefined,
           body,
         });
       });
@@ -872,24 +1044,24 @@ export function validateSpec(raw: unknown): SchemaValidationResult {
 
   let body: RexNode[] | undefined;
   if (hasBody) {
-    body = validateNodeList(raw.body, "spec.body", errors);
+    body = validateNodeList(raw.body, "spec.body", ctx, 1);
     if (!hasTabs && body.length === 0) {
-      errors.push("spec.body: must contain at least one node when tabs is omitted");
+      pushError(ctx, "spec.body: must contain at least one node when tabs is omitted");
     }
   }
 
-  if (errors.length > 0) {
-    return { ok: false, errors };
+  if (ctx.errors.length > 0) {
+    return { ok: false, errors: ctx.errors };
   }
 
   return {
     ok: true,
     spec: {
-      title: String(raw.title).trim(),
-      subtitle: typeof raw.subtitle === "string" ? raw.subtitle : undefined,
+      title: cleanTitle,
+      subtitle: typeof raw.subtitle === "string" ? sanitizeSingle(raw.subtitle, 1024) : undefined,
       badge,
       ...(theme ? { theme } : {}),
-      footer: typeof raw.footer === "string" ? raw.footer : undefined,
+      footer: typeof raw.footer === "string" ? sanitizeSingle(raw.footer, 512) : undefined,
       initial_form: initialForm,
       tabs,
       body,
@@ -898,6 +1070,16 @@ export function validateSpec(raw: unknown): SchemaValidationResult {
 }
 
 export function parseAndValidateSpec(jsonText: string): SchemaValidationResult {
+  if (typeof jsonText !== "string") {
+    return { ok: false, errors: ["spec input must be a UTF-8 JSON string"] };
+  }
+  const byteLen = Buffer.byteLength(jsonText, "utf8");
+  if (byteLen > MAX_SPEC_BYTES) {
+    return {
+      ok: false,
+      errors: [`Spec exceeds ${MAX_SPEC_BYTES} byte limit (${byteLen} bytes)`],
+    };
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(jsonText);

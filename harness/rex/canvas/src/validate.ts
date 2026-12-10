@@ -1,5 +1,6 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import path from "node:path";
+import { MAX_SPEC_BYTES, readBoundedUtf8File, readBoundedUtf8Stdin } from "./sanitize.ts";
 import { parseAndValidateSpec } from "./schema.ts";
 
 function main(): void {
@@ -13,6 +14,14 @@ function main(): void {
     } else if (arg === "--help" || arg === "-h") {
       console.log("Usage: bun run src/validate.ts [--json] <FILE | ->");
       process.exit(0);
+    } else if (arg.startsWith("-") && arg !== "-") {
+      const errMsg = `Unknown flag: ${arg}`;
+      if (jsonOut) {
+        console.log(JSON.stringify({ ok: false, errors: [errMsg] }));
+      } else {
+        console.error(errMsg);
+      }
+      process.exit(2);
     } else if (!target) {
       target = arg;
     }
@@ -26,7 +35,7 @@ function main(): void {
   let rawText = "";
   try {
     if (target === "-") {
-      rawText = readFileSync(0, "utf8");
+      rawText = readBoundedUtf8Stdin(MAX_SPEC_BYTES);
     } else {
       const resolved = path.resolve(target);
       if (!existsSync(resolved)) {
@@ -38,7 +47,7 @@ function main(): void {
         }
         process.exit(1);
       }
-      rawText = readFileSync(resolved, "utf8");
+      rawText = readBoundedUtf8File(resolved, MAX_SPEC_BYTES).text;
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

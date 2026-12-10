@@ -128,25 +128,16 @@ describe("template interpolation & rex-bus argv builder", () => {
 
     expect(argv).toEqual([
       "send",
-      "--to",
-      "chief",
-      "--state",
-      "blocked",
-      "--summary",
-      "Approve PR #9912 for senior",
-      "--from",
-      "rex-canvas",
+      "--to=chief",
+      "--state=blocked",
+      "--summary=Approve PR #9912 for senior",
+      "--from=rex-canvas",
       "--json",
-      "--body",
-      "Salary=240000",
-      "--task-id",
-      "OSS-1",
-      "--needs-decision",
-      "Merge or close?",
-      "--policy",
-      "enqueue",
-      "--artifact",
-      "https://github.com/pydantic/pydantic/pull/9912?w=1#files",
+      "--body=Salary=240000",
+      "--task-id=OSS-1",
+      "--needs-decision=Merge or close?",
+      "--policy=enqueue",
+      "--artifact=https://github.com/pydantic/pydantic/pull/9912?w=1#files",
     ]);
 
     const spawned: string[][] = [];
@@ -169,7 +160,7 @@ describe("template interpolation & rex-bus argv builder", () => {
     );
     expect(spawned).toHaveLength(1);
     expect(spawned[0]![0]).toContain("rex-bus");
-    expect(spawned[0]!.slice(1)).toContain("Ping pydantic/pydantic");
+    expect(spawned[0]!.slice(1)).toContain("--summary=Ping pydantic/pydantic");
     expect(feedback.ok).toBe(true);
     expect(feedback.busId).toBe(77);
     expect(feedback.message).toBe("sent rex-bus #77 -> chief");

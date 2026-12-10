@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync, watch, type FSWatcher } from "node:fs";
+import { existsSync, statSync, watch, type FSWatcher } from "node:fs";
 import path from "node:path";
 import { SyntaxStyle, TextAttributes, type KeyEvent } from "@opentui/core";
 import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/react";
@@ -14,6 +14,13 @@ import {
   type SpawnFn,
 } from "./actions.ts";
 import {
+  MAX_SPEC_BYTES,
+  clampString,
+  isSafeIdentifier,
+  readBoundedUtf8File,
+  stripTerminalEscapes,
+} from "./sanitize.ts";
+import {
   parseAndValidateSpec,
   type DiffFileSpec,
   type RexCanvasSpec,
@@ -22,6 +29,18 @@ import {
   type Tone,
 } from "./schema.ts";
 import { getMarkdownSyntaxStyles, getTheme, toneStyle } from "./theme.ts";
+
+const MAX_DIFF_RENDER_LINES = 1200;
+const MAX_COLLECT_DEPTH = 32;
+const MAX_COLLECT_NODES = 2000;
+
+function cleanSingle(raw: string): string {
+  return stripTerminalEscapes(raw, { singleLine: true });
+}
+
+function cleanMulti(raw: string): string {
+  return stripTerminalEscapes(raw, { singleLine: false });
+}
 
 export interface AppProps {
   specPath?: string;
@@ -36,12 +55,17 @@ interface TableCollection {
   rows: Record<string, Scalar>[];
 }
 
-function collectNodes(nodes: RexNode[] | undefined, out: RexNode[] = []): RexNode[] {
-  if (!nodes) return out;
+function collectNodes(
+  nodes: RexNode[] | undefined,
+  out: RexNode[] = [],
+  depth = 0
+): RexNode[] {
+  if (!nodes || depth > MAX_COLLECT_DEPTH || out.length >= MAX_COLLECT_NODES) return out;
   for (const node of nodes) {
+    if (out.length >= MAX_COLLECT_NODES) break;
     out.push(node);
     if (node.type === "row" || node.type === "column" || node.type === "card") {
-      collectNodes(node.children, out);
+      collectNodes(node.children, out, depth + 1);
     }
   }
   return out;
@@ -98,18 +122,26 @@ function formatCompactFilePath(filePath: string, maxChars: number): string {
 }
 
 function extractInlineDefaults(spec: RexCanvasSpec): Record<string, Scalar> {
-  const defaults: Record<string, Scalar> = { ...spec.initial_form };
+  const defaults: Record<string, Scalar> = {};
+  for (const [k, v] of Object.entries(spec.initial_form)) {
+    if (isSafeIdentifier(k)) defaults[k] = v;
+  }
   const allNodes: RexNode[] = [];
   collectNodes(spec.body, allNodes);
   for (const tab of spec.tabs ?? []) {
     collectNodes(tab.body, allNodes);
   }
   for (const node of allNodes) {
-    if (node.type === "input" && node.value !== undefined && !(node.name in defaults)) {
+    if (node.type === "input" && isSafeIdentifier(node.name) && node.value !== undefined && !Object.hasOwn(defaults, node.name)) {
       defaults[node.name] = node.value;
-    } else if (node.type === "toggle" && !(node.name in defaults)) {
+    } else if (node.type === "toggle" && isSafeIdentifier(node.name) && !Object.hasOwn(defaults, node.name)) {
       defaults[node.name] = node.default_value ?? false;
-    } else if (node.type === "select" && !(node.name in defaults) && node.options.length > 0) {
+    } else if (
+      node.type === "select" &&
+      isSafeIdentifier(node.name) &&
+      !Object.hasOwn(defaults, node.name) &&
+      node.options.length > 0
+    ) {
       defaults[node.name] = node.options[0]!.value;
     }
   }
@@ -125,10 +157,13 @@ function formatKpiValue(
     try {
       const raw = evaluateCalc(node.calc, { form, selected });
       if (typeof raw === "string") {
-        return { text: raw, isError: false };
+        return { text: cleanSingle(raw), isError: false };
       }
       if (typeof raw === "boolean") {
         return { text: raw ? "YES" : "NO", isError: false };
+      }
+      if (!Number.isFinite(raw)) {
+        return { text: "0", isError: false };
       }
       if (node.format === "usd") {
         return { text: fmtUsd(raw), isError: false };
@@ -146,22 +181,24 @@ function formatKpiValue(
       };
     } catch (err) {
       const msg = err instanceof CalcError ? err.message : String(err);
-      return { text: `ERR: ${msg}`, isError: true };
+      return { text: cleanSingle(`ERR: ${msg}`), isError: true };
     }
   }
   if (node.value !== undefined) {
     if (typeof node.value === "number") {
+      if (!Number.isFinite(node.value)) return { text: "0", isError: false };
       if (node.format === "usd") return { text: fmtUsd(node.value), isError: false };
       if (node.format === "pct") return { text: `${node.value.toFixed(1)}%`, isError: false };
       return { text: String(node.value), isError: false };
     }
-    return { text: interpolateTemplate(node.value, { form, selected }), isError: false };
+    const val = node.interpolate === false ? node.value : interpolateTemplate(node.value, { form, selected });
+    return { text: cleanSingle(val), isError: false };
   }
   return { text: "-", isError: false };
 }
 
 function fitCell(raw: Scalar | undefined, width: number, align: "left" | "right" = "left"): string {
-  const s = raw === undefined ? "" : String(raw).replace(/[\r\n\t]+/g, " ");
+  const s = raw === undefined ? "" : cleanSingle(String(raw));
   if (width <= 0) return "";
   const clipped = s.length > width ? (width === 1 ? "…" : s.slice(0, width - 1) + "…") : s;
   return align === "right" ? clipped.padStart(width, " ") : clipped.padEnd(width, " ");
@@ -174,31 +211,31 @@ function computeColumnWidths(
   const cols = node.columns;
   const gaps = Math.max(0, cols.length - 1);
   const indicatorWidth = node.selectable !== false ? 2 : 0;
-  const usable = Math.max(cols.length * 4, availableWidth - indicatorWidth - gaps);
+  const rawUsable = Math.max(cols.length * 2, availableWidth - indicatorWidth - gaps);
+  const minColWidth = Math.max(2, Math.min(4, Math.floor(rawUsable / Math.max(1, cols.length))));
 
   const desired = cols.map((col) => {
-    if (col.width) return col.width;
-    let maxLen = col.label.length;
+    if (col.width) return Math.max(minColWidth, col.width);
+    let maxLen = cleanSingle(col.label).length;
     for (const row of node.rows.slice(0, 30)) {
-      const len = String(row[col.key] ?? "").length;
+      const len = cleanSingle(String(row[col.key] ?? "")).length;
       if (len > maxLen) maxLen = len;
     }
-    return Math.min(28, Math.max(4, maxLen));
+    return Math.min(28, Math.max(minColWidth, maxLen));
   });
 
   const totalDesired = desired.reduce((a, b) => a + b, 0);
-  if (totalDesired <= usable) {
-    // Expand the widest flexible column slightly or return desired
+  if (totalDesired <= rawUsable) {
     return desired;
   }
 
-  // Scale down proportionally while keeping >= 4 chars per column
-  const widths = desired.map((d) => Math.max(4, Math.floor((d / totalDesired) * usable)));
+  // Scale down proportionally while keeping >= minColWidth chars per column
+  const widths = desired.map((d) => Math.max(minColWidth, Math.floor((d / totalDesired) * rawUsable)));
   let sum = widths.reduce((a, b) => a + b, 0);
   let guard = 0;
-  while (sum > usable && guard < 100) {
+  while (sum > rawUsable && guard < 100) {
     let widestIdx = -1;
-    let widestVal = 4;
+    let widestVal = minColWidth;
     for (let i = 0; i < widths.length; i++) {
       if (widths[i]! > widestVal) {
         widestVal = widths[i]!;
@@ -220,24 +257,38 @@ interface ParsedDiffLine {
   text: string;
 }
 
-const HUNK_HEADER_RE = /^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@(.*)$/;
+const HUNK_HEADER_RE = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$/;
 
 function parseUnifiedDiffLines(raw: string): { lines: ParsedDiffLine[]; added: number; removed: number } {
   const out: ParsedDiffLine[] = [];
   let oldLine = 0;
   let newLine = 0;
+  let oldRem = 0;
+  let newRem = 0;
   let inHunk = false;
   let added = 0;
   let removed = 0;
 
-  for (const line of raw.replace(/\r\n/g, "\n").split("\n")) {
+  for (const rawLine of cleanMulti(raw).split("\n")) {
+    const line = rawLine;
+    const activeHunkCounts = inHunk && (oldRem > 0 || newRem > 0);
+
+    if (line.startsWith("diff --git")) {
+      inHunk = false;
+      oldRem = 0;
+      newRem = 0;
+      out.push({ kind: "meta", oldLn: "", newLn: "", text: line });
+      continue;
+    }
+
     if (
-      line.startsWith("diff --git") ||
-      line.startsWith("index ") ||
-      line.startsWith("--- ") ||
-      line.startsWith("+++ ") ||
-      line.startsWith("new file mode") ||
-      line.startsWith("deleted file mode")
+      !activeHunkCounts &&
+      (line.startsWith("index ") ||
+        line.startsWith("--- ") ||
+        line.startsWith("+++ ") ||
+        line.startsWith("new file mode") ||
+        line.startsWith("deleted file mode") ||
+        line.startsWith("Binary files "))
     ) {
       inHunk = false;
       out.push({ kind: "meta", oldLn: "", newLn: "", text: line });
@@ -248,19 +299,29 @@ function parseUnifiedDiffLines(raw: string): { lines: ParsedDiffLine[]; added: n
     if (hunkMatch) {
       inHunk = true;
       oldLine = Number(hunkMatch[1]);
-      newLine = Number(hunkMatch[2]);
+      oldRem = hunkMatch[2] !== undefined ? Number(hunkMatch[2]) : 1;
+      newLine = Number(hunkMatch[3]);
+      newRem = hunkMatch[4] !== undefined ? Number(hunkMatch[4]) : 1;
       out.push({ kind: "hunk", oldLn: "@@", newLn: "@@", text: line });
       continue;
     }
 
     if (line.startsWith("@@")) {
       inHunk = true;
+      oldRem = 0;
+      newRem = 0;
       out.push({ kind: "hunk", oldLn: "@@", newLn: "@@", text: line });
+      continue;
+    }
+
+    if (line.startsWith("\\ No newline at end of file")) {
+      out.push({ kind: "meta", oldLn: "", newLn: "", text: line });
       continue;
     }
 
     if (line.startsWith("+")) {
       added++;
+      if (newRem > 0) newRem--;
       out.push({
         kind: "add",
         oldLn: "",
@@ -272,6 +333,7 @@ function parseUnifiedDiffLines(raw: string): { lines: ParsedDiffLine[]; added: n
 
     if (line.startsWith("-")) {
       removed++;
+      if (oldRem > 0) oldRem--;
       out.push({
         kind: "del",
         oldLn: inHunk ? String(oldLine++) : "",
@@ -282,6 +344,8 @@ function parseUnifiedDiffLines(raw: string): { lines: ParsedDiffLine[]; added: n
     }
 
     if (line === "" && out.length > 0 && !inHunk) continue;
+    if (oldRem > 0) oldRem--;
+    if (newRem > 0) newRem--;
     out.push({
       kind: "ctx",
       oldLn: inHunk ? String(oldLine++) : "",
@@ -303,24 +367,28 @@ interface NormalizedDiffFile {
 }
 
 function extractDiffHeaderPath(line: string, prefix: string): string {
-  const rest = line.slice(prefix.length).trim().split("\t")[0] ?? "";
+  const rest = cleanSingle(line.slice(prefix.length)).trim().split("\t")[0] ?? "";
   if (!rest || rest === "/dev/null") return "";
   if (rest.startsWith("a/") || rest.startsWith("b/")) return rest.slice(2);
   return rest;
 }
 
 function splitUnifiedDiffByFile(raw: string): NormalizedDiffFile[] {
-  const normalized = raw.replace(/\r\n/g, "\n");
+  const normalized = cleanMulti(raw);
   if (!normalized.trim()) return [];
 
   const blocks: Array<{ lines: string[]; gitPath: string; oldPath: string; newPath: string; sawContent: boolean }> = [];
   let current: { lines: string[]; gitPath: string; oldPath: string; newPath: string; sawContent: boolean } | null = null;
+  let oldRem = 0;
+  let newRem = 0;
 
   const flush = () => {
     if (current && current.lines.length > 0) {
       blocks.push(current);
     }
     current = null;
+    oldRem = 0;
+    newRem = 0;
   };
 
   for (const line of normalized.split("\n")) {
@@ -328,12 +396,15 @@ function splitUnifiedDiffByFile(raw: string): NormalizedDiffFile[] {
       flush();
       const parts = line.slice("diff --git ".length).trim().split(/\s+/);
       const bPart = parts[1] ?? parts[0] ?? "";
-      const gitPath = bPart.startsWith("b/") || bPart.startsWith("a/") ? bPart.slice(2) : bPart;
+      const rawGitPath = bPart.startsWith("b/") || bPart.startsWith("a/") ? bPart.slice(2) : bPart;
+      const gitPath = cleanSingle(rawGitPath);
       current = { lines: [line], gitPath, oldPath: "", newPath: "", sawContent: false };
       continue;
     }
 
-    if (line.startsWith("--- ")) {
+    const inActiveHunk = oldRem > 0 || newRem > 0;
+
+    if (!inActiveHunk && line.startsWith("--- ")) {
       if (current && current.sawContent) {
         flush();
       }
@@ -349,13 +420,36 @@ function splitUnifiedDiffByFile(raw: string): NormalizedDiffFile[] {
       current = { lines: [], gitPath: "", oldPath: "", newPath: "", sawContent: false };
     }
 
-    if (line.startsWith("+++ ")) {
+    if (!inActiveHunk && line.startsWith("+++ ")) {
       current.newPath = extractDiffHeaderPath(line, "+++ ");
       current.lines.push(line);
       continue;
     }
 
-    if (line.startsWith("@@") || line.startsWith("+") || line.startsWith("-")) {
+    const hunkMatch = HUNK_HEADER_RE.exec(line);
+    if (hunkMatch) {
+      oldRem = hunkMatch[2] !== undefined ? Number(hunkMatch[2]) : 1;
+      newRem = hunkMatch[4] !== undefined ? Number(hunkMatch[4]) : 1;
+      current.sawContent = true;
+      current.lines.push(line);
+      continue;
+    }
+
+    if (line.startsWith("\\ No newline at end of file")) {
+      current.lines.push(line);
+      continue;
+    }
+
+    if (inActiveHunk) {
+      if (line.startsWith("-")) {
+        if (oldRem > 0) oldRem--;
+      } else if (line.startsWith("+")) {
+        if (newRem > 0) newRem--;
+      } else {
+        if (oldRem > 0) oldRem--;
+        if (newRem > 0) newRem--;
+      }
+    } else if (line.startsWith("@@") || line.startsWith("+") || line.startsWith("-")) {
       current.sawContent = true;
     }
     current.lines.push(line);
@@ -370,7 +464,7 @@ function splitUnifiedDiffByFile(raw: string): NormalizedDiffFile[] {
   return blocks.map((blk, idx) => {
     const chunk = blk.lines.join("\n").trimEnd();
     const parsed = parseUnifiedDiffLines(chunk);
-    const filePath = blk.newPath || blk.oldPath || blk.gitPath || `file-${idx + 1}.diff`;
+    const filePath = cleanSingle(blk.newPath || blk.oldPath || blk.gitPath || `file-${idx + 1}.diff`);
     return {
       path: filePath,
       diff: chunk,
@@ -383,14 +477,15 @@ function splitUnifiedDiffByFile(raw: string): NormalizedDiffFile[] {
 function normalizeDiffFiles(node: Extract<RexNode, { type: "diff_files" }>): NormalizedDiffFile[] {
   if (node.files && node.files.length > 0) {
     return node.files.map((f: DiffFileSpec) => {
-      const parsed = parseUnifiedDiffLines(f.diff);
+      const cleanDiff = cleanMulti(f.diff);
+      const parsed = parseUnifiedDiffLines(cleanDiff);
       return {
-        path: f.path,
-        diff: f.diff,
-        status: f.status,
+        path: cleanSingle(f.path),
+        diff: cleanDiff,
+        status: f.status ? cleanSingle(f.status) : undefined,
         added: f.added ?? parsed.added,
         removed: f.removed ?? parsed.removed,
-        filetype: f.filetype,
+        filetype: f.filetype ? cleanSingle(f.filetype) : undefined,
       };
     });
   }
@@ -435,10 +530,12 @@ export function RexCanvasApp({
   pollIntervalMs = 250,
 }: AppProps) {
   const renderer = useRenderer();
-  const { width: rawTermWidth } = useTerminalDimensions();
-  const termWidth = Math.max(32, rawTermWidth || 80);
+  const { width: rawTermWidth, height: rawTermHeight } = useTerminalDimensions();
+  const termWidth = Math.max(12, rawTermWidth || 80);
+  const termHeight = Math.max(6, rawTermHeight || 24);
   const isNarrow = termWidth < 62;
   const isCompact = termWidth < 50;
+  const isTiny = termWidth < 28 || termHeight < 12;
 
   const [spec, setSpec] = useState<RexCanvasSpec | null>(() => initialSpec ?? null);
   const [specErrors, setSpecErrors] = useState<string[] | null>(null);
@@ -488,7 +585,7 @@ export function RexCanvasApp({
   }, [renderer, theme.bgRoot]);
 
   const showToast = useCallback((tone: Tone, message: string) => {
-    setToast({ tone, message });
+    setToast({ tone, message: cleanSingle(message) });
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     toastTimerRef.current = setTimeout(() => {
       setToast(null);
@@ -523,6 +620,7 @@ export function RexCanvasApp({
     setForm((current) => {
       const merged: Record<string, Scalar> = {};
       for (const [k, defVal] of Object.entries(nextDefaults)) {
+        if (!isSafeIdentifier(k)) continue;
         const hadPrev = Object.hasOwn(prevDefaults, k);
         const hadCurrent = Object.hasOwn(current, k);
         if (!hadPrev || !hadCurrent || prevDefaults[k] !== defVal) {
@@ -533,7 +631,7 @@ export function RexCanvasApp({
       }
       // Keep user-edited keys that still exist in current
       for (const [k, v] of Object.entries(current)) {
-        if (!Object.hasOwn(merged, k) && Object.hasOwn(nextDefaults, k)) {
+        if (isSafeIdentifier(k) && !Object.hasOwn(merged, k) && Object.hasOwn(nextDefaults, k)) {
           merged[k] = v;
         }
       }
@@ -576,13 +674,12 @@ export function RexCanvasApp({
       const t0 = performance.now();
       try {
         if (!existsSync(specPath)) {
-          setSpecErrors([`Spec file not found: ${specPath}`]);
+          setSpecErrors([`Spec file not found: ${cleanSingle(specPath)}`]);
           return;
         }
-        const raw = readFileSync(specPath, "utf8");
-        const st = statSync(specPath);
-        lastStatSigRef.current = `${st.ino}:${st.mtimeMs}:${st.size}`;
-        const result = parseAndValidateSpec(raw);
+        const file = readBoundedUtf8File(specPath, MAX_SPEC_BYTES);
+        lastStatSigRef.current = `${file.ino}:${file.mtimeMs}:${file.size}`;
+        const result = parseAndValidateSpec(file.text);
         const elapsed = performance.now() - t0;
         if (!result.ok) {
           setSpecErrors(result.errors);
@@ -593,7 +690,7 @@ export function RexCanvasApp({
           showToast("info", `Reloaded spec (${Math.max(1, Math.round(elapsed))}ms)`);
         }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = cleanSingle(err instanceof Error ? err.message : String(err));
         setSpecErrors([`Failed reading spec: ${msg}`]);
       }
     },
@@ -669,7 +766,13 @@ export function RexCanvasApp({
     async (action: Extract<RexNode, { type: "button" }>["action"]) => {
       const callbacks: ActionCallbacks = {
         setFormValues: (values) => {
-          setForm((prev) => ({ ...prev, ...values }));
+          setForm((prev) => {
+            const next = { ...prev };
+            for (const [k, v] of Object.entries(values)) {
+              if (isSafeIdentifier(k)) next[k] = v;
+            }
+            return next;
+          });
         },
         reloadSpec: () => {
           loadFromDisk(true);
@@ -677,7 +780,7 @@ export function RexCanvasApp({
         spawn: spawnFn,
       };
       if (action.type === "rex_bus") {
-        showToast("info", `Sending to ${action.to}...`);
+        showToast("info", `Sending to ${cleanSingle(action.to)}...`);
       }
       const res: ActionFeedback = await executeAction(
         action,
@@ -776,9 +879,9 @@ export function RexCanvasApp({
         const curIdx = Math.min(selectedDiffFileById[diffId] ?? 0, files.length - 1);
         const nextIdx = (curIdx + delta + files.length) % files.length;
         setSelectedDiffFileById((prev) => ({ ...prev, [diffId]: nextIdx }));
-        if (target.bind_form) {
+        if (target.bind_form && isSafeIdentifier(target.bind_form)) {
           const nextPath = files[nextIdx]?.path;
-          if (nextPath) setForm((prev) => ({ ...prev, [target.bind_form!]: nextPath }));
+          if (nextPath) setForm((prev) => ({ ...prev, [target.bind_form!]: cleanSingle(nextPath) }));
         }
       }
     }
@@ -794,7 +897,7 @@ export function RexCanvasApp({
   ): React.ReactNode => {
     const parsed = parseUnifiedDiffLines(rawDiff);
     const hasNonMeta = parsed.lines.some((ln) => ln.kind !== "meta");
-    const visibleLines =
+    const filteredLines =
       compactMeta && hasNonMeta
         ? parsed.lines.filter(
             (ln) =>
@@ -804,9 +907,12 @@ export function RexCanvasApp({
               ln.text.startsWith("Binary files")
           )
         : parsed.lines;
-    const maxTitleLen = Math.max(10, innerWidth - 4);
-    const rawTitle = title
-      ? `${title} (+${parsed.added}/-${parsed.removed})`
+    const truncatedCount = Math.max(0, filteredLines.length - MAX_DIFF_RENDER_LINES);
+    const visibleLines = truncatedCount > 0 ? filteredLines.slice(0, MAX_DIFF_RENDER_LINES) : filteredLines;
+    const maxTitleLen = Math.max(4, innerWidth - 6);
+    const cleanTitle = title ? cleanSingle(title) : undefined;
+    const rawTitle = cleanTitle
+      ? `${cleanTitle} (+${parsed.added}/-${parsed.removed})`
       : `Diff (+${parsed.added}/-${parsed.removed})`;
     const titleLabel = ` ${clipText(rawTitle, maxTitleLen)} `;
     return (
@@ -828,46 +934,54 @@ export function RexCanvasApp({
             (no textual diff lines)
           </text>
         ) : (
-          visibleLines.map((ln, idx) => {
-            const fg =
-              ln.kind === "add"
-                ? theme.diffAddedFg
-                : ln.kind === "del"
-                  ? theme.diffRemovedFg
-                  : ln.kind === "hunk"
-                    ? theme.diffHunkFg
-                    : ln.kind === "meta"
-                      ? theme.diffMetaFg
-                      : theme.diffContextFg;
-            const bg =
-              ln.kind === "add"
-                ? theme.diffAddedBg
-                : ln.kind === "del"
-                  ? theme.diffRemovedBg
-                  : ln.kind === "hunk"
-                    ? theme.diffHunkBg
-                    : ln.kind === "meta"
-                      ? theme.diffMetaBg
-                      : theme.bgPanel;
-            const showNums = showLineNumbers && ln.kind !== "meta" && !(isNarrow && ln.kind === "hunk");
-            const prefix = showNums
-              ? isNarrow
-                ? `${(ln.newLn || ln.oldLn).padStart(3, " ")}│`
-                : `${ln.oldLn.padStart(3, " ")} ${ln.newLn.padStart(3, " ")} │ `
-              : "";
-            return (
-              <box key={`${key}.d${idx}`} backgroundColor={bg} width="100%">
-                <text
-                  fg={fg}
-                  attributes={ln.kind === "hunk" || ln.kind === "meta" ? TextAttributes.BOLD : 0}
-                  wrapMode="char"
-                >
-                  {prefix}
-                  {ln.text}
-                </text>
-              </box>
-            );
-          })
+          <>
+            {visibleLines.map((ln, idx) => {
+              const fg =
+                ln.kind === "add"
+                  ? theme.diffAddedFg
+                  : ln.kind === "del"
+                    ? theme.diffRemovedFg
+                    : ln.kind === "hunk"
+                      ? theme.diffHunkFg
+                      : ln.kind === "meta"
+                        ? theme.diffMetaFg
+                        : theme.diffContextFg;
+              const bg =
+                ln.kind === "add"
+                  ? theme.diffAddedBg
+                  : ln.kind === "del"
+                    ? theme.diffRemovedBg
+                    : ln.kind === "hunk"
+                      ? theme.diffHunkBg
+                      : ln.kind === "meta"
+                        ? theme.diffMetaBg
+                        : theme.bgPanel;
+              const showNums =
+                showLineNumbers && !isTiny && ln.kind !== "meta" && !(isNarrow && ln.kind === "hunk");
+              const prefix = showNums
+                ? isNarrow
+                  ? `${(ln.newLn || ln.oldLn).padStart(3, " ")}│`
+                  : `${ln.oldLn.padStart(3, " ")} ${ln.newLn.padStart(3, " ")} │ `
+                : "";
+              return (
+                <box key={`${key}.d${idx}`} backgroundColor={bg} width="100%">
+                  <text
+                    fg={fg}
+                    attributes={ln.kind === "hunk" || ln.kind === "meta" ? TextAttributes.BOLD : 0}
+                    wrapMode="char"
+                  >
+                    {prefix}
+                    {ln.text}
+                  </text>
+                </box>
+              );
+            })}
+            {truncatedCount > 0 ? (
+              <text fg={theme.textMuted} wrapMode="word">
+                {`… (${truncatedCount} more diff lines truncated)`}
+              </text>
+            ) : null}
+          </>
         )}
       </box>
     );
@@ -879,7 +993,7 @@ export function RexCanvasApp({
         const allKpis = node.children.every((c) => c.type === "kpi");
         const allButtons = node.children.every((c) => c.type === "button");
         const gap = node.gap ?? 1;
-        const stackVertically = isNarrow && !(allKpis || allButtons);
+        const stackVertically = (isNarrow && !(allKpis || allButtons)) || innerWidth < 26;
 
         if (stackVertically || (allKpis && isNarrow && innerWidth < 34)) {
           return (
@@ -890,7 +1004,7 @@ export function RexCanvasApp({
         }
 
         if (allKpis && isNarrow) {
-          const kpiBasis = Math.max(14, Math.floor((innerWidth - gap) / 2));
+          const kpiBasis = Math.max(12, Math.floor((innerWidth - gap) / 2));
           return (
             <box
               key={key}
@@ -920,7 +1034,7 @@ export function RexCanvasApp({
           (acc, c) => acc + (c.type === "column" ? (c.flex ?? 1) : 1),
           0
         );
-        const availRowWidth = Math.max(16, innerWidth - gap * Math.max(0, node.children.length - 1));
+        const availRowWidth = Math.max(8, innerWidth - gap * Math.max(0, node.children.length - 1));
         return (
           <box
             key={key}
@@ -935,15 +1049,15 @@ export function RexCanvasApp({
               const grow = child.type === "column" ? (child.flex ?? 1) : child.type === "kpi" || child.type === "card" || child.type === "table" ? 1 : 0;
               const basis =
                 child.type === "kpi"
-                  ? 14
+                  ? Math.min(14, innerWidth)
                   : child.type === "column" || child.type === "card" || child.type === "table"
                     ? 0
                     : undefined;
-              const minW = child.type === "kpi" ? 14 : child.type === "button" ? undefined : 0;
+              const minW = child.type === "kpi" ? Math.min(14, innerWidth) : child.type === "button" ? undefined : 0;
               const shrink = child.type === "button" ? 1 : child.type === "kpi" ? 0 : 1;
               const childWidth = allButtons
                 ? innerWidth
-                : Math.max(14, Math.floor((availRowWidth * weight) / Math.max(1, totalFlex)));
+                : Math.max(4, Math.floor((availRowWidth * weight) / Math.max(1, totalFlex)));
               return (
                 <box
                   key={`${key}.w${idx}`}
@@ -977,7 +1091,16 @@ export function RexCanvasApp({
 
       case "card": {
         const pal = toneStyle(node.tone, theme);
-        const cardTitle = node.title ? ` ${clipText(node.title, Math.max(10, innerWidth - 6))} ` : undefined;
+        const cardTitle = node.title
+          ? ` ${clipText(cleanSingle(node.title), Math.max(4, innerWidth - 6))} `
+          : undefined;
+        const cardSubtitle = node.subtitle
+          ? cleanSingle(
+              node.interpolate === false
+                ? node.subtitle
+                : interpolateTemplate(node.subtitle, { form, selected: selectedContext })
+            )
+          : undefined;
         return (
           <box
             key={key}
@@ -994,13 +1117,13 @@ export function RexCanvasApp({
             gap={node.gap ?? 0}
             width="100%"
           >
-            {node.subtitle ? (
+            {cardSubtitle ? (
               <text fg={theme.textSecondary} wrapMode="word">
-                {interpolateTemplate(node.subtitle, { form, selected: selectedContext })}
+                {cardSubtitle}
               </text>
             ) : null}
             {node.children.map((child, idx) =>
-              renderNode(child, `${key}.card${idx}`, Math.max(16, innerWidth - 4))
+              renderNode(child, `${key}.card${idx}`, Math.max(4, innerWidth - 4))
             )}
           </box>
         );
@@ -1010,9 +1133,12 @@ export function RexCanvasApp({
         const pal = toneStyle(node.tone, theme);
         const dangerPal = toneStyle("danger", theme);
         const { text: valText, isError } = formatKpiValue(node, form, selectedContext);
-        const resolvedDelta = node.delta
-          ? interpolateTemplate(node.delta, { form, selected: selectedContext })
+        const rawDelta = node.delta
+          ? node.interpolate === false
+            ? node.delta
+            : interpolateTemplate(node.delta, { form, selected: selectedContext })
           : undefined;
+        const resolvedDelta = rawDelta ? cleanSingle(rawDelta) : undefined;
         return (
           <box
             key={key}
@@ -1027,7 +1153,7 @@ export function RexCanvasApp({
             width="100%"
           >
             <text fg={theme.textSecondary} wrapMode="none" truncate>
-              {node.label}
+              {cleanSingle(node.label)}
             </text>
             <text fg={isError ? dangerPal.fg : theme.textBright} attributes={TextAttributes.BOLD} wrapMode="none" truncate>
               {valText}
@@ -1045,7 +1171,9 @@ export function RexCanvasApp({
         const pal = node.tone ? toneStyle(node.tone, theme) : null;
         const attrs =
           (node.bold ? TextAttributes.BOLD : 0) | (node.dim ? TextAttributes.DIM : 0);
-        const resolved = interpolateTemplate(node.content, { form, selected: selectedContext });
+        const rawText =
+          node.interpolate === false ? node.content : interpolateTemplate(node.content, { form, selected: selectedContext });
+        const resolved = cleanMulti(rawText);
         return (
           <text
             key={key}
@@ -1059,7 +1187,9 @@ export function RexCanvasApp({
       }
 
       case "markdown": {
-        const resolved = interpolateTemplate(node.content, { form, selected: selectedContext });
+        const rawMd =
+          node.interpolate === false ? node.content : interpolateTemplate(node.content, { form, selected: selectedContext });
+        const resolved = cleanMulti(rawMd);
         if (!markdownStyle) {
           return (
             <text key={key} fg={theme.textPrimary} wrapMode="word">
@@ -1083,7 +1213,7 @@ export function RexCanvasApp({
         let diffText = node.diff;
         let diffTitle = node.title;
         if (node.filter_file) {
-          const target = interpolateTemplate(node.filter_file, { form, selected: selectedContext }).trim();
+          const target = cleanSingle(interpolateTemplate(node.filter_file, { form, selected: selectedContext })).trim();
           if (target) {
             const parts = splitUnifiedDiffByFile(node.diff);
             const matched =
@@ -1110,14 +1240,14 @@ export function RexCanvasApp({
         const diffId = node.id ?? "diff_files";
         let selectedIdx = Math.min(selectedDiffFileById[diffId] ?? 0, files.length - 1);
         if (node.bind_form) {
-          const boundVal = String(form[node.bind_form] ?? "").trim();
+          const boundVal = cleanSingle(String(form[node.bind_form] ?? "")).trim();
           const boundIdx = files.findIndex((f) => f.path === boundVal);
           if (boundIdx >= 0) selectedIdx = boundIdx;
         }
         const activeFile = files[selectedIdx] ?? files[0]!;
-        const maxPillPath = Math.max(12, innerWidth - (isNarrow ? 15 : 18));
+        const maxPillPath = Math.max(6, innerWidth - (isNarrow ? 15 : 18));
         const headerLabel = node.title
-          ? `${clipText(node.title, Math.max(10, innerWidth - 10))} (${selectedIdx + 1}/${files.length})`
+          ? `${clipText(cleanSingle(node.title), Math.max(4, innerWidth - 10))} (${selectedIdx + 1}/${files.length})`
           : `Files (${selectedIdx + 1}/${files.length})`;
 
         return (
@@ -1126,7 +1256,7 @@ export function RexCanvasApp({
               <text fg={theme.textSecondary} attributes={TextAttributes.BOLD} wrapMode="none" truncate flexShrink={1}>
                 {headerLabel}
               </text>
-              {files.length > 1 ? (
+              {files.length > 1 && !isTiny ? (
                 <text fg={theme.textMuted} wrapMode="none" flexShrink={0}>
                   {isNarrow ? "tap · p/n" : "tap file · p/n prev/next"}
                 </text>
@@ -1152,7 +1282,7 @@ export function RexCanvasApp({
                       e.stopPropagation();
                       setFocusedInput(null);
                       setSelectedDiffFileById((prev) => ({ ...prev, [diffId]: idx }));
-                      if (node.bind_form) {
+                      if (node.bind_form && isSafeIdentifier(node.bind_form)) {
                         setForm((prev) => ({ ...prev, [node.bind_form!]: file.path }));
                       }
                     }}
@@ -1173,7 +1303,7 @@ export function RexCanvasApp({
             {renderDiffBox(
               `${key}.active`,
               activeFile.diff,
-              formatCompactFilePath(activeFile.path, Math.max(12, innerWidth - 16)),
+              formatCompactFilePath(activeFile.path, Math.max(6, innerWidth - 16)),
               node.show_line_numbers !== false,
               innerWidth,
               true
@@ -1188,15 +1318,24 @@ export function RexCanvasApp({
           : node.columns;
         const activeCols = visibleCols.length > 0 ? visibleCols : node.columns;
         const tableForWidths = activeCols === node.columns ? node : { ...node, columns: activeCols };
-        const widths = computeColumnWidths(tableForWidths, innerWidth - 4);
-        const visibleRows = node.max_rows ? node.rows.slice(0, node.max_rows) : node.rows;
-        const selectedIdx = selectedRowByTable[node.id] ?? 0;
-        const maxLineChars = Math.max(8, innerWidth - 4 - (node.selectable !== false ? 2 : 0));
+        const tableInnerWidth = Math.max(6, innerWidth - 4);
+        const widths = computeColumnWidths(tableForWidths, tableInnerWidth);
+        const selectedIdx = Math.min(
+          Math.max(0, selectedRowByTable[node.id] ?? 0),
+          Math.max(0, node.rows.length - 1)
+        );
+        const maxRows = node.max_rows ?? node.rows.length;
+        const rowOffset =
+          node.rows.length > maxRows ? Math.max(0, selectedIdx - maxRows + 1) : 0;
+        const visibleRows = node.rows.slice(rowOffset, rowOffset + maxRows);
+        const maxLineChars = Math.max(4, tableInnerWidth - (node.selectable !== false ? 2 : 0));
         const headerLine = clipText(
           activeCols.map((col, idx) => fitCell(col.label, widths[idx]!, col.align)).join(" "),
           maxLineChars
         );
-        const tableTitle = node.title ? ` ${clipText(node.title, Math.max(10, innerWidth - 6))} ` : undefined;
+        const tableTitle = node.title
+          ? ` ${clipText(cleanSingle(node.title), Math.max(4, innerWidth - 6))} `
+          : undefined;
 
         return (
           <box
@@ -1222,7 +1361,8 @@ export function RexCanvasApp({
               <text fg={theme.textMuted} selectable={false}>(empty)</text>
             ) : (
               visibleRows.map((row, rIdx) => {
-                const isSelected = node.selectable !== false && rIdx === selectedIdx;
+                const absIdx = rowOffset + rIdx;
+                const isSelected = node.selectable !== false && absIdx === selectedIdx;
                 const rowText = clipText(
                   activeCols.map((col, cIdx) => fitCell(row[col.key], widths[cIdx]!, col.align)).join(" "),
                   maxLineChars
@@ -1234,14 +1374,14 @@ export function RexCanvasApp({
                     : theme.bgPanel;
                 return (
                   <box
-                    key={`${key}.row${rIdx}`}
+                    key={`${key}.row${absIdx}`}
                     backgroundColor={rowBg}
                     width="100%"
                     onMouseDown={(e) => {
                       e.stopPropagation();
                       setFocusedInput(null);
                       if (node.selectable !== false) {
-                        setSelectedRowByTable((prev) => ({ ...prev, [node.id]: rIdx }));
+                        setSelectedRowByTable((prev) => ({ ...prev, [node.id]: absIdx }));
                       }
                     }}
                   >
@@ -1265,7 +1405,7 @@ export function RexCanvasApp({
 
       case "input": {
         const isFocused = focusedInput === node.name;
-        const val = String(form[node.name] ?? node.value ?? "");
+        const val = cleanMulti(String(form[node.name] ?? node.value ?? ""));
         return (
           <box
             key={key}
@@ -1279,7 +1419,7 @@ export function RexCanvasApp({
           >
             {node.label ? (
               <text fg={isFocused ? theme.borderFocused : theme.textSecondary} selectable={false}>
-                {node.label}
+                {cleanSingle(node.label)}
               </text>
             ) : null}
             <box
@@ -1294,7 +1434,7 @@ export function RexCanvasApp({
             >
               <input
                 value={val}
-                placeholder={node.placeholder ?? ""}
+                placeholder={node.placeholder ? cleanSingle(node.placeholder) : ""}
                 focused={isFocused}
                 width="100%"
                 backgroundColor={isFocused ? theme.bgInputFocused : theme.bgInput}
@@ -1303,7 +1443,9 @@ export function RexCanvasApp({
                 focusedTextColor={theme.textBright}
                 placeholderColor={theme.textMuted}
                 onInput={(nextVal: string) => {
-                  setForm((prev) => ({ ...prev, [node.name]: nextVal }));
+                  if (!isSafeIdentifier(node.name)) return;
+                  const cleanVal = clampString(stripTerminalEscapes(nextVal, { singleLine: false }), 65536);
+                  setForm((prev) => ({ ...prev, [node.name]: cleanVal }));
                 }}
                 onSubmit={() => {
                   setFocusedInput(null);
@@ -1328,7 +1470,9 @@ export function RexCanvasApp({
             onMouseDown={(e) => {
               e.stopPropagation();
               setFocusedInput(null);
-              setForm((prev) => ({ ...prev, [node.name]: !active }));
+              if (isSafeIdentifier(node.name)) {
+                setForm((prev) => ({ ...prev, [node.name]: !active }));
+              }
             }}
           >
             <box
@@ -1344,7 +1488,7 @@ export function RexCanvasApp({
               </text>
             </box>
             <text fg={theme.textPrimary} selectable={false} flexShrink={1} wrapMode="word">
-              {node.label}
+              {cleanSingle(node.label)}
             </text>
           </box>
         );
@@ -1354,7 +1498,11 @@ export function RexCanvasApp({
         const current = String(form[node.name] ?? node.options[0]?.value ?? "");
         return (
           <box key={key} flexDirection="column" flexShrink={0} gap={0} width="100%">
-            {node.label ? <text fg={theme.textSecondary} selectable={false}>{node.label}</text> : null}
+            {node.label ? (
+              <text fg={theme.textSecondary} selectable={false}>
+                {cleanSingle(node.label)}
+              </text>
+            ) : null}
             <box flexDirection="row" flexWrap="wrap" flexShrink={0} gap={1} width="100%">
               {node.options.map((opt, idx) => {
                 const selected = current === opt.value;
@@ -1372,7 +1520,9 @@ export function RexCanvasApp({
                     onMouseDown={(e) => {
                       e.stopPropagation();
                       setFocusedInput(null);
-                      setForm((prev) => ({ ...prev, [node.name]: opt.value }));
+                      if (isSafeIdentifier(node.name)) {
+                        setForm((prev) => ({ ...prev, [node.name]: opt.value }));
+                      }
                     }}
                   >
                     <text
@@ -1383,7 +1533,7 @@ export function RexCanvasApp({
                       truncate
                     >
                       {selected ? "● " : ""}
-                      {opt.label}
+                      {cleanSingle(opt.label)}
                     </text>
                   </box>
                 );
@@ -1414,7 +1564,7 @@ export function RexCanvasApp({
             }}
           >
             <text fg={pal.fg} attributes={TextAttributes.BOLD} selectable={false} wrapMode="none" truncate>
-              {icon} {node.label}
+              {icon} {cleanSingle(node.label)}
             </text>
           </box>
         );
@@ -1422,15 +1572,28 @@ export function RexCanvasApp({
     }
   };
 
-  const title = spec?.title ?? "rex-canvas";
+  const title = cleanSingle(spec?.title ?? "rex-canvas");
+  const subtitle = spec?.subtitle ? cleanSingle(spec.subtitle) : undefined;
   const badge = spec?.badge;
   const badgePal = toneStyle(badge?.tone ?? "accent", theme);
   const dangerPal = toneStyle("danger", theme);
   const toastPal = toast ? toneStyle(toast.tone, theme) : null;
   const tabs = spec?.tabs ?? [];
-  const activeTab = tabs.length > 0 ? tabs[Math.min(activeTabIdx, tabs.length - 1)] : undefined;
-  const innerViewportWidth = Math.max(28, termWidth - 4);
-  const badgeText = badge ? clipText(badge.text, isCompact ? 10 : 16) : "";
+  const clampedTabIdx = tabs.length > 0 ? Math.min(activeTabIdx, tabs.length - 1) : 0;
+  const activeTab = tabs.length > 0 ? tabs[clampedTabIdx] : undefined;
+  const innerViewportWidth = Math.max(8, termWidth - 4);
+  const badgeText = badge ? clipText(cleanSingle(badge.text), isTiny ? 6 : isCompact ? 10 : 16) : "";
+  const showHeaderBadge = Boolean(badge && termWidth >= 24);
+  const footerText =
+    focusedInput !== null
+      ? isNarrow
+        ? `${focusedInput} · Esc/Enter done`
+        : `typing in ${focusedInput} · Esc/Enter done · Tab next`
+      : spec?.footer
+        ? cleanSingle(spec.footer)
+        : isNarrow
+          ? "1-9 tab · ↑↓ row · r · q"
+          : "1-9 tabs · ↑↓ rows · r reload · q quit";
 
   return (
     <box
@@ -1460,7 +1623,7 @@ export function RexCanvasApp({
             <text fg={theme.textBright} attributes={TextAttributes.BOLD} wrapMode="none" truncate flexShrink={1}>
               {title}
             </text>
-            {badge ? (
+            {showHeaderBadge ? (
               <box backgroundColor={badgePal.badgeBg} paddingX={1} flexShrink={0}>
                 <text fg={badgePal.badgeFg} attributes={TextAttributes.BOLD} selectable={false} wrapMode="none">
                   {badgeText}
@@ -1469,16 +1632,20 @@ export function RexCanvasApp({
             ) : null}
           </box>
           <text fg={specErrors ? dangerPal.fg : theme.textMuted} selectable={false} flexShrink={0}>
-            {specErrors
-              ? "● err"
-              : reloadCount > 0
-                ? `● ${lastReloadMs}ms`
-                : "● live"}
+            {termWidth < 26
+              ? specErrors
+                ? "!"
+                : "●"
+              : specErrors
+                ? "● err"
+                : reloadCount > 0
+                  ? `● ${lastReloadMs}ms`
+                  : "● live"}
           </text>
         </box>
-        {spec?.subtitle ? (
+        {subtitle && termHeight >= 10 ? (
           <text fg={theme.textSecondary} wrapMode="none" truncate width="100%">
-            {spec.subtitle}
+            {subtitle}
           </text>
         ) : null}
       </box>
@@ -1487,9 +1654,10 @@ export function RexCanvasApp({
       {tabs.length > 0 ? (
         <box flexDirection="row" flexWrap="wrap" flexShrink={0} gap={1} paddingTop={1} paddingBottom={0} width="100%">
           {tabs.map((tab, idx) => {
-            const active = idx === activeTabIdx;
+            const active = idx === clampedTabIdx;
             const pal = toneStyle(active ? "accent" : "neutral", theme);
-            const badgeSuffix = tab.badge ? (isNarrow ? `(${tab.badge})` : ` (${tab.badge})`) : "";
+            const cleanTabBadge = tab.badge ? cleanSingle(tab.badge) : "";
+            const badgeSuffix = cleanTabBadge ? (isNarrow ? `(${cleanTabBadge})` : ` (${cleanTabBadge})`) : "";
             return (
               <box
                 key={tab.id}
@@ -1514,7 +1682,7 @@ export function RexCanvasApp({
                   truncate
                 >
                   {idx < 9 ? `${idx + 1}:` : ""}
-                  {tab.label}
+                  {cleanSingle(tab.label)}
                   {badgeSuffix}
                 </text>
               </box>
@@ -1530,7 +1698,7 @@ export function RexCanvasApp({
           borderStyle={theme.activeBorderStyle}
           borderColor={dangerPal.border}
           backgroundColor={dangerPal.bg}
-          title=" Spec Validation Error (watching for fix) "
+          title={termWidth < 34 ? " Spec Error " : " Spec Validation Error (watching for fix) "}
           titleColor={dangerPal.fg}
           paddingX={1}
           marginTop={1}
@@ -1540,7 +1708,7 @@ export function RexCanvasApp({
         >
           {specErrors.slice(0, 8).map((err, idx) => (
             <text key={`err.${idx}`} fg={dangerPal.fg} wrapMode="word">
-              • {err}
+              • {cleanSingle(err)}
             </text>
           ))}
         </box>
@@ -1574,7 +1742,7 @@ export function RexCanvasApp({
         >
           <text fg={toastPal.fg} attributes={TextAttributes.BOLD} selectable={false} wrapMode="none" truncate>
             {toast.tone === "success" ? "✓ " : toast.tone === "danger" ? "⚠ " : "● "}
-            {toast.message}
+            {cleanSingle(toast.message)}
           </text>
         </box>
       ) : null}
@@ -1591,11 +1759,7 @@ export function RexCanvasApp({
         width="100%"
       >
         <text fg={theme.textMuted} selectable={false} flexShrink={1} wrapMode="none" truncate>
-          {focusedInput !== null
-            ? isNarrow
-              ? `${focusedInput} · Esc/Enter done`
-              : `typing in ${focusedInput} · Esc/Enter done · Tab next`
-            : spec?.footer ?? (isNarrow ? "1-9 tab · ↑↓ row · r · q" : "1-9 tabs · ↑↓ rows · r reload · q quit")}
+          {footerText}
         </text>
         {!isCompact ? (
           <text fg={theme.textMuted} selectable={false} flexShrink={0}>

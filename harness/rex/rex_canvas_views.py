@@ -3,22 +3,73 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-GH_REF_RE = re.compile(r"^(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(?P<num>\d+)$")
-GH_URL_RE = re.compile(
-    r"^https?://github\.com/(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(?P<num>\d+)(?:[/?#].*)?$"
+MAX_INPUT_BYTES = 4 * 1024 * 1024
+MAX_PR_FILES = 150
+MAX_FILE_DIFF_CHARS = 48_000
+MAX_TOTAL_DIFF_CHARS = 1_500_000
+MAX_SPEC_ITEMS = 500
+
+GH_OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+GH_REPO_NAME_RE = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,99})$")
+GH_REF_RE = re.compile(
+    r"^(?P<repo>[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,99}))#(?P<num>[1-9]\d{0,9})$"
 )
-GH_REMOTE_SSH_RE = re.compile(r"^git@github\.com:(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?$")
-GH_REMOTE_HTTPS_RE = re.compile(r"^https?://github\.com/(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$")
+GH_URL_RE = re.compile(
+    r"^https?://github\.com/(?P<repo>[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,99}))/pull/(?P<num>[1-9]\d{0,9})(?:[/?#].*)?$"
+)
+GH_REMOTE_SSH_RE = re.compile(
+    r"^git@github\.com:(?P<repo>[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,99}))(?:\.git)?$"
+)
+GH_REMOTE_HTTPS_RE = re.compile(
+    r"^https?://github\.com/(?P<repo>[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,99}))(?:\.git)?/?$"
+)
+GIT_BASE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/~^@-]{0,255}$")
 SAFE_IDENT_RE = re.compile(r"[^A-Za-z0-9_-]+")
 SAFE_CALC_IDENT_RE = re.compile(r"[^A-Za-z0-9_]+")
-UNSAFE_URL_CHARS_RE = re.compile(r"[\x00-\x20\x7f`$;|]|&&|\$\(")
+UNSAFE_URL_CHARS_RE = re.compile(
+    r"[\x00-\x20\x7f-\x9f\s\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069`$;|]|&&|\$\("
+)
+
+_OSC_RE = re.compile(r"\x1b\][^\x07\x1b\x9c\r\n]*(?:\x07|\x1b\\|\x9c|(?=[\r\n])|$)")
+_C1_OSC_RE = re.compile(r"\x9d[^\x07\x1b\x9c\r\n]*(?:\x07|\x1b\\|\x9c|(?=[\r\n])|$)")
+_STRING_ESC_RE = re.compile(r"(?:\x1b[P_^X]|[\x90\x9e\x9f]).*?(?:\x07|\x1b\\|\x9c|$)", re.DOTALL)
+_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[\[\]()#;?0-9:]*[ -/]*[@-~]")
+_ESC_SHORT_RE = re.compile(r"\x1b[ -/]*[0-~]")
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+_BIDI_RE = re.compile(r"[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+_HUNK_HEADER_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$")
+FORBIDDEN_IDENT_KEYS = frozenset(
+    {
+        "__proto__",
+        "constructor",
+        "prototype",
+        "hasOwnProperty",
+        "isPrototypeOf",
+        "propertyIsEnumerable",
+        "toLocaleString",
+        "toString",
+        "valueOf",
+        "eval",
+        "exec",
+        "command",
+        "cmd",
+        "shell",
+        "script",
+        "code",
+        "handler",
+        "onClick",
+    }
+)
 
 SEVERITY_ORDER = {
     "critical": 0,
@@ -70,24 +121,146 @@ def apply_theme(spec: dict[str, Any], theme: str | None = None) -> dict[str, Any
     return {**spec, "theme": clean}
 
 
+def strip_terminal_escapes(raw: Any, *, single_line: bool = False, keep_tabs: bool = False) -> str:
+    """Strip ANSI/OSC/CSI/DCS/APC escapes, control chars, NUL/CR, and BiDi overrides."""
+    if raw is None:
+        return ""
+    text = str(raw).replace("\r\n", "\n").replace("\r", "\n")
+    text = _OSC_RE.sub("", text)
+    text = _C1_OSC_RE.sub("", text)
+    text = _STRING_ESC_RE.sub("", text)
+    text = _CSI_RE.sub("", text)
+    text = _ESC_SHORT_RE.sub("", text)
+    text = text.replace("\x1b", "")
+    text = _CONTROL_RE.sub("", text)
+    text = _BIDI_RE.sub("", text)
+    if single_line:
+        text = re.sub(r"[\n\t]+", " ", text)
+    elif not keep_tabs:
+        text = text.replace("\t", "  ")
+    return text
+
+
+def _clean_single(raw: Any, max_len: int = 4096) -> str:
+    cleaned = strip_terminal_escapes(raw, single_line=True)
+    return cleaned[:max_len] if len(cleaned) > max_len else cleaned
+
+
+def _clean_multi(raw: Any, max_len: int = 524_288) -> str:
+    cleaned = strip_terminal_escapes(raw, single_line=False)
+    return cleaned[:max_len] if len(cleaned) > max_len else cleaned
+
+
+def _neutralize_templates(raw: str) -> str:
+    """Prevent untrusted PR/audit strings from expanding as canvas {{...}} templates."""
+    return raw.replace("{{", "{ {").replace("}}", "} }")
+
+
+def _reject_json_constant(val: str) -> Any:
+    raise ValueError(f"Invalid JSON numeric constant '{val}' (NaN/Infinity disallowed)")
+
+
+def parse_strict_json(raw_text: str) -> Any:
+    """Parse JSON rejecting NaN/Infinity/-Infinity."""
+    return json.loads(raw_text, parse_constant=_reject_json_constant)
+
+
+def validate_gh_repo(repo: str) -> str:
+    """Validate GitHub owner/repo slug against traversal and flag injection."""
+    clean = _clean_single(repo, 200).strip()
+    if not clean or clean.startswith("-") or ".." in clean or clean.endswith("."):
+        raise ValueError(f"Invalid GitHub repo '{repo}'")
+    parts = clean.split("/")
+    if len(parts) != 2:
+        raise ValueError(f"Invalid GitHub repo '{repo}'")
+    owner, name = parts
+    if (
+        not GH_OWNER_RE.match(owner)
+        or not GH_REPO_NAME_RE.match(name)
+        or name in {".", ".."}
+        or name.endswith(".")
+    ):
+        raise ValueError(f"Invalid GitHub repo '{repo}'")
+    return clean
+
+
+def validate_git_base(base: str) -> str:
+    """Validate git base ref against option injection and traversal."""
+    clean = _clean_single(base, 256).strip()
+    if (
+        not clean
+        or clean.startswith("-")
+        or clean.startswith(":")
+        or ".." in clean
+        or clean.endswith("/")
+        or clean.endswith(".")
+        or not GIT_BASE_RE.match(clean)
+    ):
+        raise ValueError(f"Invalid git base ref '{base}'")
+    return clean
+
+
+def validate_agent_name(raw: Any, default: str = "chief") -> str:
+    """Validate rex-bus recipient agent name against flag injection and escapes."""
+    clean = _clean_single(raw, 128).strip()
+    if not clean:
+        return default
+    if clean.startswith("-") or re.search(r"\s", clean):
+        raise ValueError(f"Invalid agent recipient '{clean}'")
+    return clean
+
+
+def _read_bounded_text(path: Path, *, max_bytes: int = MAX_INPUT_BYTES, strict_utf8: bool = True) -> str:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Path must be a regular file: {path}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"Input file exceeds {max_bytes} byte limit ({st.st_size} bytes)")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"Input file exceeds {max_bytes} byte limit")
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
+    if strict_utf8:
+        try:
+            return data.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Input file is not valid UTF-8: {exc}") from exc
+    return data.decode("utf-8", errors="replace")
+
+
 def _clip(text: str, max_len: int) -> str:
-    clean = re.sub(r"\s+", " ", (text or "").strip())
+    clean = re.sub(r"\s+", " ", _clean_single(text, max_len * 2).strip())
     if len(clean) <= max_len:
         return clean
     return clean[: max_len - 1] + "…" if max_len > 1 else "…"
 
 
 def _safe_id(raw: str, fallback: str = "item") -> str:
-    cleaned = SAFE_IDENT_RE.sub("-", (raw or "").strip()).strip("-_")
-    return cleaned or fallback
+    cleaned = SAFE_IDENT_RE.sub("-", _clean_single(raw, 128).strip()).strip("-_")
+    if not cleaned or cleaned in FORBIDDEN_IDENT_KEYS:
+        return fallback
+    return cleaned
 
 
 def _safe_calc_ident(raw: str, fallback: str = "field") -> str:
-    cleaned = SAFE_CALC_IDENT_RE.sub("_", (raw or "").strip()).strip("_")
+    cleaned = SAFE_CALC_IDENT_RE.sub("_", _clean_single(raw, 128).strip()).strip("_")
     if not cleaned:
         return fallback
     if cleaned[0].isdigit():
         cleaned = f"f_{cleaned}"
+    if cleaned in FORBIDDEN_IDENT_KEYS:
+        return fallback
     return cleaned
 
 
@@ -95,9 +268,17 @@ def _sanitize_http_url(url: str | None) -> str | None:
     if not url or not isinstance(url, str):
         return None
     stripped = url.strip()
-    if not stripped.startswith(("https://", "http://")):
+    if not stripped or len(stripped) > 4096 or stripped.startswith("-"):
         return None
     if UNSAFE_URL_CHARS_RE.search(stripped):
+        return None
+    try:
+        parsed = urlsplit(stripped)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return None
+    if not parsed.hostname or parsed.username is not None or parsed.password is not None:
         return None
     return stripped
 
@@ -106,7 +287,8 @@ def _run_cmd(cmd: list[str], *, cwd: Path | None = None, timeout: int = 20) -> t
     proc = subprocess.run(
         cmd,
         cwd=str(cwd) if cwd else None,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         capture_output=True,
         timeout=timeout,
         check=False,
@@ -128,7 +310,7 @@ def _resolve_companion_bin(name: str, env_key: str, script_dir: Path) -> str:
 
 
 def _extract_diff_path(line: str, prefix: str) -> str:
-    rest = line[len(prefix) :].strip().split("\t")[0].strip()
+    rest = _clean_single(line[len(prefix) :], 1024).strip().split("\t")[0].strip()
     if not rest or rest == "/dev/null":
         return ""
     if rest.startswith(("a/", "b/")):
@@ -138,29 +320,35 @@ def _extract_diff_path(line: str, prefix: str) -> str:
 
 def parse_unified_diff_files(diff_text: str) -> list[dict[str, Any]]:
     """Split a unified diff into per-file sections with deterministic +add/-del counts."""
-    normalized = (diff_text or "").replace("\r\n", "\n")
+    normalized = _clean_multi(diff_text or "", max_len=MAX_TOTAL_DIFF_CHARS * 2)
     if not normalized.strip():
         return []
 
     blocks: list[dict[str, Any]] = []
     cur: dict[str, Any] | None = None
+    old_rem = 0
+    new_rem = 0
 
     def flush() -> None:
-        nonlocal cur
+        nonlocal cur, old_rem, new_rem
         if cur is not None and cur["lines"]:
             blocks.append(cur)
         cur = None
+        old_rem = 0
+        new_rem = 0
 
     for line in normalized.split("\n"):
         if line.startswith("diff --git "):
             flush()
             parts = line[len("diff --git ") :].strip().split()
             b_part = parts[1] if len(parts) >= 2 else (parts[0] if parts else "")
-            git_path = b_part[2:] if b_part.startswith(("a/", "b/")) else b_part
+            git_path = _clean_single(b_part[2:] if b_part.startswith(("a/", "b/")) else b_part, 1024)
             cur = {"lines": [line], "git_path": git_path, "old_path": "", "new_path": "", "saw_content": False}
             continue
 
-        if line.startswith("--- "):
+        in_active_hunk = old_rem > 0 or new_rem > 0
+
+        if not in_active_hunk and line.startswith("--- "):
             if cur is not None and cur["saw_content"]:
                 flush()
             if cur is None:
@@ -172,35 +360,95 @@ def parse_unified_diff_files(diff_text: str) -> list[dict[str, Any]]:
         if cur is None:
             cur = {"lines": [], "git_path": "", "old_path": "", "new_path": "", "saw_content": False}
 
-        if line.startswith("+++ "):
+        if not in_active_hunk and line.startswith("+++ "):
             cur["new_path"] = _extract_diff_path(line, "+++ ")
             cur["lines"].append(line)
             continue
 
-        if line.startswith(("@@", "+", "-")):
+        hunk_match = _HUNK_HEADER_RE.match(line)
+        if hunk_match:
+            old_rem = int(hunk_match.group(2)) if hunk_match.group(2) is not None else 1
+            new_rem = int(hunk_match.group(4)) if hunk_match.group(4) is not None else 1
+            cur["saw_content"] = True
+            cur["lines"].append(line)
+            continue
+
+        if line.startswith("\\ No newline at end of file"):
+            cur["lines"].append(line)
+            continue
+
+        if in_active_hunk:
+            if line.startswith("-"):
+                if old_rem > 0:
+                    old_rem -= 1
+            elif line.startswith("+"):
+                if new_rem > 0:
+                    new_rem -= 1
+            else:
+                if old_rem > 0:
+                    old_rem -= 1
+                if new_rem > 0:
+                    new_rem -= 1
+        elif line.startswith(("@@", "+", "-")):
             cur["saw_content"] = True
         cur["lines"].append(line)
 
     flush()
 
     out: list[dict[str, Any]] = []
-    for idx, blk in enumerate(blocks):
+    total_diff_chars = 0
+    for idx, blk in enumerate(blocks[:MAX_PR_FILES]):
         lines: list[str] = blk["lines"]
-        chunk = "\n".join(lines).rstrip() + "\n"
+        raw_chunk = "\n".join(lines).rstrip() + "\n"
+        if len(raw_chunk) > MAX_FILE_DIFF_CHARS:
+            chunk = raw_chunk[:MAX_FILE_DIFF_CHARS].rstrip() + "\n… (file diff truncated)\n"
+        else:
+            chunk = raw_chunk
+        if total_diff_chars + len(chunk) > MAX_TOTAL_DIFF_CHARS:
+            remaining = max(0, MAX_TOTAL_DIFF_CHARS - total_diff_chars)
+            if remaining < 120:
+                chunk = "--- a/truncated\n+++ b/truncated\n(total diff budget reached)\n"
+            else:
+                chunk = chunk[:remaining].rstrip() + "\n… (total diff truncated)\n"
+        total_diff_chars += len(chunk)
+
         added = 0
         removed = 0
         status = "MOD"
+        blk_old_rem = 0
+        blk_new_rem = 0
+        is_new = any(item.startswith(("new file mode", "--- /dev/null")) for item in lines)
+        is_del = any(item.startswith(("deleted file mode", "+++ /dev/null")) for item in lines)
+        if is_new:
+            status = "ADD"
+        elif is_del:
+            status = "DEL"
         for ln in lines:
-            if ln.startswith("new file mode") or blk["old_path"] == "":
-                if any(item.startswith("--- /dev/null") for item in lines):
-                    status = "ADD"
-            if ln.startswith("deleted file mode") or any(item.startswith("+++ /dev/null") for item in lines):
-                status = "DEL"
-            if ln.startswith("+") and not ln.startswith("+++ "):
-                added += 1
-            elif ln.startswith("-") and not ln.startswith("--- "):
-                removed += 1
-        file_path = blk["new_path"] or blk["old_path"] or blk["git_path"] or f"file-{idx + 1}.diff"
+            hm = _HUNK_HEADER_RE.match(ln)
+            if hm:
+                blk_old_rem = int(hm.group(2)) if hm.group(2) is not None else 1
+                blk_new_rem = int(hm.group(4)) if hm.group(4) is not None else 1
+                continue
+            if blk_old_rem > 0 or blk_new_rem > 0:
+                if ln.startswith("+"):
+                    added += 1
+                    if blk_new_rem > 0:
+                        blk_new_rem -= 1
+                elif ln.startswith("-"):
+                    removed += 1
+                    if blk_old_rem > 0:
+                        blk_old_rem -= 1
+                elif not ln.startswith("\\ No newline"):
+                    if blk_old_rem > 0:
+                        blk_old_rem -= 1
+                    if blk_new_rem > 0:
+                        blk_new_rem -= 1
+            else:
+                if ln.startswith("+") and not ln.startswith("+++ "):
+                    added += 1
+                elif ln.startswith("-") and not ln.startswith("--- "):
+                    removed += 1
+        file_path = _clean_single(blk["new_path"] or blk["old_path"] or blk["git_path"] or f"file-{idx + 1}.diff", 1024)
         out.append(
             {
                 "path": file_path,
@@ -214,7 +462,7 @@ def parse_unified_diff_files(diff_text: str) -> list[dict[str, Any]]:
 
 
 def _summarize_markdown_excerpt(body: str, *, max_chars: int = 900) -> str:
-    clean = (body or "").strip()
+    clean = _clean_multi(body or "", max_len=max_chars * 4).strip()
     if not clean:
         return "_No description provided._"
     lines: list[str] = []
@@ -236,9 +484,9 @@ def _normalize_gh_checks(rollup: list[dict[str, Any]]) -> list[dict[str, str]]:
     for item in rollup:
         if not isinstance(item, dict):
             continue
-        name = str(item.get("name") or item.get("context") or "check").strip()
-        conclusion = str(item.get("conclusion") or "").upper()
-        status = str(item.get("status") or item.get("state") or "").upper()
+        name = _clean_single(item.get("name") or item.get("context") or "check", 128).strip() or "check"
+        conclusion = _clean_single(item.get("conclusion") or "", 40).upper()
+        status = _clean_single(item.get("status") or item.get("state") or "", 40).upper()
         if conclusion in {"SUCCESS", "NEUTRAL", "SKIPPED"} or (not conclusion and status == "SUCCESS"):
             verdict = "pass"
             label = conclusion or status or "PASS"
@@ -257,82 +505,98 @@ def _normalize_gh_checks(rollup: list[dict[str, Any]]) -> list[dict[str, str]]:
 
 def load_pr_from_github(repo: str, number: int) -> dict[str, Any]:
     """Hydrate PR data from live GitHub PR via `gh pr view` and `gh pr diff`."""
+    safe_repo = validate_gh_repo(repo)
+    if not isinstance(number, int) or isinstance(number, bool) or number <= 0:
+        raise ValueError(f"Invalid GitHub PR number '{number}'")
     gh = shutil.which("gh") or "gh"
     fields = (
         "number,title,body,url,headRefName,baseRefName,state,isDraft,"
         "author,additions,deletions,changedFiles,files,statusCheckRollup,mergeable,reviewDecision"
     )
     rc, view_out, view_err = _run_cmd(
-        [gh, "pr", "view", str(number), "--repo", repo, "--json", fields],
+        [gh, "pr", "view", str(number), f"--repo={safe_repo}", "--json", fields],
         timeout=25,
     )
     if rc != 0:
-        raise RuntimeError(f"gh pr view failed for {repo}#{number}: {view_err.strip() or view_out.strip()}")
-    meta = json.loads(view_out)
+        raise RuntimeError(
+            f"gh pr view failed for {safe_repo}#{number}: {_clean_single(view_err or view_out, 512).strip()}"
+        )
+    try:
+        meta = parse_strict_json(view_out)
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid JSON from gh pr view for {safe_repo}#{number}: {exc}") from exc
+    if not isinstance(meta, dict):
+        raise RuntimeError(f"Unexpected payload from gh pr view for {safe_repo}#{number}")
 
-    rc_d, diff_out, diff_err = _run_cmd([gh, "pr", "diff", str(number), "--repo", repo], timeout=25)
+    rc_d, diff_out, diff_err = _run_cmd([gh, "pr", "diff", str(number), f"--repo={safe_repo}"], timeout=25)
     if rc_d != 0:
-        raise RuntimeError(f"gh pr diff failed for {repo}#{number}: {diff_err.strip() or diff_out.strip()}")
+        raise RuntimeError(
+            f"gh pr diff failed for {safe_repo}#{number}: {_clean_single(diff_err or diff_out, 512).strip()}"
+        )
 
     diff_files = parse_unified_diff_files(diff_out)
     diff_by_path = {f["path"]: f for f in diff_files}
 
     merged_files: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
-    for f in meta.get("files") or []:
+    for f in (meta.get("files") or [])[:MAX_PR_FILES]:
         if not isinstance(f, dict):
             continue
-        fpath = str(f.get("path") or "").strip()
+        fpath = _clean_single(f.get("path") or "", 1024).strip()
         if not fpath:
             continue
         seen_paths.add(fpath)
         df = diff_by_path.get(fpath)
         added = int(f.get("additions") if f.get("additions") is not None else (df["added"] if df else 0))
         removed = int(f.get("deletions") if f.get("deletions") is not None else (df["removed"] if df else 0))
-        status = str(f.get("changeType") or (df["status"] if df else "MOD")).upper()[:3]
+        status = _clean_single(f.get("changeType") or (df["status"] if df else "MOD"), 16).upper()[:3]
         merged_files.append(
             {
                 "path": fpath,
-                "added": added,
-                "removed": removed,
-                "status": status,
+                "added": max(0, added),
+                "removed": max(0, removed),
+                "status": status or "MOD",
                 "diff": df["diff"] if df else f"--- a/{fpath}\n+++ b/{fpath}\n(binary or empty patch)\n",
             }
         )
     for df in diff_files:
+        if len(merged_files) >= MAX_PR_FILES:
+            break
         if df["path"] not in seen_paths:
             merged_files.append(df)
 
-    author_obj = meta.get("author") or {}
-    author = str(author_obj.get("login") or author_obj.get("name") or "unknown")
-    state = "DRAFT" if meta.get("isDraft") else str(meta.get("state") or "OPEN").upper()
+    author_obj = meta.get("author") if isinstance(meta.get("author"), dict) else {}
+    author = _clean_single(author_obj.get("login") or author_obj.get("name") or "unknown", 64).strip() or "unknown"
+    state = "DRAFT" if meta.get("isDraft") else (_clean_single(meta.get("state") or "OPEN", 24).upper() or "OPEN")
+    head_ref = _clean_single(meta.get("headRefName") or "head", 128).strip() or "head"
+    base_ref = _clean_single(meta.get("baseRefName") or "main", 128).strip() or "main"
 
     return {
-        "ref": f"{repo}#{number}",
-        "task_id": _safe_id(f"{repo.replace('/', '-')}-pr-{number}"),
-        "title": str(meta.get("title") or f"PR #{number}"),
-        "header_title": f"PR #{number} · {repo}",
-        "subtitle": f"{meta.get('headRefName', 'head')} -> {meta.get('baseRefName', 'main')} · @{author}",
+        "ref": f"{safe_repo}#{number}",
+        "task_id": _safe_id(f"{safe_repo.replace('/', '-')}-pr-{number}"),
+        "title": _clean_single(meta.get("title") or f"PR #{number}", 512).strip() or f"PR #{number}",
+        "header_title": f"PR #{number} · {safe_repo}",
+        "subtitle": f"{head_ref} -> {base_ref} · @{author}",
         "state": state,
-        "url": _sanitize_http_url(meta.get("url")) or f"https://github.com/{repo}/pull/{number}",
-        "body": str(meta.get("body") or ""),
+        "url": _sanitize_http_url(meta.get("url")) or f"https://github.com/{safe_repo}/pull/{number}",
+        "body": _clean_multi(meta.get("body") or "", 65536),
         "checks": _normalize_gh_checks(list(meta.get("statusCheckRollup") or [])),
         "files": merged_files,
-        "additions": int(meta.get("additions") or sum(f["added"] for f in merged_files)),
-        "deletions": int(meta.get("deletions") or sum(f["removed"] for f in merged_files)),
+        "additions": max(0, int(meta.get("additions") or sum(f["added"] for f in merged_files))),
+        "deletions": max(0, int(meta.get("deletions") or sum(f["removed"] for f in merged_files))),
     }
 
 
 def _detect_git_base_branch(repo_dir: Path, explicit_base: str | None) -> str:
-    if explicit_base:
-        return explicit_base
+    if explicit_base is not None:
+        return validate_git_base(explicit_base)
     rc, sym_out, _ = _run_cmd(["git", "-C", str(repo_dir), "symbolic-ref", "refs/remotes/origin/HEAD"])
     if rc == 0 and sym_out.strip():
         cand = sym_out.strip().removeprefix("refs/remotes/")
-        if _run_cmd(["git", "-C", str(repo_dir), "rev-parse", "--verify", cand])[0] == 0:
+        if not cand.startswith("-") and _run_cmd(["git", "-C", str(repo_dir), "rev-parse", "--verify", "--", cand])[0] == 0:
             return cand
     for cand in ("origin/main", "main", "origin/master", "master"):
-        if _run_cmd(["git", "-C", str(repo_dir), "rev-parse", "--verify", cand])[0] == 0:
+        if _run_cmd(["git", "-C", str(repo_dir), "rev-parse", "--verify", "--", cand])[0] == 0:
             return cand
     return "HEAD~1"
 
@@ -355,11 +619,11 @@ def load_pr_from_local_git(repo_dir: Path, *, base: str | None = None) -> dict[s
         raise FileNotFoundError(f"Repository directory not found: {resolved}")
     rc_top, top_out, top_err = _run_cmd(["git", "-C", str(resolved), "rev-parse", "--show-toplevel"])
     if rc_top != 0:
-        raise ValueError(f"Not a git repository: {resolved} ({top_err.strip()})")
+        raise ValueError(f"Not a git repository: {resolved} ({_clean_single(top_err, 256).strip()})")
     root = Path(top_out.strip())
 
     rc_br, br_out, _ = _run_cmd(["git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD"])
-    branch = br_out.strip() if rc_br == 0 and br_out.strip() else "HEAD"
+    branch = _clean_single(br_out.strip(), 128) if rc_br == 0 and br_out.strip() else "HEAD"
     base_ref = _detect_git_base_branch(root, base)
 
     diff_text = ""
@@ -367,29 +631,29 @@ def load_pr_from_local_git(repo_dir: Path, *, base: str | None = None) -> dict[s
     commit_subject = ""
 
     base_short = base_ref.split("/")[-1]
-    if branch != base_short and _run_cmd(["git", "-C", str(root), "rev-parse", "--verify", base_ref])[0] == 0:
-        rc_d, d_out, _ = _run_cmd(["git", "-C", str(root), "diff", f"{base_ref}...HEAD"])
+    if branch != base_short and _run_cmd(["git", "-C", str(root), "rev-parse", "--verify", "--", base_ref])[0] == 0:
+        rc_d, d_out, _ = _run_cmd(["git", "-C", str(root), "diff", f"{base_ref}...HEAD", "--"])
         if rc_d == 0 and d_out.strip():
             diff_text = d_out
-            rc_log, log_out, _ = _run_cmd(["git", "-C", str(root), "log", "--oneline", f"{base_ref}..HEAD"])
+            rc_log, log_out, _ = _run_cmd(["git", "-C", str(root), "log", "--oneline", f"{base_ref}..HEAD", "--"])
             if rc_log == 0 and log_out.strip():
-                summary_lines = log_out.strip().splitlines()
+                summary_lines = [_clean_single(ln, 256) for ln in log_out.strip().splitlines()]
             rc_subj, subj_out, _ = _run_cmd(["git", "-C", str(root), "log", "-1", "--pretty=%s"])
             if rc_subj == 0:
-                commit_subject = subj_out.strip()
+                commit_subject = _clean_single(subj_out, 512).strip()
 
     if not diff_text.strip():
-        rc_wt, wt_out, _ = _run_cmd(["git", "-C", str(root), "diff", "HEAD"])
+        rc_wt, wt_out, _ = _run_cmd(["git", "-C", str(root), "diff", "HEAD", "--"])
         if rc_wt == 0 and wt_out.strip():
             diff_text = wt_out
             commit_subject = f"Uncommitted changes on {branch}"
         else:
-            rc_show, show_out, _ = _run_cmd(["git", "-C", str(root), "show", "--format=", "HEAD"])
+            rc_show, show_out, _ = _run_cmd(["git", "-C", str(root), "show", "--format=", "HEAD", "--"])
             if rc_show == 0 and show_out.strip():
                 diff_text = show_out
                 rc_subj, subj_out, _ = _run_cmd(["git", "-C", str(root), "log", "-1", "--pretty=%s"])
                 if rc_subj == 0:
-                    commit_subject = subj_out.strip()
+                    commit_subject = _clean_single(subj_out, 512).strip()
 
     diff_files = parse_unified_diff_files(diff_text)
     rc_rem, rem_out, _ = _run_cmd(["git", "-C", str(root), "remote", "get-url", "origin"])
@@ -397,7 +661,7 @@ def load_pr_from_local_git(repo_dir: Path, *, base: str | None = None) -> dict[s
 
     total_add = sum(f["added"] for f in diff_files)
     total_del = sum(f["removed"] for f in diff_files)
-    repo_name = root.name
+    repo_name = _clean_single(root.name, 128)
     body_text = "\n".join(f"- {ln}" for ln in summary_lines[:10]) if summary_lines else f"Local git diff in `{repo_name}` (`{branch}`)."
 
     return {
@@ -405,7 +669,7 @@ def load_pr_from_local_git(repo_dir: Path, *, base: str | None = None) -> dict[s
         "task_id": _safe_id(f"{repo_name}-{branch}"),
         "title": commit_subject or f"Local changes on {branch}",
         "header_title": f"{repo_name} ({branch})",
-        "subtitle": f"{branch} vs {base_ref}",
+        "subtitle": f"{branch} vs {_clean_single(base_ref, 128)}",
         "state": "LOCAL",
         "url": remote_url,
         "body": body_text,
@@ -425,44 +689,63 @@ def load_pr_from_contrib(workdir: Path) -> dict[str, Any]:
     receipt_path = wd / "contrib_receipt.json"
     receipt: dict[str, Any] = {}
     if receipt_path.is_file():
-        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        raw_receipt = _read_bounded_text(receipt_path, max_bytes=MAX_INPUT_BYTES, strict_utf8=True)
+        try:
+            parsed_receipt = parse_strict_json(raw_receipt)
+        except ValueError as exc:
+            raise ValueError(f"Invalid contrib_receipt.json: {exc}") from exc
+        if not isinstance(parsed_receipt, dict):
+            raise ValueError("contrib_receipt.json must be a JSON object")
+        receipt = parsed_receipt
 
     draft_path = wd / "draft.md"
-    draft_text = draft_path.read_text(encoding="utf-8") if draft_path.is_file() else ""
+    draft_text = (
+        _clean_multi(_read_bounded_text(draft_path, max_bytes=MAX_INPUT_BYTES, strict_utf8=False), 65536)
+        if draft_path.is_file()
+        else ""
+    )
 
     diff_path = wd / "fix.diff"
     if not diff_path.is_file():
         candidates = sorted(wd.glob("*.diff")) + sorted(wd.glob("*.patch"))
         if candidates:
             diff_path = candidates[0]
-    diff_text = diff_path.read_text(encoding="utf-8") if diff_path.is_file() else ""
+    diff_text = (
+        _read_bounded_text(diff_path, max_bytes=MAX_INPUT_BYTES, strict_utf8=False)
+        if diff_path.is_file()
+        else ""
+    )
     diff_files = parse_unified_diff_files(diff_text)
 
-    first_line = next((ln.lstrip("# ").strip() for ln in draft_text.splitlines() if ln.strip()), "")
-    repo = str(receipt.get("repo") or wd.name)
-    slug = str(receipt.get("candidate_slug") or wd.name)
+    first_line = next((_clean_single(ln.lstrip("# ").strip(), 256) for ln in draft_text.splitlines() if ln.strip()), "")
+    repo = _clean_single(receipt.get("repo") or wd.name, 160).strip() or wd.name
+    slug = _clean_single(receipt.get("candidate_slug") or wd.name, 128).strip() or wd.name
     verified = bool(receipt.get("verified"))
 
     checks: list[dict[str, str]] = []
     if receipt:
         checks.append({"name": "contrib_receipt", "verdict": "pass" if verified else "fail", "label": "VERIFIED" if verified else "FAILED"})
-        rc_checks = receipt.get("checks") or {}
-        for ci in rc_checks.get("ci_checks") or []:
-            if isinstance(ci, dict):
-                ok = bool(ci.get("ok"))
-                checks.append(
-                    {
-                        "name": _clip(str(ci.get("cmd") or "ci"), 34),
-                        "verdict": "pass" if ok else "fail",
-                        "label": "PASS" if ok else f"EXIT {ci.get('exit_code', 1)}",
-                    }
-                )
-        if "ste_lint" in rc_checks and isinstance(rc_checks["ste_lint"], dict):
-            ste_ok = bool(rc_checks["ste_lint"].get("passed"))
-            checks.append({"name": "ste-lint", "verdict": "pass" if ste_ok else "fail", "label": "PASS" if ste_ok else "FAIL"})
-        if "opsec_hits" in rc_checks:
-            opsec_ok = len(rc_checks.get("opsec_hits") or []) == 0
-            checks.append({"name": "OPSEC scan", "verdict": "pass" if opsec_ok else "fail", "label": "CLEAN" if opsec_ok else "LEAK"})
+        rc_checks = receipt.get("checks")
+        if isinstance(rc_checks, dict):
+            ci_list = rc_checks.get("ci_checks")
+            if isinstance(ci_list, list):
+                for ci in ci_list[:20]:
+                    if isinstance(ci, dict):
+                        ok = bool(ci.get("ok"))
+                        checks.append(
+                            {
+                                "name": _clip(str(ci.get("cmd") or "ci"), 34),
+                                "verdict": "pass" if ok else "fail",
+                                "label": "PASS" if ok else f"EXIT {_clean_single(ci.get('exit_code', 1), 12)}",
+                            }
+                        )
+            if "ste_lint" in rc_checks and isinstance(rc_checks["ste_lint"], dict):
+                ste_ok = bool(rc_checks["ste_lint"].get("passed"))
+                checks.append({"name": "ste-lint", "verdict": "pass" if ste_ok else "fail", "label": "PASS" if ste_ok else "FAIL"})
+            if "opsec_hits" in rc_checks:
+                opsec_hits = rc_checks.get("opsec_hits")
+                opsec_ok = len(opsec_hits) == 0 if isinstance(opsec_hits, list) else not bool(opsec_hits)
+                checks.append({"name": "OPSEC scan", "verdict": "pass" if opsec_ok else "fail", "label": "CLEAN" if opsec_ok else "LEAK"})
 
     url = _sanitize_http_url(receipt.get("issue_approved_url"))
     if not url and "/" in repo:
@@ -470,8 +753,9 @@ def load_pr_from_contrib(workdir: Path) -> dict[str, Any]:
 
     total_add = sum(f["added"] for f in diff_files)
     total_del = sum(f["removed"] for f in diff_files)
-    receipt_sha = str(receipt.get("receipt_sha256") or "")[:12]
-    summary_prefix = f"Receipt `{receipt_sha}` · `{receipt.get('submission_path', 'DIRECT_PR')}`\n\n" if receipt_sha else ""
+    receipt_sha = _clean_single(receipt.get("receipt_sha256") or "", 16)[:12]
+    sub_path = _clean_single(receipt.get("submission_path", "DIRECT_PR"), 40)
+    summary_prefix = f"Receipt `{receipt_sha}` · `{sub_path}`\n\n" if receipt_sha else ""
 
     return {
         "ref": f"{repo}:{slug}",
@@ -503,18 +787,19 @@ def load_pr_data(
     if repo_dir:
         return load_pr_from_local_git(Path(repo_dir), base=base)
     if target:
-        clean = target.strip()
+        clean = _clean_single(target, 512).strip()
         m_ref = GH_REF_RE.match(clean)
         if m_ref:
             return load_pr_from_github(m_ref.group("repo"), int(m_ref.group("num")))
         m_url = GH_URL_RE.match(clean)
         if m_url:
             return load_pr_from_github(m_url.group("repo"), int(m_url.group("num")))
-        cand = Path(clean).expanduser()
-        if cand.is_dir():
-            if (cand / "contrib_receipt.json").is_file() or (cand / "fix.diff").is_file():
-                return load_pr_from_contrib(cand)
-            return load_pr_from_local_git(cand, base=base)
+        if not clean.startswith("-"):
+            cand = Path(clean).expanduser()
+            if cand.is_dir():
+                if (cand / "contrib_receipt.json").is_file() or (cand / "fix.diff").is_file():
+                    return load_pr_from_contrib(cand)
+                return load_pr_from_local_git(cand, base=base)
         raise ValueError(
             f"Unsupported PR target '{target}'. Use owner/repo#N, PR URL, --dir <REPO>, or --contrib <WORKDIR>."
         )
@@ -523,7 +808,7 @@ def load_pr_data(
 
 def build_pr_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[str, Any]:
     """Build a mobile-first 3-tab PR review canvas spec (1:PR, 2:Diff, 3:Act)."""
-    state = str(data.get("state") or "OPEN").upper()
+    state = _clean_single(data.get("state") or "OPEN", 32).upper() or "OPEN"
     badge_tone = (
         "success"
         if state in {"MERGED", "VERIFIED"}
@@ -535,14 +820,14 @@ def build_pr_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[str
         if state == "LOCAL"
         else "accent"
     )
-    files = list(data.get("files") or [])
+    files = list(data.get("files") or [])[:MAX_PR_FILES]
     checks = list(data.get("checks") or [])
-    additions = int(data.get("additions") or 0)
-    deletions = int(data.get("deletions") or 0)
+    additions = max(0, int(data.get("additions") or 0))
+    deletions = max(0, int(data.get("deletions") or 0))
 
-    pass_cnt = sum(1 for c in checks if c["verdict"] == "pass")
-    fail_cnt = sum(1 for c in checks if c["verdict"] == "fail")
-    pend_cnt = sum(1 for c in checks if c["verdict"] == "pending")
+    pass_cnt = sum(1 for c in checks if isinstance(c, dict) and c.get("verdict") == "pass")
+    fail_cnt = sum(1 for c in checks if isinstance(c, dict) and c.get("verdict") == "fail")
+    pend_cnt = sum(1 for c in checks if isinstance(c, dict) and c.get("verdict") == "pending")
     if not checks:
         ci_val = "none"
         ci_delta = "no runs"
@@ -562,13 +847,19 @@ def build_pr_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[str
 
     check_nodes: list[dict[str, Any]] = []
     for chk in checks[:6]:
-        icon = "✓" if chk["verdict"] == "pass" else "✗" if chk["verdict"] == "fail" else "◷"
-        tone = "success" if chk["verdict"] == "pass" else "danger" if chk["verdict"] == "fail" else "warning"
+        if not isinstance(chk, dict):
+            continue
+        verdict = str(chk.get("verdict") or "pending")
+        icon = "✓" if verdict == "pass" else "✗" if verdict == "fail" else "◷"
+        tone = "success" if verdict == "pass" else "danger" if verdict == "fail" else "warning"
+        chk_name = _clean_single(chk.get("name") or "check", 128)
+        chk_label = _clean_single(chk.get("label") or "", 40)
         check_nodes.append(
             {
                 "type": "text",
-                "content": f"{icon} {chk['name']} ({chk['label']})",
+                "content": f"{icon} {chk_name} ({chk_label})",
                 "tone": tone,
+                "interpolate": False,
             }
         )
     if len(checks) > 6:
@@ -578,32 +869,39 @@ def build_pr_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[str
 
     file_rows = [
         {
-            "file": f["path"],
-            "path": f["path"],
-            "delta": f"+{f.get('added', 0)}/-{f.get('removed', 0)}",
-            "added": int(f.get("added", 0)),
-            "removed": int(f.get("removed", 0)),
-            "status": str(f.get("status") or "MOD"),
+            "file": _clean_single(f.get("path") or "", 1024),
+            "path": _clean_single(f.get("path") or "", 1024),
+            "delta": f"+{max(0, int(f.get('added', 0)))}/-{max(0, int(f.get('removed', 0)))}",
+            "added": max(0, int(f.get("added", 0))),
+            "removed": max(0, int(f.get("removed", 0))),
+            "status": _clean_single(f.get("status") or "MOD", 16),
         }
         for f in files
+        if isinstance(f, dict)
     ]
 
     diff_file_nodes = [
         {
-            "path": f["path"],
-            "diff": f["diff"],
-            "added": int(f.get("added", 0)),
-            "removed": int(f.get("removed", 0)),
-            "status": str(f.get("status") or "MOD"),
+            "path": _clean_single(f.get("path") or "", 1024),
+            "diff": _clean_multi(f.get("diff") or "", MAX_FILE_DIFF_CHARS + 256),
+            "added": max(0, int(f.get("added", 0))),
+            "removed": max(0, int(f.get("removed", 0))),
+            "status": _clean_single(f.get("status") or "MOD", 16),
         }
         for f in files
-        if f.get("diff")
+        if isinstance(f, dict) and f.get("diff")
     ]
 
-    ref = str(data.get("ref") or "PR")
-    task_id = str(data.get("task_id") or _safe_id(ref, "pr"))
+    ref = _clean_single(data.get("ref") or "PR", 256)
+    pr_title = _clean_single(data.get("title") or ref, 512)
+    pr_subtitle = _clean_single(data.get("subtitle") or "", 512)
+    pr_header = _clean_single(data.get("header_title") or ref, 256)
+    pr_body = _summarize_markdown_excerpt(str(data.get("body") or ""))
+    safe_ref_tmpl = _neutralize_templates(ref)
+    safe_title_tmpl = _neutralize_templates(_clean_single(data.get("title") or "", 512))
+    task_id = _safe_id(str(data.get("task_id") or ref), "pr")
     pr_url = _sanitize_http_url(data.get("url"))
-    artifacts = list(data.get("artifact_paths") or [])
+    artifacts = [_clean_single(a, 1024) for a in (data.get("artifact_paths") or []) if _clean_single(a, 1024)]
     if pr_url and pr_url not in artifacts:
         artifacts.insert(0, pr_url)
 
@@ -617,9 +915,9 @@ def build_pr_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[str
                 "to": "chief",
                 "state": "done",
                 "task_id": task_id,
-                "summary": f"APPROVE {ref} {{{{form.review_note}}}}",
+                "summary": f"APPROVE {safe_ref_tmpl} {{{{form.review_note}}}}",
                 "body": (
-                    f"Approved {ref}: {data.get('title', '')}\n"
+                    f"Approved {safe_ref_tmpl}: {safe_title_tmpl}\n"
                     + (f"URL: {pr_url}\n" if pr_url else "")
                     + "Focus file: {{selected.files.path}}\n"
                     + "Review note: {{form.review_note}}"
@@ -636,10 +934,10 @@ def build_pr_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[str
                 "to": "chief",
                 "state": "blocked",
                 "task_id": task_id,
-                "needs_decision": f"Changes requested for {ref}",
-                "summary": f"CHANGES {ref} {{{{form.review_note}}}}",
+                "needs_decision": f"Changes requested for {safe_ref_tmpl}",
+                "summary": f"CHANGES {safe_ref_tmpl} {{{{form.review_note}}}}",
                 "body": (
-                    f"Requested changes on {ref}: {data.get('title', '')}\n"
+                    f"Requested changes on {safe_ref_tmpl}: {safe_title_tmpl}\n"
                     + (f"URL: {pr_url}\n" if pr_url else "")
                     + "Focus file: {{selected.files.path}}\n"
                     + "Review note: {{form.review_note}}"
@@ -689,6 +987,7 @@ def build_pr_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[str
                     "value": state,
                     "delta": _clip(ref, 18),
                     "tone": badge_tone,
+                    "interpolate": False,
                 },
             ],
         },
@@ -724,8 +1023,8 @@ def build_pr_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[str
                             "tone": "neutral",
                             "gap": 1,
                             "children": [
-                                {"type": "text", "content": str(data.get("title") or ref), "bold": True},
-                                {"type": "markdown", "content": _summarize_markdown_excerpt(str(data.get("body") or ""))},
+                                {"type": "text", "content": pr_title, "bold": True, "interpolate": False},
+                                {"type": "markdown", "content": pr_body, "interpolate": False},
                             ],
                         },
                     ],
@@ -763,8 +1062,8 @@ def build_pr_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[str
                     "title": "Decision Target",
                     "tone": "info",
                     "children": [
-                        {"type": "text", "content": f"{ref}: {data.get('title', '')}", "bold": True},
-                        {"type": "text", "content": f"Branch: {data.get('subtitle', '')}", "dim": True},
+                        {"type": "text", "content": f"{ref}: {_clean_single(data.get('title') or '', 512)}", "bold": True, "interpolate": False},
+                        {"type": "text", "content": f"Branch: {pr_subtitle}", "dim": True, "interpolate": False},
                     ],
                 },
                 {
@@ -772,7 +1071,7 @@ def build_pr_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[str
                     "title": "Checks & Focus",
                     "tone": ci_tone,
                     "children": [
-                        {"type": "text", "content": f"CI: {ci_val} ({ci_delta})", "bold": True},
+                        {"type": "text", "content": f"CI: {ci_val} ({ci_delta})", "bold": True, "interpolate": False},
                         {
                             "type": "text",
                             "content": "Selected file: {{selected.files.path}}" if file_rows else "No files",
@@ -793,8 +1092,8 @@ def build_pr_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[str
 
     return apply_theme(
         {
-            "title": str(data.get("header_title") or ref),
-            "subtitle": str(data.get("subtitle") or ""),
+            "title": pr_header,
+            "subtitle": pr_subtitle,
             "badge": {"text": state, "tone": badge_tone},
             "initial_form": {"review_note": ""},
             "tabs": [
@@ -824,9 +1123,11 @@ def build_approve_spec(raw_input: Any) -> dict[str, Any]:
     raw_items = cfg.get("items") or cfg.get("queue") or []
     if not isinstance(raw_items, list) or len(raw_items) == 0:
         raise ValueError("approve input requires a non-empty 'items' array.")
+    if len(raw_items) > MAX_SPEC_ITEMS:
+        raise ValueError(f"approve input exceeds max items limit ({MAX_SPEC_ITEMS}).")
 
-    to_agent = str(cfg.get("to") or "chief").strip() or "chief"
-    initial_form: dict[str, Any] = {"batch_note": str(cfg.get("note") or "")}
+    to_agent = validate_agent_name(cfg.get("to"), "chief")
+    initial_form: dict[str, Any] = {"batch_note": _clean_multi(cfg.get("note") or "", 4096)}
     rows: list[dict[str, Any]] = []
     toggles: list[dict[str, Any]] = []
     approve_all_values: dict[str, Any] = {}
@@ -839,18 +1140,22 @@ def build_approve_spec(raw_input: Any) -> dict[str, Any]:
             raise ValueError(f"approve item[{idx}] must be an object.")
         item_id = _safe_id(str(raw.get("id") or f"item-{idx + 1}"), f"item-{idx + 1}")
         field_name = f"approve_{idx + 1}_{_safe_calc_ident(item_id, 'item')}"
-        title = str(raw.get("title") or raw.get("name") or raw.get("summary") or item_id)
-        risk_raw = str(raw.get("risk") or raw.get("severity") or "medium").lower()
+        title = _clean_single(raw.get("title") or raw.get("name") or raw.get("summary") or item_id, 512) or item_id
+        risk_raw = _clean_single(raw.get("risk") or raw.get("severity") or "medium", 32).lower()
         risk_tag = SEVERITY_SHORT.get(risk_raw, risk_raw.upper()[:4] or "MED")
-        preview = str(raw.get("preview") or raw.get("description") or raw.get("body") or raw.get("diff") or title)
-        target = str(raw.get("target") or raw.get("repo") or raw.get("scope") or "-")
+        preview = _clean_multi(
+            raw.get("preview") or raw.get("description") or raw.get("body") or raw.get("diff") or title,
+            16384,
+        )
+        target = _clean_single(raw.get("target") or raw.get("repo") or raw.get("scope") or "-", 256) or "-"
         default_approved = bool(raw.get("approved", raw.get("approve", True)))
 
         initial_form[field_name] = default_approved
         approve_all_values[field_name] = True
         skip_all_values[field_name] = False
         calc_terms.append(f"(form.{field_name} ? 1 : 0)")
-        summary_lines.append(f"- {item_id} [{risk_tag}] {title}: approved={{{{form.{field_name}}}}}")
+        safe_title_tmpl = _neutralize_templates(title)
+        summary_lines.append(f"- {item_id} [{risk_tag}] {safe_title_tmpl}: approved={{{{form.{field_name}}}}}")
         rows.append(
             {
                 "id": item_id,
@@ -882,6 +1187,7 @@ def build_approve_spec(raw_input: Any) -> dict[str, Any]:
                     "value": len(rows),
                     "delta": f"-> {to_agent}",
                     "tone": "info",
+                    "interpolate": False,
                 },
                 {
                     "type": "kpi",
@@ -1006,8 +1312,8 @@ def build_approve_spec(raw_input: Any) -> dict[str, Any]:
 
     return apply_theme(
         {
-            "title": str(cfg.get("title") or "Batch Sign-off"),
-            "subtitle": str(cfg.get("subtitle") or f"{len(rows)} pending decisions"),
+            "title": _clean_single(cfg.get("title") or "Batch Sign-off", 256) or "Batch Sign-off",
+            "subtitle": _clean_single(cfg.get("subtitle") or f"{len(rows)} pending decisions", 256),
             "badge": {"text": "APPROVE", "tone": "accent"},
             "initial_form": initial_form,
             "tabs": [
@@ -1025,66 +1331,76 @@ def load_fleet_data(script_dir: Path, *, host: str | None = None) -> dict[str, A
     bus_bin = _resolve_companion_bin("rex-bus", "REX_BUS_BIN", script_dir)
 
     status_cmd = [spawn_bin, "--status", "--json"]
-    if host:
-        status_cmd += ["--host", host]
+    if host is not None:
+        clean_host = _clean_single(host, 128).strip()
+        if not clean_host or clean_host.startswith("-") or re.search(r"\s", clean_host):
+            raise ValueError(f"Invalid --host '{host}'")
+        status_cmd.append(f"--host={clean_host}")
     rc_s, out_s, err_s = _run_cmd(status_cmd, timeout=15)
     panes: list[dict[str, Any]] = []
     status_warning = ""
     if rc_s == 0 and out_s.strip():
-        parsed = json.loads(out_s)
-        if isinstance(parsed, list):
-            panes = parsed
+        try:
+            parsed = parse_strict_json(out_s)
+            if isinstance(parsed, list):
+                panes = [p for p in parsed if isinstance(p, dict)]
+        except ValueError as exc:
+            status_warning = f"Invalid JSON from rex-spawn-track: {exc}"
     elif rc_s != 0:
-        status_warning = err_s.strip() or out_s.strip() or f"rex-spawn-track exited {rc_s}"
+        status_warning = _clean_single(err_s.strip() or out_s.strip() or f"rex-spawn-track exited {rc_s}", 512)
 
     rc_b, out_b, err_b = _run_cmd([bus_bin, "inbox", "--for", "chief", "--unread", "--json"], timeout=12)
     inbox: list[dict[str, Any]] = []
     if rc_b == 0 and out_b.strip():
-        parsed_b = json.loads(out_b)
-        if isinstance(parsed_b, list):
-            inbox = parsed_b
+        try:
+            parsed_b = parse_strict_json(out_b)
+            if isinstance(parsed_b, list):
+                inbox = [m for m in parsed_b if isinstance(m, dict)]
+        except ValueError as exc:
+            if not status_warning:
+                status_warning = f"Invalid JSON from rex-bus: {exc}"
     elif rc_b != 0 and not status_warning:
-        status_warning = err_b.strip() or out_b.strip()
+        status_warning = _clean_single(err_b.strip() or out_b.strip(), 512)
 
     return {"panes": panes, "inbox": inbox, "warning": status_warning}
 
 
 def build_fleet_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[str, Any]:
     """Build live watchtower canvas spec from rex-spawn-track --status + rex-bus unread inbox."""
-    panes = list(data.get("panes") or [])
-    inbox = list(data.get("inbox") or [])
-    warning = str(data.get("warning") or "")
+    panes = [p for p in (data.get("panes") or []) if isinstance(p, dict)]
+    inbox = [m for m in (data.get("inbox") or []) if isinstance(m, dict)]
+    warning = _clean_single(data.get("warning") or "", 512)
 
     panes_sorted = sorted(
         panes,
         key=lambda p: (
-            STATE_PRIORITY.get(str(p.get("state") or "").lower(), 9),
-            str(p.get("session") or ""),
-            str(p.get("window") or ""),
+            STATE_PRIORITY.get(_clean_single(p.get("state") or "", 24).lower(), 9),
+            _clean_single(p.get("session") or "", 128),
+            _clean_single(p.get("window") or "", 128),
         ),
     )
 
     pane_rows = [
         {
-            "window": str(p.get("window") or p.get("block") or p.get("block_id") or "-"),
-            "state": str(p.get("state") or "idle").lower(),
-            "app": str(p.get("app") or p.get("foreground") or "-"),
-            "block_id": str(p.get("block_id") or ""),
-            "host": str(p.get("host") or "local"),
-            "session": str(p.get("session") or ""),
-            "msg": str(p.get("msg") or p.get("title") or "-"),
+            "window": _clean_single(p.get("window") or p.get("block") or p.get("block_id") or "-", 128) or "-",
+            "state": _clean_single(p.get("state") or "idle", 24).lower() or "idle",
+            "app": _clean_single(p.get("app") or p.get("foreground") or "-", 64) or "-",
+            "block_id": _clean_single(p.get("block_id") or "", 128),
+            "host": _clean_single(p.get("host") or "local", 64) or "local",
+            "session": _clean_single(p.get("session") or "", 128),
+            "msg": _clean_single(p.get("msg") or p.get("title") or "-", 1024) or "-",
         }
         for p in panes_sorted
     ]
 
     inbox_rows = [
         {
-            "id": str(m.get("id") or ""),
-            "from_agent": str(m.get("from_agent") or "-"),
-            "state": str(m.get("state") or "info"),
-            "summary": str(m.get("summary") or ""),
-            "ts": str(m.get("ts") or ""),
-            "needs_decision": str(m.get("needs_decision") or ""),
+            "id": _clean_single(m.get("id") or "", 32),
+            "from_agent": _clean_single(m.get("from_agent") or "-", 64) or "-",
+            "state": _clean_single(m.get("state") or "info", 24) or "info",
+            "summary": _clean_single(m.get("summary") or "", 512),
+            "ts": _clean_single(m.get("ts") or "", 64),
+            "needs_decision": _clean_single(m.get("needs_decision") or "", 512),
         }
         for m in inbox
     ]
@@ -1280,6 +1596,22 @@ def build_fleet_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[
     )
 
 
+def _finite_float_or(val: Any, fallback: float) -> float:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        return float(val)
+    return fallback
+
+
+def _safe_scalar_or(val: Any, fallback: str | int | float | bool) -> str | int | float | bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val if math.isfinite(float(val)) else fallback
+    if isinstance(val, str):
+        return _clean_multi(val, 4096)
+    return fallback
+
+
 def build_decide_spec(raw_input: Any) -> dict[str, Any]:
     """Build a decision matrix spec with option cards, interactive inputs/toggles, and safe calc KPIs."""
     if not isinstance(raw_input, dict):
@@ -1288,13 +1620,17 @@ def build_decide_spec(raw_input: Any) -> dict[str, Any]:
     raw_options = raw_input.get("options") or []
     if not isinstance(raw_options, list) or len(raw_options) == 0:
         raise ValueError("decide input requires a non-empty 'options' array.")
+    if len(raw_options) > MAX_SPEC_ITEMS:
+        raise ValueError(f"decide input exceeds max options limit ({MAX_SPEC_ITEMS}).")
 
-    to_agent = str(raw_input.get("to") or "chief").strip() or "chief"
+    to_agent = validate_agent_name(raw_input.get("to"), "chief")
     initial_form: dict[str, Any] = {}
     if isinstance(raw_input.get("initial_form"), dict):
         for k, v in raw_input["initial_form"].items():
             if isinstance(v, (str, int, float, bool)):
-                initial_form[_safe_calc_ident(str(k))] = v
+                if isinstance(v, float) and not math.isfinite(v):
+                    continue
+                initial_form[_safe_calc_ident(str(k))] = _clean_multi(v, 4096) if isinstance(v, str) else v
 
     option_rows: list[dict[str, Any]] = []
     select_options: list[dict[str, str]] = []
@@ -1309,44 +1645,53 @@ def build_decide_spec(raw_input: Any) -> dict[str, Any]:
             raise ValueError(f"decide options[{idx}] must be an object or string.")
 
         opt_id = _safe_id(str(opt_obj.get("id") or f"opt-{idx + 1}"), f"opt-{idx + 1}")
-        label = str(opt_obj.get("label") or opt_obj.get("title") or opt_obj.get("name") or opt_id)
-        summary = str(opt_obj.get("summary") or opt_obj.get("description") or "")
-        pros = str(opt_obj.get("pros") or "")
-        cons = str(opt_obj.get("cons") or "")
-        risk = str(opt_obj.get("risk") or "med")
+        label = _clean_single(opt_obj.get("label") or opt_obj.get("title") or opt_obj.get("name") or opt_id, 256) or opt_id
+        summary = _clean_multi(opt_obj.get("summary") or opt_obj.get("description") or "", 4096)
+        pros = _clean_single(opt_obj.get("pros") or "", 512)
+        cons = _clean_single(opt_obj.get("cons") or "", 512)
+        risk = _clean_single(opt_obj.get("risk") or "med", 32) or "med"
         score = opt_obj.get("score")
         cost = opt_obj.get("cost")
         recommended = bool(opt_obj.get("recommended"))
 
+        safe_score = _finite_float_or(score, float((len(raw_options) - idx) * 10))
+        safe_cost = _finite_float_or(cost, 0.0)
         row: dict[str, Any] = {
             "id": opt_id,
             "label": label,
             "risk": risk,
             "summary": summary or pros or label,
-            "score": float(score) if isinstance(score, (int, float)) else (len(raw_options) - idx) * 10,
-            "cost": float(cost) if isinstance(cost, (int, float)) else 0,
+            "score": safe_score,
+            "cost": safe_cost,
         }
         option_rows.append(row)
         select_options.append({"label": label, "value": opt_id})
 
         card_children: list[dict[str, Any]] = []
         meta_parts: list[str] = []
-        if score is not None:
+        if score is not None and not isinstance(score, bool) and isinstance(score, (int, float)) and math.isfinite(float(score)):
             meta_parts.append(f"Score: {score}")
-        if cost is not None:
+        if cost is not None and not isinstance(cost, bool) and isinstance(cost, (int, float)) and math.isfinite(float(cost)):
             meta_parts.append(f"Cost: {cost}")
         if risk:
             meta_parts.append(f"Risk: {risk}")
         if meta_parts:
-            card_children.append({"type": "text", "content": " · ".join(meta_parts), "tone": "accent" if recommended else "info"})
+            card_children.append(
+                {
+                    "type": "text",
+                    "content": " · ".join(meta_parts),
+                    "tone": "accent" if recommended else "info",
+                    "interpolate": False,
+                }
+            )
         if summary:
-            card_children.append({"type": "text", "content": summary})
+            card_children.append({"type": "text", "content": summary, "interpolate": False})
         if pros:
-            card_children.append({"type": "text", "content": f"+ {pros}", "tone": "success"})
+            card_children.append({"type": "text", "content": f"+ {pros}", "tone": "success", "interpolate": False})
         if cons:
-            card_children.append({"type": "text", "content": f"- {cons}", "tone": "warning"})
+            card_children.append({"type": "text", "content": f"- {cons}", "tone": "warning", "interpolate": False})
         if not card_children:
-            card_children.append({"type": "text", "content": label})
+            card_children.append({"type": "text", "content": label, "interpolate": False})
 
         option_cards.append(
             {
@@ -1357,7 +1702,7 @@ def build_decide_spec(raw_input: Any) -> dict[str, Any]:
             }
         )
 
-    default_choice = str(raw_input.get("default_option") or select_options[0]["value"])
+    default_choice = _clean_single(raw_input.get("default_option") or select_options[0]["value"], 128) or select_options[0]["value"]
     initial_form.setdefault("chosen_option", default_choice)
 
     input_nodes: list[dict[str, Any]] = [
@@ -1367,28 +1712,43 @@ def build_decide_spec(raw_input: Any) -> dict[str, Any]:
 
     raw_inputs = raw_input.get("inputs")
     if isinstance(raw_inputs, list) and len(raw_inputs) > 0:
-        for idx, inp in enumerate(raw_inputs):
+        for idx, inp in enumerate(raw_inputs[:100]):
             if not isinstance(inp, dict):
                 raise ValueError(f"decide inputs[{idx}] must be an object.")
             fname = _safe_calc_ident(str(inp.get("name") or f"param_{idx + 1}"))
-            flabel = str(inp.get("label") or fname)
-            ftype = str(inp.get("type") or "input")
+            flabel = _clean_single(inp.get("label") or fname, 128) or fname
+            ftype = _clean_single(inp.get("type") or "input", 32)
             if ftype == "toggle":
                 dval = bool(inp.get("default_value", inp.get("value", False)))
                 initial_form.setdefault(fname, dval)
                 input_nodes.append({"type": "toggle", "name": fname, "label": flabel, "default_value": dval})
             elif ftype == "select":
-                opts = inp.get("options") or ["yes", "no"]
-                if opts:
-                    first_val = opts[0]["value"] if isinstance(opts[0], dict) else str(opts[0])
-                    initial_form.setdefault(fname, first_val)
-                input_nodes.append({"type": "select", "name": fname, "label": flabel, "options": opts})
+                raw_opts = inp.get("options")
+                opts_list = raw_opts if isinstance(raw_opts, list) and len(raw_opts) > 0 else ["yes", "no"]
+                norm_opts: list[Any] = []
+                for o in opts_list[:100]:
+                    if isinstance(o, dict) and "label" in o and "value" in o:
+                        norm_opts.append(
+                            {
+                                "label": _clean_single(o["label"], 256),
+                                "value": _clean_single(o["value"], 256),
+                            }
+                        )
+                    else:
+                        clean_o = _clean_single(o, 256)
+                        if clean_o:
+                            norm_opts.append(clean_o)
+                if not norm_opts:
+                    norm_opts = ["yes", "no"]
+                first_val = norm_opts[0]["value"] if isinstance(norm_opts[0], dict) else str(norm_opts[0])
+                initial_form.setdefault(fname, first_val)
+                input_nodes.append({"type": "select", "name": fname, "label": flabel, "options": norm_opts})
             else:
-                val = inp.get("value", "")
+                val = _safe_scalar_or(inp.get("value", ""), "")
                 initial_form.setdefault(fname, val)
                 node: dict[str, Any] = {"type": "input", "name": fname, "label": flabel}
                 if inp.get("placeholder") is not None:
-                    node["placeholder"] = str(inp["placeholder"])
+                    node["placeholder"] = _clean_single(inp["placeholder"], 256)
                 input_nodes.append(node)
             form_summary_fields.append(f"{fname}={{{{form.{fname}}}}}")
     else:
@@ -1407,7 +1767,7 @@ def build_decide_spec(raw_input: Any) -> dict[str, Any]:
     kpi_nodes: list[dict[str, Any]] = []
     raw_kpis = raw_input.get("kpis")
     if isinstance(raw_kpis, list) and len(raw_kpis) > 0:
-        for k in raw_kpis:
+        for k in raw_kpis[:16]:
             if isinstance(k, dict):
                 kpi_nodes.append(k)
     else:
@@ -1448,7 +1808,14 @@ def build_decide_spec(raw_input: Any) -> dict[str, Any]:
 
     body_tab1: list[dict[str, Any]] = [
         *(
-            [{"type": "card", "title": "Question", "tone": "info", "children": [{"type": "text", "content": str(raw_input["question"])}]}]
+            [
+                {
+                    "type": "card",
+                    "title": "Question",
+                    "tone": "info",
+                    "children": [{"type": "text", "content": _clean_multi(raw_input["question"], 4096), "interpolate": False}],
+                }
+            ]
             if raw_input.get("question")
             else []
         ),
@@ -1510,8 +1877,8 @@ def build_decide_spec(raw_input: Any) -> dict[str, Any]:
 
     return apply_theme(
         {
-            "title": str(raw_input.get("title") or "Decision Matrix"),
-            "subtitle": str(raw_input.get("subtitle") or f"{len(option_rows)} options"),
+            "title": _clean_single(raw_input.get("title") or "Decision Matrix", 256) or "Decision Matrix",
+            "subtitle": _clean_single(raw_input.get("subtitle") or f"{len(option_rows)} options", 256),
             "badge": {"text": "DECIDE", "tone": "accent"},
             "initial_form": initial_form,
             "body": body_tab1,
@@ -1532,29 +1899,35 @@ def build_audit_spec(raw_input: Any) -> dict[str, Any]:
     raw_findings = cfg.get("findings") or cfg.get("items") or cfg.get("vulnerabilities") or cfg.get("results") or []
     if not isinstance(raw_findings, list) or len(raw_findings) == 0:
         raise ValueError("audit input requires a non-empty 'findings' array.")
+    if len(raw_findings) > MAX_SPEC_ITEMS:
+        raise ValueError(f"audit input exceeds max findings limit ({MAX_SPEC_ITEMS}).")
 
-    to_agent = str(cfg.get("to") or "chief").strip() or "chief"
+    to_agent = validate_agent_name(cfg.get("to"), "chief")
     normalized: list[dict[str, Any]] = []
     for idx, f in enumerate(raw_findings):
         if not isinstance(f, dict):
             raise ValueError(f"audit finding[{idx}] must be an object.")
-        sev_raw = str(f.get("severity") or f.get("sev") or "medium").strip().lower()
+        sev_raw = _clean_single(f.get("severity") or f.get("sev") or "medium", 32).strip().lower() or "medium"
         rank = SEVERITY_ORDER.get(sev_raw, 5)
         sev_short = SEVERITY_SHORT.get(sev_raw, sev_raw.upper()[:4] or "MED")
-        file_path = str(f.get("file") or f.get("path") or "").strip()
+        file_path = _clean_single(f.get("file") or f.get("path") or "", 512).strip()
         line_no = f.get("line")
-        loc = str(f.get("location") or "").strip()
+        clean_line = _clean_single(line_no, 24).strip() if line_no is not None else ""
+        loc = _clean_single(f.get("location") or "", 512).strip()
         if not loc:
-            if file_path and line_no is not None:
-                loc = f"{file_path}:{line_no}"
+            if file_path and clean_line:
+                loc = f"{file_path}:{clean_line}"
             else:
                 loc = file_path or "-"
         fid = _safe_id(str(f.get("id") or f"F-{idx + 1}"), f"F-{idx + 1}")
-        title = str(f.get("title") or f.get("name") or f.get("rule") or fid)
-        cwe = str(f.get("cwe") or "-")
-        summary = str(f.get("summary") or f.get("description") or title)
-        proof = str(f.get("proof") or f.get("poc") or f.get("evidence") or "_No proof trace attached._")
-        remediation = str(f.get("remediation") or f.get("fix") or "Verify trust boundary and add regression test.")
+        title = _clean_single(f.get("title") or f.get("name") or f.get("rule") or fid, 512) or fid
+        cwe = _clean_single(f.get("cwe") or "-", 64) or "-"
+        summary = _clean_multi(f.get("summary") or f.get("description") or title, 4096)
+        proof = _clean_multi(f.get("proof") or f.get("poc") or f.get("evidence") or "_No proof trace attached._", 32768)
+        remediation = _clean_multi(
+            f.get("remediation") or f.get("fix") or "Verify trust boundary and add regression test.",
+            4096,
+        )
 
         normalized.append(
             {
@@ -1565,7 +1938,7 @@ def build_audit_spec(raw_input: Any) -> dict[str, Any]:
                 "title": title,
                 "loc": loc,
                 "file": file_path,
-                "line": str(line_no or ""),
+                "line": clean_line,
                 "cwe": cwe,
                 "summary": summary,
                 "proof": proof,
@@ -1580,7 +1953,7 @@ def build_audit_spec(raw_input: Any) -> dict[str, Any]:
     top_sev = rows[0]["sev"] if rows else "NONE"
     top_tone = "danger" if normalized and normalized[0]["_rank"] <= 1 else "warning" if rows else "neutral"
 
-    target_label = str(cfg.get("target") or cfg.get("repo") or "")
+    target_label = _clean_single(cfg.get("target") or cfg.get("repo") or "", 128)
     tab1_body: list[dict[str, Any]] = [
         {
             "type": "row",
@@ -1605,6 +1978,7 @@ def build_audit_spec(raw_input: Any) -> dict[str, Any]:
                     "value": _clip(rows[0]["loc"], 20) if rows else "-",
                     "delta": rows[0]["cwe"] if rows else "-",
                     "tone": "info",
+                    "interpolate": False,
                 },
                 {
                     "type": "kpi",
@@ -1612,6 +1986,7 @@ def build_audit_spec(raw_input: Any) -> dict[str, Any]:
                     "value": _clip(target_label or "audit", 18),
                     "delta": "private triage",
                     "tone": "neutral",
+                    "interpolate": False,
                 },
             ],
         },
@@ -1743,12 +2118,13 @@ def build_audit_spec(raw_input: Any) -> dict[str, Any]:
         },
     ]
 
+    default_title = f"Audit · {target_label}" if target_label else "Security Audit Triage"
     return apply_theme(
         {
-            "title": str(cfg.get("title") or (f"Audit · {target_label}" if target_label else "Security Audit Triage")),
-            "subtitle": str(cfg.get("subtitle") or f"{len(rows)} findings · {crit_high} crit/high"),
+            "title": _clean_single(cfg.get("title") or default_title, 256) or default_title,
+            "subtitle": _clean_single(cfg.get("subtitle") or f"{len(rows)} findings · {crit_high} crit/high", 256),
             "badge": {"text": "AUDIT", "tone": top_tone},
-            "initial_form": {"triage_note": str(cfg.get("note") or "")},
+            "initial_form": {"triage_note": _clean_multi(cfg.get("note") or "", 4096)},
             "tabs": [
                 {"id": "triage", "label": "Triage", "badge": str(len(rows)), "body": tab1_body},
                 {"id": "proof", "label": "Proof", "body": tab2_body},
@@ -1763,13 +2139,18 @@ def load_json_input_arg(input_arg: str | None, stdin_isatty: bool, stdin_read: A
     if input_arg is None or input_arg == "-":
         if stdin_isatty:
             raise ValueError("Provide --input <FILE> or pipe JSON via stdin ('--input -').")
-        raw = stdin_read()
+        try:
+            raw = stdin_read(MAX_INPUT_BYTES + 1)
+        except TypeError:
+            raw = stdin_read()
+        if len(raw.encode("utf-8")) > MAX_INPUT_BYTES:
+            raise ValueError(f"JSON stdin input exceeds {MAX_INPUT_BYTES} byte limit")
     else:
         path = Path(input_arg).expanduser()
         if not path.is_file():
             raise FileNotFoundError(f"Input JSON file not found: {path}")
-        raw = path.read_text(encoding="utf-8")
+        raw = _read_bounded_text(path, max_bytes=MAX_INPUT_BYTES, strict_utf8=True)
     try:
-        return json.loads(raw)
-    except json.JSONDecodeError as exc:
+        return parse_strict_json(raw)
+    except ValueError as exc:
         raise ValueError(f"Invalid JSON input: {exc}") from exc

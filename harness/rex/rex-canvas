@@ -24,19 +24,51 @@ import rex_canvas_views as canvas_views  # noqa: E402
 CANVAS_DIR = SCRIPT_DIR / "canvas"
 INDEX_ENTRY = CANVAS_DIR / "src" / "index.tsx"
 VALIDATE_ENTRY = CANVAS_DIR / "src" / "validate.ts"
-SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+MAX_SPEC_BYTES = canvas_views.MAX_INPUT_BYTES
+SAFE_STATE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SAFE_CLI_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$")
 DEFAULT_RATIO = 42
 DEFAULT_LABEL = "canvas"
 DEFAULT_NAME = "default"
 DEFAULT_FLOAT_BOUNDS = [0.56, 0.05, 0.42, 0.90]
 
 
-def _safe_name(raw: str) -> str:
-    return SAFE_NAME_RE.sub("-", (raw or "").strip()).strip("-._") or DEFAULT_NAME
+def validate_state_name(raw: str) -> str:
+    """Validate `--name` strictly against path traversal, symlinks, and flag smuggling."""
+    val = (raw or "").strip()
+    if (
+        not val
+        or val in {".", ".."}
+        or ".." in val
+        or "/" in val
+        or "\\" in val
+        or "\x00" in val
+        or val.startswith("-")
+        or not SAFE_STATE_NAME_RE.match(val)
+    ):
+        raise ValueError(
+            f"Invalid canvas state name '{raw}': expected [A-Za-z0-9][A-Za-z0-9._-]{{0,63}} without '..' or path separators."
+        )
+    return val
+
+
+def validate_cli_token(raw: str, flag_name: str) -> str:
+    """Validate CLI flag values passed to `rex` against flag injection and escapes."""
+    cleaned = canvas_views.strip_terminal_escapes(raw or "", single_line=True).strip()
+    if not cleaned or cleaned.startswith("-") or not SAFE_CLI_TOKEN_RE.match(cleaned):
+        raise ValueError(
+            f"Invalid {flag_name} '{raw}': must start with alphanumeric and contain only [A-Za-z0-9._:/@-]."
+        )
+    return cleaned
+
+
+def _dump_strict_json(obj: Any) -> str:
+    return json.dumps(obj, indent=2, allow_nan=False) + "\n"
 
 
 def default_spec_path(name: str = DEFAULT_NAME) -> Path:
     """Return `~/.local/state/rex/canvas/<name>.json` (respecting `$REX_CANVAS_STATE_DIR`/`$XDG_STATE_HOME`)."""
+    safe_name = validate_state_name(name)
     override = os.environ.get("REX_CANVAS_STATE_DIR", "").strip()
     if override:
         base = Path(override).expanduser()
@@ -44,7 +76,21 @@ def default_spec_path(name: str = DEFAULT_NAME) -> Path:
         xdg = os.environ.get("XDG_STATE_HOME", "").strip()
         state_home = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "state"
         base = state_home / "rex" / "canvas"
-    return base / f"{_safe_name(name)}.json"
+
+    if base.is_symlink():
+        raise ValueError(f"Refusing symlink canvas state directory: {base}")
+    if base.parent.is_symlink():
+        raise ValueError(f"Refusing symlink parent of canvas state directory: {base.parent}")
+    base.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if base.is_symlink() or not base.is_dir():
+        raise ValueError(f"Canvas state path is not a real directory: {base}")
+
+    dest = base / f"{safe_name}.json"
+    if dest.is_symlink():
+        raise ValueError(f"Refusing symlink in canvas state directory: {dest}")
+    if dest.resolve(strict=False).parent != base.resolve(strict=False):
+        raise ValueError(f"Canvas state path escapes state directory: {dest}")
+    return dest
 
 
 def _bun_bin() -> str:
@@ -75,14 +121,14 @@ def _rex_bin() -> str:
 
 
 def _run_json(cmd: list[str], *, timeout: int = 12) -> Any:
-    proc = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout, check=False)
+    proc = subprocess.run(cmd, encoding="utf-8", errors="replace", capture_output=True, timeout=timeout, check=False)
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"Command failed: {' '.join(cmd)}")
-    return json.loads(proc.stdout) if proc.stdout.strip() else {}
+    return canvas_views.parse_strict_json(proc.stdout) if proc.stdout.strip() else {}
 
 
 def _run_text(cmd: list[str], *, timeout: int = 12) -> str:
-    proc = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout, check=False)
+    proc = subprocess.run(cmd, encoding="utf-8", errors="replace", capture_output=True, timeout=timeout, check=False)
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"Command failed: {' '.join(cmd)}")
     return proc.stdout
@@ -90,11 +136,14 @@ def _run_text(cmd: list[str], *, timeout: int = 12) -> str:
 
 def validate_spec_text(raw_text: str) -> dict[str, Any]:
     """Validate declarative canvas JSON using the canonical TypeScript schema validator."""
+    if len(raw_text.encode("utf-8")) > MAX_SPEC_BYTES:
+        return {"ok": False, "errors": [f"Spec exceeds {MAX_SPEC_BYTES} byte limit"]}
     bun = _bun_bin()
     proc = subprocess.run(
         [bun, "run", str(VALIDATE_ENTRY), "--json", "-"],
         input=raw_text,
-        text=True,
+        encoding="utf-8",
+        errors="strict",
         capture_output=True,
         timeout=10,
         check=False,
@@ -102,10 +151,10 @@ def validate_spec_text(raw_text: str) -> dict[str, Any]:
     raw_out = proc.stdout.strip()
     if raw_out:
         try:
-            parsed = json.loads(raw_out)
+            parsed = canvas_views.parse_strict_json(raw_out)
             if isinstance(parsed, dict):
                 return parsed
-        except json.JSONDecodeError:
+        except ValueError:
             pass
     err = proc.stderr.strip() or raw_out or f"Validation failed (exit {proc.returncode})"
     return {"ok": False, "errors": [err]}
@@ -113,6 +162,14 @@ def validate_spec_text(raw_text: str) -> dict[str, Any]:
 
 def atomic_write_text(dest: Path, content: str) -> None:
     """Write `content` to `dest` atomically via same-directory temp file + os.replace."""
+    if len(content.encode("utf-8")) > MAX_SPEC_BYTES:
+        raise ValueError(f"Spec payload exceeds {MAX_SPEC_BYTES} byte limit")
+    if dest.is_symlink():
+        raise ValueError(f"Refusing to write to symlink destination: {dest}")
+    if dest.parent.is_symlink():
+        raise ValueError(f"Refusing symlink destination directory: {dest.parent}")
+    if dest.exists() and dest.is_dir():
+        raise IsADirectoryError(f"Destination is a directory: {dest}")
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
@@ -140,16 +197,20 @@ def _read_spec_input(file_arg: str | None) -> str:
     if file_arg is None or file_arg == "-":
         if sys.stdin.isatty():
             raise ValueError("Provide a spec file path or pipe JSON via stdin.")
-        return sys.stdin.read()
+        raw = sys.stdin.read(MAX_SPEC_BYTES + 1)
+        if len(raw.encode("utf-8")) > MAX_SPEC_BYTES:
+            raise ValueError(f"Spec stdin input exceeds {MAX_SPEC_BYTES} byte limit")
+        return raw
     path = Path(file_arg).expanduser()
     if not path.is_file():
         raise FileNotFoundError(f"Spec file not found: {path}")
-    return path.read_text(encoding="utf-8")
+    return canvas_views._read_bounded_text(path, max_bytes=MAX_SPEC_BYTES, strict_utf8=True)
 
 
 def _default_starter_spec(name: str) -> str:
+    safe_name = validate_state_name(name)
     payload = {
-        "title": f"rex-canvas ({name})",
+        "title": f"rex-canvas ({safe_name})",
         "subtitle": "Waiting for declarative UI spec updates",
         "badge": {"text": "READY", "tone": "accent"},
         "body": [
@@ -162,14 +223,14 @@ def _default_starter_spec(name: str) -> str:
                         "type": "markdown",
                         "content": (
                             "Push updates atomically with:\n\n"
-                            f"`rex-canvas update spec.json --name {name}`"
+                            f"`rex-canvas update spec.json --name {safe_name}`"
                         ),
                     }
                 ],
             }
         ],
     }
-    return json.dumps(payload, indent=2) + "\n"
+    return _dump_strict_json(payload)
 
 
 def _find_blocks_by_label(label: str, *, session_id: str | None = None) -> list[dict[str, Any]]:
@@ -260,7 +321,7 @@ def cmd_update(args: argparse.Namespace) -> int:
         return 1
 
     dest = default_spec_path(args.name)
-    formatted = json.dumps(json.loads(raw_text), indent=2) + "\n"
+    formatted = _dump_strict_json(canvas_views.parse_strict_json(raw_text))
     atomic_write_text(dest, formatted)
 
     out = {"ok": True, "action": "updated", "spec_path": str(dest), "title": res.get("title")}
@@ -304,14 +365,18 @@ def _open_spec_payload(
     if ratio < 1 or ratio > 99:
         return 2, None, ["--ratio must be between 1 and 99."]
 
+    safe_label = validate_cli_token(label, "--label")
+    safe_beside = validate_cli_token(beside, "--beside") if beside is not None else None
+
     dest = default_spec_path(name)
     if raw_text is not None:
         res = validate_spec_text(raw_text)
         if not res.get("ok"):
             return 1, None, list(res.get("errors") or ["Invalid canvas spec"])
-        atomic_write_text(dest, json.dumps(json.loads(raw_text), indent=2) + "\n")
+        atomic_write_text(dest, _dump_strict_json(canvas_views.parse_strict_json(raw_text)))
     elif dest.is_file():
-        res = validate_spec_text(dest.read_text(encoding="utf-8"))
+        existing_raw = canvas_views._read_bounded_text(dest, max_bytes=MAX_SPEC_BYTES, strict_utf8=True)
+        res = validate_spec_text(existing_raw)
         if not res.get("ok"):
             return 1, None, list(res.get("errors") or ["Invalid existing spec"])
     else:
@@ -319,10 +384,11 @@ def _open_spec_payload(
         res = validate_spec_text(starter)
         atomic_write_text(dest, starter)
 
-    anchor = beside or os.environ.get("REX_BLOCK", "").strip() or None
+    env_anchor = os.environ.get("REX_BLOCK", "").strip()
+    anchor = safe_beside or (validate_cli_token(env_anchor, "REX_BLOCK") if env_anchor else None)
     target_session = _resolve_beside_session(anchor)
 
-    existing = [b for b in _find_blocks_by_label(label, session_id=target_session) if b.get("alive")]
+    existing = [b for b in _find_blocks_by_label(safe_label, session_id=target_session) if b.get("alive")]
     if existing:
         blk = existing[0]
         return (
@@ -333,7 +399,7 @@ def _open_spec_payload(
                 "block_id": blk["block_id"],
                 "window_id": blk["window_id"],
                 "session_id": blk["session_id"],
-                "label": label,
+                "label": safe_label,
                 "spec_path": str(dest),
                 "title": res.get("title"),
             },
@@ -350,15 +416,15 @@ def _open_spec_payload(
     bun = _bun_bin()
     split_cmd = [rex, "split"]
     if target_session:
-        split_cmd += ["-s", target_session]
+        split_cmd += ["-s", validate_cli_token(target_session, "session_id")]
     if anchor:
-        split_cmd += ["-b", anchor]
+        split_cmd += ["-b", validate_cli_token(anchor, "anchor")]
     split_cmd += [
         "--split=right",
         "--ratio",
         str(ratio),
         "--label",
-        label,
+        safe_label,
         "--focus=false",
         "--shell=none",
         "-c",
@@ -389,7 +455,7 @@ def _open_spec_payload(
     win_id = created.get("window_id")
     if not sess_id or not win_id:
         with contextlib.suppress(Exception):
-            inspected = _run_json([rex, "block", "inspect", block_id, "--json"])
+            inspected = _run_json([rex, "block", "inspect", validate_cli_token(str(block_id), "block_id"), "--json"])
             sess_id = sess_id or inspected.get("session_id")
             win_id = win_id or (inspected.get("block") or {}).get("window_id")
 
@@ -401,9 +467,9 @@ def _open_spec_payload(
                 "api",
                 "call",
                 "-s",
-                sess_id,
+                validate_cli_token(str(sess_id), "session_id"),
                 "session.float_block",
-                json.dumps({"block_id": block_id, "bounds": DEFAULT_FLOAT_BOUNDS}),
+                _dump_strict_json({"block_id": block_id, "bounds": DEFAULT_FLOAT_BOUNDS}).strip(),
             ]
         )
         layer_id = float_res.get("layer_id")
@@ -414,7 +480,7 @@ def _open_spec_payload(
         "block_id": block_id,
         "window_id": win_id,
         "session_id": sess_id,
-        "label": label,
+        "label": safe_label,
         "spec_path": str(dest),
         "title": res.get("title"),
         "floated": bool(float_pane),
@@ -452,7 +518,7 @@ def cmd_open(args: argparse.Namespace) -> int:
 def _emit_generated_spec(spec: dict[str, Any], args: argparse.Namespace) -> int:
     if getattr(args, "theme", None):
         spec = canvas_views.apply_theme(spec, args.theme)
-    raw_text = json.dumps(spec, indent=2) + "\n"
+    raw_text = _dump_strict_json(spec)
     res = validate_spec_text(raw_text)
     if not res.get("ok"):
         for err in res.get("errors") or ["Generated spec failed validation"]:
@@ -530,18 +596,21 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
 def cmd_close(args: argparse.Namespace) -> int:
     rex = _rex_bin()
-    matches = _find_blocks_by_label(args.label, session_id=args.session)
+    safe_label = validate_cli_token(args.label, "--label")
+    safe_session = validate_cli_token(args.session, "--session") if args.session is not None else None
+    matches = _find_blocks_by_label(safe_label, session_id=safe_session)
     closed: list[str] = []
     for blk in matches:
-        bid = blk["block_id"]
-        _run_text([rex, "block", "close", "-s", blk["session_id"], bid])
+        bid = validate_cli_token(str(blk["block_id"]), "block_id")
+        sid = validate_cli_token(str(blk["session_id"]), "session_id")
+        _run_text([rex, "block", "close", "-s", sid, bid])
         closed.append(bid)
     if args.json:
-        print(json.dumps({"ok": True, "closed": closed, "label": args.label}, indent=2))
+        print(json.dumps({"ok": True, "closed": closed, "label": safe_label}, indent=2))
     elif closed:
         print(f"Closed {len(closed)} canvas block(s): {', '.join(closed)}")
     else:
-        print(f"No live blocks found with label '{args.label}'.")
+        print(f"No live blocks found with label '{safe_label}'.")
     return 0
 
 

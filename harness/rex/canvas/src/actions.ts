@@ -9,11 +9,16 @@ import {
   type CalcContext,
   type CalcScalar,
 } from "./calc.ts";
+import { clampString, isSafeIdentifier, stripTerminalEscapes } from "./sanitize.ts";
 import type { RexAction, Scalar, Tone } from "./schema.ts";
 import { validateOpenUrl } from "./url.ts";
 
 export { CalcError, evaluateCalc, fmtUsd, validateCalc, validateOpenUrl };
 export type { CalcContext };
+
+export const MAX_TEMPLATE_EXPANSIONS = 256;
+export const MAX_INTERPOLATED_LEN = 262_144;
+export const SPAWN_TIMEOUT_MS = 15_000;
 
 export interface ActionContext {
   form: Record<string, Scalar>;
@@ -45,12 +50,42 @@ export interface ActionCallbacks {
 const TEMPLATE_RE = /\{\{([^{}]+)\}\}/g;
 
 export function interpolateTemplate(raw: string, ctx: ActionContext): string {
-  return raw.replace(TEMPLATE_RE, (_full, inner: string) => {
-    const trimmed = inner.trim();
+  if (typeof raw !== "string" || raw.length === 0) return "";
+  const re = new RegExp(TEMPLATE_RE.source, "g");
+  let out = "";
+  let lastIndex = 0;
+  let expansions = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = re.exec(raw)) !== null) {
+    const start = match.index;
+    const prefix = raw.slice(lastIndex, start);
+    if (out.length + prefix.length >= MAX_INTERPOLATED_LEN) {
+      return (out + prefix).slice(0, MAX_INTERPOLATED_LEN);
+    }
+    out += prefix;
+    lastIndex = start + match[0].length;
+
+    if (expansions >= MAX_TEMPLATE_EXPANSIONS) {
+      break;
+    }
+    expansions++;
+
+    const trimmed = (match[1] ?? "").trim();
     const parts = trimmed.split(".");
     const val = resolveSafePath(parts, ctx);
-    return val === undefined ? "" : String(val);
-  });
+    const rep = val === undefined ? "" : String(val);
+    if (out.length + rep.length >= MAX_INTERPOLATED_LEN) {
+      return (out + rep).slice(0, MAX_INTERPOLATED_LEN);
+    }
+    out += rep;
+  }
+
+  const tail = raw.slice(lastIndex);
+  if (out.length + tail.length > MAX_INTERPOLATED_LEN) {
+    return (out + tail).slice(0, MAX_INTERPOLATED_LEN);
+  }
+  return out + tail;
 }
 
 export function resolveRexBusBin(): string {
@@ -86,58 +121,102 @@ export async function defaultSpawn(argv: string[]): Promise<SpawnResult> {
     stdout: "pipe",
     stderr: "pipe",
   });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { exitCode, stdout, stderr };
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      proc.kill();
+    } catch {
+      // Ignore already-exited process
+    }
+  }, SPAWN_TIMEOUT_MS);
+  try {
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    if (timedOut) {
+      return {
+        exitCode: 124,
+        stdout: clampString(stdout, 8192),
+        stderr: `Command timed out after ${SPAWN_TIMEOUT_MS}ms`,
+      };
+    }
+    return {
+      exitCode,
+      stdout: clampString(stdout, 65536),
+      stderr: clampString(stderr, 16384),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function buildRexBusArgs(
   action: Extract<RexAction, { type: "rex_bus" }>,
   ctx: ActionContext
 ): string[] {
-  const to = interpolateTemplate(action.to, ctx).trim() || "chief";
+  const to =
+    stripTerminalEscapes(interpolateTemplate(action.to, ctx), { singleLine: true }).trim() || "chief";
+  if (to.startsWith("-") || /\s/.test(to)) {
+    throw new Error(`Invalid rex-bus recipient '${to}'`);
+  }
+
   const summary =
-    interpolateTemplate(action.summary, ctx).replace(/\s+/g, " ").trim() || "Canvas event";
-  const fromAgent = (ctx.fromAgent ?? process.env.REX_CANVAS_FROM ?? "rex-canvas").trim() || "rex-canvas";
+    clampString(
+      stripTerminalEscapes(interpolateTemplate(action.summary, ctx), { singleLine: true })
+        .replace(/\s+/g, " ")
+        .trim() || "Canvas event",
+      140
+    );
+
+  const rawFrom = stripTerminalEscapes(
+    ctx.fromAgent ?? process.env.REX_CANVAS_FROM ?? "rex-canvas",
+    { singleLine: true }
+  ).trim();
+  const fromAgent = rawFrom && !rawFrom.startsWith("-") && !/\s/.test(rawFrom) ? rawFrom : "rex-canvas";
 
   const argv: string[] = [
     "send",
-    "--to",
-    to,
-    "--state",
-    action.state,
-    "--summary",
-    summary,
-    "--from",
-    fromAgent,
+    `--to=${to}`,
+    `--state=${action.state}`,
+    `--summary=${summary}`,
+    `--from=${fromAgent}`,
     "--json",
   ];
 
   if (action.body !== undefined) {
-    const body = interpolateTemplate(action.body, ctx);
-    if (body) argv.push("--body", body);
+    const body = clampString(stripTerminalEscapes(interpolateTemplate(action.body, ctx)), 65536);
+    if (body) argv.push(`--body=${body}`);
   }
   if (action.task_id !== undefined) {
-    const taskId = interpolateTemplate(action.task_id, ctx).trim();
-    if (taskId) argv.push("--task-id", taskId);
+    const taskId = clampString(
+      stripTerminalEscapes(interpolateTemplate(action.task_id, ctx), { singleLine: true }).trim(),
+      256
+    );
+    if (taskId) argv.push(`--task-id=${taskId}`);
   }
   if (action.needs_decision !== undefined) {
-    const decision = interpolateTemplate(action.needs_decision, ctx).trim();
-    if (decision) argv.push("--needs-decision", decision);
+    const decision = clampString(
+      stripTerminalEscapes(interpolateTemplate(action.needs_decision, ctx), { singleLine: true }).trim(),
+      512
+    );
+    if (decision) argv.push(`--needs-decision=${decision}`);
   }
   if (action.reply_to !== undefined) {
-    argv.push("--reply-to", String(action.reply_to));
+    argv.push(`--reply-to=${action.reply_to}`);
   }
   if (action.policy !== undefined) {
-    argv.push("--policy", action.policy);
+    argv.push(`--policy=${action.policy}`);
   }
   if (action.artifacts) {
-    for (const art of action.artifacts) {
-      const resolved = interpolateTemplate(art, ctx).trim();
-      if (resolved) argv.push("--artifact", resolved);
+    for (const art of action.artifacts.slice(0, 32)) {
+      const resolved = clampString(
+        stripTerminalEscapes(interpolateTemplate(art, ctx), { singleLine: true }).trim(),
+        2048
+      );
+      if (resolved) argv.push(`--artifact=${resolved}`);
     }
   }
   return argv;
@@ -154,7 +233,11 @@ export async function executeAction(
     case "set_form": {
       const next: Record<string, CalcScalar> = {};
       for (const [k, v] of Object.entries(action.values)) {
-        next[k] = typeof v === "string" ? interpolateTemplate(v, ctx) : v;
+        if (!isSafeIdentifier(k)) continue;
+        next[k] =
+          typeof v === "string"
+            ? clampString(stripTerminalEscapes(interpolateTemplate(v, ctx)), 65536)
+            : v;
       }
       callbacks.setFormValues(next);
       return {
@@ -170,26 +253,44 @@ export async function executeAction(
     }
 
     case "open_url": {
-      const resolved = interpolateTemplate(action.url, ctx).trim();
+      const resolved = interpolateTemplate(action.url, ctx);
       const checked = validateOpenUrl(resolved);
       if (!checked.ok) {
-        return { ok: false, tone: "danger", message: checked.error };
+        return {
+          ok: false,
+          tone: "danger",
+          message: stripTerminalEscapes(checked.error, { singleLine: true }),
+        };
       }
       const rexBin = resolveRexBin();
       const res = await spawn([rexBin, "open", checked.url]);
       if (res.exitCode !== 0) {
-        const detail = res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`;
+        const detail = stripTerminalEscapes(res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`, {
+          singleLine: true,
+        });
         return { ok: false, tone: "danger", message: `rex open failed: ${detail}` };
       }
       return { ok: true, tone: "info", message: `Opened ${checked.url}` };
     }
 
     case "rex_bus": {
+      let busArgs: string[];
+      try {
+        busArgs = buildRexBusArgs(action, ctx);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          ok: false,
+          tone: "danger",
+          message: stripTerminalEscapes(msg, { singleLine: true }),
+        };
+      }
       const busBin = resolveRexBusBin();
-      const busArgs = buildRexBusArgs(action, ctx);
       const res = await spawn([busBin, ...busArgs]);
       if (res.exitCode !== 0) {
-        const detail = res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`;
+        const detail = stripTerminalEscapes(res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`, {
+          singleLine: true,
+        });
         return { ok: false, tone: "danger", message: `rex-bus failed: ${detail}` };
       }
       let busId: number | undefined;
@@ -199,13 +300,16 @@ export async function executeAction(
       } catch {
         // Non-JSON output fallback
       }
-      const toIdx = busArgs.indexOf("--to");
-      const target = toIdx >= 0 ? busArgs[toIdx + 1] : action.to;
+      const toArg = busArgs.find((a) => a.startsWith("--to="));
+      const target = toArg ? toArg.slice("--to=".length) : action.to;
       return {
         ok: true,
         tone: "success",
         busId,
-        message: busId !== undefined ? `sent rex-bus #${busId} -> ${target}` : `sent rex-bus -> ${target}`,
+        message: stripTerminalEscapes(
+          busId !== undefined ? `sent rex-bus #${busId} -> ${target}` : `sent rex-bus -> ${target}`,
+          { singleLine: true }
+        ),
       };
     }
   }

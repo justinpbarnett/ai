@@ -44,12 +44,28 @@ SECURITY_CLAIM_RE = re.compile(
 )
 PLACEHOLDER_RE = re.compile(r"\[TODO[:\]]|<FILL_ME>|<YOUR_[A-Z0-9_]+>|TBD_PLACEHOLDER", re.IGNORECASE)
 
+_PRIVATE_HOST_TLDS = r"(?:ts\.net|internal|corp|lan)"
+_HOST_LABEL_CI = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+_HOST_LABEL_LOWER = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_HOST_END = r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])"
+
 OPSEC_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("GITHUB_TOKEN", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b")),
     ("API_KEY_PREFIX", re.compile(r"\b(?:sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b")),
     ("PRIVATE_KEY_PEM", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
     ("HOME_PATH", re.compile(r"(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|C:\\Users\\[A-Za-z0-9._-]+\\)")),
-    ("TAILSCALE_OR_INTERNAL_HOST", re.compile(r"\b[A-Za-z0-9._-]+\.(?:ts\.net|internal|corp)\b", re.IGNORECASE)),
+    (
+        "TAILSCALE_OR_INTERNAL_HOST",
+        re.compile(
+            rf"(?:"
+            rf"(?i:(?:https?|wss?|ssh|ftp|postgres(?:ql)?|mysql|redis|grpc)://(?:[A-Za-z0-9._-]+@)?{_HOST_LABEL_CI}(?:\.{_HOST_LABEL_CI})*\.{_PRIVATE_HOST_TLDS})(?::\d{{1,5}})?{_HOST_END}"
+            rf"|"
+            rf"(?<![A-Za-z0-9_.-])(?i:{_HOST_LABEL_CI}(?:\.{_HOST_LABEL_CI})*\.{_PRIVATE_HOST_TLDS}):\d{{1,5}}\b"
+            rf"|"
+            rf"(?<![A-Za-z0-9_.-]){_HOST_LABEL_LOWER}(?:\.{_HOST_LABEL_LOWER})*\.{_PRIVATE_HOST_TLDS}(?::\d{{1,5}})?{_HOST_END}"
+            rf")"
+        ),
+    ),
     (
         "PRIVATE_IP",
         re.compile(
@@ -57,6 +73,16 @@ OPSEC_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
 )
+
+_DEDUPE_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "when", "from", "into", "that", "this", "have",
+    "has", "had", "not", "are", "was", "were", "will", "can", "may", "fix",
+    "fixes", "fixed", "bug", "feat", "chore", "docs", "refactor", "test", "tests",
+    "add", "adds", "added", "update", "updated", "handle", "check", "error",
+    "errors", "issue", "issues", "code", "file", "files", "line", "lines",
+    "return", "returns", "none", "null", "true", "false", "func", "function",
+    "method", "class", "struct", "type", "impl", "diff", "pkg", "src", "internal",
+})
 
 VALID_SUBMISSION_PATHS = frozenset({
     "ISSUE_FIRST",
@@ -151,6 +177,73 @@ def scan_opsec_leaks(text: str, extra_terms: list[str] | None = None) -> list[di
     return hits
 
 
+def _extract_topic_tokens(text: str) -> set[str]:
+    """Extract normalized lowercase topic/symbol tokens (splitting camelCase and snake_case)."""
+    tokens: set[str] = set()
+    for raw_tok in re.findall(r"[A-Za-z0-9_]+", text):
+        low = raw_tok.lower()
+        if len(low) >= 3 and not low.isdigit() and low not in _DEDUPE_STOPWORDS:
+            tokens.add(low)
+        split_camel = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", raw_tok).replace("_", " ")
+        for part in split_camel.split():
+            pl = part.lower()
+            if len(pl) >= 3 and not pl.isdigit() and pl not in _DEDUPE_STOPWORDS:
+                tokens.add(pl)
+    return tokens
+
+
+def find_overlapping_open_prs(
+    open_prs: list[dict[str, Any]],
+    *,
+    candidate_slug: str,
+    draft_text: str,
+    touched_files: list[str],
+    diff_text: str = "",
+) -> list[dict[str, Any]]:
+    """Compare candidate diff files, linked issues, and topic tokens against active open PRs."""
+    if not open_prs:
+        return []
+    our_files = {f.strip() for f in touched_files if f and f.strip()}
+    our_issues = {int(m.group(1)) for m in re.finditer(r"#(\d+)", draft_text)}
+    hunk_headers = "\n".join(re.findall(r"^@@[^@]*@@\s*(.+)$", diff_text, re.MULTILINE))
+    our_tokens = _extract_topic_tokens(f"{candidate_slug} {draft_text} {hunk_headers}")
+
+    overlaps: list[dict[str, Any]] = []
+    for pr in open_prs:
+        pr_files = {str(f).strip() for f in (pr.get("files") or []) if f and str(f).strip()}
+        pr_issues = {int(n) for n in (pr.get("linked_issues") or []) if n is not None}
+        pr_tokens = _extract_topic_tokens(f"{pr.get('title') or ''} {' '.join(pr.get('labels') or [])}")
+
+        shared_files = sorted(our_files & pr_files)
+        shared_issues = sorted(our_issues & pr_issues)
+        shared_keywords = sorted(our_tokens & pr_tokens)
+
+        if shared_issues:
+            collision_level = "conflict"
+        elif shared_files and shared_keywords:
+            collision_level = "conflict"
+        elif (not our_files or not pr_files) and len(shared_keywords) >= 2:
+            collision_level = "conflict"
+        elif len(shared_keywords) >= 3:
+            collision_level = "conflict"
+        elif shared_files:
+            collision_level = "file_overlap"
+        else:
+            continue
+
+        overlaps.append({
+            "number": int(pr.get("number") or 0),
+            "title": str(pr.get("title") or ""),
+            "url": str(pr.get("url") or ""),
+            "collision_level": collision_level,
+            "shared_files": shared_files,
+            "shared_keywords": shared_keywords,
+            "shared_issues": shared_issues,
+        })
+    overlaps.sort(key=lambda item: (0 if item["collision_level"] == "conflict" else 1, item["number"]))
+    return overlaps
+
+
 def check_readonly_git_state(
     repo_dir: Path,
     default_branch: str,
@@ -208,6 +301,7 @@ def evaluate_gate(
     allow_oversize: str | None = None,
     allow_no_tests: str | None = None,
     override_hold: str | None = None,
+    dedupe_checked: bool | str | None = None,
     opsec_terms: list[str] | None = None,
     shell_fn: ShellFn = _default_shell,
     git_fn: GitFn = _default_git,
@@ -397,6 +491,23 @@ def evaluate_gate(
     if opsec_hits:
         errors.append(f"OPSEC_OR_PLACEHOLDER_LEAK: {opsec_hits}")
 
+    # 10. Open PR duplicate / overlap check against norm_packet open_prs
+    overlapping_open_prs = find_overlapping_open_prs(
+        list(packet.get("open_prs") or []),
+        candidate_slug=candidate_slug,
+        draft_text=draft_text,
+        touched_files=diff_stats["files"],
+        diff_text=diff_text,
+    )
+    conflicting_open_prs = [pr for pr in overlapping_open_prs if pr["collision_level"] == "conflict"]
+    open_pr_dedupe_ok = len(conflicting_open_prs) == 0 or bool(dedupe_checked)
+    if not open_pr_dedupe_ok:
+        refs = ", ".join(f"#{pr['number']} ({pr['title'][:60]})" for pr in conflicting_open_prs[:5])
+        errors.append(
+            f"OPEN_PR_OVERLAP: active open PR(s) overlap touched files/topic: {refs}; "
+            "confirm distinct scope and pass --dedupe-checked if intentionally separate"
+        )
+
     verified = len(errors) == 0
     receipt: dict[str, Any] = {
         "schema_version": "contribute.proof.v1",
@@ -422,6 +533,8 @@ def evaluate_gate(
             "size_within_norm_ok": size_ok,
             "ai_policy_ok": ai_ok,
             "opsec_hits": opsec_hits,
+            "overlapping_open_prs": overlapping_open_prs,
+            "open_pr_dedupe_ok": open_pr_dedupe_ok,
         },
         "file_hashes_sha256": file_hashes,
     }
@@ -472,6 +585,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_chk.add_argument("--allow-oversize", default=None)
     sp_chk.add_argument("--allow-no-tests", default=None)
     sp_chk.add_argument("--override-hold", default=None)
+    sp_chk.add_argument("--dedupe-checked", nargs="?", const="verified", default=None)
     sp_chk.add_argument("--opsec-term", action="append", default=[])
     sp_chk.add_argument("--out", default=None)
 
@@ -510,6 +624,7 @@ def main(argv: list[str] | None = None) -> int:
             allow_oversize=args.allow_oversize,
             allow_no_tests=args.allow_no_tests,
             override_hold=args.override_hold,
+            dedupe_checked=args.dedupe_checked,
             opsec_terms=args.opsec_term,
         )
     except Exception as exc:

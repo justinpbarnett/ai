@@ -29,7 +29,7 @@ import statistics
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, MutableMapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -746,6 +746,50 @@ def _normalize_pr_node(node: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _has_usable_graphql_data(data: Any) -> bool:
+    """Return True if GraphQL data contains at least one non-null value or list."""
+    if isinstance(data, dict):
+        return any(_has_usable_graphql_data(v) for v in data.values())
+    if isinstance(data, list):
+        return True
+    return data is not None
+
+
+def _run_graphql_json(query: str, runner: RunFn = _default_run) -> dict[str, Any]:
+    """Execute a GitHub GraphQL query and return parsed JSON, failing closed on empty/truncated output."""
+    rc, out, err = runner(["gh", "api", "graphql", "-f", f"query={query}"], None)
+    if rc != 0 or not out.strip():
+        raise RuntimeError(f"GraphQL query failed (rc={rc}): {(err or out).strip()}")
+    try:
+        payload = json.loads(out)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"GraphQL query returned invalid/truncated JSON: {exc}") from exc
+    if not isinstance(payload, dict) or (payload.get("errors") and not _has_usable_graphql_data(payload.get("data"))):
+        raise RuntimeError(f"GraphQL query returned errors: {payload.get('errors') if isinstance(payload, dict) else out[:200]}")
+    return payload
+
+
+def _fetch_graphql_with_backoff(
+    build_query: Callable[[int], str],
+    *,
+    batch_sizes: tuple[int, ...] = (25, 15, 10, 5),
+    runner: RunFn = _default_run,
+) -> tuple[dict[str, Any], int]:
+    """Execute a GraphQL query with adaptive page-size backoff on HTTP 502/timeout/truncated JSON."""
+    if not batch_sizes:
+        raise ValueError("batch_sizes must not be empty")
+    last_err: Exception | None = None
+    for idx, batch_size in enumerate(batch_sizes):
+        try:
+            payload = _run_graphql_json(build_query(batch_size), runner=runner)
+            return payload, batch_size
+        except RuntimeError as exc:
+            last_err = exc
+            if idx == len(batch_sizes) - 1:
+                break
+    raise RuntimeError(f"GraphQL query failed across batch sizes {batch_sizes}: {last_err}")
+
+
 def fetch_pr_batches(
     owner: str,
     repo: str,
@@ -753,7 +797,7 @@ def fetch_pr_batches(
     ext_limit: int = 25,
     closed_limit: int = 10,
     cand_limit: int = 20,
-    max_pages: int = 4,
+    max_pages: int = 6,
     runner: RunFn = _default_run,
 ) -> dict[str, Any]:
     """Fetch merged and closed-unmerged PRs via GraphQL, isolating human external PRs from core/bot PRs."""
@@ -762,12 +806,17 @@ def fetch_pr_batches(
         collected: list[dict[str, Any]] = []
         cursor: str | None = None
         ext_seen = 0
+        batch_sizes: tuple[int, ...] = (25, 15, 10, 5)
         for _ in range(max_pages):
-            q = _graphql_pr_query(owner, repo, states, 60, after=cursor)
-            rc, out, err = runner(["gh", "api", "graphql", "-f", f"query={q}"], None)
-            if rc != 0 or not out.strip():
-                raise RuntimeError(f"GraphQL PR query failed for {owner}/{repo}: {(err or out).strip()}")
-            payload = json.loads(out)
+            try:
+                payload, used_size = _fetch_graphql_with_backoff(
+                    lambda n, cur=cursor: _graphql_pr_query(owner, repo, states, n, after=cur),
+                    batch_sizes=batch_sizes,
+                    runner=runner,
+                )
+            except RuntimeError as exc:
+                raise RuntimeError(f"GraphQL PR query failed for {owner}/{repo}: {exc}") from exc
+            batch_sizes = tuple(s for s in batch_sizes if s <= used_size) or (used_size,)
             pr_conn = (((payload.get("data") or {}).get("repository") or {}).get("pullRequests") or {})
             nodes = pr_conn.get("nodes") or []
             for raw_node in nodes:
@@ -1008,26 +1057,35 @@ def mine_release_diffs(
     }
 
 
-def mine_open_triaged_issues(
+def mine_open_activity(
     owner: str,
     repo: str,
     *,
     issue_limit: int = 25,
     runner: RunFn = _default_run,
-) -> list[dict[str, Any]]:
-    """Fetch open maintainer-triaged bug/security issues with zero competing open PRs."""
-    q = f"""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Fetch active open PRs (titles, URLs, files) and maintainer-triaged issues with zero competing open PRs."""
+
+    def _build_issue_query(batch_size: int) -> str:
+        open_pr_limit = min(40, batch_size * 2)
+        return f"""
 query {{
   repository(owner: "{owner}", name: "{repo}") {{
-    openPRs: pullRequests(states: [OPEN], first: 80, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
+    openPRs: pullRequests(states: [OPEN], first: {open_pr_limit}, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
       nodes {{
         number
         title
+        url
         body
+        updatedAt
+        isDraft
+        author {{ login }}
+        labels(first: 8) {{ nodes {{ name }} }}
+        files(first: 25) {{ nodes {{ path }} }}
         closingIssuesReferences(first: 10) {{ nodes {{ number }} }}
       }}
     }}
-    issues(states: [OPEN], first: 60, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
+    issues(states: [OPEN], first: {batch_size}, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
       nodes {{
         number
         title
@@ -1053,20 +1111,41 @@ query {{
   }}
 }}
 """.strip()
-    rc, out, err = runner(["gh", "api", "graphql", "-f", f"query={q}"], None)
-    if rc != 0 or not out.strip():
-        return []
-    payload = json.loads(out)
+
+    try:
+        payload, _ = _fetch_graphql_with_backoff(_build_issue_query, batch_sizes=(25, 15, 10, 5), runner=runner)
+    except RuntimeError:
+        return [], []
     repo_obj = (payload.get("data") or {}).get("repository") or {}
 
     linked_issue_nums: set[int] = set()
+    open_prs: list[dict[str, Any]] = []
     for pr in ((repo_obj.get("openPRs") or {}).get("nodes") or []):
+        pr_num = int(pr.get("number") or 0)
+        linked_nums: list[int] = []
         for ci in ((pr.get("closingIssuesReferences") or {}).get("nodes") or []):
             if ci.get("number") is not None:
-                linked_issue_nums.add(int(ci["number"]))
+                n_ref = int(ci["number"])
+                linked_issue_nums.add(n_ref)
+                if n_ref not in linked_nums:
+                    linked_nums.append(n_ref)
         blob = f"{pr.get('title') or ''}\n{pr.get('body') or ''}"
         for m in re.finditer(r"#(\d+)", blob):
-            linked_issue_nums.add(int(m.group(1)))
+            n_ref = int(m.group(1))
+            linked_issue_nums.add(n_ref)
+            if n_ref not in linked_nums:
+                linked_nums.append(n_ref)
+        open_prs.append({
+            "number": pr_num,
+            "title": str(pr.get("title") or ""),
+            "url": str(pr.get("url") or f"https://github.com/{owner}/{repo}/pull/{pr_num}"),
+            "author": str((pr.get("author") or {}).get("login") or ""),
+            "is_draft": bool(pr.get("isDraft")),
+            "updated_at": str(pr.get("updatedAt") or ""),
+            "labels": [str(lb.get("name") or "") for lb in ((pr.get("labels") or {}).get("nodes") or []) if lb.get("name")],
+            "files": [str(f.get("path") or "") for f in ((pr.get("files") or {}).get("nodes") or []) if f.get("path")],
+            "linked_issues": linked_nums,
+        })
 
     excluded_labels = {"wontfix", "duplicate", "invalid", "question", "stale"}
     preferred_labels = {"bug", "security", "confirmed", "triaged", "help wanted", "good first issue", "accepted"}
@@ -1106,7 +1185,19 @@ query {{
         })
         if len(results) >= issue_limit:
             break
-    return results
+    return open_prs, results
+
+
+def mine_open_triaged_issues(
+    owner: str,
+    repo: str,
+    *,
+    issue_limit: int = 25,
+    runner: RunFn = _default_run,
+) -> list[dict[str, Any]]:
+    """Fetch open maintainer-triaged bug/security issues with zero competing open PRs."""
+    _, issues = mine_open_activity(owner, repo, issue_limit=issue_limit, runner=runner)
+    return issues
 
 
 def mine_user_voice(user_override: str | None = None, *, runner: RunFn = _default_run) -> dict[str, Any]:
@@ -1352,6 +1443,86 @@ def build_repo_scan_manifest(
     return {"repo_scan_manifest": str(manifest_path), "file_count": len(selected)}
 
 
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SECRET_KEY_NAME_RE = re.compile(r"(?:KEY|TOKEN|SECRET|PASS)", re.IGNORECASE)
+_SEVERITY_RANK = {"none": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+_FINDING_STOPWORDS = frozenset({
+    "the", "a", "an", "in", "on", "of", "for", "to", "by", "with", "when", "if",
+    "is", "are", "be", "can", "may", "via", "and", "or", "from", "into",
+})
+
+
+def load_contrib_env(
+    workdir: Path,
+    *,
+    env_file: Path | None = None,
+    env: MutableMapping[str, str] | None = None,
+    home_dir: Path | None = None,
+) -> list[Path]:
+    """Populate ONLY unset env keys from .env fallback locations without overwriting existing process env."""
+    target_env = os.environ if env is None else env
+    home = (home_dir or Path.home()).expanduser()
+    candidates: list[Path] = []
+    if env_file is not None:
+        candidates.append(Path(env_file).expanduser())
+    env_file_var = str(target_env.get("CONTRIB_ENV_FILE") or "").strip()
+    if env_file_var:
+        candidates.append(Path(env_file_var).expanduser())
+    candidates.extend([
+        workdir.expanduser() / ".env",
+        home / "dev" / "workshop" / ".env",
+        home / ".env",
+    ])
+
+    loaded_files: list[Path] = []
+    seen: set[Path] = set()
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        if resolved in seen or not resolved.is_file():
+            continue
+        seen.add(resolved)
+        try:
+            lines = resolved.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        loaded_any = False
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if re.match(r"^export\s+", line):
+                line = re.sub(r"^export\s+", "", line, count=1).strip()
+            if "=" not in line:
+                continue
+            key, raw_val = line.split("=", 1)
+            key = key.strip()
+            if not _ENV_KEY_RE.fullmatch(key):
+                continue
+            raw_val = raw_val.strip()
+            if len(raw_val) >= 2 and raw_val[0] == raw_val[-1] and raw_val[0] in {'"', "'"}:
+                val = raw_val[1:-1]
+            else:
+                val = re.sub(r"\s+#.*$", "", raw_val).strip()
+            if val and key not in target_env:
+                target_env[key] = val
+                loaded_any = True
+        if loaded_any:
+            loaded_files.append(resolved)
+    return loaded_files
+
+
+def _redact_secrets(text: str, env: Mapping[str, str]) -> str:
+    """Redact secret-like env values from error output before printing to logs/stderr."""
+    out = text
+    for key, val in env.items():
+        if val and len(val) >= 8 and _SECRET_KEY_NAME_RE.search(key) and val in out:
+            out = out.replace(val, "[REDACTED]")
+    return out
+
+
 def resolve_fanout_panel(
     requested_panel: str = "diverse-3",
     *,
@@ -1389,6 +1560,8 @@ def build_fanout_plan(
     allow_local: bool = False,
     gpu_busy: bool | None = None,
     dry_run: bool = False,
+    env_file: Path | None = None,
+    max_disprove_candidates: int = 60,
 ) -> dict[str, Any]:
     """Build the 3-stage chained /fanout commands with budget split, prefix-cache context, and cloud GPU guard."""
     safe_panel = resolve_fanout_panel(panel, allow_local=allow_local, gpu_busy=gpu_busy)
@@ -1401,7 +1574,11 @@ def build_fanout_plan(
     b1 = round(budget_usd * 0.28, 4)
     b2 = round(budget_usd * 0.42, 4)
     b3 = round(max(0.05, budget_usd - b1 - b2), 4)
-    dry_flag = ["--dry-run"] if dry_run else []
+    extra_flags: list[str] = []
+    if env_file is not None:
+        extra_flags.extend(["--env-file", str(Path(env_file).expanduser().resolve())])
+    if dry_run:
+        extra_flags.append("--dry-run")
 
     cmd1 = [
         "uv", "run", str(fanout_py), "map",
@@ -1415,7 +1592,7 @@ def build_fanout_plan(
         "--budget-usd", f"{b1:.4f}",
         "--trace-db", str(fanout_dir / "fanout1.db"),
         "--out", str(fanout_dir / "fanout1_norms.json"),
-        *dry_flag,
+        *extra_flags,
     ]
     cmd2 = [
         "uv", "run", str(fanout_py), "map",
@@ -1430,7 +1607,7 @@ def build_fanout_plan(
         "--budget-usd", f"{b2:.4f}",
         "--trace-db", str(fanout_dir / "fanout2.db"),
         "--out", str(fanout_dir / "fanout2_scan.json"),
-        *dry_flag,
+        *extra_flags,
     ]
     cmd3 = [
         "uv", "run", str(fanout_py), "map",
@@ -1446,18 +1623,78 @@ def build_fanout_plan(
         "--budget-usd", f"{b3:.4f}",
         "--trace-db", str(fanout_dir / "fanout3.db"),
         "--out", str(fanout_dir / "fanout3_ranked.json"),
-        *dry_flag,
+        *extra_flags,
     ]
     return {
         "panel": safe_panel,
         "budget_usd": budget_usd,
         "dry_run": dry_run,
+        "max_disprove_candidates": max_disprove_candidates,
         "stages": [
             {"stage": "fanout1_norms", "cmd": cmd1, "post_hook": [sys.executable, str(mine_py), "synth-profile", str(workdir)]},
-            {"stage": "fanout2_scan", "cmd": cmd2, "post_hook": [sys.executable, str(mine_py), "extract-candidates", str(workdir)]},
+            {
+                "stage": "fanout2_scan",
+                "cmd": cmd2,
+                "post_hook": [
+                    sys.executable,
+                    str(mine_py),
+                    "extract-candidates",
+                    str(workdir),
+                    "--max-disprove-candidates",
+                    str(max_disprove_candidates),
+                ],
+            },
             {"stage": "fanout3_disprove", "cmd": cmd3, "post_hook": [sys.executable, str(mine_py), "rank-candidates", str(workdir)]},
         ],
     }
+
+
+def execute_fanout_plan(
+    workdir: Path,
+    *,
+    panel: str = "diverse-3",
+    budget_usd: float = 0.45,
+    allow_local: bool = False,
+    gpu_busy: bool | None = None,
+    dry_run: bool = False,
+    env_file: Path | None = None,
+    max_disprove_candidates: int = 60,
+    runner: RunFn | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Load fallback .env keys without overwriting process env and run the 3 chained fanout stages."""
+    run_fn = runner or _default_run
+    wd = workdir.expanduser().resolve()
+    loaded_env_files = load_contrib_env(wd, env_file=env_file)
+    plan = build_fanout_plan(
+        wd,
+        panel=panel,
+        budget_usd=budget_usd,
+        allow_local=allow_local,
+        gpu_busy=gpu_busy,
+        dry_run=dry_run,
+        env_file=env_file,
+        max_disprove_candidates=max_disprove_candidates,
+    )
+    for st in plan["stages"]:
+        rc, out, err = run_fn(st["cmd"], wd)
+        if rc != 0:
+            msg = _redact_secrets((err or out)[:600], os.environ)
+            return {"ok": False, "stage": st["stage"], "error": f"ERROR in {st['stage']}: {msg}"}, rc
+        if not dry_run:
+            rc2, out2, err2 = run_fn(st["post_hook"], wd)
+            if rc2 != 0:
+                msg2 = _redact_secrets((err2 or out2)[:600], os.environ)
+                return {
+                    "ok": False,
+                    "stage": st["stage"],
+                    "error": f"ERROR in post_hook for {st['stage']}: {msg2}",
+                }, rc2
+    return {
+        "ok": True,
+        "workdir": str(wd),
+        "panel": plan["panel"],
+        "loaded_env_files": [str(p) for p in loaded_env_files],
+    }, 0
 
 
 def synth_acceptance_profile(workdir: Path) -> Path:
@@ -1518,70 +1755,325 @@ def synth_acceptance_profile(workdir: Path) -> Path:
     for n in trap_notes[:5]:
         lines.append(f"- [Trap/Policy] {n}")
 
+    lines.extend(["", "## DO_NOT_DUPLICATE_OPEN_PRS"])
+    open_prs = packet.get("open_prs") or []
+    if open_prs:
+        lines.append("Do NOT propose or survive fixes that duplicate bugs, features, or touched files already covered by these active open PRs:")
+        for pr in open_prs[:40]:
+            files_str = ", ".join(pr.get("files") or [])[:160] or "(files unlisted)"
+            lines.append(f"- PR #{pr.get('number')}: {pr.get('title')} | files: `{files_str}` | {pr.get('url')}")
+    else:
+        lines.append("- None observed.")
+
     out_path = workdir / "acceptance_profile.md"
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out_path
 
 
-def extract_candidates_for_fanout3(workdir: Path) -> Path:
-    """Compile Fanout-2 repo findings + open zero-PR triaged issues into fanout3_candidates.jsonl."""
+def _finding_tokens(text: str) -> set[str]:
+    return {
+        tok
+        for tok in re.findall(r"[a-z0-9]+", text.lower())
+        if len(tok) >= 2 and tok not in _FINDING_STOPWORDS
+    }
+
+
+def _extract_line_number(file_line: str) -> int | None:
+    m = re.search(r":\s*(\d+)|\bL(\d+)\b", file_line)
+    if not m:
+        return None
+    val = int(m.group(1) or m.group(2))
+    return val if val > 0 else None
+
+
+def _finding_specificity(f: dict[str, Any], line_num: int | None) -> int:
+    score = 2 if (line_num is not None and line_num > 0) else 0
+    repro = str(f.get("minimal_repro_idea") or "").strip()
+    if len(repro) >= 15 and repro.lower() not in {"n/a", "none", "todo", "unknown"}:
+        score += 2
+    elif len(repro) >= 6 and repro.lower() not in {"n/a", "none", "todo", "unknown"}:
+        score += 1
+    if len(str(f.get("hypothesis") or "").strip()) >= 20:
+        score += 1
+    if len(str(f.get("why_maintainers_merge") or "").strip()) >= 15:
+        score += 1
+    return score
+
+
+def _matching_open_pr_notes(
+    *,
+    file_id: str | None,
+    title_tokens: set[str],
+    open_prs: list[dict[str, Any]],
+) -> tuple[list[str], bool]:
+    notes: list[str] = []
+    exact_conflict = False
+    for pr in open_prs:
+        pr_files = set(str(f) for f in (pr.get("files") or []) if f)
+        pr_tokens = _finding_tokens(str(pr.get("title") or ""))
+        file_hit = bool(file_id and file_id in pr_files)
+        shared = title_tokens & pr_tokens
+        if file_hit and len(shared) >= 2:
+            exact_conflict = True
+            notes.append(f"PR #{pr.get('number')} ({pr.get('title')}) touches `{file_id}`")
+        elif file_hit or len(shared) >= 3:
+            notes.append(f"PR #{pr.get('number')} ({pr.get('title')})")
+    return notes[:3], exact_conflict
+
+
+def extract_candidates_for_fanout3(
+    workdir: Path,
+    *,
+    max_candidates: int = 60,
+) -> Path:
+    """Aggregate, pre-rank (by cross-model votes, severity, specificity, open issues), and cap Fanout-3 candidates."""
     packet = json.loads((workdir / "norm_packet.json").read_text(encoding="utf-8"))
     repo_dir = Path(packet["workspace"]["repo_dir"])
     f2_path = workdir / "fanout" / "fanout2_scan.json"
+    manifest_path = workdir / "fanout" / "repo_scan_manifest.jsonl"
     out_path = workdir / "fanout" / "fanout3_candidates.jsonl"
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    items: list[dict[str, Any]] = []
-    seen_keys: set[str] = set()
+    manifest_priority: dict[str, int] = {}
+    if manifest_path.is_file():
+        for ln in manifest_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if ln.strip():
+                try:
+                    row = json.loads(ln)
+                    if row.get("id"):
+                        manifest_priority[str(row["id"])] = int(row.get("priority_score") or 0)
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    continue
+
+    open_prs = list(packet.get("open_prs") or [])
+    clusters_by_file: dict[str, list[dict[str, Any]]] = {}
+    models_per_file: dict[str, set[str]] = {}
+    seen_exact_per_model: set[tuple[str, str, str]] = set()
 
     if f2_path.is_file():
         f2 = json.loads(f2_path.read_text(encoding="utf-8"))
-        for row in f2.get("results") or []:
+        for row_idx, row in enumerate(f2.get("results") or []):
             parsed = row.get("parsed") or {}
             file_id = str(row.get("item_id") or "")
-            for _idx, f in enumerate(parsed.get("findings") or []):
+            model = str(row.get("model") or row.get("agent_id") or f"model_{row_idx}")
+            models_per_file.setdefault(file_id, set()).add(model)
+            row_sev = str(parsed.get("max_severity") or "none").lower()
+
+            for f in parsed.get("findings") or []:
                 title = str(f.get("title") or "").strip()
                 if not title:
                     continue
-                dedupe_key = f"{file_id}:{title.lower()[:48]}"
-                if dedupe_key in seen_keys:
+                tokens = _finding_tokens(title)
+                title_key = " ".join(sorted(tokens)) or title.lower()[:48]
+                raw_title_key = title.lower()[:48]
+                if (model, file_id, raw_title_key) in seen_exact_per_model:
                     continue
-                seen_keys.add(dedupe_key)
-                src_snippet = ""
-                fp = repo_dir / file_id
-                if fp.is_file():
-                    src_snippet = fp.read_text(encoding="utf-8", errors="replace")[:5000]
-                items.append({
-                    "id": f"SCAN_{len(items) + 1:02d}_{re.sub(r'[^a-z0-9]+', '_', title.lower())[:28]}",
+                seen_exact_per_model.add((model, file_id, raw_title_key))
+
+                line_num = _extract_line_number(str(f.get("file_line") or ""))
+                category = str(f.get("category") or "bug")
+                is_sec = bool(f.get("is_security_vuln")) or category == "security_vuln"
+                f_sev = str(f.get("severity") or row_sev).lower()
+                sev_rank = _SEVERITY_RANK.get(f_sev, 0)
+                spec = _finding_specificity(f, line_num)
+
+                matched_cluster: dict[str, Any] | None = None
+                for cand in clusters_by_file.get(file_id, []):
+                    if model in cand["models"]:
+                        continue
+                    union = tokens | cand["tokens"]
+                    jacc = (len(tokens & cand["tokens"]) / len(union)) if union else 0.0
+                    same_kind = is_sec == cand["is_security_vuln"] or category == cand["category"]
+                    near_line = (
+                        line_num is not None
+                        and cand["line_num"] is not None
+                        and abs(line_num - cand["line_num"]) <= 5
+                    )
+                    if (
+                        raw_title_key == cand["raw_title_key"]
+                        or title_key == cand["title_key"]
+                        or (same_kind and ((near_line and jacc >= 0.30) or jacc >= 0.50))
+                    ):
+                        matched_cluster = cand
+                        break
+
+                entry_detail = {
+                    "model": model,
+                    "title": title,
+                    "category": category,
+                    "file_line": str(f.get("file_line") or ""),
+                    "hypothesis": str(f.get("hypothesis") or ""),
+                    "why_maintainers_merge": str(f.get("why_maintainers_merge") or ""),
+                    "minimal_repro_idea": str(f.get("minimal_repro_idea") or ""),
+                    "severity": f_sev,
+                    "specificity": spec,
+                    "line_num": line_num,
+                }
+                if matched_cluster is not None:
+                    matched_cluster["models"].append(model)
+                    matched_cluster["entries"].append(entry_detail)
+                    matched_cluster["tokens"].update(tokens)
+                    matched_cluster["is_security_vuln"] = matched_cluster["is_security_vuln"] or is_sec
+                    if sev_rank > matched_cluster["sev_rank"]:
+                        matched_cluster["sev_rank"] = sev_rank
+                        matched_cluster["max_severity"] = f_sev
+                    if spec > matched_cluster["specificity"] or (
+                        matched_cluster["line_num"] is None and line_num is not None
+                    ):
+                        matched_cluster["best"] = entry_detail
+                        matched_cluster["specificity"] = max(matched_cluster["specificity"], spec)
+                        if line_num is not None:
+                            matched_cluster["line_num"] = line_num
+                else:
+                    clusters_by_file.setdefault(file_id, []).append({
+                        "file_id": file_id,
+                        "title_key": title_key,
+                        "raw_title_key": raw_title_key,
+                        "tokens": set(tokens),
+                        "category": category,
+                        "is_security_vuln": is_sec,
+                        "sev_rank": sev_rank,
+                        "max_severity": f_sev if f_sev in _SEVERITY_RANK else "none",
+                        "specificity": spec,
+                        "line_num": line_num,
+                        "models": [model],
+                        "entries": [entry_detail],
+                        "best": entry_detail,
+                    })
+
+    ranked_records: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    snippet_cache: dict[str, str] = {}
+
+    for file_id, clusters in clusters_by_file.items():
+        if file_id not in snippet_cache:
+            fp = repo_dir / file_id
+            snippet_cache[file_id] = fp.read_text(encoding="utf-8", errors="replace")[:5000] if fp.is_file() else ""
+        src_snippet = snippet_cache[file_id]
+        total_models = max(1, len(models_per_file.get(file_id, ())))
+
+        for c in clusters:
+            best = c["best"]
+            vote_count = len(c["models"])
+            is_unanimous = total_models >= 2 and vote_count >= total_models
+            if is_unanimous:
+                agreement_score = vote_count * 30 + 25
+            elif vote_count >= 2:
+                agreement_score = vote_count * 30
+            elif total_models == 1:
+                agreement_score = 25
+            else:
+                agreement_score = 15
+
+            sev_score = c["sev_rank"] * 8 + (6 if c["is_security_vuln"] else 0)
+            spec_score = c["specificity"] * 2 + min(3, manifest_priority.get(file_id, 0) // 4)
+            pr_notes, exact_pr_conflict = _matching_open_pr_notes(
+                file_id=file_id, title_tokens=c["tokens"], open_prs=open_prs
+            )
+            priority_score = agreement_score + sev_score + spec_score - (15 if exact_pr_conflict else 0)
+
+            model_list = sorted(dict.fromkeys(c["models"]))
+            extra_notes = ""
+            if len(c["entries"]) > 1:
+                other_hyps = "; ".join(
+                    f"[{e['model']}] {e['hypothesis']}" for e in c["entries"] if e["hypothesis"]
+                )
+                extra_notes = f"\nSupporting model hypotheses: {other_hyps}"
+            pr_warn = f"\nPotential overlapping open PRs (check duplicate): {'; '.join(pr_notes)}" if pr_notes else ""
+
+            dedupe_key = f"{file_id}:{c['raw_title_key']}"
+            sort_key = (
+                -priority_score,
+                -vote_count,
+                -c["sev_rank"],
+                -c["specificity"],
+                "0_scan",
+                dedupe_key,
+            )
+            ranked_records.append((
+                sort_key,
+                {
+                    "slug_title": best["title"],
                     "source": "fanout2_scan",
-                    "is_security_vuln": bool(f.get("is_security_vuln")),
+                    "is_security_vuln": c["is_security_vuln"],
+                    "priority_score": priority_score,
+                    "vote_count": vote_count,
+                    "total_models": total_models,
+                    "models": model_list,
+                    "max_severity": c["max_severity"],
                     "content": (
-                        f"Source: Fanout-2 code scan ({row.get('model')})\n"
-                        f"Title: {title}\nCategory: {f.get('category')}\nLocation: {f.get('file_line')}\n"
-                        f"Hypothesis: {f.get('hypothesis')}\nWhy mergeable: {f.get('why_maintainers_merge')}\n"
-                        f"Repro idea: {f.get('minimal_repro_idea')}\n\n"
+                        f"Source: Fanout-2 code scan ({', '.join(model_list)} | agreement={vote_count}/{total_models} | severity={c['max_severity']})\n"
+                        f"Title: {best['title']}\nCategory: {best['category']}\nLocation: {best['file_line']}\n"
+                        f"Hypothesis: {best['hypothesis']}\nWhy mergeable: {best['why_maintainers_merge']}\n"
+                        f"Repro idea: {best['minimal_repro_idea']}{extra_notes}{pr_warn}\n\n"
                         f"=== FILE EXCERPT ({file_id}) ===\n{src_snippet}"
                     ),
-                })
+                },
+            ))
 
+    seen_issue_nums: set[int] = set()
     for iss in packet.get("open_triaged_issues") or []:
-        num = iss.get("number")
-        title = str(iss.get("title") or "")
-        dedupe_key = f"issue:{num}"
-        if dedupe_key in seen_keys:
+        num = int(iss.get("number") or 0)
+        if num in seen_issue_nums:
             continue
-        seen_keys.add(dedupe_key)
-        items.append({
-            "id": f"ISSUE_{num}_{re.sub(r'[^a-z0-9]+', '_', title.lower())[:24]}",
-            "source": "open_triaged_issue",
-            "is_security_vuln": any("security" in lb.lower() for lb in (iss.get("labels") or [])),
-            "content": (
-                f"Source: Open Triaged Issue #{num} (0 competing open PRs)\n"
-                f"URL: {iss.get('url')}\nLabels: {', '.join(iss.get('labels') or [])}\n"
-                f"Maintainer ack: {iss.get('has_maintainer_ack')}\n"
-                f"Title: {title}\n\nBody:\n{iss.get('body_excerpt') or ''}"
-            ),
-        })
+        seen_issue_nums.add(num)
+        title = str(iss.get("title") or "")
+        labels = [str(lb) for lb in (iss.get("labels") or [])]
+        lower_labels = {lb.lower() for lb in labels}
+        is_sec = any("security" in lb for lb in lower_labels)
+        has_ack = bool(iss.get("has_maintainer_ack"))
+        has_confirmed = bool(lower_labels & {"security", "bug", "confirmed", "triaged", "accepted"})
+        body_excerpt = str(iss.get("body_excerpt") or "").strip()
+        spec = 2 if len(body_excerpt) >= 120 else (1 if len(body_excerpt) >= 20 else 0)
+        priority_score = 70 + (20 if has_ack else 0) + (15 if is_sec else (10 if has_confirmed else 4)) + spec * 3
+        pr_notes, exact_pr_conflict = _matching_open_pr_notes(
+            file_id=None, title_tokens=_finding_tokens(title), open_prs=open_prs
+        )
+        if exact_pr_conflict:
+            priority_score -= 15
+        pr_warn = f"\nPotential overlapping open PRs (check duplicate): {'; '.join(pr_notes)}" if pr_notes else ""
+
+        sort_key = (
+            -priority_score,
+            -1,
+            -(4 if is_sec else 3),
+            -spec,
+            "1_issue",
+            f"issue:{num:08d}",
+        )
+        ranked_records.append((
+            sort_key,
+            {
+                "id": f"ISSUE_{num}_{re.sub(r'[^a-z0-9]+', '_', title.lower())[:24]}",
+                "source": "open_triaged_issue",
+                "is_security_vuln": is_sec,
+                "priority_score": priority_score,
+                "vote_count": 1,
+                "total_models": 1,
+                "models": [],
+                "max_severity": "high" if (is_sec or has_ack) else "medium",
+                "content": (
+                    f"Source: Open Triaged Issue #{num} (0 competing open PRs)\n"
+                    f"URL: {iss.get('url')}\nLabels: {', '.join(labels)}\n"
+                    f"Maintainer ack: {has_ack}\n"
+                    f"Title: {title}{pr_warn}\n\nBody:\n{iss.get('body_excerpt') or ''}"
+                ),
+            },
+        ))
+
+    ranked_records.sort(key=lambda pair: pair[0])
+    if max_candidates > 0:
+        ranked_records = ranked_records[:max_candidates]
+
+    items: list[dict[str, Any]] = []
+    scan_idx = 0
+    for _, rec in ranked_records:
+        if rec["source"] == "fanout2_scan":
+            scan_idx += 1
+            slug = re.sub(r"[^a-z0-9]+", "_", str(rec.pop("slug_title")).lower())[:28]
+            rec_out = {"id": f"SCAN_{scan_idx:02d}_{slug}", **rec}
+        else:
+            rec_out = rec
+        items.append(rec_out)
 
     with out_path.open("w", encoding="utf-8") as fh:
         for it in items:
@@ -1698,6 +2190,15 @@ def format_norm_packet_md(packet: dict[str, Any]) -> str:
     for iss in packet["open_triaged_issues"][:10]:
         lines.append(f"- #{iss['number']}: {iss['title']} ({', '.join(iss['labels']) or 'ack'}) -> {iss['url']}")
 
+    open_prs = packet.get("open_prs") or []
+    lines.extend([
+        "",
+        f"## Open PRs in Flight ({len(open_prs)} — Do Not Duplicate)",
+    ])
+    for opr in open_prs[:12]:
+        files_s = ", ".join((opr.get("files") or [])[:5]) or "unlisted"
+        lines.append(f"- #{opr.get('number')}: {opr.get('title')} (files: `{files_s}`) -> {opr.get('url')}")
+
     uv = packet.get("user_voice") or {}
     lines.extend([
         "",
@@ -1754,7 +2255,7 @@ def run_mine(
         bot_pr_count=pr_batches["bot_pr_count"],
     )
     release_info = mine_release_diffs(owner_repo, effective_repo_dir, tag_limit=tag_limit, runner=runner)
-    open_issues = mine_open_triaged_issues(owner, repo, issue_limit=issue_limit, runner=runner)
+    open_prs, open_issues = mine_open_activity(owner, repo, issue_limit=issue_limit, runner=runner)
     user_voice = mine_user_voice(user_override=user, runner=runner)
 
     if policy["ai_policy"] == "HARD_AI_BAN":
@@ -1815,6 +2316,7 @@ def run_mine(
             }
             for p in pr_batches["recent_merged"]
         ],
+        "open_prs": open_prs,
         "open_triaged_issues": open_issues,
         "user_voice": user_voice,
         "fanout_inputs": {**fanout_pr, **fanout_scan},
@@ -1850,6 +2352,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_ext = sub.add_parser("extract-candidates", help="Compile Fanout-2 findings + zero-PR issues into fanout3_candidates.jsonl.")
     sp_ext.add_argument("workdir")
+    sp_ext.add_argument(
+        "--max-disprove-candidates",
+        type=int,
+        default=60,
+        help="Cap pre-ranked candidates sent to Fanout 3 (default: 60; 0 disables cap).",
+    )
 
     sp_rank = sub.add_parser("rank-candidates", help="Distill Fanout-3 disproved results into candidates_ranked.{json,md}.")
     sp_rank.add_argument("workdir")
@@ -1861,6 +2369,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp_plan.add_argument("--dry-run", action="store_true")
     sp_plan.add_argument("--allow-local", action="store_true")
     sp_plan.add_argument("--gpu-busy", action="store_true")
+    sp_plan.add_argument("--env-file", default=None, help="Optional .env file checked before fallback .env paths.")
+    sp_plan.add_argument(
+        "--max-disprove-candidates",
+        type=int,
+        default=60,
+        help="Max pre-ranked candidates passed to Fanout 3 (default: 60; 0 disables cap).",
+    )
     sp_plan.add_argument("--execute", action="store_true", help="Run the 3 chained fanout stages + post hooks sequentially.")
     return p
 
@@ -1905,7 +2420,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "extract-candidates":
-        p = extract_candidates_for_fanout3(Path(args.workdir).expanduser().resolve())
+        p = extract_candidates_for_fanout3(
+            Path(args.workdir).expanduser().resolve(),
+            max_candidates=args.max_disprove_candidates,
+        )
         print(str(p))
         return 0
 
@@ -1916,34 +2434,43 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "fanout-plan":
         wd = Path(args.workdir).expanduser().resolve()
+        env_file = Path(args.env_file) if args.env_file else None
+        if not args.execute:
+            try:
+                plan = build_fanout_plan(
+                    wd,
+                    panel=args.panel,
+                    budget_usd=args.budget_usd,
+                    allow_local=bool(args.allow_local),
+                    gpu_busy=True if args.gpu_busy else None,
+                    dry_run=bool(args.dry_run),
+                    env_file=env_file,
+                    max_disprove_candidates=args.max_disprove_candidates,
+                )
+            except ValueError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 2
+            print(json.dumps(plan, indent=2))
+            return 0
+
         try:
-            plan = build_fanout_plan(
+            res, rc = execute_fanout_plan(
                 wd,
                 panel=args.panel,
                 budget_usd=args.budget_usd,
                 allow_local=bool(args.allow_local),
                 gpu_busy=True if args.gpu_busy else None,
                 dry_run=bool(args.dry_run),
+                env_file=env_file,
+                max_disprove_candidates=args.max_disprove_candidates,
             )
         except ValueError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
-
-        if not args.execute:
-            print(json.dumps(plan, indent=2))
-            return 0
-
-        for st in plan["stages"]:
-            rc, out, err = _default_run(st["cmd"], wd)
-            if rc != 0:
-                print(f"ERROR in {st['stage']}: {(err or out)[:600]}", file=sys.stderr)
-                return rc
-            if not args.dry_run:
-                rc2, out2, err2 = _default_run(st["post_hook"], wd)
-                if rc2 != 0:
-                    print(f"ERROR in post_hook for {st['stage']}: {(err2 or out2)[:600]}", file=sys.stderr)
-                    return rc2
-        print(json.dumps({"ok": True, "workdir": str(wd), "panel": plan["panel"]}, indent=2))
+        if rc != 0:
+            print(res.get("error") or f"ERROR in fanout-plan (exit={rc})", file=sys.stderr)
+            return rc
+        print(json.dumps(res, indent=2))
         return 0
 
     return 2

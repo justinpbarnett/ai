@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
+import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -598,4 +601,634 @@ def test_prepush_guard_and_ranked_security_union_enforcement(tmp_path: Path) -> 
     (wd / "contrib_receipt.json").write_text(json.dumps(ok_rec, indent=2), encoding="utf-8")
     p2 = subprocess.run([str(hook)], capture_output=True, text=True, check=False)
     assert p2.returncode == 0
+
+
+def test_graphql_batches_adaptive_backoff_on_502_and_truncated_json() -> None:
+    seen_firsts: list[int] = []
+
+    def flaky_runner(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
+        q = cmd[-1]
+        m = re.search(r"pullRequests\([^)]*first:\s*(\d+)", q)
+        first_n = int(m.group(1)) if m else 0
+        seen_firsts.append(first_n)
+        if "pullRequests(states: [MERGED]" in q:
+            if first_n >= 25:
+                return 1, "", "gh: HTTP 502"
+            if first_n >= 15:
+                return 0, '{"data": {"repository": ', ""
+            if 'after: "CUR1"' in q:
+                return 0, json.dumps({
+                    "data": {
+                        "repository": {
+                            "pullRequests": {
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                "nodes": [{
+                                    "number": 43,
+                                    "title": "fix: page two",
+                                    "url": "https://github.com/acme/widget/pull/43",
+                                    "body": "",
+                                    "createdAt": "2026-12-01T00:00:00Z",
+                                    "closedAt": "2026-12-02T00:00:00Z",
+                                    "mergedAt": "2026-12-02T00:00:00Z",
+                                    "isCrossRepository": True,
+                                    "authorAssociation": "CONTRIBUTOR",
+                                    "author": {"__typename": "User", "login": "bob"},
+                                    "changedFiles": 1,
+                                    "additions": 2,
+                                    "deletions": 1,
+                                    "labels": {"nodes": []},
+                                    "closingIssuesReferences": {"nodes": []},
+                                    "files": {"nodes": [{"path": "src/b.ts"}]},
+                                    "commits": {"nodes": []},
+                                    "comments": {"nodes": []},
+                                    "reviews": {"nodes": []},
+                                }],
+                            }
+                        }
+                    }
+                }), ""
+            return 0, json.dumps({
+                "data": {
+                    "repository": {
+                        "pullRequests": {
+                            "pageInfo": {"hasNextPage": True, "endCursor": "CUR1"},
+                            "nodes": [{
+                                "number": 42,
+                                "title": "fix: edge case",
+                                "url": "https://github.com/acme/widget/pull/42",
+                                "body": "",
+                                "createdAt": "2026-12-01T00:00:00Z",
+                                "closedAt": "2026-12-02T00:00:00Z",
+                                "mergedAt": "2026-12-02T00:00:00Z",
+                                "isCrossRepository": True,
+                                "authorAssociation": "CONTRIBUTOR",
+                                "author": {"__typename": "User", "login": "alice"},
+                                "changedFiles": 1,
+                                "additions": 3,
+                                "deletions": 1,
+                                "labels": {"nodes": []},
+                                "closingIssuesReferences": {"nodes": []},
+                                "files": {"nodes": [{"path": "src/a.ts"}]},
+                                "commits": {"nodes": []},
+                                "comments": {"nodes": []},
+                                "reviews": {"nodes": []},
+                            }],
+                        }
+                    }
+                }
+            }), ""
+        if "pullRequests(states: [CLOSED]" in q:
+            return 0, json.dumps({"data": {"repository": {"pullRequests": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}}}), ""
+        if "openPRs:" in q:
+            if first_n >= 40:
+                return 0, json.dumps({"data": {"repository": None}, "errors": [{"message": "timeout"}]}), ""
+            return 0, json.dumps({
+                "data": {
+                    "repository": {
+                        "openPRs": {"nodes": []},
+                        "issues": {
+                            "nodes": [{
+                                "number": 9,
+                                "title": "Bug in parser",
+                                "url": "https://github.com/acme/widget/issues/9",
+                                "body": "",
+                                "createdAt": "2026-12-01T00:00:00Z",
+                                "updatedAt": "2026-12-01T00:00:00Z",
+                                "author": {"login": "u"},
+                                "labels": {"nodes": [{"name": "bug"}]},
+                                "comments": {"nodes": []},
+                                "timelineItems": {"nodes": []},
+                            }]
+                        },
+                    }
+                }
+            }), ""
+        raise AssertionError(f"unexpected cmd: {cmd}")
+
+    res = mine.fetch_pr_batches("acme", "widget", runner=flaky_runner)
+    assert [p["number"] for p in res["external_merged"]] == [43, 42] or sorted(
+        p["number"] for p in res["external_merged"]
+    ) == [42, 43]
+    # Page 1 backed off 25 -> 15 -> 10, and page 2 stayed sticky at 10 (never jumped back to 25)!
+    assert seen_firsts[:4] == [25, 15, 10, 10]
+    issues = mine.mine_open_triaged_issues("acme", "widget", runner=flaky_runner)
+    assert [i["number"] for i in issues] == [9]
+
+
+def test_no_raw_unguarded_graphql_calls_in_scripts() -> None:
+    """Bug-class guard: all gh GraphQL calls must route through _run_graphql_json with bounded page size."""
+    for py_path in sorted(_SCRIPTS_DIR.glob("*.py")):
+        src = py_path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(py_path))
+        parent_map: dict[int, ast.AST] = {}
+        for parent in ast.walk(tree):
+            for child in ast.iter_child_nodes(parent):
+                parent_map[id(child)] = parent
+
+        def _enclosing_func(n: ast.AST) -> str:
+            cur: ast.AST | None = n
+            while cur is not None:
+                if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    return cur.name
+                cur = parent_map.get(id(cur))
+            return "<module>"
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and node.value == "graphql":
+                fn_name = _enclosing_func(node)
+                assert fn_name == "_run_graphql_json", (
+                    f"{py_path.name}:{node.lineno} references 'graphql' outside _run_graphql_json (in {fn_name})"
+                )
+
+        # Prevent hardcoded oversized GraphQL connection page sizes (first: >= 40 on pullRequests/issues)
+        for m in re.finditer(r"(?:pullRequests|issues)\([^)]*first:\s*(\d+)", src):
+            assert int(m.group(1)) < 40, (
+                f"{py_path.name} hardcodes oversized GraphQL first:{m.group(1)}; use _fetch_graphql_with_backoff"
+            )
+
+
+def test_load_contrib_env_precedence_and_non_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    wd = tmp_path / "oss" / "coder"
+    workshop = home / "dev" / "workshop"
+    wd.mkdir(parents=True)
+    workshop.mkdir(parents=True)
+
+    cli_env = tmp_path / "cli.env"
+    contrib_env = tmp_path / "contrib.env"
+
+    cli_env.write_text(
+        'export OPENROUTER_API_KEY="cli-or-key"\n'
+        "CLI_ONLY_KEY='from-cli'\n"
+        "EMPTY_KEY=\n",
+        encoding="utf-8",
+    )
+    contrib_env.write_text(
+        "CLI_ONLY_KEY=should-lose\n"
+        "CONTRIB_KEY=from-contrib # inline comment\n",
+        encoding="utf-8",
+    )
+    (wd / ".env").write_text(
+        "CONTRIB_KEY=should-lose\n"
+        "WORKDIR_KEY=from-workdir\n",
+        encoding="utf-8",
+    )
+    (workshop / ".env").write_text(
+        "WORKDIR_KEY=should-lose\n"
+        "DEEPSEEK_API_KEY=ds-from-workshop\n",
+        encoding="utf-8",
+    )
+    (home / ".env").write_text(
+        "DEEPSEEK_API_KEY=ds-should-lose\n"
+        "EMPTY_KEY=filled-by-home\n"
+        "HOME_ONLY_KEY=from-home\n"
+        "123INVALID=ignored\n",
+        encoding="utf-8",
+    )
+
+    env: dict[str, str] = {
+        "OPENROUTER_API_KEY": "already-in-process-env",
+        "CONTRIB_ENV_FILE": str(contrib_env),
+    }
+    loaded = mine.load_contrib_env(wd, env_file=cli_env, env=env, home_dir=home)
+    assert len(loaded) == 5
+    # Existing process env MUST NEVER be overridden
+    assert env["OPENROUTER_API_KEY"] == "already-in-process-env"
+    # Strict precedence: --env-file > $CONTRIB_ENV_FILE > workdir/.env > workshop/.env > home/.env
+    assert env["CLI_ONLY_KEY"] == "from-cli"
+    assert env["CONTRIB_KEY"] == "from-contrib"
+    assert env["WORKDIR_KEY"] == "from-workdir"
+    assert env["DEEPSEEK_API_KEY"] == "ds-from-workshop"
+    assert env["HOME_ONLY_KEY"] == "from-home"
+    assert env["EMPTY_KEY"] == "filled-by-home"
+    assert "123INVALID" not in env
+
+
+def test_fanout_plan_execute_loads_fallback_env_without_secret_leakage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home = tmp_path / "home"
+    workshop = home / "dev" / "workshop"
+    wd = tmp_path / "oss" / "flyctl"
+    workshop.mkdir(parents=True)
+    wd.mkdir(parents=True)
+
+    or_secret = "sk-or-v1-testsecret987654321"
+    ds_secret = "sk-ds-testsecret123456789"
+    (workshop / ".env").write_text(
+        f"OPENROUTER_API_KEY={or_secret}\n"
+        f"DEEPSEEK_API_KEY={ds_secret}\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+
+    seen_keys: list[tuple[str | None, str | None]] = []
+
+    def fake_run(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
+        seen_keys.append((os.environ.get("OPENROUTER_API_KEY"), os.environ.get("DEEPSEEK_API_KEY")))
+        return 0, "ok", ""
+
+    monkeypatch.setattr(mine, "_default_run", fake_run)
+    rc = mine.main(["fanout-plan", str(wd), "--execute", "--dry-run"])
+    assert rc == 0
+    assert seen_keys and all(pair == (or_secret, ds_secret) for pair in seen_keys)
+
+    cap = capsys.readouterr()
+    assert or_secret not in cap.out and or_secret not in cap.err
+    assert ds_secret not in cap.out and ds_secret not in cap.err
+    parsed = json.loads(cap.out)
+    assert parsed["ok"] is True
+
+    # Failing stage stderr containing a secret must be redacted cleanly
+    def failing_leaky_run(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
+        return 1, "", f"request failed using OPENROUTER_API_KEY={or_secret}"
+
+    monkeypatch.setattr(mine, "_default_run", failing_leaky_run)
+    rc_fail = mine.main(["fanout-plan", str(wd), "--execute", "--dry-run"])
+    assert rc_fail == 1
+    cap_fail = capsys.readouterr()
+    assert or_secret not in cap_fail.out and or_secret not in cap_fail.err
+    assert "[REDACTED]" in cap_fail.err
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "api.internal",
+        "box.tail1234.ts.net",
+        "git.corp",
+        "nas.lan",
+        "https://svc.internal:8080",
+        "http://db.prod.corp/v1/users",
+        "ssh://alice@devbox.tail1234.ts.net:22",
+        "Svc.Internal:8080",
+        "See codes.Internal and api.internal together",
+    ],
+)
+def test_opsec_internal_host_catches_real_hosts(sample: str) -> None:
+    hits = gate.scan_opsec_leaks(sample)
+    assert any(h["kind"] == "TAILSCALE_OR_INTERNAL_HOST" for h in hits), (
+        f"Expected TAILSCALE_OR_INTERNAL_HOST hit for {sample!r}, got {hits}"
+    )
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "codes.Internal",
+        "grpc/codes.Internal",
+        'return status.Error(codes.Internal, "internal failure")',
+        "http.StatusInternalServerError",
+        "Error.Internal",
+        "Status.INTERNAL",
+        "Foo.Corp",
+        "Bar.Lan",
+        "my_var.internal",
+        "pkg/server.internal.go",
+        "Foo.bar.internal",
+    ],
+)
+def test_opsec_internal_host_allows_code_symbols_and_filenames(sample: str) -> None:
+    hits = gate.scan_opsec_leaks(sample)
+    assert not any(h["kind"] == "TAILSCALE_OR_INTERNAL_HOST" for h in hits), (
+        f"False positive TAILSCALE_OR_INTERNAL_HOST for {sample!r}: {hits}"
+    )
+
+
+def test_opsec_internal_host_pattern_has_no_global_ignorecase() -> None:
+    """Bug-class guard: prevent re-enabling global re.IGNORECASE on TAILSCALE_OR_INTERNAL_HOST."""
+    pat = dict(gate.OPSEC_SECRET_PATTERNS)["TAILSCALE_OR_INTERNAL_HOST"]
+    assert not (pat.flags & re.IGNORECASE)
+
+
+def test_extract_candidates_preranks_by_votes_severity_specificity_and_caps(tmp_path: Path) -> None:
+    wd = tmp_path / "work"
+    repo_dir = wd / "repo"
+    (wd / "fanout").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "pkg").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "pkg" / "z_late.go").write_text("package pkg\nfunc checkToken() {}\n", encoding="utf-8")
+    (repo_dir / "pkg" / "m_mid.go").write_text("package pkg\nfunc parse() {}\n", encoding="utf-8")
+
+    (wd / "norm_packet.json").write_text(json.dumps({
+        "repo": {"name_with_owner": "acme/widget"},
+        "workspace": {"workdir": str(wd), "repo_dir": str(repo_dir)},
+        "open_prs": [],
+        "open_triaged_issues": [
+            {
+                "number": 101,
+                "title": "Crash on empty config reload",
+                "url": "https://github.com/acme/widget/issues/101",
+                "labels": ["bug", "confirmed"],
+                "has_maintainer_ack": True,
+                "body_excerpt": "Repro steps: start server with empty config file and send SIGHUP; panics immediately in loader.",
+            },
+            {
+                "number": 102,
+                "title": "Security bypass in JWT parser",
+                "url": "https://github.com/acme/widget/issues/102",
+                "labels": ["security", "bug"],
+                "has_maintainer_ack": True,
+                "body_excerpt": "Detailed PoC demonstrating token signature bypass when alg=none is accepted.",
+            },
+        ],
+    }), encoding="utf-8")
+
+    # 150 alphabetical 1/3 low-severity findings (a_001.go .. a_150.go) + 2/3 high hit + 3/3 unanimous critical security hit at z_late.go
+    results: list[dict[str, Any]] = []
+    for i in range(1, 151):
+        fid = f"pkg/a_{i:03d}.go"
+        results.append({
+            "item_id": fid,
+            "model": "deepseek",
+            "parsed": {
+                "has_opportunity": True,
+                "max_severity": "low",
+                "findings": [{
+                    "title": f"Minor style check {i}",
+                    "category": "error_handling",
+                    "file_line": fid,
+                    "is_security_vuln": False,
+                    "hypothesis": "small check",
+                    "why_maintainers_merge": "cleanup",
+                    "minimal_repro_idea": "n/a",
+                }],
+            },
+        })
+        results.append({"item_id": fid, "model": "openai/gpt", "parsed": {"has_opportunity": False, "max_severity": "none", "findings": []}})
+        results.append({"item_id": fid, "model": "google/gem", "parsed": {"has_opportunity": False, "max_severity": "none", "findings": []}})
+
+    # 2/3 high hit in m_mid.go
+    for m_name, ttl in (("deepseek", "Nil deref in parseHeader"), ("openai/gpt", "Nil pointer dereference in parseHeader")):
+        results.append({
+            "item_id": "pkg/m_mid.go",
+            "model": m_name,
+            "parsed": {
+                "has_opportunity": True,
+                "max_severity": "high",
+                "findings": [{
+                    "title": ttl,
+                    "category": "bug",
+                    "file_line": "pkg/m_mid.go:40",
+                    "is_security_vuln": False,
+                    "hypothesis": "parseHeader dereferences nil header map on malformed request",
+                    "why_maintainers_merge": "Prevents server panic on malformed input",
+                    "minimal_repro_idea": "go test ./pkg -run TestParseHeaderNil",
+                }],
+            },
+        })
+    results.append({"item_id": "pkg/m_mid.go", "model": "google/gem", "parsed": {"has_opportunity": False, "max_severity": "none", "findings": []}})
+
+    # 3/3 unanimous critical security hit at end of alphabet (z_late.go)
+    for m_name, ttl, ln in (
+        ("deepseek", "Auth bypass in checkToken", "pkg/z_late.go:88"),
+        ("openai/gpt", "Authentication bypass in checkToken", "pkg/z_late.go:88"),
+        ("google/gem", "checkToken allows auth bypass", "pkg/z_late.go:90"),
+    ):
+        results.append({
+            "item_id": "pkg/z_late.go",
+            "model": m_name,
+            "parsed": {
+                "has_opportunity": True,
+                "max_severity": "critical",
+                "findings": [{
+                    "title": ttl,
+                    "category": "security_vuln",
+                    "file_line": ln,
+                    "is_security_vuln": True,
+                    "hypothesis": "checkToken accepts empty signature bytes without returning an error",
+                    "why_maintainers_merge": "Critical authentication boundary fix",
+                    "minimal_repro_idea": "curl -H 'Authorization: Bearer x.' http://localhost:8080/admin",
+                }],
+            },
+        })
+
+    (wd / "fanout" / "fanout2_scan.json").write_text(json.dumps({"results": results}), encoding="utf-8")
+
+    # Default cap=60
+    out_path = mine.extract_candidates_for_fanout3(wd)
+    first_pass_bytes = out_path.read_bytes()
+    rows = [json.loads(ln) for ln in out_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(rows) == 60
+    assert rows[0]["is_security_vuln"] is True
+    assert rows[0]["vote_count"] == 3 and rows[0]["total_models"] == 3
+    assert set(rows[0]["models"]) == {"deepseek", "google/gem", "openai/gpt"}
+    assert "z_late.go" in rows[0]["content"]
+    # Both triaged issues and the 2/3 hit must rank inside top 5 (not truncated behind a_001..a_150)
+    top5_ids = [r["id"] for r in rows[:5]]
+    assert any(cid.startswith("ISSUE_102_") for cid in top5_ids)
+    assert any(cid.startswith("ISSUE_101_") for cid in top5_ids)
+    assert any("parseheader" in cid for cid in top5_ids)
+
+    # Deterministic repeatability
+    mine.extract_candidates_for_fanout3(wd)
+    assert out_path.read_bytes() == first_pass_bytes
+
+    # CLI configurable cap --max-disprove-candidates
+    assert mine.main(["extract-candidates", str(wd), "--max-disprove-candidates", "12"]) == 0
+    capped_rows = [json.loads(ln) for ln in out_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(capped_rows) == 12
+
+    # Plan embeds --max-disprove-candidates in stage 2 post_hook
+    plan = mine.build_fanout_plan(wd, max_disprove_candidates=25)
+    assert ["--max-disprove-candidates", "25"] == plan["stages"][1]["post_hook"][-2:]
+
+
+def test_open_prs_mined_into_context_and_gate_catches_overlap(tmp_path: Path) -> None:
+    wd = tmp_path / "work"
+    repo_dir = wd / "repo"
+    _init_git_repo(repo_dir, remote_url="https://github.com/acme/widget.git")
+    subprocess.run(["git", "-C", str(repo_dir), "checkout", "-b", "fix/auth-token"], check=True, capture_output=True)
+
+    def mock_runner(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
+        if cmd[:3] == ["gh", "repo", "view"]:
+            return 0, json.dumps({
+                "nameWithOwner": "acme/widget",
+                "isPrivate": False,
+                "isArchived": False,
+                "defaultBranchRef": {"name": "main"},
+                "url": "https://github.com/acme/widget",
+                "licenseInfo": {"spdxId": "Apache-2.0"},
+                "hasDiscussionsEnabled": False,
+                "securityPolicyUrl": "",
+            }), ""
+        if cmd[:3] == ["gh", "api", "graphql"]:
+            q = cmd[-1]
+            if "pullRequests(states: [MERGED]" in q:
+                return 0, json.dumps({
+                    "data": {
+                        "repository": {
+                            "pullRequests": {
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                "nodes": [{
+                                    "number": 50,
+                                    "title": "fix(pkg): previous external fix",
+                                    "url": "https://github.com/acme/widget/pull/50",
+                                    "body": "",
+                                    "createdAt": "2026-12-01T00:00:00Z",
+                                    "closedAt": "2026-12-02T00:00:00Z",
+                                    "mergedAt": "2026-12-02T00:00:00Z",
+                                    "isCrossRepository": True,
+                                    "authorAssociation": "CONTRIBUTOR",
+                                    "author": {"__typename": "User", "login": "alice"},
+                                    "changedFiles": 2,
+                                    "additions": 10,
+                                    "deletions": 2,
+                                    "labels": {"nodes": []},
+                                    "closingIssuesReferences": {"nodes": []},
+                                    "files": {"nodes": [{"path": "pkg/handler.go"}, {"path": "pkg/handler_test.go"}]},
+                                    "commits": {"nodes": [{"commit": {"messageHeadline": "fix(pkg): previous external fix", "message": "fix"}}]},
+                                    "comments": {"nodes": []},
+                                    "reviews": {"nodes": []},
+                                }],
+                            }
+                        }
+                    }
+                }), ""
+            if "pullRequests(states: [CLOSED]" in q:
+                return 0, json.dumps({"data": {"repository": {"pullRequests": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}}}), ""
+            if "openPRs:" in q:
+                return 0, json.dumps({
+                    "data": {
+                        "repository": {
+                            "openPRs": {
+                                "nodes": [{
+                                    "number": 88,
+                                    "title": "fix(handler): guard nil token in Handle",
+                                    "url": "https://github.com/acme/widget/pull/88",
+                                    "body": "Fixes #12",
+                                    "updatedAt": "2026-12-09T00:00:00Z",
+                                    "isDraft": False,
+                                    "author": {"login": "carol"},
+                                    "labels": {"nodes": [{"name": "bug"}]},
+                                    "files": {"nodes": [{"path": "pkg/handler.go"}, {"path": "pkg/handler_test.go"}]},
+                                    "closingIssuesReferences": {"nodes": [{"number": 12}]},
+                                }]
+                            },
+                            "issues": {"nodes": []},
+                        }
+                    }
+                }), ""
+        if cmd[:3] == ["gh", "release", "list"]:
+            return 0, "[]", ""
+        if cmd[:3] == ["gh", "pr", "diff"]:
+            return 0, "", ""
+        if cmd[:3] == ["gh", "api", "user"]:
+            return 0, "justinpbarnett", ""
+        if cmd[:3] == ["gh", "search", "prs"]:
+            return 0, "[]", ""
+        return mine._default_run(cmd, cwd)
+
+    packet, code = mine.run_mine("acme/widget", workdir=wd, runner=mock_runner)
+    assert code == 0
+    assert len(packet["open_prs"]) == 1
+    assert packet["open_prs"][0]["number"] == 88
+    assert "pkg/handler.go" in packet["open_prs"][0]["files"]
+
+    profile_txt = (wd / "acceptance_profile.md").read_text(encoding="utf-8")
+    assert "## DO_NOT_DUPLICATE_OPEN_PRS" in profile_txt
+    assert "PR #88: fix(handler): guard nil token in Handle" in profile_txt
+    assert "pkg/handler.go" in profile_txt
+
+    # Gate blocks conflicting file+topic overlap unless --dedupe-checked
+    draft = wd / "draft.md"
+    draft.write_text("# fix(pkg): guard nil token in Handle\n\nPrevents panic on nil token.\n", encoding="utf-8")
+    diff = wd / "fix.diff"
+    diff.write_text(
+        "--- a/pkg/handler.go\n+++ b/pkg/handler.go\n@@ -1 +1 @@\n+if tok == nil { return nil }\n"
+        "--- a/pkg/handler_test.go\n+++ b/pkg/handler_test.go\n@@ -1 +1 @@\n+func TestHandle(t *testing.T) {}\n",
+        encoding="utf-8",
+    )
+    red = wd / "red.log"
+    red.write_text("FAIL TestHandle panic\n", encoding="utf-8")
+    green = wd / "green.log"
+    green.write_text("PASS TestHandle ok\n", encoding="utf-8")
+
+    blocked = gate.evaluate_gate(
+        workdir=wd,
+        candidate_slug="nil-token-handle",
+        submission_path="DIRECT_PR",
+        draft_file=draft,
+        diff_file=diff,
+        red_log=red,
+        green_log=green,
+        ci_cmds=["go test ./..."],
+        shell_fn=lambda cmd, cwd: (0, "ok", ""),
+    )
+    assert blocked["verified"] is False
+    assert blocked["checks"]["open_pr_dedupe_ok"] is False
+    assert blocked["checks"]["overlapping_open_prs"][0]["number"] == 88
+    assert blocked["checks"]["overlapping_open_prs"][0]["collision_level"] == "conflict"
+    assert any("OPEN_PR_OVERLAP" in e for e in blocked["errors"])
+
+    # --dedupe-checked unblocks while preserving overlapping_open_prs audit record
+    unblocked = gate.evaluate_gate(
+        workdir=wd,
+        candidate_slug="nil-token-handle",
+        submission_path="DIRECT_PR",
+        draft_file=draft,
+        diff_file=diff,
+        red_log=red,
+        green_log=green,
+        ci_cmds=["go test ./..."],
+        dedupe_checked="distinct edge case verified",
+        shell_fn=lambda cmd, cwd: (0, "ok", ""),
+    )
+    assert unblocked["verified"] is True, unblocked["errors"]
+    assert unblocked["checks"]["open_pr_dedupe_ok"] is True
+    assert unblocked["checks"]["overlapping_open_prs"][0]["number"] == 88
+
+    # Completely unrelated file & topic passes with zero overlap
+    unrelated_draft = wd / "unrelated_draft.md"
+    unrelated_draft.write_text("# fix(cold): initialize cold worker cache\n\nInitializes cache cleanly.\n", encoding="utf-8")
+    unrelated_diff = wd / "unrelated.diff"
+    unrelated_diff.write_text(
+        "--- a/pkg/cold.go\n+++ b/pkg/cold.go\n@@ -1 +1 @@\n+var cache = map[string]string{}\n"
+        "--- a/pkg/cold_test.go\n+++ b/pkg/cold_test.go\n@@ -1 +1 @@\n+func TestCold(t *testing.T) {}\n",
+        encoding="utf-8",
+    )
+    clean = gate.evaluate_gate(
+        workdir=wd,
+        candidate_slug="cold-cache-init",
+        submission_path="DIRECT_PR",
+        draft_file=unrelated_draft,
+        diff_file=unrelated_diff,
+        red_log=red,
+        green_log=green,
+        ci_cmds=["go test ./..."],
+        shell_fn=lambda cmd, cwd: (0, "ok", ""),
+    )
+    assert clean["verified"] is True, clean["errors"]
+    assert clean["checks"]["overlapping_open_prs"] == []
+
+    # Same file but unrelated topic -> surfaced as informational file_overlap without hard-blocking
+    same_file_draft = wd / "same_file_draft.md"
+    same_file_draft.write_text("# feat(metrics): emit latency histogram\n\nAdds prometheus counter.\n", encoding="utf-8")
+    same_file_diff = wd / "same_file.diff"
+    same_file_diff.write_text(
+        "--- a/pkg/handler.go\n+++ b/pkg/handler.go\n@@ -1 +1 @@\n+metrics.Observe(dur)\n"
+        "--- a/pkg/handler_test.go\n+++ b/pkg/handler_test.go\n@@ -1 +1 @@\n+func TestMetrics(t *testing.T) {}\n",
+        encoding="utf-8",
+    )
+    info_only = gate.evaluate_gate(
+        workdir=wd,
+        candidate_slug="metrics-histogram",
+        submission_path="DIRECT_PR",
+        draft_file=same_file_draft,
+        diff_file=same_file_diff,
+        red_log=red,
+        green_log=green,
+        ci_cmds=["go test ./..."],
+        shell_fn=lambda cmd, cwd: (0, "ok", ""),
+    )
+    assert info_only["verified"] is True, info_only["errors"]
+    assert info_only["checks"]["overlapping_open_prs"][0]["collision_level"] == "file_overlap"
+    assert "pkg/handler.go" in info_only["checks"]["overlapping_open_prs"][0]["shared_files"]
+
+
+
 

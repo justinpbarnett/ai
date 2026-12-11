@@ -276,11 +276,23 @@ def test_pr_primitive_from_mocked_github_and_validate(
     assert [t["label"] for t in spec["tabs"]] == ["PR", "Diff", "Act"]
     assert spec["badge"]["text"] == "OPEN"
 
+    pr_tab = spec["tabs"][0]["body"]
+    assert pr_tab[0]["type"] == "row"
+    assert [k["label"] for k in pr_tab[0]["children"]] == ["Files", "Additions", "Deletions", "Checks"]
+    assert pr_tab[1]["type"] == "card" and pr_tab[1]["title"] == "Summary"
+    assert pr_tab[2]["type"] == "table" and pr_tab[2]["id"] == "files"
+    assert pr_tab[2]["title"] == "Changed Files (2)"
+    assert pr_tab[3]["type"] == "card" and pr_tab[3]["title"] == "CI Checks (2)"
+    assert all(n["type"] != "row" for n in pr_tab[1:])
+
     diff_tab = spec["tabs"][1]["body"]
     assert diff_tab[0]["type"] == "diff_files"
     assert [f["path"] for f in diff_tab[0]["files"]] == ["cmd/remove.go", "cmd/remove_test.go"]
 
-    act_buttons = [n["label"] for n in spec["tabs"][2]["body"][-1]["children"]]
+    act_tab = spec["tabs"][2]["body"]
+    assert act_tab[0]["type"] == "card" and act_tab[0]["title"] == "Decision Target"
+    assert act_tab[1]["type"] == "card" and act_tab[1]["title"] == "Checks & Focus"
+    act_buttons = [n["label"] for n in act_tab[-1]["children"]]
     assert "Approve -> Chief" in act_buttons
     assert "Request Changes -> Chief" in act_buttons
     assert "Open in Browser" in act_buttons
@@ -377,7 +389,15 @@ def test_approve_fleet_decide_audit_primitives_and_open_update(
     assert canvas_mod.main(["approve", "--input", str(approve_in)]) == 0
     approve_spec = _assert_spec_validates_cleanly(capsys.readouterr().out)
     assert approve_spec["badge"]["text"] == "APPROVE"
-    assert len(approve_spec["tabs"][0]["body"][1]["children"][0]["children"][0]["rows"]) == 2
+    approve_body = approve_spec["tabs"][0]["body"]
+    assert approve_body[1]["type"] == "table"
+    assert len(approve_body[1]["rows"]) == 2
+    assert approve_body[2]["type"] == "card" and approve_body[2]["title"] == "Selected Preview"
+    assert approve_body[3]["type"] == "card" and approve_body[3]["title"] == "Approve / Skip Toggles"
+    assert all(
+        n["type"] != "row" or all(c["type"] in {"kpi", "button"} for c in n["children"])
+        for n in approve_body
+    )
 
     # Test --update on approve writes atomically to default_spec_path
     assert canvas_mod.main(["approve", "--input", str(approve_in), "--update", "--name", "batch"]) == 0
@@ -442,6 +462,12 @@ def test_approve_fleet_decide_audit_primitives_and_open_update(
     fleet_spec = _assert_spec_validates_cleanly(capsys.readouterr().out)
     assert fleet_spec["badge"]["text"] == "1 ALERT"
     assert [t["label"] for t in fleet_spec["tabs"]] == ["Panes", "Inbox"]
+    assert fleet_spec["tabs"][0]["body"][1]["type"] == "table"
+    assert fleet_spec["tabs"][0]["body"][2]["type"] == "card"
+    assert all(
+        n["type"] != "row" or all(c["type"] in {"kpi", "button"} for c in n["children"])
+        for n in fleet_spec["tabs"][0]["body"]
+    )
     assert len(fleet_cmds) == 2
 
     # 3. decide
@@ -467,6 +493,13 @@ def test_approve_fleet_decide_audit_primitives_and_open_update(
     decide_spec = _assert_spec_validates_cleanly(capsys.readouterr().out)
     assert decide_spec["badge"]["text"] == "DECIDE"
     assert any(n.get("type") == "kpi" and "calc" in n for n in decide_spec["body"][1]["children"])
+    assert decide_spec["body"][2]["type"] == "column"
+    assert decide_spec["body"][3]["type"] == "table"
+    assert decide_spec["body"][4]["type"] == "card" and decide_spec["body"][4]["title"] == "Parameters"
+    assert all(
+        n["type"] != "row" or all(c["type"] in {"kpi", "button"} for c in n["children"])
+        for n in decide_spec["body"]
+    )
 
     # 4. audit (severity sorting + proof tab + 3 chief callbacks)
     audit_in = tmp_path / "audit.json"
@@ -486,9 +519,15 @@ def test_approve_fleet_decide_audit_primitives_and_open_update(
     assert canvas_mod.main(["audit", "--input", str(audit_in)]) == 0
     audit_spec = _assert_spec_validates_cleanly(capsys.readouterr().out)
     assert audit_spec["badge"]["text"] == "AUDIT"
-    findings_table = audit_spec["tabs"][0]["body"][1]["children"][0]["children"][0]
+    findings_table = audit_spec["tabs"][0]["body"][1]
+    assert findings_table["type"] == "table"
     assert [r["id"] for r in findings_table["rows"]] == ["F-CRIT", "F-HIGH", "F-LOW"]
     assert findings_table["rows"][0]["loc"] == "auth.py:44"
+    assert audit_spec["tabs"][0]["body"][2]["type"] == "card"
+    assert all(
+        n["type"] != "row" or all(c["type"] in {"kpi", "button"} for c in n["children"])
+        for n in audit_spec["tabs"][0]["body"]
+    )
     audit_btns = [b["label"] for b in audit_spec["tabs"][0]["body"][-1]["children"]]
     assert audit_btns == ["Submit Private -> Chief", "Fix Locally -> Chief", "Mark FP -> Chief"]
 
@@ -671,7 +710,7 @@ def test_fuzz_untrusted_pr_escapes_templates_and_non_utf8(
     assert "ZXZpbA==" not in raw_out
     assert "7501" not in raw_out
     # Literal ${{ github.sha }} preserved with interpolate: False
-    summary_md = spec["tabs"][0]["body"][1]["children"][1]["children"][0]["children"][1]
+    summary_md = spec["tabs"][0]["body"][1]["children"][1]
     assert summary_md["interpolate"] is False
     assert "${{ github.sha }}" in summary_md["content"]
     # Untrusted PR title {{form.review_note}} neutralized inside rex_bus action

@@ -690,4 +690,122 @@ describe("RexCanvasApp OpenTUI rendering & interactions", () => {
       await setup.dispose();
     }
   });
+
+  test("vertical PR layout keeps 4-across KPIs >=62 cols, 2x2 KPIs <62 cols, and untruncated file paths", async () => {
+    const verticalPrSpec: RexCanvasSpec = {
+      title: "PR #84 · render-oss/cli",
+      subtitle: "fix/skills-remove-tool-filter -> main · @justinpbarnett",
+      badge: { text: "OPEN", tone: "accent" },
+      initial_form: { review_note: "" },
+      tabs: [
+        {
+          id: "pr",
+          label: "PR",
+          body: [
+            {
+              type: "row",
+              children: [
+                { type: "kpi", label: "Files", value: 3, delta: "3 diffs", tone: "info" },
+                { type: "kpi", label: "Additions", value: "+102", delta: "1 new", tone: "success" },
+                { type: "kpi", label: "Deletions", value: "-2", delta: "removed", tone: "danger" },
+                { type: "kpi", label: "Checks", value: "2/2 pass", delta: "all green", tone: "success" },
+              ],
+            },
+            {
+              type: "card",
+              title: "Summary",
+              tone: "neutral",
+              gap: 1,
+              children: [
+                { type: "text", content: "skills remove: honor --tool filter in interactive mode", bold: true },
+                { type: "text", content: "Preserves other tools when --tool is passed interactively." },
+              ],
+            },
+            {
+              type: "table",
+              id: "files",
+              title: "Changed Files (3)",
+              columns: [
+                { key: "status", label: "Op", width: 4, hide_narrow: true },
+                { key: "file", label: "File" },
+                { key: "delta", label: "+/-", width: 7, align: "right" },
+              ],
+              rows: [
+                { status: "MOD", file: "cmd/skillsremove.go", delta: "+1/-1" },
+                { status: "ADD", file: "cmd/skillsremove_test.go", delta: "+82/-0" },
+                { status: "MOD", file: "pkg/tui/views/skillsremove_long_path.go", delta: "+19/-1" },
+              ],
+            },
+            {
+              type: "card",
+              title: "CI Checks (2)",
+              tone: "success",
+              children: [
+                { type: "text", content: "✓ Socket Security: Project Report (SUCCESS)", tone: "success" },
+                { type: "text", content: "✓ Socket Security: Pull Request Alerts (SUCCESS)", tone: "success" },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    // Half-screen desktop (76 cols) AND narrowest desktop (62 cols):
+    // 4-across KPIs on same line, vertical Summary -> Changed Files -> CI Checks, full filenames untruncated.
+    for (const width of [76, 62] as const) {
+      const desktop = await testRender(<RexCanvasApp initialSpec={verticalPrSpec} />, {
+        width,
+        height: 44,
+      });
+      try {
+        await act(async () => {
+          await desktop.renderOnce();
+        });
+        const frame = desktop.captureCharFrame();
+        const lines = frame.split("\n");
+        for (const ln of lines) {
+          expect(ln.length).toBeLessThanOrEqual(width);
+        }
+
+        const kpiRow = lines.findIndex((ln) => ln.includes("Files") && ln.includes("Additions"));
+        expect(kpiRow).toBeGreaterThan(0);
+        expect(lines[kpiRow]).toContain("Deletions");
+        expect(lines[kpiRow]).toContain("Checks");
+
+        const summaryRow = lines.findIndex((ln) => ln.includes("─ Summary ─"));
+        const filesRow = lines.findIndex((ln) => ln.includes("─ Changed Files (3) ─"));
+        const checksRow = lines.findIndex((ln) => ln.includes("─ CI Checks (2) ─"));
+        expect(summaryRow).toBeGreaterThan(kpiRow);
+        expect(filesRow).toBeGreaterThan(summaryRow);
+        expect(checksRow).toBeGreaterThan(filesRow);
+
+        expect(frame).toContain("pkg/tui/views/skillsremove_long_path.go");
+        expect(frame).toContain("✓ Socket Security: Pull Request Alerts (SUCCESS)");
+      } finally {
+        await desktop.dispose();
+      }
+    }
+
+    // Narrow mobile (44 cols): 2x2 KPIs and clean vertical cards with zero overflow
+    const mobile = await testRender(<RexCanvasApp initialSpec={verticalPrSpec} />, {
+      width: 44,
+      height: 44,
+    });
+    try {
+      await act(async () => {
+        await mobile.renderOnce();
+      });
+      const mFrame = mobile.captureCharFrame();
+      const mLines = mFrame.split("\n");
+      for (const ln of mLines) {
+        expect(ln.length).toBeLessThanOrEqual(44);
+      }
+      const topKpiRow = mLines.findIndex((ln) => ln.includes("Files") && ln.includes("Additions"));
+      const bottomKpiRow = mLines.findIndex((ln) => ln.includes("Deletions") && ln.includes("Checks"));
+      expect(topKpiRow).toBeGreaterThan(0);
+      expect(bottomKpiRow).toBeGreaterThan(topKpiRow);
+    } finally {
+      await mobile.dispose();
+    }
+  });
 });

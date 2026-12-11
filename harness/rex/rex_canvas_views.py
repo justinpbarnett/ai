@@ -461,7 +461,7 @@ def parse_unified_diff_files(diff_text: str) -> list[dict[str, Any]]:
     return out
 
 
-def _summarize_markdown_excerpt(body: str, *, max_chars: int = 900) -> str:
+def _summarize_markdown_excerpt(body: str, *, max_chars: int = 1150) -> str:
     clean = _clean_multi(body or "", max_len=max_chars * 4).strip()
     if not clean:
         return "_No description provided._"
@@ -846,7 +846,7 @@ def build_pr_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[str
         ci_tone = "success"
 
     check_nodes: list[dict[str, Any]] = []
-    for chk in checks[:6]:
+    for chk in checks[:10]:
         if not isinstance(chk, dict):
             continue
         verdict = str(chk.get("verdict") or "pending")
@@ -857,13 +857,13 @@ def build_pr_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[str
         check_nodes.append(
             {
                 "type": "text",
-                "content": f"{icon} {chk_name} ({chk_label})",
+                "content": f"{icon} {chk_name} ({chk_label})" if chk_label else f"{icon} {chk_name}",
                 "tone": tone,
                 "interpolate": False,
             }
         )
-    if len(checks) > 6:
-        check_nodes.append({"type": "text", "content": f"… +{len(checks) - 6} more checks", "dim": True})
+    if len(checks) > 10:
+        check_nodes.append({"type": "text", "content": f"… +{len(checks) - 10} more checks", "dim": True})
     if not check_nodes:
         check_nodes.append({"type": "text", "content": "No CI check runs reported", "dim": True})
 
@@ -956,6 +956,10 @@ def build_pr_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[str
             }
         )
 
+    add_files_cnt = sum(1 for f in files if isinstance(f, dict) and str(f.get("status") or "").upper() == "ADD")
+    del_files_cnt = sum(1 for f in files if isinstance(f, dict) and str(f.get("status") or "").upper() == "DEL")
+    delta_col_width = max(7, min(16, max((len(r["delta"]) for r in file_rows), default=7)))
+
     tab1_body: list[dict[str, Any]] = [
         {
             "type": "row",
@@ -964,72 +968,59 @@ def build_pr_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[str
                     "type": "kpi",
                     "label": "Files",
                     "value": len(files),
-                    "delta": f"{len(diff_file_nodes)} with diff",
+                    "delta": f"{len(diff_file_nodes)} diffs",
                     "tone": "info",
                 },
                 {
                     "type": "kpi",
-                    "label": "Diff",
-                    "value": f"+{additions}/-{deletions}",
-                    "delta": f"{additions + deletions} churn",
-                    "tone": "accent",
+                    "label": "Additions",
+                    "value": f"+{additions}",
+                    "delta": f"{add_files_cnt} new" if add_files_cnt else "added",
+                    "tone": "success",
                 },
                 {
                     "type": "kpi",
-                    "label": "CI",
+                    "label": "Deletions",
+                    "value": f"-{deletions}",
+                    "delta": f"{del_files_cnt} del" if del_files_cnt else "removed",
+                    "tone": "danger" if deletions > 0 else "neutral",
+                },
+                {
+                    "type": "kpi",
+                    "label": "Checks",
                     "value": ci_val,
                     "delta": ci_delta,
                     "tone": ci_tone,
                 },
-                {
-                    "type": "kpi",
-                    "label": "Status",
-                    "value": state,
-                    "delta": _clip(ref, 18),
-                    "tone": badge_tone,
-                    "interpolate": False,
-                },
             ],
         },
         {
-            "type": "row",
+            "type": "card",
+            "title": "Summary",
+            "tone": "neutral",
+            "gap": 1,
             "children": [
-                {
-                    "type": "column",
-                    "flex": 3,
-                    "children": [
-                        {
-                            "type": "table",
-                            "id": "files",
-                            "title": f"Files ({len(files)})",
-                            "columns": [
-                                {"key": "status", "label": "Op", "width": 4, "hide_narrow": True},
-                                {"key": "file", "label": "File"},
-                                {"key": "delta", "label": "+/-", "width": 10, "align": "right"},
-                            ],
-                            "rows": file_rows,
-                            "max_rows": 14,
-                        },
-                        {"type": "card", "title": "Checks", "tone": ci_tone, "children": check_nodes},
-                    ],
-                },
-                {
-                    "type": "column",
-                    "flex": 2,
-                    "children": [
-                        {
-                            "type": "card",
-                            "title": "Summary",
-                            "tone": "neutral",
-                            "gap": 1,
-                            "children": [
-                                {"type": "text", "content": pr_title, "bold": True, "interpolate": False},
-                                {"type": "markdown", "content": pr_body, "interpolate": False},
-                            ],
-                        },
-                    ],
-                },
+                {"type": "text", "content": pr_title, "bold": True, "interpolate": False},
+                {"type": "markdown", "content": pr_body, "interpolate": False},
             ],
+        },
+        {
+            "type": "table",
+            "id": "files",
+            "title": f"Changed Files ({len(files)})",
+            "columns": [
+                {"key": "status", "label": "Op", "width": 4, "hide_narrow": True},
+                {"key": "file", "label": "File"},
+                {"key": "delta", "label": "+/-", "width": delta_col_width, "align": "right"},
+            ],
+            "rows": file_rows,
+            "max_rows": 14,
+        },
+        {
+            "type": "card",
+            "title": f"CI Checks ({len(checks)})" if checks else "CI Checks",
+            "tone": ci_tone,
+            "children": check_nodes,
         },
     ]
 
@@ -1055,29 +1046,24 @@ def build_pr_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[str
 
     tab3_body: list[dict[str, Any]] = [
         {
-            "type": "row",
+            "type": "card",
+            "title": "Decision Target",
+            "tone": "info",
             "children": [
+                {"type": "text", "content": f"{ref}: {_clean_single(data.get('title') or '', 512)}", "bold": True, "interpolate": False},
+                {"type": "text", "content": f"Branch: {pr_subtitle}", "dim": True, "interpolate": False},
+            ],
+        },
+        {
+            "type": "card",
+            "title": "Checks & Focus",
+            "tone": ci_tone,
+            "children": [
+                {"type": "text", "content": f"CI: {ci_val} ({ci_delta})", "bold": True, "interpolate": False},
                 {
-                    "type": "card",
-                    "title": "Decision Target",
-                    "tone": "info",
-                    "children": [
-                        {"type": "text", "content": f"{ref}: {_clean_single(data.get('title') or '', 512)}", "bold": True, "interpolate": False},
-                        {"type": "text", "content": f"Branch: {pr_subtitle}", "dim": True, "interpolate": False},
-                    ],
-                },
-                {
-                    "type": "card",
-                    "title": "Checks & Focus",
-                    "tone": ci_tone,
-                    "children": [
-                        {"type": "text", "content": f"CI: {ci_val} ({ci_delta})", "bold": True, "interpolate": False},
-                        {
-                            "type": "text",
-                            "content": "Selected file: {{selected.files.path}}" if file_rows else "No files",
-                            "dim": True,
-                        },
-                    ],
+                    "type": "text",
+                    "content": "Selected file: {{selected.files.path}}" if file_rows else "No files",
+                    "dim": True,
                 },
             ],
         },
@@ -1169,13 +1155,15 @@ def build_approve_spec(raw_input: Any) -> dict[str, Any]:
             {
                 "type": "toggle",
                 "name": field_name,
-                "label": f"[{risk_tag}] {_clip(title, 48)}",
+                "label": f"[{risk_tag}] {_clip(title, 64)}",
                 "default_value": default_approved,
             }
         )
 
     approved_calc = " + ".join(calc_terms)
     high_risk_cnt = sum(1 for r in rows if r["risk"] in {"CRIT", "HIGH"})
+    id_col_width = max(8, min(14, max((len(r["id"]) for r in rows), default=8)))
+    target_col_width = max(10, min(18, max((len(r["target"]) for r in rows), default=10)))
 
     tab1_body: list[dict[str, Any]] = [
         {
@@ -1213,51 +1201,34 @@ def build_approve_spec(raw_input: Any) -> dict[str, Any]:
             ],
         },
         {
-            "type": "row",
-            "children": [
-                {
-                    "type": "column",
-                    "flex": 3,
-                    "children": [
-                        {
-                            "type": "table",
-                            "id": "queue",
-                            "title": f"Sign-off Queue ({len(rows)})",
-                            "columns": [
-                                {"key": "id", "label": "ID", "width": 8},
-                                {"key": "title", "label": "Item"},
-                                {"key": "risk", "label": "Risk", "width": 5},
-                                {"key": "target", "label": "Target", "width": 12, "hide_narrow": True},
-                            ],
-                            "rows": rows,
-                            "max_rows": 10,
-                        },
-                        {
-                            "type": "card",
-                            "title": "Approve / Skip Toggles",
-                            "tone": "accent",
-                            "gap": 0,
-                            "children": toggles,
-                        },
-                    ],
-                },
-                {
-                    "type": "column",
-                    "flex": 2,
-                    "children": [
-                        {
-                            "type": "card",
-                            "title": "Selected Preview",
-                            "tone": "info",
-                            "children": [
-                                {"type": "text", "content": "{{selected.queue.title}} [{{selected.queue.risk}}]", "bold": True},
-                                {"type": "text", "content": "Target: {{selected.queue.target}}", "dim": True},
-                                {"type": "text", "content": "{{selected.queue.preview}}"},
-                            ],
-                        },
-                    ],
-                },
+            "type": "table",
+            "id": "queue",
+            "title": f"Sign-off Queue ({len(rows)})",
+            "columns": [
+                {"key": "id", "label": "ID", "width": id_col_width},
+                {"key": "title", "label": "Item"},
+                {"key": "risk", "label": "Risk", "width": 5},
+                {"key": "target", "label": "Target", "width": target_col_width, "hide_narrow": True},
             ],
+            "rows": rows,
+            "max_rows": 10,
+        },
+        {
+            "type": "card",
+            "title": "Selected Preview",
+            "tone": "info",
+            "children": [
+                {"type": "text", "content": "{{selected.queue.title}} [{{selected.queue.risk}}]", "bold": True},
+                {"type": "text", "content": "Target: {{selected.queue.target}}", "dim": True},
+                {"type": "text", "content": "{{selected.queue.preview}}"},
+            ],
+        },
+        {
+            "type": "card",
+            "title": "Approve / Skip Toggles",
+            "tone": "accent",
+            "gap": 0,
+            "children": toggles,
         },
         {
             "type": "input",
@@ -1410,6 +1381,7 @@ def build_fleet_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[
     unread_cnt = len(inbox_rows)
     badge_text = f"{alerts_cnt} ALERT" if alerts_cnt else "LIVE"
     badge_tone = "danger" if alerts_cnt else "success"
+    app_col_width = max(7, min(14, max((len(r["app"]) for r in pane_rows), default=7)))
 
     tab1_body: list[dict[str, Any]] = [
         {
@@ -1446,53 +1418,36 @@ def build_fleet_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[
             ],
         },
         {
-            "type": "row",
+            "type": "table",
+            "id": "panes",
+            "title": f"Live Panes ({len(pane_rows)})",
+            "columns": [
+                {"key": "window", "label": "Pane"},
+                {"key": "state", "label": "State", "width": 7},
+                {"key": "app", "label": "App", "width": app_col_width},
+                {"key": "session", "label": "Session", "hide_narrow": True},
+            ],
+            "rows": pane_rows,
+            "max_rows": 14,
+        },
+        {
+            "type": "card",
+            "title": "Selected Pane",
+            "tone": "info",
             "children": [
                 {
-                    "type": "column",
-                    "flex": 3,
-                    "children": [
-                        {
-                            "type": "table",
-                            "id": "panes",
-                            "title": f"Live Panes ({len(pane_rows)})",
-                            "columns": [
-                                {"key": "window", "label": "Pane"},
-                                {"key": "state", "label": "State", "width": 7},
-                                {"key": "app", "label": "App", "width": 9},
-                                {"key": "session", "label": "Session", "width": 14, "hide_narrow": True},
-                            ],
-                            "rows": pane_rows,
-                            "max_rows": 14,
-                        },
-                    ],
+                    "type": "text",
+                    "content": "{{selected.panes.host}} {{selected.panes.session}}/{{selected.panes.window}} [{{selected.panes.state}}]"
+                    if pane_rows
+                    else "No live panes found",
+                    "bold": True,
                 },
                 {
-                    "type": "column",
-                    "flex": 2,
-                    "children": [
-                        {
-                            "type": "card",
-                            "title": "Selected Pane",
-                            "tone": "info",
-                            "children": [
-                                {
-                                    "type": "text",
-                                    "content": "{{selected.panes.host}} {{selected.panes.session}}/{{selected.panes.window}} [{{selected.panes.state}}]"
-                                    if pane_rows
-                                    else "No live panes found",
-                                    "bold": True,
-                                },
-                                {
-                                    "type": "text",
-                                    "content": "Block: {{selected.panes.block_id}}" if pane_rows else (warning or "Waiting for panes"),
-                                    "dim": True,
-                                },
-                                {"type": "text", "content": "{{selected.panes.msg}}" if pane_rows else ""},
-                            ],
-                        },
-                    ],
+                    "type": "text",
+                    "content": "Block: {{selected.panes.block_id}}" if pane_rows else (warning or "Waiting for panes"),
+                    "dim": True,
                 },
+                {"type": "text", "content": "{{selected.panes.msg}}" if pane_rows else ""},
             ],
         },
         {
@@ -1800,11 +1755,7 @@ def build_decide_spec(raw_input: Any) -> dict[str, Any]:
                 }
             )
 
-    cards_row = (
-        {"type": "row", "children": option_cards}
-        if len(option_cards) <= 3
-        else {"type": "column", "children": option_cards}
-    )
+    cards_stack = {"type": "column", "children": option_cards}
 
     body_tab1: list[dict[str, Any]] = [
         *(
@@ -1820,38 +1771,21 @@ def build_decide_spec(raw_input: Any) -> dict[str, Any]:
             else []
         ),
         {"type": "row", "children": kpi_nodes},
-        cards_row,
+        cards_stack,
         {
-            "type": "row",
-            "children": [
-                {
-                    "type": "column",
-                    "flex": 3,
-                    "children": [
-                        {
-                            "type": "table",
-                            "id": "options",
-                            "title": f"Options ({len(option_rows)})",
-                            "columns": [
-                                {"key": "label", "label": "Option"},
-                                {"key": "score", "label": "Score", "width": 6, "align": "right"},
-                                {"key": "risk", "label": "Risk", "width": 6},
-                                {"key": "summary", "label": "Summary", "hide_narrow": True},
-                            ],
-                            "rows": option_rows,
-                            "max_rows": 8,
-                        },
-                    ],
-                },
-                {
-                    "type": "column",
-                    "flex": 2,
-                    "children": [
-                        {"type": "card", "title": "Parameters", "tone": "accent", "gap": 1, "children": input_nodes},
-                    ],
-                },
+            "type": "table",
+            "id": "options",
+            "title": f"Options ({len(option_rows)})",
+            "columns": [
+                {"key": "label", "label": "Option"},
+                {"key": "score", "label": "Score", "width": 6, "align": "right"},
+                {"key": "risk", "label": "Risk", "width": 6},
+                {"key": "summary", "label": "Summary", "hide_narrow": True},
             ],
+            "rows": option_rows,
+            "max_rows": 8,
         },
+        {"type": "card", "title": "Parameters", "tone": "accent", "gap": 1, "children": input_nodes},
         {
             "type": "row",
             "children": [
@@ -1954,6 +1888,8 @@ def build_audit_spec(raw_input: Any) -> dict[str, Any]:
     top_tone = "danger" if normalized and normalized[0]["_rank"] <= 1 else "warning" if rows else "neutral"
 
     target_label = _clean_single(cfg.get("target") or cfg.get("repo") or "", 128)
+    id_col_width = max(6, min(12, max((len(r["id"]) for r in rows), default=6)))
+    cwe_col_width = max(7, min(12, max((len(r["cwe"]) for r in rows), default=7)))
     tab1_body: list[dict[str, Any]] = [
         {
             "type": "row",
@@ -1991,44 +1927,27 @@ def build_audit_spec(raw_input: Any) -> dict[str, Any]:
             ],
         },
         {
-            "type": "row",
+            "type": "table",
+            "id": "findings",
+            "title": f"Findings ({len(rows)})",
+            "columns": [
+                {"key": "sev", "label": "Sev", "width": 5},
+                {"key": "id", "label": "ID", "width": id_col_width, "hide_narrow": True},
+                {"key": "title", "label": "Finding"},
+                {"key": "loc", "label": "Location"},
+                {"key": "cwe", "label": "CWE", "width": cwe_col_width, "hide_narrow": True},
+            ],
+            "rows": rows,
+            "max_rows": 12,
+        },
+        {
+            "type": "card",
+            "title": "Selected Finding",
+            "tone": top_tone,
             "children": [
-                {
-                    "type": "column",
-                    "flex": 3,
-                    "children": [
-                        {
-                            "type": "table",
-                            "id": "findings",
-                            "title": f"Findings ({len(rows)})",
-                            "columns": [
-                                {"key": "sev", "label": "Sev", "width": 5},
-                                {"key": "id", "label": "ID", "width": 7, "hide_narrow": True},
-                                {"key": "title", "label": "Finding"},
-                                {"key": "loc", "label": "Location"},
-                                {"key": "cwe", "label": "CWE", "width": 8, "hide_narrow": True},
-                            ],
-                            "rows": rows,
-                            "max_rows": 12,
-                        },
-                    ],
-                },
-                {
-                    "type": "column",
-                    "flex": 2,
-                    "children": [
-                        {
-                            "type": "card",
-                            "title": "Selected Finding",
-                            "tone": top_tone,
-                            "children": [
-                                {"type": "text", "content": "[{{selected.findings.sev}}] {{selected.findings.id}}: {{selected.findings.title}}", "bold": True},
-                                {"type": "text", "content": "Loc: {{selected.findings.loc}} · {{selected.findings.cwe}}", "tone": "info"},
-                                {"type": "text", "content": "{{selected.findings.summary}}"},
-                            ],
-                        },
-                    ],
-                },
+                {"type": "text", "content": "[{{selected.findings.sev}}] {{selected.findings.id}}: {{selected.findings.title}}", "bold": True},
+                {"type": "text", "content": "Loc: {{selected.findings.loc}} · {{selected.findings.cwe}}", "tone": "info"},
+                {"type": "text", "content": "{{selected.findings.summary}}"},
             ],
         },
         {

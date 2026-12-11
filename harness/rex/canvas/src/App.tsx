@@ -214,37 +214,145 @@ function computeColumnWidths(
   const rawUsable = Math.max(cols.length * 2, availableWidth - indicatorWidth - gaps);
   const minColWidth = Math.max(2, Math.min(4, Math.floor(rawUsable / Math.max(1, cols.length))));
 
-  const desired = cols.map((col) => {
+  const natural = cols.map((col) => {
     if (col.width) return Math.max(minColWidth, col.width);
     let maxLen = cleanSingle(col.label).length;
-    for (const row of node.rows.slice(0, 30)) {
+    for (const row of node.rows.slice(0, 100)) {
       const len = cleanSingle(String(row[col.key] ?? "")).length;
       if (len > maxLen) maxLen = len;
     }
-    return Math.min(28, Math.max(minColWidth, maxLen));
+    return Math.max(minColWidth, maxLen);
   });
 
-  const totalDesired = desired.reduce((a, b) => a + b, 0);
-  if (totalDesired <= rawUsable) {
-    return desired;
+  const fixedIndices: number[] = [];
+  const flexIndices: number[] = [];
+  for (let i = 0; i < cols.length; i++) {
+    if (cols[i]!.width !== undefined) fixedIndices.push(i);
+    else flexIndices.push(i);
   }
 
-  // Scale down proportionally while keeping >= minColWidth chars per column
-  const widths = desired.map((d) => Math.max(minColWidth, Math.floor((d / totalDesired) * rawUsable)));
-  let sum = widths.reduce((a, b) => a + b, 0);
-  let guard = 0;
-  while (sum > rawUsable && guard < 100) {
-    let widestIdx = -1;
-    let widestVal = minColWidth;
-    for (let i = 0; i < widths.length; i++) {
-      if (widths[i]! > widestVal) {
-        widestVal = widths[i]!;
-        widestIdx = i;
+  if (flexIndices.length === 0) {
+    let totalDesired = 0;
+    for (const w of natural) totalDesired += w;
+    if (totalDesired <= rawUsable) {
+      return natural;
+    }
+    const widths = natural.map((d) => Math.max(minColWidth, Math.floor((d / totalDesired) * rawUsable)));
+    let sum = 0;
+    for (const w of widths) sum += w;
+    let guard = 0;
+    while (sum > rawUsable && guard < 100) {
+      let widestIdx = -1;
+      let widestVal = minColWidth;
+      for (let i = 0; i < widths.length; i++) {
+        if (widths[i]! > widestVal) {
+          widestVal = widths[i]!;
+          widestIdx = i;
+        }
+      }
+      if (widestIdx < 0) break;
+      widths[widestIdx] = widths[widestIdx]! - 1;
+      sum--;
+      guard++;
+    }
+    return widths;
+  }
+
+  const widths = new Array<number>(cols.length).fill(minColWidth);
+  const flexReserved = flexIndices.length * minColWidth;
+  const maxFixedBudget = Math.max(0, rawUsable - flexReserved);
+
+  let fixedTotal = 0;
+  for (const idx of fixedIndices) {
+    widths[idx] = natural[idx]!;
+    fixedTotal += widths[idx]!;
+  }
+  if (fixedTotal > maxFixedBudget && fixedIndices.length > 0) {
+    let shrunkSum = 0;
+    for (const idx of fixedIndices) {
+      const scaled = Math.max(minColWidth, Math.floor((natural[idx]! / fixedTotal) * maxFixedBudget));
+      widths[idx] = scaled;
+      shrunkSum += scaled;
+    }
+    let guard = 0;
+    while (shrunkSum > maxFixedBudget && guard < 100) {
+      let widestIdx = -1;
+      let widestVal = minColWidth;
+      for (const idx of fixedIndices) {
+        if (widths[idx]! > widestVal) {
+          widestVal = widths[idx]!;
+          widestIdx = idx;
+        }
+      }
+      if (widestIdx < 0) break;
+      widths[widestIdx] = widths[widestIdx]! - 1;
+      shrunkSum--;
+      guard++;
+    }
+    fixedTotal = shrunkSum;
+  }
+
+  const flexBudget = Math.max(flexReserved, rawUsable - fixedTotal);
+  let naturalFlexTotal = 0;
+  for (const idx of flexIndices) naturalFlexTotal += natural[idx]!;
+
+  if (naturalFlexTotal <= flexBudget) {
+    for (const idx of flexIndices) widths[idx] = natural[idx]!;
+    const extra = flexBudget - naturalFlexTotal;
+    if (extra > 0) {
+      let distributed = 0;
+      for (const idx of flexIndices) {
+        const share = Math.floor((extra * natural[idx]!) / Math.max(1, naturalFlexTotal));
+        widths[idx] = widths[idx]! + share;
+        distributed += share;
+      }
+      let rem = extra - distributed;
+      let cursor = 0;
+      while (rem > 0) {
+        const idx = flexIndices[cursor % flexIndices.length]!;
+        widths[idx] = widths[idx]! + 1;
+        rem--;
+        cursor++;
       }
     }
-    if (widestIdx < 0) break;
-    widths[widestIdx] = widths[widestIdx]! - 1;
-    sum--;
+    return widths;
+  }
+
+  let remaining = flexBudget - flexReserved;
+  let guard = 0;
+  while (remaining > 0 && guard < 200) {
+    let totalDeficit = 0;
+    for (const idx of flexIndices) {
+      const def = natural[idx]! - widths[idx]!;
+      if (def > 0) totalDeficit += def;
+    }
+    if (totalDeficit === 0) break;
+
+    let addedThisRound = 0;
+    for (const idx of flexIndices) {
+      const def = natural[idx]! - widths[idx]!;
+      if (def <= 0) continue;
+      const grant = Math.min(def, Math.floor((remaining * def) / totalDeficit));
+      if (grant > 0) {
+        widths[idx] = widths[idx]! + grant;
+        addedThisRound += grant;
+      }
+    }
+    remaining -= addedThisRound;
+    if (addedThisRound === 0) {
+      let bestIdx = -1;
+      let bestDef = 0;
+      for (const idx of flexIndices) {
+        const def = natural[idx]! - widths[idx]!;
+        if (def > bestDef) {
+          bestDef = def;
+          bestIdx = idx;
+        }
+      }
+      if (bestIdx < 0) break;
+      widths[bestIdx] = widths[bestIdx]! + 1;
+      remaining--;
+    }
     guard++;
   }
   return widths;
@@ -1035,6 +1143,9 @@ export function RexCanvasApp({
           0
         );
         const availRowWidth = Math.max(8, innerWidth - gap * Math.max(0, node.children.length - 1));
+        const kpiTargetWidth = allKpis
+          ? Math.min(14, Math.max(10, Math.floor(availRowWidth / Math.max(1, node.children.length))))
+          : 14;
         return (
           <box
             key={key}
@@ -1049,11 +1160,16 @@ export function RexCanvasApp({
               const grow = child.type === "column" ? (child.flex ?? 1) : child.type === "kpi" || child.type === "card" || child.type === "table" ? 1 : 0;
               const basis =
                 child.type === "kpi"
-                  ? Math.min(14, innerWidth)
+                  ? Math.min(kpiTargetWidth, innerWidth)
                   : child.type === "column" || child.type === "card" || child.type === "table"
                     ? 0
                     : undefined;
-              const minW = child.type === "kpi" ? Math.min(14, innerWidth) : child.type === "button" ? undefined : 0;
+              const minW =
+                child.type === "kpi"
+                  ? Math.min(kpiTargetWidth, innerWidth)
+                  : child.type === "button"
+                    ? undefined
+                    : 0;
               const shrink = child.type === "button" ? 1 : child.type === "kpi" ? 0 : 1;
               const childWidth = allButtons
                 ? innerWidth

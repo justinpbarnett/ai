@@ -115,6 +115,7 @@ export type RexNode =
       files?: DiffFileSpec[];
       show_line_numbers?: boolean;
       bind_form?: string;
+      max_rows?: number;
     }
   | {
       type: "table";
@@ -248,6 +249,15 @@ function parseNonNegativeNum(raw: unknown, path: string, ctx: ValidationCtx): nu
     return undefined;
   }
   return raw;
+}
+
+function parseMaxRows(raw: unknown, path: string, ctx: ValidationCtx, cap: number): number | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw <= 0) {
+    pushError(ctx, `${path}: must be a positive integer`);
+    return undefined;
+  }
+  return Math.min(cap, raw);
 }
 
 function validateAction(raw: unknown, path: string, ctx: ValidationCtx): RexAction | null {
@@ -662,6 +672,7 @@ function validateNode(raw: unknown, path: string, ctx: ValidationCtx, depth: num
       if (!hasRawDiff && (!files || files.length === 0)) {
         pushError(ctx, `${path}: diff_files requires 'diff' or non-empty 'files'`);
       }
+      const maxRows = parseMaxRows(raw.max_rows, `${path}.max_rows`, ctx, MAX_DIFF_FILES);
       return {
         type: "diff_files",
         id: typeof raw.id === "string" ? raw.id : "diff_files",
@@ -670,6 +681,7 @@ function validateNode(raw: unknown, path: string, ctx: ValidationCtx, depth: num
         files,
         show_line_numbers: typeof raw.show_line_numbers === "boolean" ? raw.show_line_numbers : true,
         bind_form: typeof raw.bind_form === "string" ? raw.bind_form : undefined,
+        max_rows: maxRows,
       };
     }
 
@@ -782,14 +794,7 @@ function validateNode(raw: unknown, path: string, ctx: ValidationCtx, depth: num
         }
       });
 
-      let maxRows: number | undefined;
-      if (raw.max_rows !== undefined) {
-        if (typeof raw.max_rows !== "number" || !Number.isInteger(raw.max_rows) || raw.max_rows <= 0) {
-          pushError(ctx, `${path}.max_rows: must be a positive integer`);
-        } else {
-          maxRows = Math.min(MAX_TABLE_ROWS, raw.max_rows);
-        }
-      }
+      const maxRows = parseMaxRows(raw.max_rows, `${path}.max_rows`, ctx, MAX_TABLE_ROWS);
       if (raw.selectable !== undefined && typeof raw.selectable !== "boolean") {
         pushError(ctx, `${path}.selectable: must be a boolean`);
       }

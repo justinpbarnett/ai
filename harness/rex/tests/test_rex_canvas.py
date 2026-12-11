@@ -287,6 +287,8 @@ def test_pr_primitive_from_mocked_github_and_validate(
 
     diff_tab = spec["tabs"][1]["body"]
     assert diff_tab[0]["type"] == "diff_files"
+    assert diff_tab[0]["title"] == "Changed Files"
+    assert diff_tab[0]["max_rows"] == 14
     assert [f["path"] for f in diff_tab[0]["files"]] == ["cmd/remove.go", "cmd/remove_test.go"]
 
     act_tab = spec["tabs"][2]["body"]

@@ -26,6 +26,7 @@ import {
   type RexCanvasSpec,
   type RexNode,
   type Scalar,
+  type TableColumnSpec,
   type Tone,
 } from "./schema.ts";
 import { getMarkdownSyntaxStyles, getTheme, toneStyle } from "./theme.ts";
@@ -205,19 +206,20 @@ function fitCell(raw: Scalar | undefined, width: number, align: "left" | "right"
 }
 
 function computeColumnWidths(
-  node: Extract<RexNode, { type: "table" }>,
+  cols: TableColumnSpec[],
+  rows: Record<string, Scalar>[],
+  selectable: boolean,
   availableWidth: number
 ): number[] {
-  const cols = node.columns;
   const gaps = Math.max(0, cols.length - 1);
-  const indicatorWidth = node.selectable !== false ? 2 : 0;
+  const indicatorWidth = selectable ? 2 : 0;
   const rawUsable = Math.max(cols.length * 2, availableWidth - indicatorWidth - gaps);
   const minColWidth = Math.max(2, Math.min(4, Math.floor(rawUsable / Math.max(1, cols.length))));
 
   const natural = cols.map((col) => {
     if (col.width) return Math.max(minColWidth, col.width);
     let maxLen = cleanSingle(col.label).length;
-    for (const row of node.rows.slice(0, 100)) {
+    for (const row of rows.slice(0, 100)) {
       const len = cleanSingle(String(row[col.key] ?? "")).length;
       if (len > maxLen) maxLen = len;
     }
@@ -600,6 +602,35 @@ function normalizeDiffFiles(node: Extract<RexNode, { type: "diff_files" }>): Nor
   return splitUnifiedDiffByFile(node.diff ?? "");
 }
 
+function resolveDiffFileSelectedIdx(
+  node: Extract<RexNode, { type: "diff_files" }>,
+  selectedDiffFileById: Record<string, number>,
+  form: Record<string, Scalar>,
+  files: NormalizedDiffFile[]
+): number {
+  const diffId = node.id ?? "diff_files";
+  let selectedIdx = Math.min(Math.max(0, selectedDiffFileById[diffId] ?? 0), Math.max(0, files.length - 1));
+  if (node.bind_form) {
+    const boundVal = cleanSingle(String(form[node.bind_form] ?? "")).trim();
+    const boundIdx = files.findIndex((f) => f.path === boundVal);
+    if (boundIdx >= 0) selectedIdx = boundIdx;
+  }
+  return selectedIdx;
+}
+
+interface TableBoxConfig {
+  key: string;
+  title?: string;
+  columns: TableColumnSpec[];
+  rows: Record<string, Scalar>[];
+  selectedIdx: number;
+  maxRows?: number;
+  selectable: boolean;
+  innerWidth: number;
+  onSelectRow: (absIdx: number) => void;
+  formatCell?: (col: TableColumnSpec, raw: Scalar | undefined, colWidth: number) => string;
+}
+
 function collectSpecDiffFileCounts(spec: RexCanvasSpec): Record<string, number> {
   const allNodes: RexNode[] = [];
   collectNodes(spec.body, allNodes);
@@ -965,33 +996,43 @@ export function RexCanvasApp({
       }
     }
 
-    if ((key.name === "up" || key.name === "k" || key.name === "down" || key.name === "j") && activeTableIds.length > 0) {
-      const tableId = activeTableIds[0]!;
-      const tbl = spec ? collectSpecTables(spec).find((t) => t.id === tableId) : undefined;
-      if (tbl && tbl.rows.length > 0) {
-        const delta = key.name === "up" || key.name === "k" ? -1 : 1;
-        setSelectedRowByTable((prev) => {
-          const cur = prev[tableId] ?? 0;
-          const next = (cur + delta + tbl.rows.length) % tbl.rows.length;
-          return { ...prev, [tableId]: next };
-        });
+    const stepDiffFile = (delta: number) => {
+      if (activeDiffFileNodes.length === 0) return;
+      const target = activeDiffFileNodes[0]!;
+      const files = normalizeDiffFiles(target);
+      if (files.length <= 1) return;
+      const diffId = target.id ?? "diff_files";
+      const curIdx = resolveDiffFileSelectedIdx(target, selectedDiffFileById, form, files);
+      const nextIdx = (curIdx + delta + files.length) % files.length;
+      setSelectedDiffFileById((prev) => ({ ...prev, [diffId]: nextIdx }));
+      if (target.bind_form && isSafeIdentifier(target.bind_form)) {
+        const nextPath = files[nextIdx]?.path;
+        if (nextPath) setForm((prev) => ({ ...prev, [target.bind_form!]: cleanSingle(nextPath) }));
+      }
+    };
+
+    if (key.name === "up" || key.name === "k" || key.name === "down" || key.name === "j") {
+      const delta = key.name === "up" || key.name === "k" ? -1 : 1;
+      if (activeTableIds.length > 0) {
+        const tableId = activeTableIds[0]!;
+        const tbl = spec ? collectSpecTables(spec).find((t) => t.id === tableId) : undefined;
+        if (tbl && tbl.rows.length > 0) {
+          setSelectedRowByTable((prev) => {
+            const cur = prev[tableId] ?? 0;
+            const next = (cur + delta + tbl.rows.length) % tbl.rows.length;
+            return { ...prev, [tableId]: next };
+          });
+        }
+        return;
+      }
+      if (activeDiffFileNodes.length > 0) {
+        stepDiffFile(delta);
+        return;
       }
     }
 
     if ((key.name === "n" || key.name === "." || key.name === "p" || key.name === ",") && activeDiffFileNodes.length > 0) {
-      const target = activeDiffFileNodes[0]!;
-      const files = normalizeDiffFiles(target);
-      if (files.length > 1) {
-        const diffId = target.id ?? "diff_files";
-        const delta = key.name === "p" || key.name === "," ? -1 : 1;
-        const curIdx = Math.min(selectedDiffFileById[diffId] ?? 0, files.length - 1);
-        const nextIdx = (curIdx + delta + files.length) % files.length;
-        setSelectedDiffFileById((prev) => ({ ...prev, [diffId]: nextIdx }));
-        if (target.bind_form && isSafeIdentifier(target.bind_form)) {
-          const nextPath = files[nextIdx]?.path;
-          if (nextPath) setForm((prev) => ({ ...prev, [target.bind_form!]: cleanSingle(nextPath) }));
-        }
-      }
+      stepDiffFile(key.name === "p" || key.name === "," ? -1 : 1);
     }
   });
 
@@ -1091,6 +1132,110 @@ export function RexCanvasApp({
             ) : null}
           </>
         )}
+      </box>
+    );
+  };
+
+  const renderTableBox = ({
+    key,
+    title,
+    columns,
+    rows,
+    selectedIdx,
+    maxRows,
+    selectable,
+    innerWidth,
+    onSelectRow,
+    formatCell,
+  }: TableBoxConfig): React.ReactNode => {
+    const visibleCols = isNarrow ? columns.filter((c) => !c.hide_narrow) : columns;
+    const activeCols = visibleCols.length > 0 ? visibleCols : columns;
+    const tableInnerWidth = Math.max(6, innerWidth - 4);
+    const widths = computeColumnWidths(activeCols, rows, selectable, tableInnerWidth);
+    const clampedIdx = Math.min(Math.max(0, selectedIdx), Math.max(0, rows.length - 1));
+    const effectiveMaxRows = maxRows ?? rows.length;
+    const rowOffset = rows.length > effectiveMaxRows ? Math.max(0, clampedIdx - effectiveMaxRows + 1) : 0;
+    const visibleRows = rows.slice(rowOffset, rowOffset + effectiveMaxRows);
+    const maxLineChars = Math.max(4, tableInnerWidth - (selectable ? 2 : 0));
+    const headerLine = clipText(
+      activeCols.map((col, idx) => fitCell(col.label, widths[idx]!, col.align)).join(" "),
+      maxLineChars
+    );
+    const tableTitle = title ? ` ${clipText(cleanSingle(title), Math.max(4, innerWidth - 6))} ` : undefined;
+
+    return (
+      <box
+        key={key}
+        border
+        borderStyle={theme.borderStyle}
+        borderColor={theme.borderSubtle}
+        backgroundColor={theme.bgPanel}
+        title={tableTitle}
+        titleColor={theme.textBright}
+        paddingX={1}
+        flexDirection="column"
+        flexShrink={0}
+        width="100%"
+      >
+        <box backgroundColor={theme.bgElevated} width="100%">
+          <text fg={theme.textSecondary} attributes={TextAttributes.BOLD} selectable={false} wrapMode="none" truncate>
+            {selectable ? "  " : ""}
+            {headerLine}
+          </text>
+        </box>
+        {visibleRows.length === 0 ? (
+          <text fg={theme.textMuted} selectable={false}>(empty)</text>
+        ) : (
+          visibleRows.map((row, rIdx) => {
+            const absIdx = rowOffset + rIdx;
+            const isSelected = selectable && absIdx === clampedIdx;
+            const rowText = clipText(
+              activeCols
+                .map((col, cIdx) => {
+                  const colW = widths[cIdx]!;
+                  const rawCell = row[col.key];
+                  return formatCell ? formatCell(col, rawCell, colW) : fitCell(rawCell, colW, col.align);
+                })
+                .join(" "),
+              maxLineChars
+            );
+            const rowBg = isSelected
+              ? theme.bgRowSelected
+              : rIdx % 2 === 1
+                ? theme.bgRowAlt
+                : theme.bgPanel;
+            return (
+              <box
+                key={`${key}.row${absIdx}`}
+                backgroundColor={rowBg}
+                width="100%"
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  setFocusedInput(null);
+                  if (selectable) {
+                    onSelectRow(absIdx);
+                  }
+                }}
+              >
+                <text
+                  fg={isSelected ? toneStyle("accent", theme).fg : theme.textPrimary}
+                  attributes={isSelected ? TextAttributes.BOLD : 0}
+                  selectable={false}
+                  wrapMode="none"
+                  truncate
+                >
+                  {selectable ? (isSelected ? "▸ " : "  ") : ""}
+                  {rowText}
+                </text>
+              </box>
+            );
+          })
+        )}
+        {rows.length > effectiveMaxRows ? (
+          <text fg={theme.textMuted} selectable={false} wrapMode="none" truncate>
+            {`  ${rowOffset + 1}-${rowOffset + visibleRows.length} of ${rows.length} · ↑↓`}
+          </text>
+        ) : null}
       </box>
     );
   };
@@ -1354,68 +1499,55 @@ export function RexCanvasApp({
           );
         }
         const diffId = node.id ?? "diff_files";
-        let selectedIdx = Math.min(selectedDiffFileById[diffId] ?? 0, files.length - 1);
-        if (node.bind_form) {
-          const boundVal = cleanSingle(String(form[node.bind_form] ?? "")).trim();
-          const boundIdx = files.findIndex((f) => f.path === boundVal);
-          if (boundIdx >= 0) selectedIdx = boundIdx;
-        }
+        const selectedIdx = resolveDiffFileSelectedIdx(node, selectedDiffFileById, form, files);
         const activeFile = files[selectedIdx] ?? files[0]!;
-        const maxPillPath = Math.max(6, innerWidth - (isNarrow ? 15 : 18));
-        const headerLabel = node.title
-          ? `${clipText(cleanSingle(node.title), Math.max(4, innerWidth - 10))} (${selectedIdx + 1}/${files.length})`
-          : `Files (${selectedIdx + 1}/${files.length})`;
+
+        let addColWidth = 4;
+        let delColWidth = 4;
+        const rows: Record<string, Scalar>[] = files.map((file) => {
+          const addStr = `+${file.added}`;
+          const delStr = `-${file.removed}`;
+          if (addStr.length > addColWidth) addColWidth = addStr.length;
+          if (delStr.length > delColWidth) delColWidth = delStr.length;
+          return {
+            file: file.path,
+            added: addStr,
+            removed: delStr,
+          };
+        });
+        const columns: TableColumnSpec[] = [
+          { key: "file", label: "File" },
+          { key: "added", label: "+add", width: Math.min(12, addColWidth), align: "right" },
+          { key: "removed", label: "-del", width: Math.min(12, delColWidth), align: "right" },
+        ];
+        const baseTitle = node.title ? cleanSingle(node.title) : "Changed Files";
+        const tableTitle = `${baseTitle} (${selectedIdx + 1}/${files.length})`;
 
         return (
           <box key={key} flexDirection="column" flexShrink={0} gap={1} width="100%">
-            <box flexDirection="row" justifyContent="space-between" alignItems="center" width="100%">
-              <text fg={theme.textSecondary} attributes={TextAttributes.BOLD} wrapMode="none" truncate flexShrink={1}>
-                {headerLabel}
-              </text>
-              {files.length > 1 && !isTiny ? (
-                <text fg={theme.textMuted} wrapMode="none" flexShrink={0}>
-                  {isNarrow ? "tap · p/n" : "tap file · p/n prev/next"}
-                </text>
-              ) : null}
-            </box>
-            <box flexDirection="row" flexWrap="wrap" flexShrink={0} gap={1} width="100%">
-              {files.map((file, idx) => {
-                const isSelected = idx === selectedIdx;
-                const pal = toneStyle(isSelected ? "accent" : "neutral", theme);
-                const shortPath = formatCompactFilePath(file.path, maxPillPath);
-                const pillText = `${isSelected ? "● " : ""}${shortPath} +${file.added}/-${file.removed}`;
-                return (
-                  <box
-                    key={`${key}.df${idx}`}
-                    border
-                    borderStyle={isSelected ? theme.activeBorderStyle : theme.borderStyle}
-                    borderColor={pal.border}
-                    backgroundColor={pal.pillBg}
-                    paddingX={1}
-                    flexShrink={0}
-                    maxWidth={innerWidth}
-                    onMouseDown={(e) => {
-                      e.stopPropagation();
-                      setFocusedInput(null);
-                      setSelectedDiffFileById((prev) => ({ ...prev, [diffId]: idx }));
-                      if (node.bind_form && isSafeIdentifier(node.bind_form)) {
-                        setForm((prev) => ({ ...prev, [node.bind_form!]: file.path }));
-                      }
-                    }}
-                  >
-                    <text
-                      fg={isSelected ? pal.fg : theme.textSecondary}
-                      attributes={isSelected ? TextAttributes.BOLD : 0}
-                      selectable={false}
-                      wrapMode="none"
-                      truncate
-                    >
-                      {pillText}
-                    </text>
-                  </box>
-                );
-              })}
-            </box>
+            {renderTableBox({
+              key: `${key}.files`,
+              title: tableTitle,
+              columns,
+              rows,
+              selectedIdx,
+              maxRows: node.max_rows ?? 14,
+              selectable: true,
+              innerWidth,
+              onSelectRow: (absIdx) => {
+                setSelectedDiffFileById((prev) => ({ ...prev, [diffId]: absIdx }));
+                const chosen = files[absIdx];
+                if (chosen && node.bind_form && isSafeIdentifier(node.bind_form)) {
+                  setForm((prev) => ({ ...prev, [node.bind_form!]: cleanSingle(chosen.path) }));
+                }
+              },
+              formatCell: (col, raw, colWidth) => {
+                if (col.key === "file" && isNarrow && typeof raw === "string" && raw.length > colWidth) {
+                  return fitCell(formatCompactFilePath(raw, colWidth), colWidth, col.align);
+                }
+                return fitCell(raw, colWidth, col.align);
+              },
+            })}
             {renderDiffBox(
               `${key}.active`,
               activeFile.diff,
@@ -1429,94 +1561,19 @@ export function RexCanvasApp({
       }
 
       case "table": {
-        const visibleCols = isNarrow
-          ? node.columns.filter((c) => !c.hide_narrow)
-          : node.columns;
-        const activeCols = visibleCols.length > 0 ? visibleCols : node.columns;
-        const tableForWidths = activeCols === node.columns ? node : { ...node, columns: activeCols };
-        const tableInnerWidth = Math.max(6, innerWidth - 4);
-        const widths = computeColumnWidths(tableForWidths, tableInnerWidth);
-        const selectedIdx = Math.min(
-          Math.max(0, selectedRowByTable[node.id] ?? 0),
-          Math.max(0, node.rows.length - 1)
-        );
-        const maxRows = node.max_rows ?? node.rows.length;
-        const rowOffset =
-          node.rows.length > maxRows ? Math.max(0, selectedIdx - maxRows + 1) : 0;
-        const visibleRows = node.rows.slice(rowOffset, rowOffset + maxRows);
-        const maxLineChars = Math.max(4, tableInnerWidth - (node.selectable !== false ? 2 : 0));
-        const headerLine = clipText(
-          activeCols.map((col, idx) => fitCell(col.label, widths[idx]!, col.align)).join(" "),
-          maxLineChars
-        );
-        const tableTitle = node.title
-          ? ` ${clipText(cleanSingle(node.title), Math.max(4, innerWidth - 6))} `
-          : undefined;
-
-        return (
-          <box
-            key={key}
-            border
-            borderStyle={theme.borderStyle}
-            borderColor={theme.borderSubtle}
-            backgroundColor={theme.bgPanel}
-            title={tableTitle}
-            titleColor={theme.textBright}
-            paddingX={1}
-            flexDirection="column"
-            flexShrink={0}
-            width="100%"
-          >
-            <box backgroundColor={theme.bgElevated} width="100%">
-              <text fg={theme.textSecondary} attributes={TextAttributes.BOLD} selectable={false} wrapMode="none" truncate>
-                {node.selectable !== false ? "  " : ""}
-                {headerLine}
-              </text>
-            </box>
-            {visibleRows.length === 0 ? (
-              <text fg={theme.textMuted} selectable={false}>(empty)</text>
-            ) : (
-              visibleRows.map((row, rIdx) => {
-                const absIdx = rowOffset + rIdx;
-                const isSelected = node.selectable !== false && absIdx === selectedIdx;
-                const rowText = clipText(
-                  activeCols.map((col, cIdx) => fitCell(row[col.key], widths[cIdx]!, col.align)).join(" "),
-                  maxLineChars
-                );
-                const rowBg = isSelected
-                  ? theme.bgRowSelected
-                  : rIdx % 2 === 1
-                    ? theme.bgRowAlt
-                    : theme.bgPanel;
-                return (
-                  <box
-                    key={`${key}.row${absIdx}`}
-                    backgroundColor={rowBg}
-                    width="100%"
-                    onMouseDown={(e) => {
-                      e.stopPropagation();
-                      setFocusedInput(null);
-                      if (node.selectable !== false) {
-                        setSelectedRowByTable((prev) => ({ ...prev, [node.id]: absIdx }));
-                      }
-                    }}
-                  >
-                    <text
-                      fg={isSelected ? toneStyle("accent", theme).fg : theme.textPrimary}
-                      attributes={isSelected ? TextAttributes.BOLD : 0}
-                      selectable={false}
-                      wrapMode="none"
-                      truncate
-                    >
-                      {node.selectable !== false ? (isSelected ? "▸ " : "  ") : ""}
-                      {rowText}
-                    </text>
-                  </box>
-                );
-              })
-            )}
-          </box>
-        );
+        return renderTableBox({
+          key,
+          title: node.title,
+          columns: node.columns,
+          rows: node.rows,
+          selectedIdx: selectedRowByTable[node.id] ?? 0,
+          maxRows: node.max_rows,
+          selectable: node.selectable !== false,
+          innerWidth,
+          onSelectRow: (absIdx) => {
+            setSelectedRowByTable((prev) => ({ ...prev, [node.id]: absIdx }));
+          },
+        });
       }
 
       case "input": {
@@ -1707,9 +1764,13 @@ export function RexCanvasApp({
         : `typing in ${focusedInput} · Esc/Enter done · Tab next`
       : spec?.footer
         ? cleanSingle(spec.footer)
-        : isNarrow
-          ? "1-9 tab · ↑↓ row · r · q"
-          : "1-9 tabs · ↑↓ rows · r reload · q quit";
+        : activeDiffFileNodes.length > 0 && activeTableIds.length === 0
+          ? isNarrow
+            ? "1-9 tab · ↑↓/n/p · r · q"
+            : "1-9 tabs · ↑↓/n/p files · r reload · q quit"
+          : isNarrow
+            ? "1-9 tab · ↑↓ row · r · q"
+            : "1-9 tabs · ↑↓ rows · r reload · q quit";
 
   return (
     <box

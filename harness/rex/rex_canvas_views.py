@@ -1029,9 +1029,10 @@ def build_pr_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[str
             {
                 "type": "diff_files",
                 "id": "pr_diff",
-                "title": "Diff Files",
+                "title": "Changed Files",
                 "files": diff_file_nodes,
                 "show_line_numbers": True,
+                "max_rows": 14,
             }
         ]
         if diff_file_nodes

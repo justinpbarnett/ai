@@ -562,7 +562,7 @@ describe("RexCanvasApp OpenTUI rendering & interactions", () => {
     }
   });
 
-  test("diff_files pill switcher and diff filter_file isolate a single file diff at 44x30", async () => {
+  test("diff_files Changed Files list and diff filter_file isolate a single file diff at 44x30", async () => {
     const multiDiff = [
       "diff --git a/cmd/skillsremove.go b/cmd/skillsremove.go",
       "--- a/cmd/skillsremove.go",
@@ -594,7 +594,7 @@ describe("RexCanvasApp OpenTUI rendering & interactions", () => {
             {
               type: "diff_files",
               id: "pr_diff",
-              title: "Files",
+              title: "Changed Files",
               diff: multiDiff,
             },
           ],
@@ -630,24 +630,45 @@ describe("RexCanvasApp OpenTUI rendering & interactions", () => {
       for (const ln of frame.split("\n")) {
         expect(ln.length).toBeLessThanOrEqual(44);
       }
-      // Initially shows only file 1 hunks
-      expect(frame).toContain("Files (1/3)");
+      // Renders Changed Files table (File, +add, -del) instead of pill buttons, with diff underneath
+      expect(frame).toContain("Changed Files (1/3)");
+      expect(frame).toContain("File");
+      expect(frame).toContain("+add");
+      expect(frame).toContain("-del");
+      expect(frame).toContain("▸ cmd/skillsremove.go");
+      expect(frame).not.toContain("● cmd/skillsremove.go");
       expect(frame).toContain("+newLineCmdWithFilter()");
       expect(frame).not.toContain("+func WithToolFilter()");
       expect(frame).not.toContain("+func TestSkillsRemove_Interactive()");
 
-      // Tap the second file pill (pkg/tui/views/skillsremove.go compacted to …/views/skillsremove.go)
+      // Verify Pattern 26 active row highlight (#262624 bg + #FFD60A indicator/fg)
+      const spans = setup.captureSpans();
+      const activeLineIdx = frame.split("\n").findIndex((ln) => ln.includes("▸ cmd/skillsremove.go"));
+      expect(activeLineIdx).toBeGreaterThan(0);
+      const activeSpans = spans.lines[activeLineIdx]?.spans ?? [];
+      const toHex = (rgba: { toInts(): number[] }) =>
+        "#" +
+        rgba
+          .toInts()
+          .slice(0, 3)
+          .map((n) => n.toString(16).padStart(2, "0"))
+          .join("")
+          .toUpperCase();
+      expect(activeSpans.some((sp) => toHex(sp.bg) === "#262624" && toHex(sp.fg) === "#FFD60A")).toBe(true);
+
+      // Click the second row in Changed Files (compacted cleanly to …/views/skillsremove.go on 44-col mobile)
       const lines = frame.split("\n");
-      const pillRow = lines.findIndex((ln) => ln.includes("views/skillsremove.go"));
-      expect(pillRow).toBeGreaterThan(0);
+      const fileRow = lines.findIndex((ln) => ln.includes("views/skillsremove.go"));
+      expect(fileRow).toBeGreaterThan(0);
       await act(async () => {
-        await setup.mockMouse.click(4, pillRow);
+        await setup.mockMouse.click(4, fileRow);
       });
       await act(async () => {
         await setup.renderOnce();
       });
       frame = setup.captureCharFrame();
-      expect(frame).toContain("Files (2/3)");
+      expect(frame).toContain("Changed Files (2/3)");
+      expect(frame).toContain("▸ …/views/skillsremove.go");
       expect(frame).toContain("+func WithToolFilter()");
       expect(frame).not.toContain("+newLineCmdWithFilter()");
 
@@ -659,10 +680,42 @@ describe("RexCanvasApp OpenTUI rendering & interactions", () => {
         await setup.renderOnce();
       });
       frame = setup.captureCharFrame();
-      expect(frame).toContain("Files (3/3)");
+      expect(frame).toContain("Changed Files (3/3)");
+      expect(frame).toContain("▸ cmd/skillsremove_test.go");
       expect(frame).toContain("+func TestSkillsRemove_Interactive");
       expect(frame).toContain("() {}");
       expect(frame).not.toContain("+func WithToolFilter()");
+
+      // Press 'p' to move back to file 2, then ArrowUp to move back to file 1, then ArrowDown to file 2
+      await act(async () => {
+        setup.mockInput.pressKey("p");
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      frame = setup.captureCharFrame();
+      expect(frame).toContain("Changed Files (2/3)");
+      expect(frame).toContain("+func WithToolFilter()");
+
+      await act(async () => {
+        setup.mockInput.pressArrow("up");
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      frame = setup.captureCharFrame();
+      expect(frame).toContain("Changed Files (1/3)");
+      expect(frame).toContain("+newLineCmdWithFilter()");
+
+      await act(async () => {
+        setup.mockInput.pressArrow("down");
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      frame = setup.captureCharFrame();
+      expect(frame).toContain("Changed Files (2/3)");
+      expect(frame).toContain("+func WithToolFilter()");
 
       // Switch to tab 2 (Bound diff using filter_file + select pill)
       await act(async () => {
@@ -688,6 +741,106 @@ describe("RexCanvasApp OpenTUI rendering & interactions", () => {
       expect(frame).not.toContain("+newLineCmdWithFilter()");
     } finally {
       await setup.dispose();
+    }
+  });
+
+  test("diff_files renders untruncated desktop filenames and max_rows scrolling on many-file PRs", async () => {
+    const manyFiles = Array.from({ length: 18 }, (_, i) => {
+      const idx = i + 1;
+      const filePath =
+        idx === 2
+          ? "pkg/tui/views/skillsremove_long_path.go"
+          : `src/module_${String(idx).padStart(2, "0")}/handler.ts`;
+      return {
+        path: filePath,
+        status: "MOD",
+        added: idx,
+        removed: idx % 3,
+        diff: `--- a/${filePath}\n+++ b/${filePath}\n@@ -1,1 +1,2 @@\n-const v${idx} = 0;\n+const v${idx} = ${idx};\n`,
+      };
+    });
+
+    const spec: RexCanvasSpec = {
+      title: "Large PR Diff",
+      initial_form: { focused_diff: manyFiles[0]!.path },
+      tabs: [
+        {
+          id: "diff",
+          label: "Diff",
+          badge: "18",
+          body: [
+            {
+              type: "diff_files",
+              id: "pr_diff",
+              title: "Changed Files",
+              max_rows: 5,
+              bind_form: "focused_diff",
+              files: manyFiles,
+            },
+          ],
+        },
+      ],
+    };
+
+    for (const width of [76, 62] as const) {
+      const setup = await testRender(<RexCanvasApp initialSpec={spec} />, { width, height: 34 });
+      try {
+        await act(async () => {
+          await setup.renderOnce();
+        });
+        let frame = setup.captureCharFrame();
+        let lines = frame.split("\n");
+        for (const ln of lines) {
+          expect(ln.length).toBeLessThanOrEqual(width);
+        }
+
+        // Changed Files table renders header, untruncated long path, max_rows window (1-5 of 18), and diff below
+        expect(frame).toContain("Changed Files (1/18)");
+        expect(frame).toContain("File");
+        expect(frame).toContain("+add");
+        expect(frame).toContain("-del");
+        expect(frame).toContain("pkg/tui/views/skillsremove_long_path.go");
+        expect(frame).toContain("1-5 of 18 · ↑↓");
+        expect(frame).not.toContain("src/module_06/handler.ts");
+        expect(frame).toContain("+const v1 = 1;");
+
+        const tableRow = lines.findIndex((ln) => ln.includes("Changed Files (1/18)"));
+        const diffRow = lines.findIndex((ln) => ln.includes("src/module_01/handler.ts (+1/-1)"));
+        expect(tableRow).toBeGreaterThan(0);
+        expect(diffRow).toBeGreaterThan(tableRow);
+
+        // Navigate down past max_rows=5 -> scrolls window to 2-6 of 18 and selects file 6
+        for (let step = 0; step < 5; step++) {
+          await act(async () => {
+            setup.mockInput.pressArrow("down");
+          });
+          await act(async () => {
+            await setup.renderOnce();
+          });
+        }
+        frame = setup.captureCharFrame();
+        expect(frame).toContain("Changed Files (6/18)");
+        expect(frame).toContain("▸ src/module_06/handler.ts");
+        expect(frame).toContain("2-6 of 18 · ↑↓");
+        expect(frame).toContain("+const v6 = 6;");
+        expect(frame).not.toContain("+const v1 = 1;");
+
+        // Click visible row 4 (src/module_04/handler.ts) -> selects 4/18 and updates diff
+        lines = frame.split("\n");
+        const row4 = lines.findIndex((ln) => ln.includes("src/module_04/handler.ts"));
+        expect(row4).toBeGreaterThan(0);
+        await act(async () => {
+          await setup.mockMouse.click(4, row4);
+        });
+        await act(async () => {
+          await setup.renderOnce();
+        });
+        frame = setup.captureCharFrame();
+        expect(frame).toContain("Changed Files (4/18)");
+        expect(frame).toContain("+const v4 = 4;");
+      } finally {
+        await setup.dispose();
+      }
     }
   });
 

@@ -172,6 +172,7 @@ describe("schema validation", () => {
           id: "pr_diff",
           title: "Files",
           bind_form: "selected_file",
+          max_rows: 10,
           files: [
             { path: "src/a.ts", diff: "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-old\n+new\n", added: 1, removed: 1 },
             { path: "src/b.ts", diff: "--- a/src/b.ts\n+++ b/src/b.ts\n@@ -2 +2 @@\n-foo\n+bar\n" },
@@ -185,6 +186,27 @@ describe("schema validation", () => {
       ],
     });
     expect(okSpec.ok).toBe(true);
+    if (okSpec.ok) {
+      const dfNode = okSpec.spec.body?.[1];
+      expect(dfNode?.type).toBe("diff_files");
+      if (dfNode?.type === "diff_files") {
+        expect(dfNode.max_rows).toBe(10);
+      }
+    }
+
+    for (const badMaxRows of [0, -3, 1.5, "5"]) {
+      const badDiffMax = validateSpec({
+        title: "Invalid max_rows on diff_files",
+        body: [
+          {
+            type: "diff_files",
+            max_rows: badMaxRows,
+            files: [{ path: "x.ts", diff: "@@ -1 +1 @@\n+x\n" }],
+          },
+        ],
+      });
+      expect(badDiffMax.ok).toBe(false);
+    }
 
     const emptyDiffFiles = validateSpec({
       title: "Invalid diff_files",

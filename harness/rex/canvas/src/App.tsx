@@ -1,6 +1,6 @@
 import { existsSync, statSync, watch, type FSWatcher } from "node:fs";
 import path from "node:path";
-import { SyntaxStyle, TextAttributes, type KeyEvent } from "@opentui/core";
+import { SyntaxStyle, TextAttributes, type KeyEvent, type ScrollBoxRenderable } from "@opentui/core";
 import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/react";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -32,6 +32,7 @@ import {
 import { getMarkdownSyntaxStyles, getTheme, toneStyle } from "./theme.ts";
 
 const MAX_DIFF_RENDER_LINES = 1200;
+const SCROLL_STEP_LINES = 3;
 const MAX_COLLECT_DEPTH = 32;
 const MAX_COLLECT_NODES = 2000;
 
@@ -711,6 +712,7 @@ export function RexCanvasApp({
   const [toast, setToast] = useState<{ tone: Tone; message: string } | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastStatSigRef = useRef<string>("");
+  const scrollBoxRef = useRef<ScrollBoxRenderable | null>(null);
   const theme = useMemo(() => getTheme(spec?.theme), [spec?.theme]);
 
   useEffect(() => {
@@ -886,20 +888,71 @@ export function RexCanvasApp({
     return map;
   }, [spec, selectedRowByTable]);
 
+  const tabs = spec?.tabs ?? [];
+  const clampedTabIdx = tabs.length > 0 ? Math.min(activeTabIdx, tabs.length - 1) : 0;
+  const activeTab = tabs.length > 0 ? tabs[clampedTabIdx] : undefined;
+
   const activeNodes = useMemo(() => {
     if (!spec) return [];
     const nodes: RexNode[] = [];
     if (spec.body) nodes.push(...spec.body);
-    if (spec.tabs && spec.tabs.length > 0) {
-      const tab = spec.tabs[Math.min(activeTabIdx, spec.tabs.length - 1)];
-      if (tab) nodes.push(...tab.body);
-    }
+    if (activeTab) nodes.push(...activeTab.body);
     return nodes;
-  }, [spec, activeTabIdx]);
+  }, [spec, activeTab]);
 
   const activeInputNames = useMemo(() => collectActiveInputNames(activeNodes), [activeNodes]);
   const activeTableIds = useMemo(() => collectActiveSelectableTableIds(activeNodes), [activeNodes]);
   const activeDiffFileNodes = useMemo(() => collectActiveDiffFilesNodes(activeNodes), [activeNodes]);
+
+  const scrollLines = useCallback((deltaLines: number) => {
+    scrollBoxRef.current?.scrollBy(deltaLines, "absolute");
+  }, []);
+
+  const scrollHalfPage = useCallback(
+    (direction: -1 | 1) => {
+      const sb = scrollBoxRef.current;
+      if (!sb) return;
+      const vpHeight = sb.viewport?.height ?? termHeight;
+      const half = Math.max(1, Math.floor(vpHeight / 2));
+      sb.scrollBy(direction * half, "absolute");
+    },
+    [termHeight]
+  );
+
+  const resetScrollTop = useCallback(() => {
+    scrollBoxRef.current?.scrollTo(0);
+  }, []);
+
+  const switchToTab = useCallback(
+    (nextIdx: number) => {
+      if (tabs.length === 0) return;
+      const normalized = ((nextIdx % tabs.length) + tabs.length) % tabs.length;
+      setFocusedInput(null);
+      if (normalized !== clampedTabIdx) {
+        setActiveTabIdx(normalized);
+        resetScrollTop();
+      }
+    },
+    [tabs.length, clampedTabIdx, resetScrollTop]
+  );
+
+  const selectDiffFile = useCallback(
+    (node: Extract<RexNode, { type: "diff_files" }>, nextIdx: number) => {
+      const files = normalizeDiffFiles(node);
+      if (files.length === 0) return;
+      const clamped = ((nextIdx % files.length) + files.length) % files.length;
+      const diffId = node.id ?? "diff_files";
+      setSelectedDiffFileById((prev) => ({ ...prev, [diffId]: clamped }));
+      if (node.bind_form && isSafeIdentifier(node.bind_form)) {
+        const nextPath = files[clamped]?.path;
+        if (nextPath) {
+          setForm((prev) => ({ ...prev, [node.bind_form!]: cleanSingle(nextPath) }));
+        }
+      }
+      resetScrollTop();
+    },
+    [resetScrollTop]
+  );
 
   const handleAction = useCallback(
     async (action: Extract<RexNode, { type: "button" }>["action"]) => {
@@ -966,7 +1019,15 @@ export function RexCanvasApp({
       return;
     }
 
-    if (key.ctrl || key.meta || key.option) return;
+    if (key.meta || key.option) return;
+    if (key.ctrl) {
+      if (key.name === "d") {
+        scrollHalfPage(1);
+      } else if (key.name === "u") {
+        scrollHalfPage(-1);
+      }
+      return;
+    }
 
     if (key.name === "q") {
       quitApp();
@@ -977,23 +1038,46 @@ export function RexCanvasApp({
       return;
     }
 
-    if (spec?.tabs && spec.tabs.length > 0) {
+    if (tabs.length > 0) {
       const num = Number(key.name);
-      if (Number.isInteger(num) && num >= 1 && num <= Math.min(9, spec.tabs.length)) {
-        setActiveTabIdx(num - 1);
-        setFocusedInput(null);
+      if (Number.isInteger(num) && num >= 1 && num <= Math.min(9, tabs.length)) {
+        switchToTab(num - 1);
         return;
       }
       if (key.name === "left" || key.name === "[") {
-        setActiveTabIdx((i) => (i - 1 + spec.tabs!.length) % spec.tabs!.length);
-        setFocusedInput(null);
+        switchToTab(clampedTabIdx - 1);
         return;
       }
       if (key.name === "right" || key.name === "]") {
-        setActiveTabIdx((i) => (i + 1) % spec.tabs!.length);
-        setFocusedInput(null);
+        switchToTab(clampedTabIdx + 1);
         return;
       }
+    }
+
+    if (key.name === "j") {
+      scrollLines(SCROLL_STEP_LINES);
+      return;
+    }
+    if (key.name === "k") {
+      scrollLines(-SCROLL_STEP_LINES);
+      return;
+    }
+    if (key.name === "pagedown" || key.name === "kppagedown") {
+      scrollHalfPage(1);
+      return;
+    }
+    if (key.name === "pageup" || key.name === "kppageup") {
+      scrollHalfPage(-1);
+      return;
+    }
+    if (key.name === "home") {
+      resetScrollTop();
+      return;
+    }
+    if (key.name === "end") {
+      const sb = scrollBoxRef.current;
+      if (sb) sb.scrollTo(Math.max(0, sb.scrollHeight));
+      return;
     }
 
     const stepDiffFile = (delta: number) => {
@@ -1001,18 +1085,19 @@ export function RexCanvasApp({
       const target = activeDiffFileNodes[0]!;
       const files = normalizeDiffFiles(target);
       if (files.length <= 1) return;
-      const diffId = target.id ?? "diff_files";
       const curIdx = resolveDiffFileSelectedIdx(target, selectedDiffFileById, form, files);
-      const nextIdx = (curIdx + delta + files.length) % files.length;
-      setSelectedDiffFileById((prev) => ({ ...prev, [diffId]: nextIdx }));
-      if (target.bind_form && isSafeIdentifier(target.bind_form)) {
-        const nextPath = files[nextIdx]?.path;
-        if (nextPath) setForm((prev) => ({ ...prev, [target.bind_form!]: cleanSingle(nextPath) }));
-      }
+      selectDiffFile(target, curIdx + delta);
     };
 
-    if (key.name === "up" || key.name === "k" || key.name === "down" || key.name === "j") {
-      const delta = key.name === "up" || key.name === "k" ? -1 : 1;
+    if (key.name === "n" || key.name === "." || key.name === "p" || key.name === ",") {
+      if (activeDiffFileNodes.length > 0) {
+        stepDiffFile(key.name === "p" || key.name === "," ? -1 : 1);
+      }
+      return;
+    }
+
+    if (key.name === "up" || key.name === "down") {
+      const delta = key.name === "up" ? -1 : 1;
       if (activeTableIds.length > 0) {
         const tableId = activeTableIds[0]!;
         const tbl = spec ? collectSpecTables(spec).find((t) => t.id === tableId) : undefined;
@@ -1029,10 +1114,7 @@ export function RexCanvasApp({
         stepDiffFile(delta);
         return;
       }
-    }
-
-    if ((key.name === "n" || key.name === "." || key.name === "p" || key.name === ",") && activeDiffFileNodes.length > 0) {
-      stepDiffFile(key.name === "p" || key.name === "," ? -1 : 1);
+      scrollLines(delta);
     }
   });
 
@@ -1498,7 +1580,6 @@ export function RexCanvasApp({
             </text>
           );
         }
-        const diffId = node.id ?? "diff_files";
         const selectedIdx = resolveDiffFileSelectedIdx(node, selectedDiffFileById, form, files);
         const activeFile = files[selectedIdx] ?? files[0]!;
 
@@ -1535,11 +1616,7 @@ export function RexCanvasApp({
               selectable: true,
               innerWidth,
               onSelectRow: (absIdx) => {
-                setSelectedDiffFileById((prev) => ({ ...prev, [diffId]: absIdx }));
-                const chosen = files[absIdx];
-                if (chosen && node.bind_form && isSafeIdentifier(node.bind_form)) {
-                  setForm((prev) => ({ ...prev, [node.bind_form!]: cleanSingle(chosen.path) }));
-                }
+                selectDiffFile(node, absIdx);
               },
               formatCell: (col, raw, colWidth) => {
                 if (col.key === "file" && isNarrow && typeof raw === "string" && raw.length > colWidth) {
@@ -1751,12 +1828,30 @@ export function RexCanvasApp({
   const badgePal = toneStyle(badge?.tone ?? "accent", theme);
   const dangerPal = toneStyle("danger", theme);
   const toastPal = toast ? toneStyle(toast.tone, theme) : null;
-  const tabs = spec?.tabs ?? [];
-  const clampedTabIdx = tabs.length > 0 ? Math.min(activeTabIdx, tabs.length - 1) : 0;
-  const activeTab = tabs.length > 0 ? tabs[clampedTabIdx] : undefined;
   const innerViewportWidth = Math.max(8, termWidth - 4);
   const badgeText = badge ? clipText(cleanSingle(badge.text), isTiny ? 6 : isCompact ? 10 : 16) : "";
   const showHeaderBadge = Boolean(badge && termWidth >= 24);
+  const tabCount = Math.min(9, tabs.length);
+  const buildDefaultFooter = (): string => {
+    const contextHint =
+      activeDiffFileNodes.length > 0
+        ? "p/n file"
+        : activeTableIds.length > 0
+          ? isNarrow
+            ? "↑↓"
+            : "↑↓ row"
+          : null;
+    const parts = ["j/k scroll"];
+    if (contextHint) parts.push(contextHint);
+    if (isNarrow) {
+      parts.push(tabCount > 1 ? `1-${tabCount}` : "r", "q");
+    } else {
+      if (tabCount > 1) parts.push(`1-${tabCount} tabs`);
+      if (!contextHint || tabCount <= 1) parts.push("r reload");
+      parts.push("q quit");
+    }
+    return parts.join(" · ");
+  };
   const footerText =
     focusedInput !== null
       ? isNarrow
@@ -1764,13 +1859,7 @@ export function RexCanvasApp({
         : `typing in ${focusedInput} · Esc/Enter done · Tab next`
       : spec?.footer
         ? cleanSingle(spec.footer)
-        : activeDiffFileNodes.length > 0 && activeTableIds.length === 0
-          ? isNarrow
-            ? "1-9 tab · ↑↓/n/p · r · q"
-            : "1-9 tabs · ↑↓/n/p files · r reload · q quit"
-          : isNarrow
-            ? "1-9 tab · ↑↓ row · r · q"
-            : "1-9 tabs · ↑↓ rows · r reload · q quit";
+        : buildDefaultFooter();
 
   return (
     <box
@@ -1847,8 +1936,7 @@ export function RexCanvasApp({
                 maxWidth={innerViewportWidth}
                 onMouseDown={(e) => {
                   e.stopPropagation();
-                  setFocusedInput(null);
-                  setActiveTabIdx(idx);
+                  switchToTab(idx);
                 }}
               >
                 <text
@@ -1893,6 +1981,7 @@ export function RexCanvasApp({
 
       {/* Main Scrollable Viewport */}
       <scrollbox
+        ref={scrollBoxRef}
         scrollY
         flexGrow={1}
         width="100%"

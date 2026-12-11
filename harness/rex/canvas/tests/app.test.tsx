@@ -217,7 +217,7 @@ describe("RexCanvasApp OpenTUI rendering & interactions", () => {
       expect(frame).toContain("Selected URL: https://example.com/1");
 
       await act(async () => {
-        setup.mockInput.pressKey("j");
+        setup.mockInput.pressArrow("down");
       });
       await act(async () => {
         await setup.renderOnce();
@@ -959,6 +959,283 @@ describe("RexCanvasApp OpenTUI rendering & interactions", () => {
       expect(bottomKpiRow).toBeGreaterThan(topKpiRow);
     } finally {
       await mobile.dispose();
+    }
+  });
+
+  test("j/k scroll main and diff views without changing file, p/n switch files and reset scroll, and focused input still accepts j/k/p/n", async () => {
+    const makeDiff = (prefix: string, count: number) =>
+      [
+        `--- a/${prefix}.ts`,
+        `+++ b/${prefix}.ts`,
+        `@@ -1,1 +1,${count} @@`,
+        "-const legacy = true;",
+        ...Array.from({ length: count }, (_, i) => `+const ${prefix}_${String(i + 1).padStart(2, "0")} = ${i + 1};`),
+      ].join("\n");
+
+    const prLines = Array.from({ length: 30 }, (_, i) => `PR_SUMMARY_LINE_${String(i + 1).padStart(2, "0")}`).join("\n");
+    const scrollSpec: RexCanvasSpec = {
+      title: "Scroll & File Nav",
+      subtitle: "j/k scroll vs p/n file",
+      badge: { text: "OPEN", tone: "accent" },
+      initial_form: { review_note: "" },
+      tabs: [
+        {
+          id: "pr",
+          label: "PR",
+          body: [
+            {
+              type: "table",
+              id: "files",
+              title: "Files",
+              columns: [{ key: "file", label: "File" }],
+              rows: [{ file: "src/first.ts" }, { file: "src/second.ts" }],
+            },
+            { type: "text", content: prLines },
+          ],
+        },
+        {
+          id: "diff",
+          label: "Diff",
+          badge: "2",
+          body: [
+            {
+              type: "diff_files",
+              id: "pr_diff",
+              title: "Changed Files",
+              files: [
+                { path: "src/first.ts", status: "MOD", added: 35, removed: 1, diff: makeDiff("FIRST", 35) },
+                { path: "src/second.ts", status: "MOD", added: 35, removed: 1, diff: makeDiff("SECOND", 35) },
+              ],
+            },
+          ],
+        },
+        {
+          id: "act",
+          label: "Act",
+          body: [
+            { type: "input", name: "review_note", label: "Review Note" },
+            { type: "text", content: "NoteVal={{form.review_note}}" },
+            {
+              type: "diff_files",
+              id: "act_diff",
+              title: "Preview Files",
+              files: [
+                { path: "src/first.ts", status: "MOD", added: 35, removed: 1, diff: makeDiff("ACT1", 35) },
+                { path: "src/second.ts", status: "MOD", added: 35, removed: 1, diff: makeDiff("ACT2", 35) },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const setup = await testRender(<RexCanvasApp initialSpec={scrollSpec} />, { width: 68, height: 22 });
+    try {
+      await act(async () => {
+        await setup.renderOnce();
+      });
+
+      // 1. Tab 1 (PR with table): j/k scrolls viewport smoothly without switching table row
+      let frame = setup.captureCharFrame();
+      expect(frame).toContain("▸ src/first.ts");
+      expect(frame).toContain("PR_SUMMARY_LINE_01");
+      expect(frame).not.toContain("PR_SUMMARY_LINE_28");
+      expect(frame).toContain("j/k scroll · ↑↓ row · 1-3 tabs · q quit");
+
+      for (let step = 0; step < 8; step++) {
+        await act(async () => {
+          setup.mockInput.pressKey("j");
+        });
+      }
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      frame = setup.captureCharFrame();
+      expect(frame).not.toContain("▸ src/first.ts");
+      expect(frame).toContain("PR_SUMMARY_LINE_28");
+
+      for (let step = 0; step < 8; step++) {
+        await act(async () => {
+          setup.mockInput.pressKey("k");
+        });
+      }
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      frame = setup.captureCharFrame();
+      expect(frame).toContain("▸ src/first.ts");
+      expect(frame).toContain("PR_SUMMARY_LINE_01");
+
+      // 2. Tab 2 (Diff): footer hint + j/k scroll diff content WITHOUT changing selected file
+      await act(async () => {
+        setup.mockInput.pressKey("2");
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      frame = setup.captureCharFrame();
+      expect(frame).toContain("Changed Files (1/2)");
+      expect(frame).toContain("FIRST_01 = 1;");
+      expect(frame).not.toContain("FIRST_25 = 25;");
+      expect(frame).toContain("j/k scroll · p/n file · 1-3 tabs · q quit");
+
+      // Press j 6 times -> scrolls down ~18 lines, file stays 1/2
+      for (let step = 0; step < 6; step++) {
+        await act(async () => {
+          setup.mockInput.pressKey("j");
+        });
+      }
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      frame = setup.captureCharFrame();
+      expect(frame).not.toContain("Changed Files (1/2)");
+      expect(frame).not.toContain("FIRST_01 = 1;");
+      expect(frame).toContain("FIRST_20 = 20;");
+      expect(frame).not.toContain("SECOND_01 = 1;");
+
+      // Press k 6 times -> scrolls back to top, file still 1/2
+      for (let step = 0; step < 6; step++) {
+        await act(async () => {
+          setup.mockInput.pressKey("k");
+        });
+      }
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      frame = setup.captureCharFrame();
+      expect(frame).toContain("Changed Files (1/2)");
+      expect(frame).toContain("FIRST_01 = 1;");
+
+      // Ctrl+d / Ctrl+u and PageDown / PageUp and mouse wheel scroll naturally
+      await act(async () => {
+        setup.mockInput.pressKey("d", { ctrl: true });
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      expect(setup.captureCharFrame()).not.toContain("Changed Files (1/2)");
+
+      await act(async () => {
+        setup.mockInput.pressKey("u", { ctrl: true });
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      expect(setup.captureCharFrame()).toContain("Changed Files (1/2)");
+
+      await act(async () => {
+        setup.mockInput.pressKey("\u001b[6~"); // PageDown
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      expect(setup.captureCharFrame()).not.toContain("Changed Files (1/2)");
+
+      await act(async () => {
+        setup.mockInput.pressKey("\u001b[5~"); // PageUp
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      expect(setup.captureCharFrame()).toContain("Changed Files (1/2)");
+
+      for (let step = 0; step < 3; step++) {
+        await act(async () => {
+          await setup.mockMouse.scroll(10, 12, "down");
+        });
+      }
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      expect(setup.captureCharFrame()).toContain("FIRST_06 = 6;");
+      expect(setup.captureCharFrame()).not.toContain("Changed Files (1/2)");
+
+      for (let step = 0; step < 3; step++) {
+        await act(async () => {
+          await setup.mockMouse.scroll(10, 12, "up");
+        });
+      }
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      expect(setup.captureCharFrame()).toContain("Changed Files (1/2)");
+
+      // 3. Scroll down with j, then press 'n' -> switches to file 2 AND resets scroll to top
+      for (let step = 0; step < 5; step++) {
+        await act(async () => {
+          setup.mockInput.pressKey("j");
+        });
+      }
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      expect(setup.captureCharFrame()).not.toContain("Changed Files (1/2)");
+
+      await act(async () => {
+        setup.mockInput.pressKey("n");
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      frame = setup.captureCharFrame();
+      expect(frame).toContain("Changed Files (2/2)");
+      expect(frame).toContain("SECOND_01 = 1;");
+      expect(frame).not.toContain("FIRST_01 = 1;");
+
+      // Scroll down on file 2, then press 'p' -> returns to file 1 AND resets scroll to top
+      for (let step = 0; step < 5; step++) {
+        await act(async () => {
+          setup.mockInput.pressKey("j");
+        });
+      }
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      expect(setup.captureCharFrame()).not.toContain("Changed Files (2/2)");
+
+      await act(async () => {
+        setup.mockInput.pressKey("p");
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      frame = setup.captureCharFrame();
+      expect(frame).toContain("Changed Files (1/2)");
+      expect(frame).toContain("FIRST_01 = 1;");
+
+      // 4. Tab 3 (Act): focused input receives j, k, p, n literally without scrolling or switching files
+      await act(async () => {
+        setup.mockInput.pressKey("3");
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      frame = setup.captureCharFrame();
+      const noteRow = frame.split("\n").findIndex((ln) => ln.includes("Review Note")) + 2;
+      expect(noteRow).toBeGreaterThan(2);
+
+      await act(async () => {
+        await setup.mockMouse.click(8, noteRow);
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+
+      for (const ch of ["j", "k", "p", "n"]) {
+        await act(async () => {
+          setup.mockInput.pressKey(ch);
+        });
+      }
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      frame = setup.captureCharFrame();
+      expect(frame).toContain("NoteVal=jkpn");
+      expect(frame).toContain("Preview Files (1/2)");
+      expect(frame).toContain("Review Note");
+    } finally {
+      await setup.dispose();
     }
   });
 });

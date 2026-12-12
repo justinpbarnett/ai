@@ -12,7 +12,8 @@ Empirically calibrated X post simulator modeling 3-second scroll attention, mult
 
 - Provide `OPENROUTER_API_KEY` in env or `.env`. Invoke via `uv run --with aiohttp python3 <skill-dir>/scripts/wind_tunnel.py ...` (`--panel deepseek|diverse-3|diverse-4` or weighted `--models`, `--budget-usd <cap>`).
 - Keep personal CSVs and `--profile-out` in workspace `tmp/`, outside `<skill-dir>`. Every run emits a SHA-256 `proof_receipt` in `--out-json`.
-- Chain deterministic gates with repeatable `--gate-cmd` (e.g. `lint_x.py --mode quote|post|thread|article`, OPSEC grep) + `--strict-lint`, and pass `--quoted-file <quoted.txt>` on quote replies.
+- Chain deterministic gates with repeatable `--gate-cmd` (`lint_x.py --mode quote|post|thread|article`) + `--strict-lint`, and pass `--quoted-file <quoted.txt>` on quotes.
+- Optional `--distribution-gate off|jev|heuristic` + `--propagation-ticks 0..2` models X For-You exposure filtering and quote/reply spillover (`effective_reach`, `for_you_drop_rate`, `echo_chamber_risk`, `bridged_reach_lift`).
 
 ## 1. `hillclimb` (Default Workflow)
 
@@ -46,11 +47,11 @@ uv run --with aiohttp python3 <skill-dir>/scripts/wind_tunnel.py ab <a.txt> <b.t
   --mode quote --panel diverse-3 --panel-size 40 --pairwise --budget-usd 0.15 --out-json <ab.json>
 ```
 
-## 4. `calibrate` — Fit Weights to Your Analytics
+## 4. `calibrate` — Fit Weights & Scoped Memory
 
 ```bash
 uv run --with aiohttp python3 <skill-dir>/scripts/wind_tunnel.py calibrate <history.csv> \
   --panel-size 20 --budget-usd 0.40 --sim-cache <cache.json> --profile-out <local_profile.json>
 ```
 
-Re-fit offline at `$0` via `python3 <skill-dir>/scripts/calibrate.py --posts <history.csv> --sim-results <cache.json> --profile-out <local_profile.json>`.
+Consolidates `(mode, audience_segment)` `scoped_memory` rules (`empirical_csv > holdout_ab > inferred`), links `source_post_ids`, invalidates edited/removed CSV rows, and refits offline at `$0` via `calibrate.py --posts <csv> --sim-results <cache.json> --profile-out <profile.json>`.

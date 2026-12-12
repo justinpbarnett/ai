@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import random
 import re
 import statistics
 import sys
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +33,59 @@ ARCHETYPE_MACRO: dict[str, str] = {
     "x_native_ai_radar": "skeptic",
     "anti_hype_reply_guy": "amplifier_critic",
     "trend_amplifier": "amplifier_critic",
+}
+
+ARCHETYPE_TO_SEGMENT: dict[str, str] = {
+    "silent_domain_practitioner": "infra_engineer",
+    "cynical_staff_eng": "infra_engineer",
+    "oss_builder_tinkerer": "indie_builder",
+    "builder_peer_in_the_trenches": "indie_builder",
+    "ml_eval_skeptic": "ml_researcher",
+    "scaling_bitter_lesson_purist": "ml_researcher",
+    "founder_operator": "founder_operator",
+    "trend_amplifier": "broad_tech",
+    "casual_2sec_scroller": "broad_tech",
+    "adjacent_curious_dev": "broad_tech",
+    "anti_hype_reply_guy": "skeptic_critic",
+    "x_native_ai_radar": "skeptic_critic",
+}
+
+# Adjacency / quote-reply spillover bridge weights across X feed cohorts
+ARCHETYPE_BRIDGE_GRAPH: dict[str, tuple[tuple[str, float], ...]] = {
+    "casual_2sec_scroller": (("adjacent_curious_dev", 0.35), ("trend_amplifier", 0.25)),
+    "adjacent_curious_dev": (("casual_2sec_scroller", 0.45), ("oss_builder_tinkerer", 0.30)),
+    "silent_domain_practitioner": (("cynical_staff_eng", 0.50), ("oss_builder_tinkerer", 0.40), ("builder_peer_in_the_trenches", 0.35), ("trend_amplifier", 0.25)),
+    "oss_builder_tinkerer": (("builder_peer_in_the_trenches", 0.55), ("silent_domain_practitioner", 0.40), ("adjacent_curious_dev", 0.35), ("trend_amplifier", 0.35)),
+    "founder_operator": (("trend_amplifier", 0.45), ("builder_peer_in_the_trenches", 0.35), ("casual_2sec_scroller", 0.25)),
+    "builder_peer_in_the_trenches": (("x_native_ai_radar", 0.45), ("oss_builder_tinkerer", 0.45), ("silent_domain_practitioner", 0.35), ("trend_amplifier", 0.30)),
+    "cynical_staff_eng": (("silent_domain_practitioner", 0.45), ("ml_eval_skeptic", 0.40), ("anti_hype_reply_guy", 0.35)),
+    "ml_eval_skeptic": (("scaling_bitter_lesson_purist", 0.55), ("cynical_staff_eng", 0.40), ("silent_domain_practitioner", 0.30)),
+    "scaling_bitter_lesson_purist": (("ml_eval_skeptic", 0.55), ("founder_operator", 0.30), ("trend_amplifier", 0.25)),
+    "x_native_ai_radar": (("builder_peer_in_the_trenches", 0.50), ("anti_hype_reply_guy", 0.45), ("trend_amplifier", 0.40)),
+    "anti_hype_reply_guy": (("x_native_ai_radar", 0.50), ("cynical_staff_eng", 0.35), ("casual_2sec_scroller", 0.25)),
+    "trend_amplifier": (("casual_2sec_scroller", 0.55), ("adjacent_curious_dev", 0.50), ("founder_operator", 0.40), ("x_native_ai_radar", 0.35), ("oss_builder_tinkerer", 0.30)),
+}
+
+# Baseline visibility prior + topic affinity terms per archetype for deterministic For-You gate
+ARCHETYPE_AFFINITY: dict[str, tuple[float, frozenset[str]]] = {
+    "casual_2sec_scroller": (0.28, frozenset({"fast", "crazy", "shocking", "simple", "story", "bug", "free", "ai", "app", "hack", "today", "built", "wow", "dead", "killed"})),
+    "adjacent_curious_dev": (0.26, frozenset({"why", "explained", "simple", "how", "guide", "story", "dev", "web", "app", "tool", "learn", "turns", "works"})),
+    "silent_domain_practitioner": (0.38, frozenset({"config", "table", "benchmark", "latency", "throughput", "memory", "sqlite", "cache", "kv", "kernel", "cpu", "gpu", "trace", "postmortem", "production", "cmd", "cli", "flags", "repro"})),
+    "oss_builder_tinkerer": (0.36, frozenset({"oss", "open", "repo", "github", "local", "hack", "tool", "cli", "script", "hardware", "mac", "gpu", "model", "ollama", "vllm", "llama", "shipped", "built"})),
+    "founder_operator": (0.30, frozenset({"cost", "price", "margin", "revenue", "team", "velocity", "growth", "users", "market", "competitor", "startup", "launch", "economics", "leverage", "speed", "dollar"})),
+    "builder_peer_in_the_trenches": (0.42, frozenset({"honestly", "ripped", "deleted", "tested", "measured", "harness", "box", "terminal", "agent", "agents", "eval", "broken", "shipped", "noticed", "fixed", "weekend"})),
+    "cynical_staff_eng": (0.32, frozenset({"baseline", "failure", "tradeoff", "architecture", "distributed", "lock", "race", "consistency", "latency", "postmortem", "overhead", "bottleneck", "memory", "production", "scale"})),
+    "ml_eval_skeptic": (0.26, frozenset({"eval", "evals", "benchmark", "ablation", "baseline", "sample", "holdout", "spearman", "accuracy", "pass", "score", "dataset", "contamination", "variance", "control", "stat"})),
+    "scaling_bitter_lesson_purist": (0.24, frozenset({"scaling", "compute", "verifier", "rl", "training", "frontier", "model", "weights", "tokens", "inference", "distill", "reasoning", "bitter", "search"})),
+    "x_native_ai_radar": (0.46, frozenset({"ai", "llm", "agent", "agents", "prompt", "prompts", "claude", "codex", "deepseek", "qwen", "gemini", "x", "quote", "thread", "slop", "harness"})),
+    "anti_hype_reply_guy": (0.32, frozenset({"revolutionary", "gamechanger", "insane", "100x", "10x", "dead", "replace", "everyone", "always", "never", "secret", "hack", "ai", "agents"})),
+    "trend_amplifier": (0.34, frozenset({"breaking", "wild", "huge", "new", "released", "drop", "benchmark", "chart", "percent", "million", "10x", "2x", "faster", "cheaper", "open"})),
+}
+
+SCOPED_EXPLICITNESS_RANK: dict[str, int] = {
+    "empirical_csv": 3,
+    "holdout_ab": 2,
+    "inferred": 1,
 }
 
 DEFAULT_ARCHETYPE_WEIGHTS: dict[str, float] = {
@@ -209,12 +264,545 @@ def top_quartile_recall(preds: list[float], targets: list[float]) -> float:
     return len(top_true & top_pred) / k
 
 
+def compute_heuristic_p_shown(
+    archetype: str,
+    post_text: str,
+    *,
+    post_signals: dict[str, Any] | None = None,
+    quoted_text: str = "",
+) -> float:
+    """Estimate deterministic For-You exposure probability p_shown in [0.0, 1.0] for an archetype."""
+    sig = post_signals if post_signals is not None else extract_post_signals(post_text)
+    prior, kw_set = ARCHETYPE_AFFINITY.get(archetype, (0.30, frozenset()))
+    combined = f"{post_text}\n{quoted_text}".lower()[:4000]
+    tokens = set(re.findall(r"[a-z0-9_]+", combined))
+    hits = len(tokens & kw_set)
+    p = prior + 0.16 * min(4, hits) + (0.04 if hits >= 2 else 0.0)
+    if sig.get("has_media") or sig.get("is_article"):
+        if ARCHETYPE_MACRO.get(archetype) in ("practitioner", "amplifier_critic"):
+            p += 0.08
+        else:
+            p += 0.05
+    if sig.get("has_external_url"):
+        p *= 0.78
+    if sig.get("any_bait"):
+        p *= 0.72
+    if archetype == "casual_2sec_scroller" and sig.get("word_count", 0) > 220 and not sig.get("is_article"):
+        p -= 0.08
+    return round(min(0.98, max(0.04, p)), 4)
+
+
+def compute_archetype_engagement_signal(reactions: list[dict[str, Any]]) -> dict[str, float]:
+    """Compute per-archetype quote/repost/reply spillover propensity in [0.0, 1.0] from simulated reactions."""
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for item in reactions:
+        if not item.get("ok", True):
+            continue
+        rx = item.get("reaction") if isinstance(item.get("reaction"), dict) else item
+        if not isinstance(rx, dict):
+            continue
+        arch = str(item.get("archetype") or rx.get("archetype") or "").strip()
+        if arch:
+            grouped[arch].append(rx)
+
+    out: dict[str, float] = {}
+    for arch, rows in grouped.items():
+        n = len(rows)
+        repost = sum(float(r.get("p_repost", 0.0)) for r in rows) / n
+        debate = sum(float(r.get("p_quote_debate", 0.0)) for r in rows) / n
+        reply = sum(float(r.get("p_reply", 0.0)) for r in rows) / n
+        copy_l = sum(float(r.get("p_share_copy_link", 0.0)) for r in rows) / n
+        bm = sum(float(r.get("p_bookmark", 0.0)) for r in rows) / n
+        dunk = sum(float(r.get("p_quote_dunk", 0.0)) for r in rows) / n
+        stop = sum(1.0 if r.get("three_sec_decision") == "stop_reading" else 0.0 for r in rows) / n
+        raw_eng = 0.30 * repost + 0.25 * debate + 0.18 * reply + 0.15 * copy_l + 0.12 * bm + 0.08 * dunk
+        sig = raw_eng * (0.40 + 0.60 * stop)
+        out[arch] = round(min(1.0, max(0.0, sig)), 4)
+    return out
+
+
+def propagate_distribution_ticks(
+    base_p_shown: dict[str, float],
+    engagement_by_archetype: dict[str, float],
+    *,
+    ticks: int = 0,
+) -> dict[str, float]:
+    """Simulate 0..2 quote/reply spillover ticks across bridged audience archetypes."""
+    n_ticks = max(0, min(2, int(ticks)))
+    cur = {k: round(min(1.0, max(0.0, float(v))), 4) for k, v in base_p_shown.items()}
+    if n_ticks == 0 or not cur:
+        return cur
+
+    for _ in range(n_ticks):
+        incoming: dict[str, list[float]] = defaultdict(list)
+        for src, p_src in cur.items():
+            if p_src <= 1e-6:
+                continue
+            eng = max(0.0, float(engagement_by_archetype.get(src, 0.0)) - 0.10) / 0.90
+            if eng <= 1e-6:
+                continue
+            for dst, edge_w in ARCHETYPE_BRIDGE_GRAPH.get(src, ()):
+                if dst not in cur:
+                    continue
+                spill = min(0.95, p_src * eng * float(edge_w) * 0.65)
+                if spill > 1e-6:
+                    incoming[dst].append(spill)
+        nxt: dict[str, float] = {}
+        for arch, p_old in cur.items():
+            spills = incoming.get(arch)
+            if not spills:
+                nxt[arch] = p_old
+                continue
+            no_bridge = 1.0
+            for s in spills:
+                no_bridge *= max(0.0, 1.0 - s)
+            p_bridge = 1.0 - no_bridge
+            nxt[arch] = round(min(1.0, p_old + (1.0 - p_old) * p_bridge), 4)
+        cur = nxt
+    return cur
+
+
+def compute_distribution_gate_metrics(
+    p_shown_t0: dict[str, float],
+    p_shown_final: dict[str, float],
+    *,
+    archetype_weights: dict[str, float] | None = None,
+) -> dict[str, float]:
+    """Compute weighted effective_reach, for_you_drop_rate, echo_chamber_risk, and bridged_reach_lift."""
+    arch_w = archetype_weights or DEFAULT_ARCHETYPE_WEIGHTS
+    keys = list(p_shown_final.keys() or p_shown_t0.keys())
+    if not keys:
+        return {
+            "effective_reach": 1.0,
+            "for_you_drop_rate": 0.0,
+            "echo_chamber_risk": 0.0,
+            "bridged_reach_lift": 0.0,
+        }
+    wsum = sum(max(1e-6, float(arch_w.get(a, 0.08))) for a in keys) or 1.0
+    reach_t0 = sum(max(1e-6, float(arch_w.get(a, 0.08))) * float(p_shown_t0.get(a, 0.0)) for a in keys) / wsum
+    reach_fin = sum(max(1e-6, float(arch_w.get(a, 0.08))) * float(p_shown_final.get(a, 0.0)) for a in keys) / wsum
+
+    seg_exp: dict[str, float] = defaultdict(float)
+    for a in keys:
+        seg = ARCHETYPE_TO_SEGMENT.get(a, "broad_tech")
+        seg_exp[seg] += max(1e-6, float(arch_w.get(a, 0.08))) * max(0.0, float(p_shown_final.get(a, 0.0)))
+    tot_exp = sum(seg_exp.values())
+    n_segs = max(2, len(set(ARCHETYPE_TO_SEGMENT.values())))
+    if tot_exp <= 1e-9:
+        echo_risk = 1.0
+    else:
+        hhi = sum((v / tot_exp) ** 2 for v in seg_exp.values())
+        norm_hhi = (hhi - (1.0 / n_segs)) / (1.0 - (1.0 / n_segs))
+        echo_risk = min(1.0, max(0.0, norm_hhi))
+
+    return {
+        "effective_reach": round(min(1.0, max(0.0, reach_fin)), 4),
+        "for_you_drop_rate": round(min(1.0, max(0.0, 1.0 - reach_fin)), 4),
+        "echo_chamber_risk": round(echo_risk, 4),
+        "bridged_reach_lift": round(max(0.0, reach_fin - reach_t0), 4),
+    }
+
+
+def post_content_hash(post: dict[str, Any]) -> str:
+    """Compute a deterministic content+metric hash for invalidating edited/deleted CSV rows."""
+    pid = str(post.get("id") or post.get("post_id") or "")
+    norm_text = re.sub(r"\s+", " ", str(post.get("text") or "").strip())
+    payload = {
+        "id": pid,
+        "text": norm_text,
+        "views": int(post.get("views", 0) or 0),
+        "bookmarks": int(post.get("bookmarks", 0) or 0),
+        "likes": int(post.get("likes", 0) or 0),
+        "replies": int(post.get("replies", 0) or 0),
+        "reposts": int(post.get("reposts", 0) or 0),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+def infer_post_mode(
+    text: str,
+    *,
+    has_media: bool = False,
+    is_article: bool = False,
+    quoted_text: str = "",
+) -> str:
+    """Infer canonical Wind Tunnel format mode for calibration scoping."""
+    stripped = (text or "").strip()
+    if is_article or (stripped.startswith("# ") and len(stripped) >= 1800):
+        return "article"
+    if "\n---\n" in stripped:
+        return "thread"
+    if (quoted_text or "").strip():
+        return "quote"
+    if len(stripped) > 320:
+        return "long_post"
+    _ = has_media
+    return "post"
+
+
+def _clean_source_ids(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    seq = [raw] if isinstance(raw, str) else (list(raw) if isinstance(raw, (list, tuple, set)) else [])
+    seen: dict[str, None] = {}
+    for item in seq:
+        s = str(item or "").strip()
+        if s:
+            seen[s] = None
+    return list(seen.keys())
+
+
+def _normalize_weight_delta(raw: Any) -> dict[str, float]:
+    if isinstance(raw, dict):
+        out: dict[str, float] = {}
+        for k, v in raw.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                out[str(k)] = round(float(v), 4)
+        return out
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return {"bias": round(float(raw), 4)}
+    return {}
+
+
+def normalize_scoped_rule(raw: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a scoped calibration memory entry into canonical schema."""
+    raw_scope = str(raw.get("scope_key") or "").strip()
+    mode = str(raw.get("mode") or "").strip().lower()
+    segment = str(raw.get("audience_segment") or raw.get("segment") or "").strip().lower()
+    if raw_scope and "/" in raw_scope:
+        s_mode, s_seg = raw_scope.split("/", 1)
+        if not mode:
+            mode = s_mode.strip().lower()
+        if not segment:
+            segment = s_seg.strip().lower()
+    mode = mode or "post"
+    segment = segment or "infra_engineer"
+    exp = str(raw.get("explicitness") or "inferred").strip().lower()
+    if exp not in SCOPED_EXPLICITNESS_RANK:
+        exp = "inferred"
+    src_ids = _clean_source_ids(raw.get("source_post_ids"))
+    raw_hashes = raw.get("source_hashes")
+    src_hashes = (
+        {str(k): str(v) for k, v in raw_hashes.items() if str(k) in src_ids}
+        if isinstance(raw_hashes, dict)
+        else {}
+    )
+    out: dict[str, Any] = {
+        "scope_key": f"{mode}/{segment}",
+        "mode": mode,
+        "audience_segment": segment,
+        "rule": str(raw.get("rule") or "").strip(),
+        "weight_delta": _normalize_weight_delta(raw.get("weight_delta")),
+        "explicitness": exp,
+        "source_post_ids": src_ids,
+    }
+    if src_hashes:
+        out["source_hashes"] = src_hashes
+    if raw.get("needs_reeval"):
+        out["needs_reeval"] = True
+    return out
+
+
+_SCOPED_RULE_STOP = frozenset(
+    {
+        "post", "posts", "quote", "thread", "article", "long", "rule", "avoid", "prefer",
+        "always", "never", "with", "from", "that", "this", "more", "less", "high", "low",
+        "keep", "make", "for", "and", "the",
+    }
+)
+
+
+def _scoped_rules_overlap(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    if a["scope_key"] != b["scope_key"]:
+        return False
+    na = re.sub(r"\s+", " ", a["rule"].lower()).strip()
+    nb = re.sub(r"\s+", " ", b["rule"].lower()).strip()
+    if na and nb:
+        if na == nb or (len(na) >= 12 and na in nb) or (len(nb) >= 12 and nb in na):
+            return True
+    ta = {w for w in re.findall(r"[a-z0-9_]{3,}", na) if w not in _SCOPED_RULE_STOP}
+    tb = {w for w in re.findall(r"[a-z0-9_]{3,}", nb) if w not in _SCOPED_RULE_STOP}
+    if ta and tb:
+        jacc = len(ta & tb) / len(ta | tb)
+        if jacc >= 0.40:
+            return True
+    ka = set((a.get("weight_delta") or {}).keys())
+    kb = set((b.get("weight_delta") or {}).keys())
+    if ka and ka == kb and (len(ta & tb) >= 1 or not (ta or tb)):
+        return True
+    return False
+
+
+def consolidate_scoped_memory(rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Consolidate overlapping rules within each (mode, audience_segment) keeping highest explicitness.
+
+    Rules in distinct `(mode, audience_segment)` scopes are never merged so contradictory
+    tactical lessons across formats or audience segments safely coexist.
+    """
+    if not rules:
+        return []
+    clusters: list[dict[str, Any]] = []
+    for raw in rules:
+        r = normalize_scoped_rule(raw)
+        if not r["rule"] and not r["weight_delta"]:
+            continue
+        matched_idx: int | None = None
+        for idx, cur in enumerate(clusters):
+            if _scoped_rules_overlap(cur, r):
+                matched_idx = idx
+                break
+        if matched_idx is None:
+            clusters.append(r)
+            continue
+
+        cur = clusters[matched_idx]
+        rank_cur = SCOPED_EXPLICITNESS_RANK.get(cur["explicitness"], 0)
+        rank_new = SCOPED_EXPLICITNESS_RANK.get(r["explicitness"], 0)
+        merged_sources = _clean_source_ids([*cur.get("source_post_ids", []), *r.get("source_post_ids", [])])
+        merged_hashes = {**(cur.get("source_hashes") or {}), **(r.get("source_hashes") or {})}
+        if rank_new > rank_cur:
+            winner = dict(r)
+        elif rank_new == rank_cur and (
+            (cur.get("needs_reeval") and not r.get("needs_reeval"))
+            or (
+                bool(cur.get("needs_reeval")) == bool(r.get("needs_reeval"))
+                and len(r.get("source_post_ids", [])) > len(cur.get("source_post_ids", []))
+            )
+        ):
+            winner = dict(r)
+        else:
+            winner = dict(cur)
+        winner["source_post_ids"] = merged_sources
+        if merged_hashes:
+            winner["source_hashes"] = {k: v for k, v in merged_hashes.items() if k in merged_sources}
+        winner.pop("needs_reeval", None)
+        if cur.get("needs_reeval") and r.get("needs_reeval"):
+            winner["needs_reeval"] = True
+        clusters[matched_idx] = winner
+
+    clusters.sort(
+        key=lambda x: (
+            x["mode"],
+            x["audience_segment"],
+            -SCOPED_EXPLICITNESS_RANK.get(x["explicitness"], 0),
+            x["rule"],
+        )
+    )
+    return clusters
+
+
+def invalidate_removed_sources(
+    rules: list[dict[str, Any]],
+    current_posts: list[dict[str, Any]],
+    *,
+    return_report: bool = False,
+) -> list[dict[str, Any]] | tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Withdraw rules whose source_post_ids were deleted/edited, or mark partially pruned rules for re-evaluation."""
+    cur_hashes: dict[str, str] = {}
+    for idx, p in enumerate(current_posts):
+        pid = str(p.get("id") or p.get("post_id") or f"row_{idx}").strip()
+        if pid:
+            cur_hashes[pid] = post_content_hash({**p, "id": pid})
+
+    surviving: list[dict[str, Any]] = []
+    withdrawn: list[dict[str, Any]] = []
+    reevaluated: list[dict[str, Any]] = []
+
+    for raw in rules:
+        r = normalize_scoped_rule(raw)
+        srcs = list(r.get("source_post_ids") or [])
+        if not srcs:
+            surviving.append(r)
+            continue
+        hashes = r.get("source_hashes") or {}
+        valid_srcs: list[str] = []
+        removed_or_edited: list[str] = []
+        for pid in srcs:
+            if pid not in cur_hashes:
+                removed_or_edited.append(pid)
+                continue
+            if hashes and pid in hashes and hashes[pid] != cur_hashes[pid]:
+                removed_or_edited.append(pid)
+                continue
+            valid_srcs.append(pid)
+
+        if not valid_srcs:
+            w_copy = dict(r)
+            w_copy["invalidated_sources"] = removed_or_edited
+            withdrawn.append(w_copy)
+            continue
+
+        updated = dict(r)
+        if removed_or_edited:
+            updated["source_post_ids"] = valid_srcs
+            if hashes:
+                updated["source_hashes"] = {k: hashes[k] for k in valid_srcs if k in hashes}
+            updated["needs_reeval"] = True
+            reevaluated.append(updated["scope_key"])
+        surviving.append(updated)
+
+    if return_report:
+        return surviving, {
+            "withdrawn_count": len(withdrawn),
+            "withdrawn": withdrawn,
+            "reevaluated_scopes": reevaluated,
+        }
+    return surviving
+
+
+def extract_scoped_calibration_rules(
+    posts: list[dict[str, Any]],
+    reactions_by_post: dict[str, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Derive empirical (mode, audience_segment) calibration rules backed by source_post_ids."""
+    by_mode: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for p in posts:
+        if p.get("views", 0) <= 0 or not reactions_by_post.get(p["id"]):
+            continue
+        mode = str(p.get("mode") or "").strip().lower() or infer_post_mode(
+            p.get("text", ""),
+            has_media=bool(p.get("has_media")),
+            is_article=bool(p.get("is_article")),
+            quoted_text=str(p.get("quoted_text") or ""),
+        )
+        by_mode[mode].append(p)
+
+    rules: list[dict[str, Any]] = []
+    metric_cfg = (
+        ("p_bookmark", "w_bm", "Bookmark density drives high reach", "Low bookmark saves hurt reach"),
+        ("stop_rate", "w_stop", "3s hook stops boost reach", "Weak 3s hook slows distribution"),
+        ("p_share_copy_link", "w_copy", "Copy-link shares amplify reach", "Low shareability caps spread"),
+        ("p_quote_debate", "w_debate", "Constructive quote debates widen reach", "Zero debate lift"),
+        ("p_quote_dunk", "w_dunk", "Provocative framing increases engagement", "Quote-dunks suppress reach"),
+        ("p_negative", "w_neg", "Low negative friction lifts reach", "Negative mute friction suppresses reach"),
+    )
+
+    for mode, mode_posts in by_mode.items():
+        if len(mode_posts) < 2:
+            continue
+        scored = sorted(
+            mode_posts,
+            key=lambda p: math.log1p(p["views"]) + 0.5 * math.log1p(p["bookmarks"]),
+        )
+        mid = len(scored) // 2
+        lows = scored[:mid]
+        highs = scored[mid:]
+        src_ids = [str(p["id"]) for p in mode_posts]
+        src_hashes = {str(p["id"]): post_content_hash(p) for p in mode_posts}
+
+        def _seg_means(group: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
+            seg_acc: dict[str, list[dict[str, float]]] = defaultdict(list)
+            for p in group:
+                per_seg_rows: dict[str, list[dict[str, Any]]] = defaultdict(list)
+                for row in reactions_by_post.get(p["id"], []):
+                    if not row.get("ok", True):
+                        continue
+                    rx = row.get("reaction") if isinstance(row.get("reaction"), dict) else row
+                    if not isinstance(rx, dict):
+                        continue
+                    arch = str(row.get("archetype") or rx.get("archetype") or "silent_domain_practitioner")
+                    seg = ARCHETYPE_TO_SEGMENT.get(arch, "broad_tech")
+                    per_seg_rows[seg].append(rx)
+                for seg, rows in per_seg_rows.items():
+                    n = len(rows)
+                    seg_acc[seg].append({
+                        "stop_rate": sum(1.0 if r.get("three_sec_decision") == "stop_reading" else 0.0 for r in rows) / n,
+                        "p_bookmark": sum(float(r.get("p_bookmark", 0.0)) for r in rows) / n,
+                        "p_share_copy_link": sum(float(r.get("p_share_copy_link", 0.0)) for r in rows) / n,
+                        "p_quote_debate": sum(float(r.get("p_quote_debate", 0.0)) for r in rows) / n,
+                        "p_quote_dunk": sum(float(r.get("p_quote_dunk", 0.0)) for r in rows) / n,
+                        "p_negative": sum(float(r.get("p_negative", 0.0)) for r in rows) / n,
+                    })
+            means: dict[str, dict[str, float]] = {}
+            for seg, dicts in seg_acc.items():
+                means[seg] = {
+                    k: sum(d[k] for d in dicts) / len(dicts)
+                    for k in dicts[0]
+                }
+            return means
+
+        hi_seg = _seg_means(highs)
+        lo_seg = _seg_means(lows)
+        for seg in sorted(set(hi_seg) & set(lo_seg)):
+            best_diff = 0.0
+            best_entry: tuple[str, float, str] | None = None
+            for feat_k, w_k, pos_msg, neg_msg in metric_cfg:
+                diff = hi_seg[seg][feat_k] - lo_seg[seg][feat_k]
+                if abs(diff) > abs(best_diff):
+                    best_diff = diff
+                    sign_adj = -1.0 if w_k == "w_neg" else 1.0
+                    delta = round(max(-1.8, min(1.8, sign_adj * diff * 2.5)), 4)
+                    msg = pos_msg if diff >= 0 else neg_msg
+                    best_entry = (w_k, delta, f"{msg} in {mode}/{seg}")
+            if best_entry and abs(best_entry[1]) >= 0.05:
+                w_k, delta, rule_txt = best_entry
+                rules.append(
+                    normalize_scoped_rule({
+                        "mode": mode,
+                        "audience_segment": seg,
+                        "rule": rule_txt,
+                        "weight_delta": {w_k: delta},
+                        "explicitness": "empirical_csv",
+                        "source_post_ids": src_ids,
+                        "source_hashes": src_hashes,
+                    })
+                )
+    return consolidate_scoped_memory(rules)
+
+
+def match_scoped_rules(
+    scoped_memory: list[dict[str, Any]] | None,
+    *,
+    mode: str | None = None,
+    audience_segments: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Return scoped calibration rules matching the active content mode and optional audience segments."""
+    if not scoped_memory:
+        return []
+    m_norm = str(mode or "").strip().lower()
+    if not m_norm or m_norm == "auto":
+        return []
+    matched: list[dict[str, Any]] = []
+    for raw in scoped_memory:
+        r = normalize_scoped_rule(raw)
+        if r["mode"] != m_norm and r["mode"] != "all":
+            continue
+        if audience_segments is not None and r["audience_segment"] not in audience_segments:
+            continue
+        matched.append(r)
+    matched.sort(key=lambda x: -SCOPED_EXPLICITNESS_RANK.get(x["explicitness"], 0))
+    return matched
+
+
+def summarize_scoped_rules_for_mode(
+    scoped_memory: list[dict[str, Any]] | None,
+    *,
+    mode: str | None = None,
+    limit: int = 6,
+) -> list[dict[str, Any]]:
+    """Return compact matching rules ordered by explicitness for prompt/telemetry display."""
+    matched = match_scoped_rules(scoped_memory, mode=mode)
+    return [
+        {
+            "scope": r["scope_key"],
+            "explicitness": r["explicitness"],
+            "rule": r["rule"],
+            "weight_delta": r["weight_delta"],
+            "sources": len(r["source_post_ids"]),
+        }
+        for r in matched[: max(1, int(limit))]
+    ]
+
+
 def aggregate_post_reactions(
     reactions: list[dict[str, Any]],
     *,
     post_signals: dict[str, Any],
     archetype_weights: dict[str, float] | None = None,
     macro_multipliers: dict[str, float] | None = None,
+    exposure_by_archetype: dict[str, float] | None = None,
+    scoped_rules: list[dict[str, Any]] | None = None,
+    draft_mode: str | None = None,
 ) -> dict[str, float]:
     """Aggregate per-persona simulator reactions into weighted X Heavy-Ranker features."""
     valid = [r for r in reactions if r.get("ok", True) and isinstance(r.get("reaction") or r, dict)]
@@ -243,15 +831,21 @@ def aggregate_post_reactions(
 
     base_w = archetype_weights or DEFAULT_ARCHETYPE_WEIGHTS
     macro_m = macro_multipliers or DEFAULT_MACRO_MULTIPLIERS
-    ws: list[float] = []
+    raw_ws: list[float] = []
+    vis_ws: list[float] = []
     parsed_list: list[dict[str, Any]] = []
+    archs_list: list[str] = []
     for item in valid:
         rx = item["reaction"] if "reaction" in item and isinstance(item["reaction"], dict) else item
         arch = str(item.get("archetype") or rx.get("archetype") or "silent_domain_practitioner")
-        w = float(base_w.get(arch, 0.1)) * float(macro_m.get(ARCHETYPE_MACRO.get(arch, "practitioner"), 1.0))
-        ws.append(max(1e-6, w))
+        w = max(1e-6, float(base_w.get(arch, 0.1)) * float(macro_m.get(ARCHETYPE_MACRO.get(arch, "practitioner"), 1.0)))
+        exp_mult = max(0.0, float(exposure_by_archetype.get(arch, 1.0))) if exposure_by_archetype is not None else 1.0
+        raw_ws.append(w)
+        vis_ws.append(w * exp_mult)
         parsed_list.append(rx)
+        archs_list.append(arch)
 
+    ws = vis_ws if sum(vis_ws) > 1e-9 else raw_ws
     wsum = sum(ws) or 1.0
 
     def wavg(key: str, default: float = 0.0) -> float:
@@ -275,7 +869,7 @@ def aggregate_post_reactions(
     bm_vals = [float(r.get("p_bookmark", 0.0)) for r in parsed_list]
     bm_sd = statistics.stdev(bm_vals) if len(bm_vals) >= 2 else 0.0
 
-    return {
+    out: dict[str, float] = {
         "n_valid": float(len(parsed_list)),
         "stop_rate": stop_rate,
         "p_bookmark": wavg("p_bookmark", 0.0),
@@ -297,15 +891,58 @@ def aggregate_post_reactions(
         "any_bait": 1.0 if post_signals.get("any_bait") else 0.0,
     }
 
+    if scoped_rules and draft_mode and draft_mode != "auto":
+        matching = match_scoped_rules(scoped_rules, mode=draft_mode)
+        if matching:
+            seg_rows: dict[str, list[tuple[float, dict[str, Any]]]] = defaultdict(list)
+            for w, arch, rx in zip(ws, archs_list, parsed_list, strict=True):
+                seg = ARCHETYPE_TO_SEGMENT.get(arch, "broad_tech")
+                seg_rows[seg].append((w, rx))
+            scoped_delta = 0.0
+            for r in matching:
+                seg = r["audience_segment"]
+                rows = seg_rows.get(seg)
+                if not rows:
+                    continue
+                seg_wsum = sum(w for w, _ in rows)
+                if seg_wsum <= 1e-9:
+                    continue
+                seg_share = seg_wsum / wsum
+                seg_feats = {
+                    "w_stop": sum(w * (1.0 if x.get("three_sec_decision") == "stop_reading" else 0.0) for w, x in rows) / seg_wsum,
+                    "w_bm": sum(w * float(x.get("p_bookmark", 0.0)) for w, x in rows) / seg_wsum,
+                    "w_copy": (sum(w * float(x.get("p_share_copy_link", 0.0)) for w, x in rows) / seg_wsum) * share_mult,
+                    "w_repost": (sum(w * float(x.get("p_repost", 0.0)) for w, x in rows) / seg_wsum) * share_mult,
+                    "w_like": sum(w * float(x.get("p_like", 0.0)) for w, x in rows) / seg_wsum,
+                    "w_reply": (sum(w * float(x.get("p_reply", 0.0)) for w, x in rows) / seg_wsum) * reply_mult,
+                    "w_debate": sum(w * float(x.get("p_quote_debate", 0.0)) for w, x in rows) / seg_wsum,
+                    "w_follow": sum(w * float(x.get("p_follow", 0.0)) for w, x in rows) / seg_wsum,
+                    "w_dwell": (sum(w * math.log1p(max(0.0, float(x.get("dwell_secs", 0.0)))) for w, x in rows) / seg_wsum) * click_mult,
+                    "w_dunk": sum(w * float(x.get("p_quote_dunk", 0.0)) for w, x in rows) / seg_wsum,
+                    "w_neg": -(sum(w * float(x.get("p_negative", 0.0)) for w, x in rows) / seg_wsum),
+                    "w_ai_smell": -(sum(w * float(x.get("p_ai_smell", 0.0)) for w, x in rows) / seg_wsum),
+                    "bias": 1.0,
+                    "bonus": 1.0,
+                }
+                for fk, dv in (r.get("weight_delta") or {}).items():
+                    scoped_delta += seg_share * float(dv) * seg_feats.get(fk, 0.0)
+            out["scoped_engage_delta"] = round(scoped_delta, 4)
+    return out
+
 
 def compute_x_algo_score(
     features: dict[str, float],
     algo_weights: dict[str, float] | None = None,
     *,
     include_struct: bool = True,
+    effective_reach: float | None = None,
+    scoped_engage_delta: float | None = None,
 ) -> dict[str, float]:
     """Compute X Heavy-Ranker raw, multiplicative-gated, and OON-adjusted distribution scores."""
     w = {**DEFAULT_ALGO_WEIGHTS, **(algo_weights or {})}
+    eff_delta = float(
+        scoped_engage_delta if scoped_engage_delta is not None else features.get("scoped_engage_delta", 0.0)
+    )
     engage = (
         w["w_stop"] * features["stop_rate"]
         + w["w_bm"] * features["p_bookmark"]
@@ -319,6 +956,7 @@ def compute_x_algo_score(
         + w["w_dunk"] * features["p_quote_dunk"]
         - w["w_neg"] * features["p_negative"]
         - w.get("w_ai_smell", 0.0) * features.get("p_ai_smell", 0.0)
+        + eff_delta
     )
     if include_struct:
         engage += (
@@ -327,18 +965,29 @@ def compute_x_algo_score(
             - w["w_ext_url"] * features["has_external_url"]
         )
     skip_gate = (0.15 + 0.85 * max(0.0, min(1.0, features["stop_rate"]))) ** max(0.0, w["skip_exp"])
-    raw_score = skip_gate * engage if engage >= 0 else engage
+    conditional_raw = skip_gate * engage if engage >= 0 else engage
+    if effective_reach is not None:
+        r = max(0.0, min(1.0, float(effective_reach)))
+        reach_gate = 0.0 if r <= 1e-9 else (0.20 + 0.80 * r)
+        raw_score = conditional_raw * reach_gate if conditional_raw >= 0 else conditional_raw
+    else:
+        reach_gate = 1.0
+        raw_score = conditional_raw
     oon_score = raw_score * w.get("oon_multiplier", 0.75) if raw_score >= 0 else raw_score
     # Normalized 0..100 human-readable distribution index widened to preserve contrast across 15..25 raw scores
     # (strictly monotone in raw_score so Spearman rank correlation is invariant).
     clamped = max(-30.0, min(45.0, raw_score))
     norm_score = 100.0 / (1.0 + math.exp(-0.16 * (clamped - 8.5)))
-    return {
+    result = {
         "raw_score": round(raw_score, 4),
         "oon_score": round(oon_score, 4),
         "distribution_index": round(norm_score, 2),
         "skip_gate": round(skip_gate, 4),
     }
+    if effective_reach is not None:
+        result["conditional_raw_score"] = round(conditional_raw, 4)
+        result["reach_gate"] = round(reach_gate, 4)
+    return result
 
 
 def load_posts_file(path: Path) -> list[dict[str, Any]]:
@@ -459,10 +1108,17 @@ def fit_calibration_profile(
     *,
     include_struct: bool = True,
     seed: int = 20261208,
+    existing_profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Optimize X Heavy-Ranker weights + macro archetype multipliers on Train and validate on Holdout."""
+    prev_memory = [
+        r for r in ((existing_profile or {}).get("scoped_memory") or []) if isinstance(r, dict)
+    ]
+    surviving_prev, inv_report = invalidate_removed_sources(prev_memory, posts, return_report=True)
     nonzero = [p for p in posts if p["views"] > 0 and reactions_by_post.get(p["id"])]
     if len(nonzero) < 5:
+        fresh_small = extract_scoped_calibration_rules(nonzero, reactions_by_post)
+        merged_small = consolidate_scoped_memory([*surviving_prev, *fresh_small])
         return {
             "status": "insufficient_data",
             "n_posts": len(nonzero),
@@ -470,6 +1126,8 @@ def fit_calibration_profile(
             "algo_weights": dict(DEFAULT_ALGO_WEIGHTS),
             "macro_multipliers": dict(DEFAULT_MACRO_MULTIPLIERS),
             "archetype_weights": dict(DEFAULT_ARCHETYPE_WEIGHTS),
+            "scoped_memory": merged_small,
+            "memory_invalidation": inv_report,
         }
 
     use_split = len(nonzero) >= 10
@@ -599,6 +1257,9 @@ def fit_calibration_profile(
     tot_w = sum(raw_arch_w.values()) or 1.0
     norm_arch_w = {k: round(v / tot_w, 5) for k, v in raw_arch_w.items()}
 
+    fresh_scoped = extract_scoped_calibration_rules(nonzero, reactions_by_post)
+    merged_scoped = consolidate_scoped_memory([*surviving_prev, *fresh_scoped])
+
     return {
         "status": "calibrated",
         "n_posts": len(nonzero),
@@ -611,6 +1272,8 @@ def fit_calibration_profile(
         "algo_weights": {k: round(v, 4) for k, v in best_w.items()},
         "macro_multipliers": {k: round(v, 4) for k, v in best_m.items()},
         "archetype_weights": norm_arch_w,
+        "scoped_memory": merged_scoped,
+        "memory_invalidation": inv_report,
     }
 
 
@@ -619,6 +1282,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--posts", required=True, help="Path to CSV, JSONL, or JSON of posts with real views/bookmarks/likes.")
     p.add_argument("--sim-results", required=True, help="Path to cached Wind Tunnel raw simulation JSON.")
     p.add_argument("--profile-out", required=True, help="Output path for tuned local profile JSON.")
+    p.add_argument("--existing-profile", default=None, help="Optional prior profile JSON to preserve/invalidate scoped memory.")
     p.add_argument("--no-struct", action="store_true", help="Exclude structural metadata weights (media/article/ext_url).")
     return p.parse_args(argv)
 
@@ -635,8 +1299,12 @@ def main(argv: list[str] | None = None) -> int:
         if pid:
             by_post.setdefault(pid, []).append(row)
 
-    profile = fit_calibration_profile(posts, by_post, include_struct=not args.no_struct)
     out_path = Path(args.profile_out)
+    prior_path = Path(args.existing_profile) if args.existing_profile else (out_path if out_path.is_file() else None)
+    existing_profile = json.loads(prior_path.read_text(encoding="utf-8")) if (prior_path and prior_path.is_file()) else None
+    profile = fit_calibration_profile(
+        posts, by_post, include_struct=not args.no_struct, existing_profile=existing_profile
+    )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(profile, indent=2), encoding="utf-8")
     print(json.dumps(profile, indent=2))

@@ -47,10 +47,17 @@ from calibrate import (  # noqa: E402
     DEFAULT_ALGO_WEIGHTS,
     DEFAULT_ARCHETYPE_WEIGHTS,
     aggregate_post_reactions,
+    compute_archetype_engagement_signal,
+    compute_distribution_gate_metrics,
+    compute_heuristic_p_shown,
     compute_x_algo_score,
     extract_post_signals,
     fit_calibration_profile,
+    infer_post_mode,
     load_posts_file,
+    normalize_scoped_rule,
+    propagate_distribution_ticks,
+    summarize_scoped_rules_for_mode,
 )
 from multi_provider import (  # noqa: E402
     PANEL_PRESETS,
@@ -830,6 +837,12 @@ async def _http_post_json(
     return await asyncio.to_thread(_sync_req)
 
 
+_DEFAULT_HTTP_POST_JSON = _http_post_json
+_JEV_SYSTEM_ONE_URL = "https://openrouter.ai/api/v1/systemone"
+_JEV_MODEL_ID = "typesafe/jev-1.14"
+DISTRIBUTION_GATE_DROP_THRESHOLD = 0.31
+
+
 async def default_openrouter_call(
     *,
     session: Any,
@@ -997,6 +1010,154 @@ def load_profile(profile_path: Path | None) -> tuple[dict[str, float], dict[str,
     return {**DEFAULT_ARCHETYPE_WEIGHTS, **arch_w}, {**DEFAULT_ALGO_WEIGHTS, **algo_w}
 
 
+def load_profile_with_memory(
+    profile_path: Path | None,
+) -> tuple[dict[str, float], dict[str, float], list[dict[str, Any]]]:
+    """Load profile weights alongside backwards-compatible optional scoped_memory rules."""
+    if not profile_path:
+        return dict(DEFAULT_ARCHETYPE_WEIGHTS), dict(DEFAULT_ALGO_WEIGHTS), []
+    data = json.loads(profile_path.read_text(encoding="utf-8"))
+    arch_w = data.get("archetype_weights") or dict(DEFAULT_ARCHETYPE_WEIGHTS)
+    algo_w = data.get("algo_weights") or dict(DEFAULT_ALGO_WEIGHTS)
+    raw_mem = data.get("scoped_memory") or []
+    scoped = [normalize_scoped_rule(r) for r in raw_mem if isinstance(r, dict)] if isinstance(raw_mem, list) else []
+    return {**DEFAULT_ARCHETYPE_WEIGHTS, **arch_w}, {**DEFAULT_ALGO_WEIGHTS, **algo_w}, scoped
+
+
+def _resolve_distribution_args(args: argparse.Namespace) -> tuple[str, int]:
+    raw_gate = str(getattr(args, "distribution_gate", "off") or "off").strip().lower()
+    if raw_gate not in ("off", "jev", "heuristic"):
+        raise ValueError(f"Invalid --distribution-gate '{raw_gate}'; expected off, jev, or heuristic")
+    ticks = max(0, min(2, int(getattr(args, "propagation_ticks", 0) or 0)))
+    return raw_gate, ticks
+
+
+def _resolve_eval_mode(args: argparse.Namespace, text: str, *, quoted_text: str = "") -> str:
+    raw = str(getattr(args, "content_mode", "auto") or "auto").strip().lower()
+    if raw and raw != "auto":
+        return raw
+    return infer_post_mode(
+        text,
+        has_media=bool(getattr(args, "has_media", False)),
+        is_article=bool(getattr(args, "is_article", False)),
+        quoted_text=quoted_text,
+    )
+
+
+async def call_jev_distribution_gate(
+    archetypes: list[str],
+    text: str,
+    *,
+    session: Any,
+    api_key: str,
+    guard: SpendGuard,
+    post_signals: dict[str, Any],
+    quoted_text: str = "",
+) -> tuple[dict[str, float], str]:
+    """Batch-score For-You visibility p_shown across reader archetypes via Jev System One with heuristic fallback."""
+    heur_scores = {
+        a: compute_heuristic_p_shown(a, text, post_signals=post_signals, quoted_text=quoted_text)
+        for a in archetypes
+    }
+    can_call_jev = (_http_post_json is not _DEFAULT_HTTP_POST_JSON) or bool(api_key and api_key != "mock-key")
+    if not archetypes or not can_call_jev or guard.cap_reached:
+        return heur_scores, f"jev:{_JEV_MODEL_ID}->heuristic_fallback"
+
+    # Keep the shared post prefix strictly immutable first so System One prefix cache hits across archetypes.
+    shared_state = f"=== DRAFT POST ===\n{text[:1600]}"
+    if quoted_text:
+        shared_state += f"\n\n=== QUOTED POST ===\n{quoted_text[:450]}"
+    headers = {"Content-Type": "application/json", "X-Title": "wind-tunnel"}
+    if api_key and api_key != "mock-key":
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    async def _score_one(arch: str) -> tuple[str, float | None]:
+        spec = ARCHETYPE_SPECS.get(arch, {})
+        arch_card = (
+            f"=== READER ARCHETYPE ({arch}) ===\n"
+            f"Label: {spec.get('label', arch)}\n"
+            f"Context: {'; '.join(spec.get('contexts', [])[:2])}\n"
+            f"Conversion Bar: {'; '.join(spec.get('bars', [])[:1])}"
+        )
+        payload = {
+            "model": _JEV_MODEL_ID,
+            "state": f"{shared_state}\n\n{arch_card}",
+            "questions": {
+                "in_feed": {
+                    "type": "noul",
+                    "question": "Would X's For-You ranker surface this post to this reader archetype?",
+                },
+                "relevance": {
+                    "type": "score",
+                    "question": "Algorithmic relevance and engagement probability in this archetype's For-You feed.",
+                    "anchors": ["very low", "low", "medium", "high", "very high"],
+                },
+            },
+        }
+        est = max(0.00001, (len(shared_state) + len(arch_card)) / 4000.0 * 0.000042)
+        if not await guard.try_reserve(est):
+            return arch, None
+        try:
+            status, raw_body, _ = await _http_post_json(session, _JEV_SYSTEM_ONE_URL, payload, headers, timeout_s=20.0)
+            if status != 200:
+                await guard.release(est, failed=True)
+                await guard.record_parse(ok=False)
+                return arch, None
+            data = json.loads(raw_body)
+            usage = data.get("usage") or {}
+            actual_cost = usage.get("cost")
+            in_tok = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+            out_tok = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+            await guard.commit(
+                est,
+                float(actual_cost) if actual_cost is not None else est,
+                in_tok,
+                out_tok,
+            )
+            ans = data.get("answers") if isinstance(data.get("answers"), dict) else data
+            noul_val: float | None = None
+            score_val: float | None = None
+            if isinstance(ans, dict):
+                if isinstance(ans.get("in_feed"), dict) and "noul" in ans["in_feed"]:
+                    noul_val = max(0.0, min(1.0, float(ans["in_feed"]["noul"])))
+                elif isinstance(ans.get("relevant"), dict) and "noul" in ans["relevant"]:
+                    noul_val = max(0.0, min(1.0, float(ans["relevant"]["noul"])))
+                elif isinstance(ans.get("p_shown"), (int, float)):
+                    noul_val = max(0.0, min(1.0, float(ans["p_shown"])))
+                rel_obj = ans.get("relevance")
+                if isinstance(rel_obj, dict) and "score" in rel_obj:
+                    raw_s = float(rel_obj["score"])
+                    score_val = max(0.0, min(1.0, raw_s / 4.0 if raw_s > 1.0 else raw_s))
+                elif isinstance(rel_obj, (int, float)):
+                    raw_s = float(rel_obj)
+                    score_val = max(0.0, min(1.0, raw_s / 4.0 if raw_s > 1.0 else raw_s))
+            parsed_p: float | None = None
+            if noul_val is not None and score_val is not None:
+                parsed_p = round(0.45 * noul_val + 0.55 * score_val, 4)
+            elif score_val is not None:
+                parsed_p = round(score_val, 4)
+            elif noul_val is not None:
+                parsed_p = round(noul_val, 4)
+            await guard.record_parse(ok=(parsed_p is not None))
+            return arch, parsed_p
+        except Exception:
+            await guard.release(est, failed=True)
+            await guard.record_parse(ok=False)
+            return arch, None
+
+    pairs = await asyncio.gather(*(_score_one(a) for a in archetypes))
+    out: dict[str, float] = {}
+    used_fallback = False
+    for arch, val in pairs:
+        if val is None:
+            used_fallback = True
+            out[arch] = heur_scores[arch]
+        else:
+            out[arch] = val
+    scorer = f"jev:{_JEV_MODEL_ID}+heuristic_fallback" if used_fallback else f"jev:{_JEV_MODEL_ID}"
+    return out, scorer
+
+
 async def evaluate_draft(
     text: str,
     panel: list[Persona],
@@ -1017,15 +1178,28 @@ async def evaluate_draft(
     seed: int | None = None,
     title_only: bool = False,
     call_fn: CallFn | None = None,
+    distribution_gate: str = "off",
+    propagation_ticks: int = 0,
+    scoped_rules: list[dict[str, Any]] | None = None,
+    draft_mode: str | None = None,
 ) -> dict[str, Any]:
     """Run model-family-sharded 1-call prefix warmup + concurrent stratified persona evaluation on one draft."""
     signals = extract_post_signals(text, has_media=has_media, is_article=is_article)
     sys_prompt = simulator_system_prompt()
     caller = call_fn or default_openrouter_call
     model_specs = list(models) if models else [parse_model_spec(model)]
-    shards = allocate_personas_by_model(panel, model_specs)
+    gate_mode = str(distribution_gate or "off").strip().lower()
+    if gate_mode not in ("off", "jev", "heuristic"):
+        raise ValueError(f"Invalid distribution_gate '{distribution_gate}'")
+    prop_ticks = max(0, min(2, int(propagation_ticks or 0)))
+    resolved_mode = (
+        str(draft_mode).strip().lower()
+        if draft_mode and str(draft_mode).strip().lower() != "auto"
+        else infer_post_mode(text, has_media=has_media, is_article=is_article, quoted_text=quoted_text)
+    )
 
-    async def run_with_session(session: Any) -> list[dict[str, Any]]:
+    async def _eval_persona_subset(session: Any, sub_panel: list[Persona]) -> list[dict[str, Any]]:
+        shards = allocate_personas_by_model(sub_panel, model_specs)
         if not shards:
             return []
 
@@ -1097,15 +1271,87 @@ async def evaluate_draft(
             merged.extend(sl)
         return merged
 
-    if call_fn is None and aiohttp is not None:
-        connector = aiohttp.TCPConnector(limit=min(128, max_conc * max(1, len(shards)) + 16))
-        async with aiohttp.ClientSession(connector=connector) as session:
-            results = await run_with_session(session)
-    else:
-        results = await run_with_session(None)
+    p_shown_t0: dict[str, float] | None = None
+    p_shown_final: dict[str, float] | None = None
+    gate_metrics: dict[str, float] | None = None
+    gate_scorer = "off"
 
-    agg = aggregate_post_reactions(results, post_signals=signals, archetype_weights=archetype_weights)
-    scores = compute_x_algo_score(agg, algo_weights=algo_weights, include_struct=True)
+    async def run_all(session: Any) -> list[dict[str, Any]]:
+        nonlocal p_shown_t0, p_shown_final, gate_metrics, gate_scorer
+        if gate_mode == "off":
+            return await _eval_persona_subset(session, panel)
+
+        panel_archs = list(dict.fromkeys(p.archetype for p in panel))
+        if gate_mode == "jev":
+            p_shown_t0, gate_scorer = await call_jev_distribution_gate(
+                panel_archs,
+                text,
+                session=session,
+                api_key=api_key,
+                guard=guard,
+                post_signals=signals,
+                quoted_text=quoted_text,
+            )
+        else:
+            p_shown_t0 = {
+                a: compute_heuristic_p_shown(a, text, post_signals=signals, quoted_text=quoted_text)
+                for a in panel_archs
+            }
+            gate_scorer = "heuristic"
+
+        active_archs = {a for a, pv in p_shown_t0.items() if pv >= DISTRIBUTION_GATE_DROP_THRESHOLD}
+        if not active_archs and p_shown_t0:
+            active_archs = {max(p_shown_t0, key=lambda a: p_shown_t0[a])}
+
+        evaluated_archs = set(active_archs)
+        sub_t0 = [p for p in panel if p.archetype in active_archs]
+        accum = await _eval_persona_subset(session, sub_t0)
+
+        p_cur = dict(p_shown_t0)
+        for _tick in range(prop_ticks):
+            eng_sig = compute_archetype_engagement_signal(accum)
+            p_cur = propagate_distribution_ticks(p_cur, eng_sig, ticks=1)
+            bridged_archs = {
+                a for a, pv in p_cur.items()
+                if a not in evaluated_archs and pv >= DISTRIBUTION_GATE_DROP_THRESHOLD
+            }
+            if bridged_archs and not guard.cap_reached:
+                sub_bridge = [p for p in panel if p.archetype in bridged_archs]
+                if sub_bridge:
+                    accum.extend(await _eval_persona_subset(session, sub_bridge))
+                evaluated_archs |= bridged_archs
+
+        p_shown_final = p_cur
+        gate_metrics = compute_distribution_gate_metrics(
+            p_shown_t0,
+            p_shown_final,
+            archetype_weights=archetype_weights,
+        )
+        return accum
+
+    need_session = (call_fn is None or gate_mode == "jev") and aiohttp is not None
+    if need_session:
+        shards_est = max(1, len(model_specs))
+        connector = aiohttp.TCPConnector(limit=min(128, max_conc * shards_est + 16))
+        async with aiohttp.ClientSession(connector=connector) as session:
+            results = await run_all(session)
+    else:
+        results = await run_all(None)
+
+    agg = aggregate_post_reactions(
+        results,
+        post_signals=signals,
+        archetype_weights=archetype_weights,
+        exposure_by_archetype=p_shown_final if gate_mode != "off" else None,
+        scoped_rules=scoped_rules,
+        draft_mode=resolved_mode,
+    )
+    scores = compute_x_algo_score(
+        agg,
+        algo_weights=algo_weights,
+        include_struct=True,
+        effective_reach=gate_metrics["effective_reach"] if gate_metrics is not None else None,
+    )
     disagreement = compute_family_disagreement(
         results,
         aggregate_fn=aggregate_post_reactions,
@@ -1153,9 +1399,12 @@ async def evaluate_draft(
         "parse_ok_rate": guard.parse_ok_rate,
         "truncated_calls": guard.truncated_calls,
     }
+    metrics_out: dict[str, float] = {**agg, **scores}
+    if gate_metrics is not None:
+        metrics_out.update(gate_metrics)
 
-    return {
-        "metrics": {**agg, **scores},
+    out_dict: dict[str, Any] = {
+        "metrics": metrics_out,
         "models": [s.model for s in model_specs],
         "inter_model_disagreement": disagreement,
         "parse_telemetry": parse_telemetry,
@@ -1165,6 +1414,24 @@ async def evaluate_draft(
         "per_archetype": per_arch,
         "raw_results": results,
     }
+    if gate_metrics is not None and p_shown_t0 is not None and p_shown_final is not None:
+        evaluated_ids = {r.get("persona_id") for r in results}
+        out_dict["distribution_gate"] = {
+            "mode": gate_mode,
+            "scorer": gate_scorer,
+            "propagation_ticks": prop_ticks,
+            "drop_threshold": DISTRIBUTION_GATE_DROP_THRESHOLD,
+            "evaluated_personas": len(evaluated_ids),
+            "dropped_personas_skipped": max(0, len(panel) - len(evaluated_ids)),
+            "p_shown_t0": p_shown_t0,
+            "p_shown_final": p_shown_final,
+            **gate_metrics,
+        }
+    if scoped_rules:
+        applied_summaries = summarize_scoped_rules_for_mode(scoped_rules, mode=resolved_mode)
+        if applied_summaries:
+            out_dict["applied_scoped_rules"] = applied_summaries
+    return out_dict
 
 
 def _has_quote_resummary_overlap(draft: str, quoted_text: str) -> bool:
@@ -1629,6 +1896,7 @@ async def generate_rewrites(
     has_media: bool = False,
     quoted_text: str = "",
     plateau_flush: bool = False,
+    scoped_hints: list[dict[str, Any]] | None = None,
 ) -> list[str]:
     """Generate targeted stage-specific candidate rewrites using simulator triggers and stitch cleanly."""
     triggers = "\n".join(f"- ({t['count']}x) {t['line']}" for t in eval_summary.get("top_scroll_triggers", [])[:5])
@@ -1810,6 +2078,16 @@ async def generate_rewrites(
     else:
         context_blocks.append(f"=== CURRENT DRAFT ===\n{mutable_slice}")
 
+    scoped_block = ""
+    if scoped_hints:
+        hint_lines = [
+            f"- [{h.get('scope')} | {h.get('explicitness')}] {h.get('rule')}"
+            for h in scoped_hints[:4]
+            if h.get("rule")
+        ]
+        if hint_lines:
+            scoped_block = "CALIBRATED SCOPED MEMORY RULES:\n" + "\n".join(hint_lines) + "\n\n"
+
     user_p = (
         f"STAGE: {stage.upper()} | MODE: {draft_format.upper()}\nINSTRUCTION: {stage_inst}\n"
         f"FORMAT CONSTRAINTS: {fmt_constraints}\n"
@@ -1825,6 +2103,7 @@ async def generate_rewrites(
         f"raw_score={eval_summary['metrics']['raw_score']:.3f}\n\n"
         f"TOP SCROLL-PAST TRIGGERS:\n{triggers or '(none)'}\n\n"
         f"TOP SKEPTICAL REPLIES / DUNKS:\n{dunks or '(none)'}\n\n"
+        f"{scoped_block}"
         f"LINT / GATE FEEDBACK:\n{lint_feedback or 'PASS'}\n\n"
         f"RED-TEAM AUDIT:\n{red_team_feedback or '(not run)'}\n\n"
         f"ANTI-GOODHART / AI-SMELL FLAGS:\n{', '.join(goodhart_flags) if goodhart_flags else '(none)'}\n\n"
@@ -2087,6 +2366,16 @@ def format_diagnose_markdown(res: dict[str, Any], spent_usd: float) -> str:
         f"- **Positive Signals:** Bookmark `{m['p_bookmark']*100:.1f}%` · Like `{m['p_like']*100:.1f}%` · Repost `{m['p_repost']*100:.1f}%` · Reply `{m['p_reply']*100:.1f}%` · Copy-Link Share `{m['p_share_copy_link']*100:.1f}%` · Debate Quote `{m['p_quote_debate']*100:.1f}%`",
         f"- **Negative Friction:** Quote-Dunk `{m['p_quote_dunk']*100:.1f}%` · Mute/Not-Interested `{m['p_negative']*100:.1f}%` · AI Smell `{m.get('p_ai_smell', 0.0)*100:.1f}%` · Bait Flags `{sum(res['signals']['bait'].values())}`",
     ])
+    dg = res.get("distribution_gate")
+    if isinstance(dg, dict):
+        lines.append(
+            f"- **For-You Distribution Gate (`{dg['mode']}` / `{dg['scorer']}` · ticks={dg['propagation_ticks']}):** "
+            f"Effective Reach `{dg['effective_reach']*100:.1f}%` · Drop Rate `{dg['for_you_drop_rate']*100:.1f}%` · "
+            f"Echo-Chamber Risk `{dg['echo_chamber_risk']:.3f}` · Bridged Reach Lift `{dg['bridged_reach_lift']*100:+.1f}%`"
+        )
+    if res.get("applied_scoped_rules"):
+        scopes_str = ", ".join(f"{r['scope']}({r['explicitness']})" for r in res["applied_scoped_rules"][:4])
+        lines.append(f"- **Applied Scoped Memory Rules:** `{scopes_str}`")
     lines.extend(_format_disagreement_section(res.get("inter_model_disagreement")))
     lines.extend([
         "",
@@ -2533,7 +2822,7 @@ def build_proof_receipt(
 
 async def run_diagnose_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None) -> dict[str, Any]:
     text, truncated, orig_chars = _read_draft_text(Path(args.draft), args.max_chars)
-    arch_w, algo_w = load_profile(Path(args.profile) if args.profile else None)
+    arch_w, algo_w, scoped_rules = load_profile_with_memory(Path(args.profile) if args.profile else None)
     api_key = "mock-key" if call_fn is not None else load_openrouter_key()
     guard = SpendGuard(args.budget_usd)
     panel = build_panel(args.panel_size, seed=args.seed)
@@ -2541,21 +2830,28 @@ async def run_diagnose_cmd(args: argparse.Namespace, *, call_fn: CallFn | None =
     title_only = bool(getattr(args, "title_only", False))
     model_specs = _resolve_model_specs(args)
     or_preset = str(getattr(args, "or_preset", "speed_fp8") or "speed_fp8")
+    qtxt = _resolve_quoted_text(args)
+    dist_gate, prop_ticks = _resolve_distribution_args(args)
+    draft_mode = _resolve_eval_mode(args, text, quoted_text=qtxt)
     res = await evaluate_draft(
         text, panel, api_key=api_key, guard=guard, model=model_specs[0].model,
         models=model_specs, or_preset=or_preset,
         archetype_weights=arch_w, algo_weights=algo_w,
         has_media=args.has_media, is_article=args.is_article,
-        quoted_text=_resolve_quoted_text(args),
+        quoted_text=qtxt,
         session_key=f"wt-diag-{args.seed}",
         temperature=temp, seed=args.seed, title_only=title_only,
         call_fn=call_fn,
+        distribution_gate=dist_gate,
+        propagation_ticks=prop_ticks,
+        scoped_rules=scoped_rules,
+        draft_mode=draft_mode,
     )
     res["truncated"] = truncated
     res["orig_chars"] = orig_chars
     diag_cache = round((guard.cached_tokens / max(1, guard.prompt_tokens)) * 100, 2)
     diag_gh = detect_goodhart_flags(
-        text, fmt=str(getattr(args, "content_mode", "auto") or "auto"), has_quoted=bool(_resolve_quoted_text(args)), has_media=bool(args.has_media)
+        text, fmt=str(getattr(args, "content_mode", "auto") or "auto"), has_quoted=bool(qtxt), has_media=bool(args.has_media)
     )
     payload = {
         "mode": "diagnose",
@@ -2582,7 +2878,7 @@ async def run_diagnose_cmd(args: argparse.Namespace, *, call_fn: CallFn | None =
 
 
 async def run_ab_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None) -> dict[str, Any]:
-    arch_w, algo_w = load_profile(Path(args.profile) if args.profile else None)
+    arch_w, algo_w, scoped_rules = load_profile_with_memory(Path(args.profile) if args.profile else None)
     api_key = "mock-key" if call_fn is not None else load_openrouter_key()
     guard = SpendGuard(args.budget_usd)
     panel = build_panel(args.panel_size, seed=args.seed)
@@ -2594,6 +2890,7 @@ async def run_ab_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None)
     or_preset = str(getattr(args, "or_preset", "speed_fp8") or "speed_fp8")
     use_pairwise = bool(getattr(args, "pairwise", False))
     pairwise_top_k = max(2, int(getattr(args, "pairwise_top_k", 3) or 3))
+    dist_gate, prop_ticks = _resolve_distribution_args(args)
 
     qtxt = _resolve_quoted_text(args)
     arms: list[dict[str, Any]] = []
@@ -2602,6 +2899,7 @@ async def run_ab_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None)
         txt, truncated, orig_chars = _read_draft_text(Path(fpath), args.max_chars)
         arm_id = f"Arm_{idx+1}"
         arm_texts[arm_id] = txt
+        arm_mode = _resolve_eval_mode(args, txt, quoted_text=qtxt)
         res = await evaluate_draft(
             txt, panel, api_key=api_key, guard=guard, model=model_specs[0].model,
             models=model_specs, or_preset=or_preset,
@@ -2611,8 +2909,12 @@ async def run_ab_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None)
             session_key=f"wt-ab-{args.seed}",
             temperature=temp, seed=args.seed, title_only=title_only,
             call_fn=call_fn,
+            distribution_gate=dist_gate,
+            propagation_ticks=prop_ticks,
+            scoped_rules=scoped_rules,
+            draft_mode=arm_mode,
         )
-        arms.append({
+        arm_entry: dict[str, Any] = {
             "arm": arm_id,
             "file": fpath,
             "truncated": truncated,
@@ -2622,7 +2924,12 @@ async def run_ab_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None)
             "top_scroll_triggers": res["top_scroll_triggers"][:6],
             "per_archetype": res["per_archetype"],
             "sample_dunks_and_replies": res["sample_dunks_and_replies"],
-        })
+        }
+        if "distribution_gate" in res:
+            arm_entry["distribution_gate"] = res["distribution_gate"]
+        if "applied_scoped_rules" in res:
+            arm_entry["applied_scoped_rules"] = res["applied_scoped_rules"]
+        arms.append(arm_entry)
 
     norm_info = normalize_arms_across_families(arms)
     ranked = rank_ab_arms(arms, max_dunk=max_dunk, max_neg=max_neg)
@@ -2721,6 +3028,19 @@ async def run_ab_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None)
             lines.append(
                 f"| {st['id']} | `{st['label']}` | {int(st['wins'])} | {int(st['ties'])} | {int(st['losses'])} | {st['points']:.1f} |"
             )
+    if dist_gate != "off" and ranked:
+        lines.extend([
+            "",
+            f"## For-You Distribution Gate (`{dist_gate}` · ticks=`{prop_ticks}`)",
+        ])
+        for a in ranked:
+            am = a["metrics"]
+            lines.append(
+                f"- **{a['arm']}:** Effective Reach `{am.get('effective_reach', 1.0)*100:.1f}%` · "
+                f"Drop Rate `{am.get('for_you_drop_rate', 0.0)*100:.1f}%` · "
+                f"Echo Risk `{am.get('echo_chamber_risk', 0.0):.3f}` · "
+                f"Bridged Lift `{am.get('bridged_reach_lift', 0.0)*100:+.1f}%`"
+            )
     print("\n".join(lines))
     payload: dict[str, Any] = {
         "mode": "ab",
@@ -2750,6 +3070,17 @@ async def run_ab_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None)
     }
     if pairwise_finals is not None:
         payload["pairwise_finals"] = pairwise_finals
+    if dist_gate != "off" and ranked:
+        w_dg = ranked[0].get("distribution_gate") or {}
+        payload["distribution_gate"] = {
+            "mode": dist_gate,
+            "scorer": w_dg.get("scorer", dist_gate),
+            "propagation_ticks": prop_ticks,
+            "effective_reach": ranked[0]["metrics"].get("effective_reach", 1.0),
+            "for_you_drop_rate": ranked[0]["metrics"].get("for_you_drop_rate", 0.0),
+            "echo_chamber_risk": ranked[0]["metrics"].get("echo_chamber_risk", 0.0),
+            "bridged_reach_lift": ranked[0]["metrics"].get("bridged_reach_lift", 0.0),
+        }
     if args.out_json:
         Path(args.out_json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return payload
@@ -2851,7 +3182,7 @@ def _filter_gate_candidates(
 
 
 async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None) -> dict[str, Any]:
-    arch_w, algo_w = load_profile(Path(args.profile) if args.profile else None)
+    arch_w, algo_w, scoped_rules = load_profile_with_memory(Path(args.profile) if args.profile else None)
     api_key = "mock-key" if call_fn is not None else load_openrouter_key()
     guard = SpendGuard(args.budget_usd)
     caller = call_fn or default_openrouter_call
@@ -2867,6 +3198,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
     primary_model = model_specs[0].model
     or_preset = str(getattr(args, "or_preset", "speed_fp8") or "speed_fp8")
     use_pairwise = bool(getattr(args, "pairwise", False))
+    dist_gate, prop_ticks = _resolve_distribution_args(args)
 
     cur_text, truncated, orig_chars = _read_draft_text(Path(args.draft), args.max_chars)
     orig_draft_text = cur_text
@@ -2893,6 +3225,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
     last_rt_text: str | None = None
 
     qtxt = _resolve_quoted_text(args)
+    scoped_hints = summarize_scoped_rules_for_mode(scoped_rules, mode=draft_format) if scoped_rules else []
     session_key = f"wt-hc-{args.seed}"
     panel0 = build_panel(args.panel_size, seed=args.seed)
     # Baseline full initial draft on panel0 for apples-to-apples before -> after -> holdout comparisons.
@@ -2904,6 +3237,8 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
         has_media=args.has_media, is_article=args.is_article,
         quoted_text=qtxt, session_key=session_key,
         temperature=temp, seed=args.seed, title_only=full_title_only, call_fn=call_fn,
+        distribution_gate=dist_gate, propagation_ticks=prop_ticks,
+        scoped_rules=scoped_rules, draft_mode=draft_format,
     )
     cur_eval["truncated"] = truncated
     cur_eval["orig_chars"] = orig_chars
@@ -2936,6 +3271,8 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                     has_media=args.has_media, is_article=args.is_article,
                     quoted_text=qtxt, session_key=session_key,
                     temperature=temp, seed=round_seed, title_only=eval_title_only, call_fn=call_fn,
+                    distribution_gate=dist_gate, propagation_ticks=prop_ticks,
+                    scoped_rules=scoped_rules, draft_mode=draft_format,
                 )
                 cur_eval["truncated"] = truncated
                 cur_eval["orig_chars"] = orig_chars
@@ -3045,7 +3382,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                         n_candidates=1, is_article=bool(args.is_article),
                         lint_cmd=gate_cmd_str, lock_title_hook=lock_th, voice_mode=voice_mode,
                         draft_format=draft_format, has_media=bool(args.has_media),
-                        quoted_text=qtxt, plateau_flush=True,
+                        quoted_text=qtxt, plateau_flush=True, scoped_hints=scoped_hints,
                     )
                     cands.extend(f_cands)
             else:
@@ -3057,7 +3394,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                     n_candidates=n_candidates, is_article=bool(args.is_article),
                     lint_cmd=gate_cmd_str, lock_title_hook=lock_th, voice_mode=voice_mode,
                     draft_format=draft_format, has_media=bool(args.has_media),
-                    quoted_text=qtxt, plateau_flush=False,
+                    quoted_text=qtxt, plateau_flush=False, scoped_hints=scoped_hints,
                 )
 
             dropped_reasons: list[str] = []
@@ -3094,7 +3431,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                     n_candidates=1, is_article=bool(args.is_article),
                     lint_cmd=gate_cmd_str, lock_title_hook=lock_th, retry_reason=retry_fb, voice_mode=voice_mode,
                     draft_format=draft_format, has_media=bool(args.has_media),
-                    quoted_text=qtxt, plateau_flush=trigger_flush,
+                    quoted_text=qtxt, plateau_flush=trigger_flush, scoped_hints=scoped_hints,
                 )
                 if retry_cands:
                     valid_cands.extend(
@@ -3128,6 +3465,8 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                     has_media=args.has_media, is_article=args.is_article,
                     quoted_text=qtxt, session_key=session_key,
                     temperature=temp, seed=round_seed, title_only=c_title_only, call_fn=call_fn,
+                    distribution_gate=dist_gate, propagation_ticks=prop_ticks,
+                    scoped_rules=scoped_rules, draft_mode=draft_format,
                 )
                 ok_accept, rej_reason = accept_hillclimb_candidate(
                     best_cand_eval["metrics"], ce["metrics"],
@@ -3275,6 +3614,8 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
             has_media=args.has_media, is_article=args.is_article,
             quoted_text=qtxt, session_key=session_key,
             temperature=temp, seed=args.seed, call_fn=call_fn,
+            distribution_gate=dist_gate, propagation_ticks=prop_ticks,
+            scoped_rules=scoped_rules, draft_mode=draft_format,
         )
         cur_eval["truncated"] = truncated
         cur_eval["orig_chars"] = orig_chars
@@ -3301,6 +3642,8 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
             has_media=args.has_media, is_article=args.is_article,
             quoted_text=qtxt, session_key=f"wt-sealed-final-{holdout_seed}",
             temperature=temp, seed=holdout_seed, call_fn=call_fn,
+            distribution_gate=dist_gate, propagation_ticks=prop_ticks,
+            scoped_rules=scoped_rules, draft_mode=draft_format,
         )
         holdout_metrics = holdout_eval["metrics"]
         goodhart_gap = round(holdout_metrics["raw_score"] - cur_eval["metrics"]["raw_score"], 4)
@@ -3333,6 +3676,8 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                 has_media=args.has_media, is_article=args.is_article,
                 quoted_text=qtxt, session_key=f"wt-sealed-v0-{holdout_seed}",
                 temperature=temp, seed=holdout_seed, call_fn=call_fn,
+                distribution_gate=dist_gate, propagation_ticks=prop_ticks,
+                scoped_rules=scoped_rules, draft_mode=draft_format,
             )
             v0_hm = v0_holdout_eval["metrics"]
         else:
@@ -3437,6 +3782,10 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
         "history": history,
         "final_text": cur_text,
     }
+    if "distribution_gate" in cur_eval:
+        payload["distribution_gate"] = cur_eval["distribution_gate"]
+    if "applied_scoped_rules" in cur_eval:
+        payload["applied_scoped_rules"] = cur_eval["applied_scoped_rules"]
     if pairwise_finals is not None:
         payload["pairwise_finals"] = pairwise_finals
     if args.out_json:
@@ -3475,9 +3824,21 @@ async def run_calibrate_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
         if args.sim_cache:
             Path(args.sim_cache).write_text(json.dumps(all_rows, indent=2), encoding="utf-8")
 
-    profile = fit_calibration_profile(posts, by_post, include_struct=not args.no_struct, seed=args.seed)
-    profile["spend_usd"] = round(guard.spent_usd, 6)
     out_p = Path(args.profile_out)
+    prior_path = Path(args.profile) if getattr(args, "profile", None) else (out_p if out_p.is_file() else None)
+    existing_profile = (
+        json.loads(prior_path.read_text(encoding="utf-8"))
+        if (prior_path and prior_path.is_file())
+        else None
+    )
+    profile = fit_calibration_profile(
+        posts,
+        by_post,
+        include_struct=not args.no_struct,
+        seed=args.seed,
+        existing_profile=existing_profile,
+    )
+    profile["spend_usd"] = round(guard.spent_usd, 6)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_text(json.dumps(profile, indent=2), encoding="utf-8")
     print(json.dumps(profile, indent=2))
@@ -3498,6 +3859,18 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--seed", type=int, default=20261208)
         sp.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE, help=f"Judge sampling temperature (default: {DEFAULT_TEMPERATURE}).")
         sp.add_argument("--profile", default=None, help="Optional calibrated profile JSON.")
+        sp.add_argument(
+            "--distribution-gate",
+            default="off",
+            choices=("off", "jev", "heuristic"),
+            help="Algorithmic For-You exposure gate before persona eval (default: off).",
+        )
+        sp.add_argument(
+            "--propagation-ticks",
+            type=int,
+            default=0,
+            help="Simulate 0..2 quote/reply spillover ticks across bridged cohorts when distribution gate is active (default: 0).",
+        )
         sp.add_argument("--has-media", action="store_true")
         sp.add_argument("--is-article", action="store_true")
         sp.add_argument(

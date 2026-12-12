@@ -1657,3 +1657,492 @@ def test_v3_proof_receipt_sha256_integrity() -> None:
     assert rec["sealed_holdout_lift"] == 2.3
     assert len(rec["draft_sha256"]) == 64
     assert len(rec["receipt_sha256"]) == 64
+
+
+def test_distribution_gate_heuristic_jev_and_propagation_ticks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify For-You distribution gate (off/heuristic/jev mocked), 0..2 propagation ticks, and prefix-cache stability."""
+    panel = wind_tunnel.build_panel(24, seed=20261212)
+    tech_draft = "I measured sqlite kv cache latency and memory overhead across local kernels in production.\nbenchmark repro cmd flags"
+
+    eval_counts: list[int] = []
+
+    async def mock_high_eng(*, system_prompt: str, user_prompt: str, **_: Any) -> tuple[dict[str, Any], float]:
+        eval_counts.append(1)
+        is_tech = any(
+            a in user_prompt
+            for a in ("silent_domain_practitioner", "oss_builder_tinkerer", "builder_peer_in_the_trenches", "cynical_staff_eng")
+        )
+        return {
+            "three_sec_decision": "stop_reading",
+            "reaction_tag": "repost" if is_tech else "bookmark",
+            "p_bookmark": 0.65 if is_tech else 0.30,
+            "p_like": 0.72,
+            "p_repost": 0.55 if is_tech else 0.12,
+            "p_reply": 0.42 if is_tech else 0.08,
+            "p_quote_debate": 0.48 if is_tech else 0.05,
+            "p_quote_dunk": 0.02,
+            "p_share_copy_link": 0.40 if is_tech else 0.08,
+            "p_follow": 0.18,
+            "p_negative": 0.02,
+            "p_ai_smell": 0.05,
+            "dwell_secs": 24.0,
+            "trigger_line": "sqlite kv cache latency",
+            "internal_monologue": "useful numbers",
+            "dunk_or_reply_text": "",
+        }, 0.0001
+
+    # 1. Baseline gate='off' evaluates all 24 personas and emits no distribution_gate keys
+    eval_counts.clear()
+    guard_off = wind_tunnel.SpendGuard(1.0)
+    res_off = asyncio.run(
+        wind_tunnel.evaluate_draft(
+            tech_draft, panel, api_key="mock-key", guard=guard_off, call_fn=mock_high_eng
+        )
+    )
+    assert len(eval_counts) == 24
+    assert "distribution_gate" not in res_off
+    assert "effective_reach" not in res_off["metrics"]
+
+    # 2. Heuristic gate with ticks=0 drops low-relevance archetypes before persona evaluation
+    eval_counts.clear()
+    guard_t0 = wind_tunnel.SpendGuard(1.0)
+    res_t0 = asyncio.run(
+        wind_tunnel.evaluate_draft(
+            tech_draft,
+            panel,
+            api_key="mock-key",
+            guard=guard_t0,
+            call_fn=mock_high_eng,
+            distribution_gate="heuristic",
+            propagation_ticks=0,
+        )
+    )
+    dg0 = res_t0["distribution_gate"]
+    assert dg0["mode"] == "heuristic"
+    assert dg0["evaluated_personas"] < 24
+    assert dg0["dropped_personas_skipped"] > 0
+    assert 0.0 < dg0["effective_reach"] < 1.0
+    assert dg0["for_you_drop_rate"] == pytest.approx(1.0 - dg0["effective_reach"], abs=1e-4)
+    assert dg0["bridged_reach_lift"] == 0.0
+    assert res_t0["metrics"]["raw_score"] < res_off["metrics"]["raw_score"]
+
+    # 3. Heuristic gate with ticks=2 bridges cohorts -> higher effective_reach, positive bridged_reach_lift, lower echo risk
+    eval_counts.clear()
+    guard_t2 = wind_tunnel.SpendGuard(1.0)
+    res_t2 = asyncio.run(
+        wind_tunnel.evaluate_draft(
+            tech_draft,
+            panel,
+            api_key="mock-key",
+            guard=guard_t2,
+            call_fn=mock_high_eng,
+            distribution_gate="heuristic",
+            propagation_ticks=2,
+        )
+    )
+    dg2 = res_t2["distribution_gate"]
+    assert dg2["propagation_ticks"] == 2
+    assert dg2["bridged_reach_lift"] > 0.02
+    assert dg2["effective_reach"] > dg0["effective_reach"]
+    assert dg2["for_you_drop_rate"] < dg0["for_you_drop_rate"]
+    assert dg2["echo_chamber_risk"] <= dg0["echo_chamber_risk"]
+    assert res_t2["metrics"]["raw_score"] > res_t0["metrics"]["raw_score"]
+
+    # 4. Low-engagement scroll-past yields zero bridged_reach_lift across ticks=2
+    async def mock_scroll_past(**_: Any) -> tuple[dict[str, Any], float]:
+        return {
+            "three_sec_decision": "scroll_past",
+            "reaction_tag": "scroll_past",
+            "p_bookmark": 0.01,
+            "p_like": 0.02,
+            "p_repost": 0.0,
+            "p_reply": 0.0,
+            "p_quote_debate": 0.0,
+            "p_quote_dunk": 0.0,
+            "p_share_copy_link": 0.0,
+            "p_follow": 0.0,
+            "p_negative": 0.15,
+            "p_ai_smell": 0.60,
+            "dwell_secs": 1.2,
+            "trigger_line": "line 1",
+            "internal_monologue": "meh",
+            "dunk_or_reply_text": "",
+        }, 0.0001
+
+    res_low = asyncio.run(
+        wind_tunnel.evaluate_draft(
+            tech_draft,
+            panel,
+            api_key="mock-key",
+            guard=wind_tunnel.SpendGuard(1.0),
+            call_fn=mock_scroll_past,
+            distribution_gate="heuristic",
+            propagation_ticks=2,
+        )
+    )
+    assert res_low["distribution_gate"]["bridged_reach_lift"] == 0.0
+
+    # 5. Mocked Jev System One distribution gate verifies immutable shared prefix first + fallback offline
+    jev_states: list[str] = []
+
+    async def fake_jev_post(
+        session: Any, url: str, payload: dict[str, Any], headers: dict[str, str], timeout_s: float = 20.0
+    ) -> tuple[int, str, dict[str, str]]:
+        assert url.endswith("/systemone")
+        st = str(payload.get("state") or "")
+        jev_states.append(st)
+        is_niche = "silent_domain_practitioner" in st or "cynical_staff_eng" in st
+        return 200, json.dumps({
+            "answers": {
+                "in_feed": {"type": "noul", "noul": 0.90 if is_niche else 0.08},
+                "relevance": {"type": "score", "score": 3.6 if is_niche else 0.2},
+            },
+            "usage": {"input_tokens": 110, "output_tokens": 0, "cost": 0.000005},
+        }), {}
+
+    monkeypatch.setattr(wind_tunnel, "_http_post_json", fake_jev_post)
+    draft_file = tmp_path / "draft.txt"
+    draft_file.write_text(tech_draft, encoding="utf-8")
+    out_json = tmp_path / "diag_jev.json"
+    args_jev = wind_tunnel.build_parser().parse_args([
+        "diagnose", str(draft_file),
+        "--panel-size", "12",
+        "--distribution-gate", "jev",
+        "--propagation-ticks", "1",
+        "--out-json", str(out_json),
+    ])
+    diag_res = asyncio.run(wind_tunnel.run_diagnose_cmd(args_jev, call_fn=mock_high_eng))
+    assert jev_states
+    assert all(s.startswith("=== DRAFT POST ===") for s in jev_states)
+    prefixes = {s.split("=== READER ARCHETYPE", 1)[0] for s in jev_states}
+    assert len(prefixes) == 1  # sticky prefix-cache invariant across all archetype probes!
+    assert diag_res["distribution_gate"]["scorer"] == f"jev:{wind_tunnel._JEV_MODEL_ID}"
+    saved_diag = json.loads(out_json.read_text(encoding="utf-8"))
+    assert "effective_reach" in saved_diag["metrics"]
+    assert "for_you_drop_rate" in saved_diag["distribution_gate"]
+
+    # Without mocked _http_post_json and without key, jev falls back cleanly to heuristic
+    monkeypatch.setattr(wind_tunnel, "_http_post_json", wind_tunnel._DEFAULT_HTTP_POST_JSON)
+    res_fb = asyncio.run(
+        wind_tunnel.evaluate_draft(
+            tech_draft,
+            panel,
+            api_key="mock-key",
+            guard=wind_tunnel.SpendGuard(1.0),
+            call_fn=mock_high_eng,
+            distribution_gate="jev",
+            propagation_ticks=0,
+        )
+    )
+    assert res_fb["distribution_gate"]["scorer"].endswith("->heuristic_fallback")
+
+
+def test_scoped_calibration_memory_consolidation_and_source_invalidation(tmp_path: Path) -> None:
+    """Verify explicitness precedence, cross-scope contradiction isolation, and CSV edit/delete invalidation."""
+    # 1. Consolidation within same scope upgrades explicitness & unions source_post_ids; distinct scopes coexist!
+    raw_rules = [
+        {
+            "mode": "quote",
+            "audience_segment": "infra_engineer",
+            "rule": "Avoid hype adjectives in infra quotes",
+            "weight_delta": {"w_dunk": -0.6},
+            "explicitness": "inferred",
+            "source_post_ids": ["p1"],
+        },
+        {
+            "mode": "quote",
+            "audience_segment": "infra_engineer",
+            "rule": "Avoid hype adjectives and fake claims in infra quotes",
+            "weight_delta": {"w_dunk": -1.4},
+            "explicitness": "empirical_csv",
+            "source_post_ids": ["p2", "p3"],
+        },
+        {
+            "mode": "quote",
+            "audience_segment": "indie_builder",
+            "rule": "Direct builder numbers boost bookmark rate",
+            "weight_delta": {"w_dunk": 0.9},
+            "explicitness": "holdout_ab",
+            "source_post_ids": ["p4"],
+        },
+        {
+            "mode": "thread",
+            "audience_segment": "infra_engineer",
+            "rule": "Contradictory thread framing triggers debate lifts",
+            "weight_delta": {"w_dunk": 1.1},
+            "explicitness": "holdout_ab",
+            "source_post_ids": ["p5"],
+        },
+    ]
+    consolidated = calibrate.consolidate_scoped_memory(raw_rules)
+    assert len(consolidated) == 3  # quote/infra merged; quote/indie + thread/infra isolated
+    q_inf = next(r for r in consolidated if r["scope_key"] == "quote/infra_engineer")
+    assert q_inf["explicitness"] == "empirical_csv"
+    assert q_inf["weight_delta"]["w_dunk"] == pytest.approx(-1.4)
+    assert set(q_inf["source_post_ids"]) == {"p1", "p2", "p3"}
+    assert next(r for r in consolidated if r["scope_key"] == "quote/indie_builder")["weight_delta"]["w_dunk"] == pytest.approx(0.9)
+    assert next(r for r in consolidated if r["scope_key"] == "thread/infra_engineer")["weight_delta"]["w_dunk"] == pytest.approx(1.1)
+
+    # 2. End-to-end calibrate.py CSV run + delete/edit source_post_ids invalidation
+    posts_csv = tmp_path / "posts.csv"
+    sim_json = tmp_path / "sim.json"
+    prof_path = tmp_path / "local_profile.json"
+
+    rows_initial = [
+        {"post_id": "q1", "text": "thread tip with concrete sqlite numbers", "views": 9500, "likes": 190, "bookmarks": 140, "replies": 14, "reposts": 22},
+        {"post_id": "q2", "text": "vague morning thought no concrete details", "views": 600, "likes": 8, "bookmarks": 1, "replies": 0, "reposts": 0},
+        {"post_id": "t1", "text": "Post 1 benchmark breakdown\n---\nPost 2 full config", "views": 18000, "likes": 340, "bookmarks": 290, "replies": 24, "reposts": 45},
+        {"post_id": "t2", "text": "Post 1 generic thread\n---\nPost 2 filler", "views": 900, "likes": 10, "bookmarks": 2, "replies": 1, "reposts": 0},
+        {"post_id": "t3", "text": "Post 1 kernel memory profile\n---\nPost 2 flamegraph table", "views": 12000, "likes": 220, "bookmarks": 190, "replies": 18, "reposts": 31},
+        {"post_id": "p1", "text": "Measured 2.4x faster kv cache warmup", "views": 7000, "likes": 120, "bookmarks": 85, "replies": 9, "reposts": 16},
+    ]
+
+    def write_csv(rs: list[dict[str, Any]]) -> None:
+        with posts_csv.open("w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=["post_id", "text", "views", "likes", "bookmarks", "replies", "reposts"])
+            w.writeheader()
+            for r in rs:
+                w.writerow(r)
+
+    write_csv(rows_initial)
+    sim_rows: list[dict[str, Any]] = []
+    for r in rows_initial:
+        hi = r["views"] > 5000
+        for arch in ("silent_domain_practitioner", "oss_builder_tinkerer", "casual_2sec_scroller"):
+            sim_rows.append({
+                "post_id": r["post_id"],
+                "archetype": arch,
+                "ok": True,
+                "reaction": {
+                    "three_sec_decision": "stop_reading" if hi else "scroll_past",
+                    "p_bookmark": 0.72 if hi else 0.02,
+                    "p_like": 0.65 if hi else 0.08,
+                    "p_repost": 0.30 if hi else 0.01,
+                    "p_reply": 0.18 if hi else 0.01,
+                    "p_quote_debate": 0.14 if hi else 0.01,
+                    "p_share_copy_link": 0.35 if hi else 0.01,
+                    "p_follow": 0.12 if hi else 0.01,
+                    "p_quote_dunk": 0.01,
+                    "p_negative": 0.01 if hi else 0.14,
+                    "p_ai_smell": 0.05,
+                    "dwell_secs": 32.0 if hi else 1.5,
+                },
+            })
+    sim_json.write_text(json.dumps(sim_rows), encoding="utf-8")
+
+    assert calibrate.main(["--posts", str(posts_csv), "--sim-results", str(sim_json), "--profile-out", str(prof_path)]) == 0
+    prof_1 = json.loads(prof_path.read_text(encoding="utf-8"))
+    assert prof_1["scoped_memory"]
+    assert any(r["mode"] == "thread" for r in prof_1["scoped_memory"])
+
+    # Direct invalidate_removed_sources check on edited & removed CSV rows
+    p_rules = [r for r in prof_1["scoped_memory"] if "t1" in r.get("source_post_ids", []) or "q1" in r.get("source_post_ids", [])]
+    assert p_rules
+    manual_post_rule = calibrate.normalize_scoped_rule({
+        "mode": "quote",
+        "audience_segment": "infra_engineer",
+        "rule": "Manual quote insight",
+        "weight_delta": {"w_bm": 1.1},
+        "explicitness": "holdout_ab",
+        "source_post_ids": ["p1"],
+        "source_hashes": {"p1": calibrate.post_content_hash({"id": "p1", **rows_initial[-1]})},
+    })
+    # Remove p1 -> withdrawn completely
+    surv_del, rep_del = calibrate.invalidate_removed_sources([manual_post_rule], rows_initial[:-1], return_report=True)
+    assert surv_del == []
+    assert rep_del["withdrawn_count"] == 1
+    # Edit p1 text/views -> withdrawn completely because hash changed!
+    edited_rows = [*rows_initial[:-1], {**rows_initial[-1], "views": 99999, "text": "Completely rewritten post"}]
+    surv_edit, rep_edit = calibrate.invalidate_removed_sources([manual_post_rule], edited_rows, return_report=True)
+    assert surv_edit == []
+    assert rep_edit["withdrawn_count"] == 1
+
+    # Remove all thread rows from CSV & rerun calibrate against existing profile -> thread rules withdrawn!
+    write_csv([r for r in rows_initial if not r["post_id"].startswith("t")])
+    assert calibrate.main(["--posts", str(posts_csv), "--sim-results", str(sim_json), "--profile-out", str(prof_path)]) == 0
+    prof_2 = json.loads(prof_path.read_text(encoding="utf-8"))
+    assert prof_2["memory_invalidation"]["withdrawn_count"] >= 1
+    assert not any(r["mode"] == "thread" for r in prof_2["scoped_memory"])
+
+
+def test_legacy_profile_backwards_compat_and_scoped_rule_application(tmp_path: Path) -> None:
+    """Ensure legacy local_profile.json without scoped_memory works, and matching (mode, segment) rules apply selectively."""
+    # 1. Legacy profile backwards compat: 2-tuple load_profile & 3-tuple load_profile_with_memory
+    legacy_path = tmp_path / "legacy_profile.json"
+    legacy_path.write_text(
+        json.dumps({
+            "status": "calibrated",
+            "archetype_weights": {"silent_domain_practitioner": 0.25},
+            "algo_weights": {"w_bm": 4.2},
+        }),
+        encoding="utf-8",
+    )
+    arch_w, algo_w = wind_tunnel.load_profile(legacy_path)
+    assert arch_w["silent_domain_practitioner"] == pytest.approx(0.25)
+    assert algo_w["w_bm"] == pytest.approx(4.2)
+    arch_w2, algo_w2, mem_legacy = wind_tunnel.load_profile_with_memory(legacy_path)
+    assert mem_legacy == []
+    assert algo_w2["w_bm"] == pytest.approx(4.2)
+    assert arch_w2["silent_domain_practitioner"] == pytest.approx(0.25)
+
+    # 2. Scoped profile applies ONLY matching (mode, audience_segment) rule in diagnose/ab/hillclimb
+    scoped_path = tmp_path / "scoped_profile.json"
+    scoped_path.write_text(
+        json.dumps({
+            "algo_weights": dict(calibrate.DEFAULT_ALGO_WEIGHTS),
+            "archetype_weights": dict(calibrate.DEFAULT_ARCHETYPE_WEIGHTS),
+            "scoped_memory": [
+                {
+                    "mode": "quote",
+                    "audience_segment": "infra_engineer",
+                    "rule": "Quote-replies need crisp numbers",
+                    "weight_delta": {"w_bm": 3.0},
+                    "explicitness": "empirical_csv",
+                    "source_post_ids": ["p1"],
+                },
+                {
+                    "mode": "thread",
+                    "audience_segment": "infra_engineer",
+                    "rule": "Thread bookmarks less weighted",
+                    "weight_delta": {"w_bm": -3.0},
+                    "explicitness": "empirical_csv",
+                    "source_post_ids": ["p2"],
+                },
+            ],
+        }),
+        encoding="utf-8",
+    )
+    _, _, scoped_rules = wind_tunnel.load_profile_with_memory(scoped_path)
+
+    async def mock_react(**_: Any) -> tuple[dict[str, Any], float]:
+        return {
+            "three_sec_decision": "stop_reading",
+            "reaction_tag": "bookmark",
+            "p_bookmark": 0.60,
+            "p_like": 0.40,
+            "p_repost": 0.15,
+            "p_reply": 0.10,
+            "p_quote_debate": 0.08,
+            "p_quote_dunk": 0.01,
+            "p_share_copy_link": 0.20,
+            "p_follow": 0.08,
+            "p_negative": 0.02,
+            "p_ai_smell": 0.05,
+            "dwell_secs": 20.0,
+            "trigger_line": "line 1",
+            "internal_monologue": "solid",
+            "dunk_or_reply_text": "",
+        }, 0.0001
+
+    panel = wind_tunnel.build_panel(12, seed=2026)
+    res_quote = asyncio.run(
+        wind_tunnel.evaluate_draft(
+            "Yeah benchmarks beat guesses here",
+            panel,
+            api_key="mock-key",
+            guard=wind_tunnel.SpendGuard(1.0),
+            scoped_rules=scoped_rules,
+            draft_mode="quote",
+            call_fn=mock_react,
+        )
+    )
+    res_thread = asyncio.run(
+        wind_tunnel.evaluate_draft(
+            "Post 1\n---\nPost 2",
+            panel,
+            api_key="mock-key",
+            guard=wind_tunnel.SpendGuard(1.0),
+            scoped_rules=scoped_rules,
+            draft_mode="thread",
+            call_fn=mock_react,
+        )
+    )
+    assert res_quote["metrics"]["scoped_engage_delta"] > 0.0
+    assert res_thread["metrics"]["scoped_engage_delta"] < 0.0
+    assert res_quote["metrics"]["raw_score"] > res_thread["metrics"]["raw_score"]
+    assert len(res_quote["applied_scoped_rules"]) == 1
+    assert res_quote["applied_scoped_rules"][0]["scope"] == "quote/infra_engineer"
+
+    # Synthetic Namespace compatibility (existing caller pattern without --distribution-gate attr)
+    draft_p = tmp_path / "q.txt"
+    draft_p.write_text("measured latency on our box dropped 40%", encoding="utf-8")
+    ns_legacy = argparse.Namespace(
+        draft=str(draft_p),
+        model="deepseek/deepseek-v4.1-flash-1017",
+        models=None,
+        panel=None,
+        or_preset="speed_fp8",
+        panel_size=12,
+        budget_usd=0.2,
+        seed=42,
+        profile=str(scoped_path),
+        content_mode="quote",
+        has_media=False,
+        is_article=False,
+        quoted_text="orig tweet",
+        quoted_file=None,
+        max_chars=12000,
+        out_json=None,
+        out_md=None,
+    )
+    diag_ns = asyncio.run(wind_tunnel.run_diagnose_cmd(ns_legacy, call_fn=mock_react))
+    assert diag_ns["applied_scoped_rules"][0]["scope"] == "quote/infra_engineer"
+    assert "distribution_gate" not in diag_ns
+
+    # 3. Verify ab & hillclimb also honor --profile scoped_memory + --distribution-gate + --propagation-ticks
+    draft_a = tmp_path / "arm_a.txt"
+    draft_b = tmp_path / "arm_b.txt"
+    draft_a.write_text("sqlite kv cache latency dropped 40% measured benchmark", encoding="utf-8")
+    draft_b.write_text("vague opinion without benchmarks", encoding="utf-8")
+    ab_args = wind_tunnel.build_parser().parse_args([
+        "ab", str(draft_a), str(draft_b),
+        "--mode", "quote",
+        "--profile", str(scoped_path),
+        "--panel-size", "12",
+        "--distribution-gate", "heuristic",
+        "--propagation-ticks", "1",
+    ])
+    ab_res = asyncio.run(wind_tunnel.run_ab_cmd(ab_args, call_fn=mock_react))
+    assert ab_res["distribution_gate"]["mode"] == "heuristic"
+    assert ab_res["arms"][0]["applied_scoped_rules"][0]["scope"] == "quote/infra_engineer"
+
+    seen_hc_prompts: list[str] = []
+
+    async def mock_hc_scoped(*, user_prompt: str, **_: Any) -> tuple[dict[str, Any], float]:
+        if "CURRENT METRICS:" in user_prompt:
+            seen_hc_prompts.append(user_prompt)
+            return {"candidates": ["I measured sqlite cache latency down 45% on our prod kernel"]}, 0.0001
+        return await mock_react()
+
+    hc_args = wind_tunnel.build_parser().parse_args([
+        "hillclimb", str(draft_a),
+        "--mode", "quote",
+        "--profile", str(scoped_path),
+        "--panel-size", "12",
+        "--holdout-panel-size", "12",
+        "--max-rounds", "1",
+        "--candidates", "1",
+        "--distribution-gate", "heuristic",
+        "--propagation-ticks", "1",
+    ])
+    hc_res = asyncio.run(wind_tunnel.run_hillclimb_cmd(hc_args, call_fn=mock_hc_scoped))
+    assert hc_res["distribution_gate"]["mode"] == "heuristic"
+    assert hc_res["applied_scoped_rules"][0]["scope"] == "quote/infra_engineer"
+    assert any("CALIBRATED SCOPED MEMORY RULES" in p and "Quote-replies need crisp numbers" in p for p in seen_hc_prompts)
+
+
+def test_wind_tunnel_cli_help_and_distribution_flags_smoke() -> None:
+    """Verify CLI parser --help exposes new flags cleanly without runtime issues."""
+    parser = wind_tunnel.build_parser()
+    for sub in ("diagnose", "ab", "hillclimb"):
+        args = parser.parse_args(
+            [sub, *(["a.txt", "b.txt"] if sub == "ab" else ["draft.txt"]), "--distribution-gate", "heuristic", "--propagation-ticks", "2"]
+        )
+        assert args.distribution_gate == "heuristic"
+        assert args.propagation_ticks == 2
+    help_diag = parser.format_help()
+    assert "diagnose" in help_diag and "calibrate" in help_diag
+    cal_ns = calibrate._parse_args(["--posts", "p.csv", "--sim-results", "s.json", "--profile-out", "out.json", "--existing-profile", "prev.json"])
+    assert cal_ns.existing_profile == "prev.json"

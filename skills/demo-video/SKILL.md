@@ -13,8 +13,8 @@ Runtime tools live beside this skill under `runtime/` (`render.py`, `studio.html
 
 | Goal | Workflow | Backend |
 | --- | --- | --- |
-| **60-second launch reel** from a live URL or screenshot (macro reveal, orbit, hero tilt, 4K 60fps HDR) | `--url <url>` or `--image <path>` fast path | Auto-selects native **`dolly`** if installed (`~/.local/bin/dolly`), else **`three`** |
-| **Interactive feature walkthrough** (animated cursors, clicks, DOM state changes, multi-chapter callouts) | Deterministic `app.html` (`window.setTime(t)`) + `scene.json` | **`three`** (Three.js 3D DoF + `sound_sheet.py`) |
+| **60-second launch reel** from a live URL or screenshot (macro reveal, orbit, hero tilt, 4K 60fps HDR) | `--url <url>` or `--image <path>` fast path | Auto-selects native **`dolly`** if installed (`~/.local/bin/dolly`), else **`three`**; pass **`--backend metal`** for zero-dep C99 + Apple Metal 4K rendering |
+| **Interactive feature walkthrough** (animated cursors, clicks, DOM state changes, multi-chapter callouts) | Deterministic `app.html` (`window.setTime(t)`) + `scene.json` | **`three`** (Three.js 3D DoF + `sound_sheet.py`) or **`--backend metal`** (native GPU pass after 2D capture or with declarative `cursor`/`clicks`) |
 | **Interactive co-direction** in a native 3D cinema studio (agent + human live editing) | `dolly open <dir>` + `dolly mcp <dir> --attach` | **`dolly`** |
 
 ## Fast Path: 60-second `--url` or `--image` reel
@@ -22,18 +22,18 @@ Runtime tools live beside this skill under `runtime/` (`render.py`, `studio.html
 Skip authoring `app.html` completely when turning a live app URL or high-res screenshot into a 3D launch clip:
 
 ```bash
-# Preview keyframes + 2x2 shader passes + Sound Sheet PNG first (~3s)
-uv run --with playwright python <skill-dir>/runtime/render.py \
-  --dir build/demos/<slug> --url https://your-app.example.com \
-  --preset macro_reveal --scored --preview --debug-passes
-
-# Full 4K 60fps scored render (uses Dolly if installed; falls back to Three.js)
-uv run --with playwright python <skill-dir>/runtime/render.py \
+# Preview keyframes + 2x2 shader passes + Sound Sheet PNG first (~1-3s)
+python3 <skill-dir>/runtime/render.py \
   --dir build/demos/<slug> --image path/to/screenshot.png \
-  --4k --fps 60 --scored
+  --backend metal --scored --preview --debug-passes
+
+# Full 4K 60fps scored render via clean-room Apple Metal (zero npm/Playwright/Chromium)
+python3 <skill-dir>/runtime/render.py \
+  --dir build/demos/<slug> --image path/to/screenshot.png \
+  --backend metal --4k --fps 60 --codec h264 --scored
 ```
 
-Pass `--backend dolly` (native Zig/SDL3 4K 60fps HDR, `--codec h264|hevc10|prores4444`) or `--backend three` explicitly if you want to override auto-detection.
+Pass `--backend metal` (zero-dependency C99 + Apple Metal offline 4K renderer, auto-built from `runtime/metal/`, supporting `--codec h264|hevc10|prores4444`, `--debug-passes`, `--preview`, `--scored`), `--backend dolly` (native Zig/SDL3), or `--backend three` explicitly to override auto-detection.
 
 ## Full Walkthrough Pipeline (`app.html` + `scene.json`)
 

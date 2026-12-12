@@ -51,6 +51,13 @@ Consult when authoring `scene.json`, audio cues, Dolly stages, or camera/cursor 
 - `chapters`: optional screen-space lower-third callouts with progress dots; omit for pure uncaptioned promo clips.
 - `preview_times`: optional array of timestamps (seconds) overriding automatic per-chapter `--preview` sampling.
 - `audio`: optional 48 kHz procedural sound bed + cue markers (`click`, `chime`, `whoosh`), leveled to EBU R128 (`target_lufs`, default `-16.0`) and rendered visually to `sound-sheet.png` via `runtime/sound_sheet.py`. When `--scored` is passed without explicit `cues`, chimes auto-seed on chapter boundaries and whooshes auto-seed on camera moves `>= 3.0` world units.
+- `cursor` / `clicks` *(optional, `--backend metal`)*: declarative procedural pointer waypoints (`[{"t": 0.0, "x": 320, "y": 240, "opacity": 1.0}]` in `1920×1080` px) and anchored click ripples (`[{"t": 1.2, "x": 640, "y": 420, "duration": 0.55, "color": "#38bdf8"}]`) rendered directly in the Metal screen shader without authoring `app.html`.
+
+## Metal backend (`--backend metal`)
+
+Clean-room zero-dependency C99 + Objective-C / Apple Metal offline 4K renderer (`runtime/metal/demo-metal`, auto-built via `make -C runtime/metal release` on macOS):
+- **Parity:** Matches `studio.html` camera Catmull-Rom splines, `dark`/`light` studio themes, `none`/`lcd`/`oled` anti-shimmer RGB subpixels + glass sheen, world-space Depth-of-Field (4x MSAA scene + depth/CoC + 24-tap Vogel bokeh), screen-space CoreText lower-third chapter pill, and `--debug-passes` 2×2 grid.
+- **Direct `ffmpeg` POSIX pipe:** Streams raw `RGBA8` (`--codec h264`) or `RGBA16` (`--codec hevc10`, `--codec prores4444`) directly to `ffmpeg` without writing intermediate PNGs, with optional `--scored` 48 kHz audio muxing.
 
 ## Dolly backend (`--backend dolly` / auto on `--url` & `--image`)
 

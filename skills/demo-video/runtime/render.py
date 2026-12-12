@@ -30,6 +30,7 @@ from sound_sheet import build_audio_and_sheet
 from validate_scene import validate
 
 RUNTIME_DIR = Path(__file__).resolve().parent
+METAL_SRC_DIR = RUNTIME_DIR / "metal"
 THREE_CACHE = Path.home() / ".cache" / "demo-video" / "three"
 DOLLY_PRESETS = ("macro_reveal", "cinematic_orbit", "focus_rack", "hero_tilt")
 
@@ -45,14 +46,60 @@ def find_dolly_bin() -> Path | None:
     return None
 
 
+def find_metal_bin() -> Path | None:
+    """Locate a prebuilt demo-metal binary in runtime/metal/ or on PATH."""
+    local_bin = METAL_SRC_DIR / "demo-metal"
+    if local_bin.is_file():
+        return local_bin
+    found = shutil.which("demo-metal")
+    if found:
+        return Path(found)
+    return None
+
+
+def ensure_metal_bin() -> Path:
+    """Locate or auto-build the clean-room C99 + Apple Metal demo-metal binary."""
+    if sys.platform != "darwin":
+        raise RuntimeError("Requested --backend metal, which requires macOS with Apple Metal.")
+    local_bin = METAL_SRC_DIR / "demo-metal"
+    makefile = METAL_SRC_DIR / "Makefile"
+    if makefile.is_file():
+        src_files = [
+            p for p in METAL_SRC_DIR.iterdir()
+            if p.is_file() and p.suffix in {".c", ".m", ".h"}
+        ]
+        needs_build = not local_bin.is_file()
+        if not needs_build and src_files:
+            bin_mtime = local_bin.stat().st_mtime
+            needs_build = any(p.stat().st_mtime > bin_mtime for p in src_files)
+        if needs_build:
+            print(f"Building clean-room C99 + Metal binary in {METAL_SRC_DIR}...", flush=True)
+            subprocess.run(["make", "-C", str(METAL_SRC_DIR), "release"], check=True)
+        if local_bin.is_file():
+            return local_bin
+    found = find_metal_bin()
+    if found:
+        return found
+    raise RuntimeError(
+        f"Requested --backend metal, but could not locate or build demo-metal in {METAL_SRC_DIR}."
+    )
+
+
 def resolve_backend(
     requested: str,
     project_dir: Path,
     *,
     has_url_or_image: bool,
     dolly_bin: Path | None,
+    metal_bin: Path | None = None,
 ) -> str:
-    """Choose between native 'dolly' and Playwright/Three.js 'three' backends."""
+    """Choose between native 'metal', native 'dolly', and Playwright/Three.js 'three' backends."""
+    if requested == "metal":
+        if not metal_bin:
+            raise RuntimeError(
+                "Requested --backend metal, but no 'demo-metal' binary is available on this platform."
+            )
+        return "metal"
     if requested == "dolly":
         if not dolly_bin:
             raise RuntimeError(
@@ -154,12 +201,15 @@ def start_server(project_dir: Path, three_build: Path, mounts: dict[str, Path], 
 
 
 def launch_browser(p):
-    for args in [
-        ["--use-gl=angle", "--use-angle=metal", "--enable-webgl", "--ignore-gpu-blocklist"],
-        ["--enable-webgl", "--ignore-gpu-blocklist"],
-    ]:
+    attempts = [
+        {"args": ["--use-gl=angle", "--use-angle=metal", "--enable-webgl", "--ignore-gpu-blocklist"]},
+        {"args": ["--enable-webgl", "--ignore-gpu-blocklist"]},
+        {"channel": "chrome", "args": ["--use-gl=angle", "--use-angle=metal", "--enable-webgl", "--ignore-gpu-blocklist"]},
+        {"channel": "chrome", "args": ["--enable-webgl", "--ignore-gpu-blocklist"]},
+    ]
+    for kwargs in attempts:
         try:
-            b = p.chromium.launch(headless=True, args=args)
+            b = p.chromium.launch(headless=True, **kwargs)
             page = b.new_page(viewport={"width": 320, "height": 180})
             ok = page.evaluate("() => !!(document.createElement('canvas').getContext('webgl2'))")
             page.close()
@@ -309,14 +359,156 @@ def _run_dolly_backend(args: argparse.Namespace, project_dir: Path, dolly_bin: P
     return 0
 
 
+def _run_metal_backend(args: argparse.Namespace, project_dir: Path, metal_bin: Path) -> int:
+    """Render via clean-room C99 + Apple Metal binary (zero npm/Chromium for image/frames2d paths)."""
+    t0 = time.time()
+    project_dir.mkdir(parents=True, exist_ok=True)
+    frames_2d = project_dir / "frames2d"
+    frames_3d = project_dir / "frames3d"
+    frames_2d.mkdir(exist_ok=True)
+
+    scene_path = project_dir / "scene.json"
+    static_source_rel: str | None = None
+
+    if args.image:
+        src = Path(args.image).expanduser().resolve()
+        if not src.is_file():
+            raise FileNotFoundError(f"--image not found: {src}")
+        dst = frames_2d / f"source{src.suffix.lower() or '.png'}"
+        shutil.copy2(src, dst)
+        static_source_rel = f"frames2d/{dst.name}"
+        if not scene_path.exists():
+            scene_obj = default_fast_path_scene(
+                source_image=static_source_rel,
+                fps=args.fps or 30,
+                scored=args.scored,
+            )
+            scene_path.write_text(json.dumps(scene_obj, indent=2), encoding="utf-8")
+    elif args.url and not scene_path.exists():
+        scene_obj = default_fast_path_scene(
+            source_image="frames2d/source.png",
+            source_url=args.url,
+            fps=args.fps or 30,
+            scored=args.scored,
+        )
+        scene_path.write_text(json.dumps(scene_obj, indent=2), encoding="utf-8")
+
+    if not args.skip_validate:
+        errs = validate(project_dir)
+        if errs:
+            print("Pre-flight validation failed:", file=sys.stderr)
+            for e in errs:
+                print(f"  - {e}", file=sys.stderr)
+            return 1
+
+    scene = json.loads(scene_path.read_text(encoding="utf-8"))
+    if static_source_rel is None and scene.get("source_image"):
+        static_source_rel = str(scene["source_image"]).lstrip("/")
+    source_url = args.url or scene.get("source_url")
+
+    width, height = (3840, 2160) if args.four_k else (int(scene.get("width", 1920)), int(scene.get("height", 1080)))
+    fps = int(args.fps or scene.get("fps", 30))
+    duration = float(scene.get("duration", 10.0))
+    total_frames = int(round(fps * duration))
+    frame_indices = compute_preview_indices(scene, fps, total_frames) if args.preview else list(range(total_frames))
+
+    # Optional Pass 1 via Playwright only if live URL capture or uncaptured app.html is required
+    need_url_cap = bool(source_url and not args.image and not (project_dir / (static_source_rel or "frames2d/source.png")).is_file())
+    need_app_cap = bool(
+        not static_source_rel
+        and not source_url
+        and (project_dir / "app.html").is_file()
+        and any(not (frames_2d / f"frame_{idx:04d}.png").is_file() for idx in frame_indices)
+    )
+    if need_url_cap or need_app_cap:
+        from playwright.sync_api import sync_playwright
+
+        mounts = parse_mounts(scene.get("asset_roots", []) + args.asset_root)
+        server, port = start_server(project_dir, RUNTIME_DIR, mounts)
+        base_url = f"http://127.0.0.1:{port}"
+        with sync_playwright() as p:
+            browser = launch_browser(p)
+            if need_url_cap:
+                capture_scale = 2 if args.four_k else 1
+                ctx_cap = browser.new_context(viewport={"width": 1920, "height": 1080}, device_scale_factor=capture_scale)
+                cap_page = ctx_cap.new_page()
+                print(f"Pass 1 (metal URL capture): @{capture_scale}x -> frames2d/source.png...", flush=True)
+                cap_page.goto(source_url, wait_until="networkidle")
+                cap_page.evaluate("() => document.fonts.ready")
+                cap_page.screenshot(path=str(frames_2d / "source.png"))
+                cap_page.close()
+                ctx_cap.close()
+                static_source_rel = "frames2d/source.png"
+            else:
+                ctx_2d = browser.new_context(viewport={"width": 1920, "height": 1080}, device_scale_factor=1)
+                page2d = ctx_2d.new_page()
+                page2d.goto(f"{base_url}/app.html", wait_until="networkidle")
+                page2d.evaluate("() => document.fonts.ready")
+                print(f"Pass 1: capturing {len(frame_indices)} 2D frames from app.html...", flush=True)
+                for idx in frame_indices:
+                    page2d.evaluate("(t) => window.setTime(t)", idx / fps)
+                    page2d.screenshot(path=str(frames_2d / f"frame_{idx:04d}.png"))
+                page2d.close()
+                ctx_2d.close()
+            browser.close()
+        server.shutdown()
+
+    audio_info: dict[str, Any] | None = None
+    if args.scored or scene.get("audio"):
+        print("Audio pass: synthesizing 48 kHz cues + EBU R128 loudnorm + Sound Sheet PNG...", flush=True)
+        audio_info = build_audio_and_sheet(project_dir, scene)
+        print(
+            f"  Sound Sheet: {audio_info['sound_sheet_png']} "
+            f"(LUFS={audio_info['loudness'].get('output_i')}, cues={audio_info['synth']['cue_count']})",
+            flush=True,
+        )
+
+    cmd = [
+        str(metal_bin),
+        "--dir", str(project_dir),
+        "--width", str(width),
+        "--height", str(height),
+        "--fps", str(fps),
+        "--codec", args.codec,
+    ]
+    if static_source_rel:
+        cmd.extend(["--image", str(project_dir / static_source_rel)])
+    if args.debug_passes:
+        cmd.append("--debug-passes")
+
+    if args.preview:
+        frames_3d.mkdir(exist_ok=True)
+        cmd.extend(["--preview", "--out-frames-dir", str(frames_3d)])
+        subprocess.run(cmd, check=True)
+        print(f"Metal preview frames written to {frames_3d} ({len(frame_indices)} frames in {time.time() - t0:.2f}s)")
+        return 0
+
+    out_name = args.out or scene.get("output", "demo.mp4")
+    out_mp4 = Path(out_name) if Path(out_name).is_absolute() else project_dir / out_name
+    cmd.extend(["--out", str(out_mp4)])
+    if audio_info:
+        cmd.extend(["--audio", audio_info["master_wav"]])
+    if args.keep_3d:
+        frames_3d.mkdir(exist_ok=True)
+        cmd.extend(["--keep-3d", "--out-frames-dir", str(frames_3d)])
+
+    print(
+        f"Rendering via clean-room Metal ({width}x{height} @ {fps}fps, codec={args.codec}"
+        f"{', passes' if args.debug_passes else ''})...",
+        flush=True,
+    )
+    subprocess.run(cmd, check=True)
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Render deterministic 3D product demo video")
     parser.add_argument("--dir", required=True, help="Project directory")
     parser.add_argument(
         "--backend",
-        choices=("auto", "dolly", "three"),
+        choices=("auto", "metal", "dolly", "three"),
         default="auto",
-        help="Renderer backend: auto (default), dolly (4K 60fps native), or three (HTML virtual-clock twin)",
+        help="Renderer backend: auto (default), metal (native C99 + Apple Metal 4K), dolly (Zig/SDL3), or three (HTML/Three.js)",
     )
     parser.add_argument("--url", default=None, help="Fast path: capture a live URL directly (skips app.html)")
     parser.add_argument("--image", default=None, help="Fast path: render a screenshot PNG/JPG directly (skips app.html)")
@@ -332,7 +524,7 @@ def main() -> int:
         "--codec",
         choices=("h264", "hevc10", "prores4444"),
         default="h264",
-        help="Output codec (Dolly backend supports h264, hevc10, prores4444)",
+        help="Output codec (metal & dolly backends support h264, hevc10, prores4444)",
     )
     parser.add_argument("--scored", action="store_true", help="Synthesize EBU R128 48 kHz audio + inspectable Sound Sheet PNG")
     parser.add_argument("--debug-passes", action="store_true", help="Render 2x2 shader passes view (Scene/Depth/CoC/Final)")
@@ -347,12 +539,18 @@ def main() -> int:
 
     project_dir = Path(args.dir).expanduser().resolve()
     dolly_bin = find_dolly_bin()
+    metal_bin = ensure_metal_bin() if args.backend == "metal" else find_metal_bin()
     backend = resolve_backend(
         args.backend,
         project_dir,
         has_url_or_image=bool(args.url or args.image),
         dolly_bin=dolly_bin,
+        metal_bin=metal_bin,
     )
+
+    if backend == "metal":
+        assert metal_bin is not None
+        return _run_metal_backend(args, project_dir, metal_bin)
 
     if backend == "dolly":
         assert dolly_bin is not None

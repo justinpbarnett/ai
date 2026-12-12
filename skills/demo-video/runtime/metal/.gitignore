@@ -1,0 +1,5 @@
+demo-metal
+demo-metal-debug
+test-scene-debug
+*.o
+*.dSYM/

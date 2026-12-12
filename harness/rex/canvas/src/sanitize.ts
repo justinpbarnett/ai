@@ -1,11 +1,17 @@
 import {
   constants as fsConstants,
   closeSync,
+  existsSync,
   fstatSync,
   lstatSync,
+  mkdirSync,
   openSync,
   readSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
 } from "node:fs";
+import path from "node:path";
 
 export const MAX_SPEC_BYTES = 4 * 1024 * 1024;
 export const MAX_TEXT_FIELD_LEN = 512 * 1024;
@@ -167,4 +173,45 @@ export function readBoundedUtf8File(
  */
 export function readBoundedUtf8Stdin(maxBytes: number = MAX_SPEC_BYTES): string {
   return readBoundedFd(0, maxBytes, "Stdin spec");
+}
+
+/**
+ * Atomically write a UTF-8 file after checking byte bounds and rejecting symlinks.
+ */
+export function writeAtomicUtf8File(
+  filePath: string,
+  content: string,
+  maxBytes: number = MAX_SPEC_BYTES
+): void {
+  const bytes = Buffer.byteLength(content, "utf8");
+  if (bytes > maxBytes) {
+    throw new Error(`Payload exceeds ${maxBytes} byte limit (${bytes} bytes)`);
+  }
+  const resolved = path.resolve(filePath);
+  const parent = path.dirname(resolved);
+  if (existsSync(parent) && lstatSync(parent).isSymbolicLink()) {
+    throw new Error(`Refusing symlink output directory: ${parent}`);
+  }
+  if (existsSync(resolved)) {
+    const lst = lstatSync(resolved);
+    if (lst.isSymbolicLink()) {
+      throw new Error(`Refusing symlink output file: ${resolved}`);
+    }
+    if (lst.isDirectory()) {
+      throw new Error(`Output path is a directory: ${resolved}`);
+    }
+  }
+  mkdirSync(parent, { recursive: true });
+  const tmpPath = path.join(parent, `.${path.basename(resolved)}.${process.pid}.${Date.now()}.tmp`);
+  try {
+    writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600 });
+    renameSync(tmpPath, resolved);
+  } catch (err) {
+    try {
+      if (existsSync(tmpPath)) unlinkSync(tmpPath);
+    } catch {
+      // Ignore temp cleanup errors
+    }
+    throw err;
+  }
 }

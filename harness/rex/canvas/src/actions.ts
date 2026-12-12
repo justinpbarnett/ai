@@ -9,7 +9,13 @@ import {
   type CalcContext,
   type CalcScalar,
 } from "./calc.ts";
-import { clampString, isSafeIdentifier, stripTerminalEscapes } from "./sanitize.ts";
+import {
+  MAX_SPEC_BYTES,
+  clampString,
+  isSafeIdentifier,
+  stripTerminalEscapes,
+  writeAtomicUtf8File,
+} from "./sanitize.ts";
 import type { RexAction, Scalar, Tone } from "./schema.ts";
 import { validateOpenUrl } from "./url.ts";
 
@@ -45,6 +51,27 @@ export interface ActionCallbacks {
   setFormValues: (values: Record<string, Scalar>) => void;
   reloadSpec: () => void;
   spawn?: SpawnFn;
+}
+
+export interface PinnedComment {
+  target: string;
+  location: string;
+  text: string;
+}
+
+export interface PinnedCommentBatchPayload {
+  canvas_id: string;
+  view: string;
+  comments: PinnedComment[];
+}
+
+export interface FlushCommentsOptions {
+  to?: string;
+  fromAgent?: string;
+  noBus?: boolean;
+  commentsOutPath?: string;
+  spawn?: SpawnFn;
+  onFlushComments?: (payload: PinnedCommentBatchPayload) => void | Promise<void>;
 }
 
 const TEMPLATE_RE = /\{\{([^{}]+)\}\}/g;
@@ -222,6 +249,153 @@ export function buildRexBusArgs(
   return argv;
 }
 
+async function sendRexBusCommand(
+  busArgs: string[],
+  target: string,
+  spawn: SpawnFn
+): Promise<ActionFeedback> {
+  const busBin = resolveRexBusBin();
+  const res = await spawn([busBin, ...busArgs]);
+  if (res.exitCode !== 0) {
+    const detail = stripTerminalEscapes(res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`, {
+      singleLine: true,
+    });
+    return { ok: false, tone: "danger", message: `rex-bus failed: ${detail}` };
+  }
+  let busId: number | undefined;
+  try {
+    const parsed = JSON.parse(res.stdout) as { id?: unknown };
+    if (typeof parsed.id === "number") busId = parsed.id;
+  } catch {
+    // Non-JSON output fallback
+  }
+  return {
+    ok: true,
+    tone: "success",
+    busId,
+    message: stripTerminalEscapes(
+      busId !== undefined ? `sent rex-bus #${busId} -> ${target}` : `sent rex-bus -> ${target}`,
+      { singleLine: true }
+    ),
+  };
+}
+
+export function sanitizePinnedCommentBatch(payload: PinnedCommentBatchPayload): PinnedCommentBatchPayload {
+  const canvasId =
+    clampString(stripTerminalEscapes(payload.canvas_id, { singleLine: true }).trim(), 128) || "default";
+  const view =
+    clampString(stripTerminalEscapes(payload.view, { singleLine: true }).trim(), 64) || "canvas";
+  const comments: PinnedComment[] = [];
+  for (const c of payload.comments) {
+    const text = clampString(stripTerminalEscapes(c.text, { singleLine: true }).trim(), 2048);
+    if (!text) continue;
+    comments.push({
+      target: clampString(stripTerminalEscapes(c.target, { singleLine: true }).trim(), 512) || "item",
+      location: clampString(stripTerminalEscapes(c.location, { singleLine: true }).trim(), 512) || "canvas",
+      text,
+    });
+  }
+  return { canvas_id: canvasId, view, comments };
+}
+
+export async function flushPinnedComments(
+  rawPayload: PinnedCommentBatchPayload,
+  opts: FlushCommentsOptions = {}
+): Promise<ActionFeedback> {
+  const clean = sanitizePinnedCommentBatch(rawPayload);
+  const count = clean.comments.length;
+  if (count === 0) {
+    return { ok: false, tone: "info", message: "No pinned comments to send (press c to comment)" };
+  }
+
+  const plural = count === 1 ? "" : "s";
+  const jsonBody = JSON.stringify(clean, null, 2);
+
+  if (opts.commentsOutPath) {
+    try {
+      writeAtomicUtf8File(opts.commentsOutPath, `${jsonBody}\n`, MAX_SPEC_BYTES);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        tone: "danger",
+        message: stripTerminalEscapes(`Failed saving comments: ${msg}`, { singleLine: true }),
+      };
+    }
+  }
+
+  if (opts.onFlushComments) {
+    try {
+      await opts.onFlushComments(clean);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        tone: "danger",
+        message: stripTerminalEscapes(`Comment callback failed: ${msg}`, { singleLine: true }),
+      };
+    }
+  }
+
+  if (opts.noBus) {
+    const destLabel = opts.commentsOutPath ? path.basename(opts.commentsOutPath) : "stdout/headless";
+    return {
+      ok: true,
+      tone: "success",
+      message: stripTerminalEscapes(
+        `Flushed ${count} comment${plural} (${destLabel})`,
+        { singleLine: true }
+      ),
+    };
+  }
+
+  const to = stripTerminalEscapes(opts.to ?? "chief", { singleLine: true }).trim() || "chief";
+  if (to.startsWith("-") || /\s/.test(to)) {
+    return {
+      ok: false,
+      tone: "danger",
+      message: stripTerminalEscapes(`Invalid rex-bus recipient '${to}'`, { singleLine: true }),
+    };
+  }
+  const rawFrom = stripTerminalEscapes(
+    opts.fromAgent ?? process.env.REX_CANVAS_FROM ?? "rex-canvas",
+    { singleLine: true }
+  ).trim();
+  const fromAgent = rawFrom && !rawFrom.startsWith("-") && !/\s/.test(rawFrom) ? rawFrom : "rex-canvas";
+
+  const targetsPreview = clean.comments
+    .slice(0, 3)
+    .map((c) => c.target)
+    .join(", ");
+  const summary = clampString(
+    `COMMENTS (${count}) ${clean.canvas_id} [${clean.view}]: ${targetsPreview}`,
+    140
+  );
+
+  const busArgs: string[] = [
+    "send",
+    `--to=${to}`,
+    "--state=info",
+    `--summary=${summary}`,
+    `--from=${fromAgent}`,
+    "--json",
+    `--task-id=${clean.canvas_id}`,
+    `--body=${clampString(jsonBody, 65536)}`,
+  ];
+
+  const res = await sendRexBusCommand(busArgs, to, opts.spawn ?? defaultSpawn);
+  if (!res.ok) return res;
+  return {
+    ...res,
+    message: stripTerminalEscapes(
+      res.busId !== undefined
+        ? `Sent ${count} comment${plural} #${res.busId} -> ${to}`
+        : `Sent ${count} comment${plural} -> ${to}`,
+      { singleLine: true }
+    ),
+  };
+}
+
 export async function executeAction(
   action: RexAction,
   ctx: ActionContext,
@@ -285,32 +459,9 @@ export async function executeAction(
           message: stripTerminalEscapes(msg, { singleLine: true }),
         };
       }
-      const busBin = resolveRexBusBin();
-      const res = await spawn([busBin, ...busArgs]);
-      if (res.exitCode !== 0) {
-        const detail = stripTerminalEscapes(res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`, {
-          singleLine: true,
-        });
-        return { ok: false, tone: "danger", message: `rex-bus failed: ${detail}` };
-      }
-      let busId: number | undefined;
-      try {
-        const parsed = JSON.parse(res.stdout) as { id?: unknown };
-        if (typeof parsed.id === "number") busId = parsed.id;
-      } catch {
-        // Non-JSON output fallback
-      }
       const toArg = busArgs.find((a) => a.startsWith("--to="));
       const target = toArg ? toArg.slice("--to=".length) : action.to;
-      return {
-        ok: true,
-        tone: "success",
-        busId,
-        message: stripTerminalEscapes(
-          busId !== undefined ? `sent rex-bus #${busId} -> ${target}` : `sent rex-bus -> ${target}`,
-          { singleLine: true }
-        ),
-      };
+      return sendRexBusCommand(busArgs, target, spawn);
     }
   }
 }

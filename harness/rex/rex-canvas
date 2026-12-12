@@ -353,6 +353,23 @@ def _find_chief_block_id() -> tuple[str | None, str | None]:
     return None, None
 
 
+def _resolve_safe_comments_out(raw: str | None) -> Path | None:
+    if raw is None:
+        return None
+    cleaned = canvas_views.strip_terminal_escapes(raw, single_line=True).strip()
+    if not cleaned or cleaned.startswith("-"):
+        raise ValueError(f"Invalid --comments-out path '{raw}'")
+    target = Path(cleaned).expanduser()
+    resolved = target.resolve(strict=False)
+    if target.is_symlink() or resolved.is_symlink():
+        raise ValueError(f"Refusing symlink --comments-out file: {target}")
+    if target.parent.is_symlink() or resolved.parent.is_symlink():
+        raise ValueError(f"Refusing symlink --comments-out directory: {target.parent}")
+    if resolved.exists() and resolved.is_dir():
+        raise IsADirectoryError(f"--comments-out points to a directory: {resolved}")
+    return resolved
+
+
 def _open_spec_payload(
     raw_text: str | None,
     *,
@@ -361,12 +378,17 @@ def _open_spec_payload(
     ratio: int,
     beside: str | None,
     float_pane: bool,
+    watch: bool = True,
+    no_bus: bool = False,
+    comments_out: str | None = None,
 ) -> tuple[int, dict[str, Any] | None, list[str]]:
     if ratio < 1 or ratio > 99:
         return 2, None, ["--ratio must be between 1 and 99."]
 
+    safe_name = validate_state_name(name)
     safe_label = validate_cli_token(label, "--label")
     safe_beside = validate_cli_token(beside, "--beside") if beside is not None else None
+    safe_comments_out = _resolve_safe_comments_out(comments_out)
 
     dest = default_spec_path(name)
     if raw_text is not None:
@@ -432,7 +454,7 @@ def _open_spec_payload(
         "--env",
         "PATH",
     ]
-    for env_key in ("REX_BUS_DB", "REX_BUS_BIN", "REX_BIN", "REX_CANVAS_FROM", "XDG_STATE_HOME"):
+    for env_key in ("REX_BUS_DB", "REX_BUS_BIN", "REX_BIN", "REX_CANVAS_FROM", "REX_CANVAS_COMMENTS_OUT", "XDG_STATE_HOME"):
         if os.environ.get(env_key):
             split_cmd += ["--env", env_key]
     split_cmd += [
@@ -443,7 +465,14 @@ def _open_spec_payload(
         str(INDEX_ENTRY),
         "--spec",
         str(dest),
+        "--canvas-id",
+        safe_name,
+        "--watch" if watch else "--no-watch",
     ]
+    if no_bus:
+        split_cmd.append("--no-bus")
+    if safe_comments_out is not None:
+        split_cmd += ["--comments-out", str(safe_comments_out)]
 
     created = _run_json(split_cmd, timeout=20)
     block_ids = created.get("block_ids") or []
@@ -484,7 +513,11 @@ def _open_spec_payload(
         "spec_path": str(dest),
         "title": res.get("title"),
         "floated": bool(float_pane),
+        "watch": bool(watch),
+        "no_bus": bool(no_bus),
     }
+    if safe_comments_out is not None:
+        payload["comments_out"] = str(safe_comments_out)
     if layer_id:
         payload["layer_id"] = layer_id
     return 0, payload, []
@@ -506,6 +539,9 @@ def cmd_open(args: argparse.Namespace) -> int:
         ratio=args.ratio,
         beside=args.beside,
         float_pane=bool(args.float),
+        watch=bool(args.watch),
+        no_bus=bool(args.no_bus),
+        comments_out=args.comments_out,
     )
     if rc != 0:
         for err in errors:
@@ -537,6 +573,9 @@ def _emit_generated_spec(spec: dict[str, Any], args: argparse.Namespace) -> int:
             ratio=args.ratio,
             beside=args.beside,
             float_pane=bool(args.float),
+            watch=bool(getattr(args, "watch", True)),
+            no_bus=bool(getattr(args, "no_bus", False)),
+            comments_out=getattr(args, "comments_out", None),
         )
         if rc != 0:
             for err in errors:
@@ -623,6 +662,9 @@ def _add_output_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--label", default=DEFAULT_LABEL, help=f"Rex block label (default: {DEFAULT_LABEL}).")
     p.add_argument("--name", default=DEFAULT_NAME, help=f"Canvas state spec name (default: {DEFAULT_NAME}).")
     p.add_argument("--float", action="store_true", help="Float newly opened canvas pane.")
+    p.add_argument("--watch", action=argparse.BooleanOptionalAction, default=True, help="Auto-reload when spec JSON changes on disk (default: enabled).")
+    p.add_argument("--no-bus", action="store_true", help="Flush pinned comments to stdout/file instead of rex-bus.")
+    p.add_argument("--comments-out", help="Write flushed pinned comments JSON payload to FILE.")
     p.add_argument("--theme", choices=list(canvas_views.VALID_THEMES), default=None, help="Optional canvas theme override (default: pattern26).")
     p.add_argument("--json", action="store_true", help="Emit JSON metadata when writing --out.")
 
@@ -641,6 +683,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_open.add_argument("--name", default=DEFAULT_NAME, help=f"Canvas state spec name (default: {DEFAULT_NAME}).")
     p_open.add_argument("--spec", help="Path to declarative JSON spec (or '-' for stdin).")
     p_open.add_argument("--float", action="store_true", help="Float the spawned canvas pane as an overlay layer.")
+    p_open.add_argument("--watch", action=argparse.BooleanOptionalAction, default=True, help="Auto-reload when spec JSON changes on disk (default: enabled).")
+    p_open.add_argument("--no-bus", action="store_true", help="Flush pinned comments to stdout/file instead of rex-bus.")
+    p_open.add_argument("--comments-out", help="Write flushed pinned comments JSON payload to FILE.")
     p_open.add_argument("--json", action="store_true", help="Emit JSON output (default for open).")
 
     p_update = sub.add_parser("update", help="Validate and atomically swap the live canvas spec.")

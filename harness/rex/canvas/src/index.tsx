@@ -3,8 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { createCliRenderer } from "@opentui/core";
 import { createRoot } from "@opentui/react";
+import type { PinnedCommentBatchPayload } from "./actions.ts";
 import { RexCanvasApp } from "./App.tsx";
-import { isSafeStateName } from "./sanitize.ts";
+import { isSafeStateName, stripTerminalEscapes } from "./sanitize.ts";
 import { DEFAULT_THEME, getTheme } from "./theme.ts";
 
 export function defaultSpecPath(name = "default"): string {
@@ -35,15 +36,45 @@ export function defaultSpecPath(name = "default"): string {
   return dest;
 }
 
-export function parseCliArgs(argv: string[]): { specPath: string } {
+export interface ParsedCliArgs {
+  specPath: string;
+  canvasId: string;
+  watch: boolean;
+  noBus: boolean;
+  commentsOutPath?: string;
+}
+
+function expandHomePath(raw: string): string {
+  return path.resolve(raw.startsWith("~/") ? path.join(os.homedir(), raw.slice(2)) : raw);
+}
+
+export function parseCliArgs(argv: string[]): ParsedCliArgs {
   let specPath = "";
   let name = "default";
+  let canvasId = "";
+  let watch = true;
+  let noBus = false;
+  let commentsOutRaw = process.env.REX_CANVAS_COMMENTS_OUT?.trim() || "";
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg === "--help" || arg === "-h") {
-      console.log("Usage: bun run src/index.tsx [--spec <FILE> | --name <NAME>]");
+      console.log(
+        "Usage: bun run src/index.tsx [--spec <FILE> | --name <NAME>] [--watch|--no-watch] [--no-bus] [--comments-out <FILE>] [--canvas-id <ID>]"
+      );
       process.exit(0);
+    }
+    if (arg === "--watch") {
+      watch = true;
+      continue;
+    }
+    if (arg === "--no-watch") {
+      watch = false;
+      continue;
+    }
+    if (arg === "--no-bus") {
+      noBus = true;
+      continue;
     }
     if (arg === "--spec") {
       if (i + 1 >= argv.length) {
@@ -68,6 +99,30 @@ export function parseCliArgs(argv: string[]): { specPath: string } {
       name = arg.slice("--name=".length);
       continue;
     }
+    if (arg === "--canvas-id") {
+      if (i + 1 >= argv.length) {
+        throw new Error("--canvas-id requires a value");
+      }
+      canvasId = argv[++i]!;
+      continue;
+    }
+    if (arg.startsWith("--canvas-id=")) {
+      canvasId = arg.slice("--canvas-id=".length);
+      if (!canvasId) throw new Error("--canvas-id= requires a non-empty value");
+      continue;
+    }
+    if (arg === "--comments-out") {
+      if (i + 1 >= argv.length) {
+        throw new Error("--comments-out requires a file path");
+      }
+      commentsOutRaw = argv[++i]!;
+      continue;
+    }
+    if (arg.startsWith("--comments-out=")) {
+      commentsOutRaw = arg.slice("--comments-out=".length);
+      if (!commentsOutRaw) throw new Error("--comments-out= requires a non-empty file path");
+      continue;
+    }
     if (arg.startsWith("-")) {
       throw new Error(`Unknown flag '${arg}'`);
     }
@@ -76,16 +131,32 @@ export function parseCliArgs(argv: string[]): { specPath: string } {
     }
   }
 
-  const resolved = specPath
-    ? path.resolve(specPath.startsWith("~/") ? path.join(os.homedir(), specPath.slice(2)) : specPath)
-    : defaultSpecPath(name);
-  return { specPath: resolved };
+  const resolved = specPath ? expandHomePath(specPath) : defaultSpecPath(name);
+  let commentsOutPath: string | undefined;
+  if (commentsOutRaw) {
+    const outResolved = expandHomePath(commentsOutRaw);
+    if (existsSync(outResolved) && lstatSync(outResolved).isSymbolicLink()) {
+      throw new Error(`Refusing symlink comments output file: ${outResolved}`);
+    }
+    commentsOutPath = outResolved;
+  }
+  const cleanCanvasId =
+    stripTerminalEscapes(canvasId, { singleLine: true }).trim() ||
+    (specPath ? path.basename(resolved, path.extname(resolved)) : name);
+
+  return {
+    specPath: resolved,
+    canvasId: cleanCanvasId,
+    watch,
+    noBus,
+    commentsOutPath,
+  };
 }
 
 async function main() {
-  let specPath: string;
+  let cliArgs: ParsedCliArgs;
   try {
-    ({ specPath } = parseCliArgs(process.argv.slice(2)));
+    cliArgs = parseCliArgs(process.argv.slice(2));
   } catch (err) {
     console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
     process.exit(2);
@@ -101,6 +172,7 @@ async function main() {
 
   const root = createRoot(renderer);
   let shuttingDown = false;
+  const flushedBatches: PinnedCommentBatchPayload[] = [];
 
   const shutdown = async () => {
     if (shuttingDown) return;
@@ -118,13 +190,34 @@ async function main() {
     } catch {
       // Ignore teardown race
     }
+    if (cliArgs.noBus && !cliArgs.commentsOutPath && flushedBatches.length > 0) {
+      for (const batch of flushedBatches) {
+        process.stdout.write(`${JSON.stringify(batch)}\n`);
+      }
+    }
     process.exit(0);
   };
 
   process.once("SIGINT", () => void shutdown());
   process.once("SIGTERM", () => void shutdown());
 
-  root.render(<RexCanvasApp specPath={specPath} onQuit={() => void shutdown()} />);
+  root.render(
+    <RexCanvasApp
+      specPath={cliArgs.specPath}
+      canvasId={cliArgs.canvasId}
+      watch={cliArgs.watch}
+      noBus={cliArgs.noBus}
+      commentsOutPath={cliArgs.commentsOutPath}
+      onFlushComments={
+        cliArgs.noBus && !cliArgs.commentsOutPath
+          ? (batch) => {
+              flushedBatches.push(batch);
+            }
+          : undefined
+      }
+      onQuit={() => void shutdown()}
+    />
+  );
 }
 
 if (import.meta.main) {

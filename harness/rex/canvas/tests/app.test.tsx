@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { testRender } from "@opentui/react/test-utils";
 import { act } from "react";
+import type { PinnedCommentBatchPayload } from "../src/actions.ts";
 import { RexCanvasApp } from "../src/App.tsx";
 import type { RexCanvasSpec } from "../src/schema.ts";
 
@@ -1238,4 +1239,421 @@ describe("RexCanvasApp OpenTUI rendering & interactions", () => {
       await setup.dispose();
     }
   });
+
+  test("pins inline comments (c -> Enter/Esc) with [N comments] badge, flushes batch (S) in pr/audit/decide, and stays within 44x30 bounds", async () => {
+    const prSpec: RexCanvasSpec = {
+      title: "PR #84 · owner/repo",
+      canvas_id: "owner-repo-pr-84",
+      view: "pr",
+      badge: { text: "OPEN", tone: "accent" },
+      initial_form: { review_note: "" },
+      tabs: [
+        {
+          id: "diff",
+          label: "Diff",
+          badge: "2",
+          body: [
+            {
+              type: "diff_files",
+              id: "pr_diff",
+              title: "Changed Files",
+              files: [
+                {
+                  path: "src/app.ts",
+                  status: "MOD",
+                  added: 2,
+                  removed: 1,
+                  diff: "--- a/src/app.ts\n+++ b/src/app.ts\n@@ -10,2 +10,3 @@ func main() {\n-const x = 1;\n+const x = 2;\n+const y = 3;\n",
+                },
+                {
+                  path: "src/cli.ts",
+                  status: "MOD",
+                  added: 1,
+                  removed: 0,
+                  diff: "--- a/src/cli.ts\n+++ b/src/cli.ts\n@@ -42,1 +42,2 @@\n+checkFlag();\n",
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const spawned: string[][] = [];
+    const mobile = await testRender(
+      <RexCanvasApp
+        initialSpec={prSpec}
+        spawnFn={async (argv) => {
+          spawned.push(argv);
+          return { exitCode: 0, stdout: JSON.stringify({ id: 303 }), stderr: "" };
+        }}
+      />,
+      { width: 44, height: 30 }
+    );
+
+    try {
+      await act(async () => {
+        await mobile.renderOnce();
+      });
+      let frame = mobile.captureCharFrame();
+      expect(frame).toContain("c comment");
+
+      // 1. Open comment composer on file 1, type text with q/j/k/p/n, then Esc -> cancelled, no badge
+      await act(async () => {
+        setupKey(mobile, "c");
+      });
+      await act(async () => {
+        await mobile.renderOnce();
+      });
+      frame = mobile.captureCharFrame();
+      expect(frame).toContain("Comment: src/app.ts");
+      for (const ln of frame.split("\n")) {
+        expect(ln.length).toBeLessThanOrEqual(44);
+      }
+
+      await act(async () => {
+        await mobile.mockInput.typeText("discard qpn");
+      });
+      await act(async () => {
+        mobile.mockInput.pressEscape();
+        await new Promise((resolve) => setTimeout(resolve, 90));
+      });
+      await act(async () => {
+        await mobile.renderOnce();
+      });
+      frame = mobile.captureCharFrame();
+      expect(frame).toContain("Comment cancelled");
+      expect(frame).not.toContain("comment]");
+
+      // 2. Pin comment 1 on src/app.ts (contains Esc sequence + reserved shortcut letters qpn)
+      await act(async () => {
+        setupKey(mobile, "c");
+      });
+      await act(async () => {
+        await mobile.renderOnce();
+      });
+      await act(async () => {
+        await mobile.mockInput.typeText("Guard\x1b]52;c;evil\x07 qpn");
+      });
+      await act(async () => {
+        mobile.mockInput.pressEnter();
+      });
+      await act(async () => {
+        await mobile.renderOnce();
+      });
+      frame = mobile.captureCharFrame();
+      expect(frame).toContain("[1 comment]");
+      for (const ln of frame.split("\n")) {
+        expect(ln.length).toBeLessThanOrEqual(44);
+      }
+
+      // 3. Navigate to file 2 (n) and pin comment 2 -> badge updates to [2 comments]
+      await act(async () => {
+        setupKey(mobile, "n");
+      });
+      await act(async () => {
+        await mobile.renderOnce();
+      });
+      await act(async () => {
+        setupKey(mobile, "c");
+      });
+      await act(async () => {
+        await mobile.renderOnce();
+      });
+      await act(async () => {
+        await mobile.mockInput.typeText("Add test");
+      });
+      await act(async () => {
+        mobile.mockInput.pressEnter();
+      });
+      await act(async () => {
+        await mobile.renderOnce();
+      });
+      frame = mobile.captureCharFrame();
+      expect(frame).toContain("[2 comments]");
+      expect(frame).toContain("S send");
+
+      // 4. Press S (Shift+S) -> flushes both comments via rex-bus, clears badge, shows toast
+      await act(async () => {
+        mobile.mockInput.pressKey("S");
+      });
+      await act(async () => {
+        await mobile.flush();
+        await mobile.renderOnce();
+      });
+      frame = mobile.captureCharFrame();
+      expect(spawned).toHaveLength(1);
+      const bodyArg = spawned[0]!.find((a) => a.startsWith("--body="));
+      expect(bodyArg).toBeDefined();
+      const payload = JSON.parse(bodyArg!.slice("--body=".length)) as PinnedCommentBatchPayload;
+      expect(payload.canvas_id).toBe("owner-repo-pr-84");
+      expect(payload.view).toBe("pr");
+      expect(payload.comments).toHaveLength(2);
+      expect(payload.comments[0]!.target).toBe("src/app.ts");
+      expect(payload.comments[0]!.location).toContain("src/app.ts:10");
+      expect(payload.comments[0]!.text).toBe("Guard qpn");
+      expect(payload.comments[1]!.target).toBe("src/cli.ts");
+      expect(payload.comments[1]!.location).toContain("src/cli.ts:42");
+      expect(payload.comments[1]!.text).toBe("Add test");
+      expect(frame).not.toContain("[2 comments]");
+      expect(frame).toContain("Sent 2 comments #303 -> chief");
+    } finally {
+      await mobile.dispose();
+    }
+
+    // 5. Audit & Decide views focus finding / option + --no-bus callback file output
+    const dir = mkdtempSync(path.join(os.tmpdir(), "rex-canvas-nobus-"));
+    tempDirs.push(dir);
+    const outFile = path.join(dir, "audit-comments.json");
+    const auditSpec: RexCanvasSpec = {
+      title: "Security Audit",
+      canvas_id: "audit-api",
+      view: "audit",
+      badge: { text: "AUDIT", tone: "danger" },
+      initial_form: {},
+      tabs: [
+        {
+          id: "triage",
+          label: "Triage",
+          body: [
+            {
+              type: "table",
+              id: "findings",
+              title: "Findings (2)",
+              columns: [
+                { key: "sev", label: "Sev", width: 5 },
+                { key: "title", label: "Finding" },
+              ],
+              rows: [
+                { id: "F-CRIT", sev: "CRIT", title: "Auth bypass", loc: "auth.py:44" },
+                { id: "F-HIGH", sev: "HIGH", title: "SSRF webhook", loc: "hook.py:89" },
+              ],
+            },
+          ],
+        },
+        {
+          id: "proof",
+          label: "Proof",
+          body: [{ type: "text", content: "Proof for {{selected.findings.id}}" }],
+        },
+      ],
+    };
+
+    const auditSetup = await testRender(
+      <RexCanvasApp initialSpec={auditSpec} noBus={true} commentsOutPath={outFile} />,
+      { width: 76, height: 24 }
+    );
+    try {
+      await act(async () => {
+        await auditSetup.renderOnce();
+      });
+      await act(async () => {
+        auditSetup.mockInput.pressArrow("down");
+      });
+      await act(async () => {
+        auditSetup.mockInput.pressKey("2"); // even from Proof tab, focuses selected finding!
+      });
+      await act(async () => {
+        await auditSetup.renderOnce();
+      });
+      await act(async () => {
+        setupKey(auditSetup, "c");
+      });
+      await act(async () => {
+        await auditSetup.renderOnce();
+      });
+      await act(async () => {
+        await auditSetup.mockInput.typeText("Confirm outbound block");
+      });
+      await act(async () => {
+        auditSetup.mockInput.pressEnter();
+      });
+      await act(async () => {
+        auditSetup.mockInput.pressKey("S");
+      });
+      await act(async () => {
+        await auditSetup.flush();
+        await auditSetup.renderOnce();
+      });
+      const written = JSON.parse(readFileSync(outFile, "utf8")) as PinnedCommentBatchPayload;
+      expect(written).toEqual({
+        canvas_id: "audit-api",
+        view: "audit",
+        comments: [
+          {
+            target: "F-HIGH",
+            location: "hook.py:89",
+            text: "Confirm outbound block",
+          },
+        ],
+      });
+      expect(auditSetup.captureCharFrame()).toContain("Flushed 1 comment (audit-comments.json)");
+    } finally {
+      await auditSetup.dispose();
+    }
+
+    const decideOut: PinnedCommentBatchPayload[] = [];
+    const decideSpec: RexCanvasSpec = {
+      title: "Queue Choice",
+      canvas_id: "decide-queue",
+      view: "decide",
+      badge: { text: "DECIDE", tone: "accent" },
+      initial_form: {},
+      body: [
+        {
+          type: "table",
+          id: "options",
+          title: "Options (2)",
+          columns: [
+            { key: "label", label: "Option" },
+            { key: "risk", label: "Risk", width: 6 },
+          ],
+          rows: [
+            { id: "bounded", label: "Bounded 4-Slot", risk: "low" },
+            { id: "burst", label: "Burst 8-Slot", risk: "high" },
+          ],
+        },
+      ],
+    };
+    const decideSetup = await testRender(
+      <RexCanvasApp
+        initialSpec={decideSpec}
+        noBus={true}
+        onFlushComments={(payload) => {
+          decideOut.push(payload);
+        }}
+      />,
+      { width: 76, height: 22 }
+    );
+    try {
+      await act(async () => {
+        await decideSetup.renderOnce();
+      });
+      await act(async () => {
+        decideSetup.mockInput.pressArrow("down");
+      });
+      await act(async () => {
+        setupKey(decideSetup, "c");
+      });
+      await act(async () => {
+        await decideSetup.renderOnce();
+      });
+      await act(async () => {
+        await decideSetup.mockInput.typeText("Too much VRAM");
+      });
+      await act(async () => {
+        decideSetup.mockInput.pressEnter();
+      });
+      await act(async () => {
+        decideSetup.mockInput.pressKey("S");
+      });
+      await act(async () => {
+        await decideSetup.flush();
+        await decideSetup.renderOnce();
+      });
+      expect(decideOut).toEqual([
+        {
+          canvas_id: "decide-queue",
+          view: "decide",
+          comments: [
+            {
+              target: "burst",
+              location: "burst (Burst 8-Slot)",
+              text: "Too much VRAM",
+            },
+          ],
+        },
+      ]);
+    } finally {
+      await decideSetup.dispose();
+    }
+  });
+
+  test("debounced ~150ms fs.watch hot-reload coalesces saves, survives partial mid-write JSON, and preserves pinned comments", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "rex-canvas-watch-"));
+    tempDirs.push(dir);
+    const specFile = path.join(dir, "live.json");
+
+    writeFileSync(
+      specFile,
+      JSON.stringify({
+        title: "Watch V1",
+        view: "pr",
+        body: [
+          {
+            type: "table",
+            id: "files",
+            columns: [{ key: "file", label: "File" }],
+            rows: [{ file: "src/v1.ts", delta: "+1/-0" }],
+          },
+          { type: "text", content: "State One" },
+        ],
+      }),
+      "utf8"
+    );
+
+    const setup = await testRender(<RexCanvasApp specPath={specFile} />, { width: 64, height: 22 });
+    try {
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      expect(setup.captureCharFrame()).toContain("State One");
+
+      // Pin a comment before reload to verify reload preserves pinned comments
+      await act(async () => {
+        setup.mockInput.pressKey("c");
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      await act(async () => {
+        await setup.mockInput.typeText("Keep across reload");
+      });
+      await act(async () => {
+        setup.mockInput.pressEnter();
+      });
+      await act(async () => {
+        await setup.renderOnce();
+      });
+      expect(setup.captureCharFrame()).toContain("[1 comment]");
+
+      // Write malformed mid-write partial JSON directly -> no crash, shows inline validation error
+      writeFileSync(specFile, '{"title":"Partial Mid-Write', "utf8");
+      const errFrame = await waitForRenderedText(setup, "Spec Validation Error");
+      expect(errFrame).toContain("Invalid JSON");
+      expect(errFrame).toContain("[1 comment]");
+
+      // Rapidly save V2 then V3 inside <40ms -> ~150ms debounce coalesces cleanly onto V3
+      writeFileSync(
+        specFile,
+        JSON.stringify({
+          title: "Watch V2",
+          view: "pr",
+          body: [{ type: "text", content: "State Two Transient" }],
+        }),
+        "utf8"
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      writeFileSync(
+        specFile,
+        JSON.stringify({
+          title: "Watch V3",
+          view: "pr",
+          body: [{ type: "text", content: "State Three Final" }],
+        }),
+        "utf8"
+      );
+
+      const finalFrame = await waitForRenderedText(setup, "State Three Final");
+      expect(finalFrame).toContain("Watch V3");
+      expect(finalFrame).not.toContain("Spec Validation Error");
+      expect(finalFrame).toContain("[1 comment]");
+    } finally {
+      await setup.dispose();
+    }
+  });
 });
+
+function setupKey(setup: Awaited<ReturnType<typeof testRender>>, key: string): void {
+  setup.mockInput.pressKey(key);
+}

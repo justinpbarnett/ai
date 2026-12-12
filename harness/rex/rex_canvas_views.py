@@ -1080,6 +1080,8 @@ def build_pr_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[str
     return apply_theme(
         {
             "title": pr_header,
+            "canvas_id": task_id,
+            "view": "pr",
             "subtitle": pr_subtitle,
             "badge": {"text": state, "tone": badge_tone},
             "initial_form": {"review_note": ""},
@@ -1285,6 +1287,9 @@ def build_approve_spec(raw_input: Any) -> dict[str, Any]:
     return apply_theme(
         {
             "title": _clean_single(cfg.get("title") or "Batch Sign-off", 256) or "Batch Sign-off",
+            "canvas_id": _safe_id(str(cfg.get("title") or "approve"), "approve"),
+            "view": "approve",
+            **({"comments_to": to_agent} if to_agent != "chief" else {}),
             "subtitle": _clean_single(cfg.get("subtitle") or f"{len(rows)} pending decisions", 256),
             "badge": {"text": "APPROVE", "tone": "accent"},
             "initial_form": initial_form,
@@ -1541,6 +1546,8 @@ def build_fleet_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[
     return apply_theme(
         {
             "title": "Rex Fleet Watchtower",
+            "canvas_id": "fleet",
+            "view": "fleet",
             "subtitle": f"{len(pane_rows)} panes · {alerts_cnt} alerts · {unread_cnt} unread",
             "badge": {"text": badge_text, "tone": badge_tone},
             "tabs": [
@@ -1813,6 +1820,9 @@ def build_decide_spec(raw_input: Any) -> dict[str, Any]:
     return apply_theme(
         {
             "title": _clean_single(raw_input.get("title") or "Decision Matrix", 256) or "Decision Matrix",
+            "canvas_id": _safe_id(str(raw_input.get("title") or "decide"), "decide"),
+            "view": "decide",
+            **({"comments_to": to_agent} if to_agent != "chief" else {}),
             "subtitle": _clean_single(raw_input.get("subtitle") or f"{len(option_rows)} options", 256),
             "badge": {"text": "DECIDE", "tone": "accent"},
             "initial_form": initial_form,
@@ -2042,6 +2052,9 @@ def build_audit_spec(raw_input: Any) -> dict[str, Any]:
     return apply_theme(
         {
             "title": _clean_single(cfg.get("title") or default_title, 256) or default_title,
+            "canvas_id": _safe_id(target_label or "audit", "audit"),
+            "view": "audit",
+            **({"comments_to": to_agent} if to_agent != "chief" else {}),
             "subtitle": _clean_single(cfg.get("subtitle") or f"{len(rows)} findings · {crit_high} crit/high", 256),
             "badge": {"text": "AUDIT", "tone": top_tone},
             "initial_form": {"triage_note": _clean_multi(cfg.get("note") or "", 4096)},

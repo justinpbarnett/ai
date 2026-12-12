@@ -145,6 +145,9 @@ export interface BadgeSpec {
 
 export interface RexCanvasSpec {
   title: string;
+  canvas_id?: string;
+  view?: string;
+  comments_to?: string;
   subtitle?: string;
   badge?: BadgeSpec;
   theme?: ThemeName;
@@ -940,6 +943,45 @@ export function validateSpec(raw: unknown): SchemaValidationResult {
   if (!cleanTitle) {
     pushError(ctx, "spec.title: must be a non-empty string");
   }
+  let canvasId: string | undefined;
+  if (raw.canvas_id !== undefined) {
+    if (typeof raw.canvas_id !== "string") {
+      pushError(ctx, "spec.canvas_id: must be a string");
+    } else {
+      const cleanId = sanitizeSingle(raw.canvas_id, 128).trim();
+      if (!cleanId) {
+        pushError(ctx, "spec.canvas_id: must be a non-empty string");
+      } else {
+        canvasId = cleanId;
+      }
+    }
+  }
+  let viewName: string | undefined;
+  if (raw.view !== undefined) {
+    if (typeof raw.view !== "string") {
+      pushError(ctx, "spec.view: must be a string");
+    } else {
+      const cleanView = sanitizeSingle(raw.view, 64).trim().toLowerCase();
+      if (!cleanView) {
+        pushError(ctx, "spec.view: must be a non-empty string");
+      } else {
+        viewName = cleanView;
+      }
+    }
+  }
+  let commentsTo: string | undefined;
+  if (raw.comments_to !== undefined) {
+    if (typeof raw.comments_to !== "string") {
+      pushError(ctx, "spec.comments_to: must be a string");
+    } else {
+      const cleanTo = sanitizeSingle(raw.comments_to, 128).trim();
+      if (!cleanTo || cleanTo.startsWith("-") || /\s/.test(cleanTo)) {
+        pushError(ctx, "spec.comments_to: must be a valid recipient without whitespace or leading '-'");
+      } else {
+        commentsTo = cleanTo;
+      }
+    }
+  }
   if (raw.subtitle !== undefined && typeof raw.subtitle !== "string") {
     pushError(ctx, "spec.subtitle: must be a string");
   }
@@ -1063,6 +1105,9 @@ export function validateSpec(raw: unknown): SchemaValidationResult {
     ok: true,
     spec: {
       title: cleanTitle,
+      ...(canvasId ? { canvas_id: canvasId } : {}),
+      ...(viewName ? { view: viewName } : {}),
+      ...(commentsTo ? { comments_to: commentsTo } : {}),
       subtitle: typeof raw.subtitle === "string" ? sanitizeSingle(raw.subtitle, 1024) : undefined,
       badge,
       ...(theme ? { theme } : {}),

@@ -1450,6 +1450,91 @@ def test_gate_allows_ascii_flags_compounds_bullets_and_code_block_unicode(tmp_pa
     assert ok["checks"]["ste_lint"]["passed"] is True
 
 
+def test_gate_emits_nonbreaking_rex_canvas_pr_hint_on_pass(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    wd = tmp_path / "work"
+    repo_dir = wd / "repo"
+    _init_git_repo(repo_dir, remote_url="https://github.com/acme/widget.git")
+    subprocess.run(["git", "-C", str(repo_dir), "checkout", "-b", "fix/hint"], check=True, capture_output=True)
+    (wd / "norm_packet.json").write_text(
+        json.dumps(
+            {
+                "gate_status": "PASS",
+                "repo": {"name_with_owner": "acme/widget", "default_branch": "main"},
+                "workspace": {"workdir": str(wd), "repo_dir": str(repo_dir)},
+                "policy": {"ai_policy": "ALLOWED", "requires_cla": False, "requires_dco": False, "ai_trap_hits": []},
+                "fingerprint": {
+                    "recommended_submission_path": "DIRECT_PR",
+                    "p75_changed_files": 4.0,
+                    "p75_churn": 60.0,
+                    "test_file_inclusion_pct": 0.0,
+                    "conventional_commits_pct": 0.0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    draft = wd / "draft.md"
+    draft.write_text("# fix(pkg): guard nil input\n\nGuards nil inputs cleanly.\n", encoding="utf-8")
+    diff = wd / "fix.diff"
+    diff.write_text("--- a/pkg/handler.go\n+++ b/pkg/handler.go\n@@ -1 +1 @@\n+return nil\n", encoding="utf-8")
+    red = wd / "red.log"
+    red.write_text("FAIL TestHandle panic\n", encoding="utf-8")
+    green = wd / "green.log"
+    green.write_text("PASS TestHandle ok\n", encoding="utf-8")
+
+    monkeypatch.setenv("REX_BLOCK_ID", "block:99")
+    rc = gate.main(
+        [
+            "check",
+            "--workdir",
+            str(wd),
+            "--candidate-slug",
+            "nil-guard",
+            "--submission-path",
+            "DIRECT_PR",
+            "--draft-file",
+            str(draft),
+            "--diff-file",
+            str(diff),
+            "--red-log",
+            str(red),
+            "--green-log",
+            str(green),
+            "--ci-cmd",
+            "true",
+        ]
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    parsed = json.loads(captured.out)
+    assert parsed["verified"] is True
+    assert "rex-canvas pr --contrib" in parsed["rex_canvas_pr"]
+    assert "--beside block:99 --open" in parsed["rex_canvas_pr"]
+    assert "rex-canvas pr --contrib" in captured.err
+
+    ok_ver, errs_ver = gate.verify_receipt(wd / "contrib_receipt.json", workdir=wd)
+    assert ok_ver is True and errs_ver == []
+
+    # Private security disclosure omits PR canvas hint
+    sec_receipt = gate.evaluate_gate(
+        workdir=wd,
+        candidate_slug="sec-bug",
+        submission_path="PRIVATE_SECURITY_DISCLOSURE",
+        draft_file=draft,
+        diff_file=diff,
+        red_log=red,
+        green_log=green,
+        ci_cmds=["true"],
+        shell_fn=lambda cmd, cwd: (0, "ok", ""),
+    )
+    assert sec_receipt["verified"] is True
+    assert "rex_canvas_pr" not in sec_receipt
+
+
 
 
 

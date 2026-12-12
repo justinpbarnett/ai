@@ -1,15 +1,28 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   buildRexBusArgs,
   CalcError,
   evaluateCalc,
   executeAction,
+  flushPinnedComments,
   fmtUsd,
   interpolateTemplate,
+  sanitizePinnedCommentBatch,
   validateCalc,
   validateOpenUrl,
   type ActionContext,
 } from "../src/actions.ts";
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
 
 const CTX: ActionContext = {
   form: {
@@ -202,5 +215,111 @@ describe("template interpolation & rex-bus argv builder", () => {
     );
     expect(blockedRes.ok).toBe(false);
     expect(blockedRes.tone).toBe("danger");
+  });
+});
+
+describe("pinned comment sanitization & batch flush", () => {
+  test("sanitizes terminal escapes and preserves literal template braces", () => {
+    const clean = sanitizePinnedCommentBatch({
+      canvas_id: "pr\x1b]52;c;ZXZpbA==\x07-84",
+      view: "pr\x9b2J",
+      comments: [
+        {
+          target: "src/\u202eapp.ts",
+          location: "src/app.ts:10\r\n(@@ -10 +10 @@)",
+          text: "Keep ${{ github.sha }} and {{form.base}} safe\x1b]7501;pwn\x07",
+        },
+        { target: "empty.ts", location: "empty.ts", text: "   \x1b[31m   " },
+      ],
+    });
+    expect(clean).toEqual({
+      canvas_id: "pr-84",
+      view: "pr",
+      comments: [
+        {
+          target: "src/app.ts",
+          location: "src/app.ts:10 (@@ -10 +10 @@)",
+          text: "Keep ${{ github.sha }} and {{form.base}} safe",
+        },
+      ],
+    });
+  });
+
+  test("flushes pinned comments in one rex-bus JSON payload or writes callback file under --no-bus", async () => {
+    const spawned: string[][] = [];
+    const res = await flushPinnedComments(
+      {
+        canvas_id: "pr-84",
+        view: "pr",
+        comments: [
+          { target: "src/app.ts", location: "src/app.ts:10 (@@ -10 +10 @@)", text: "Check {{literal}} guard" },
+          { target: "src/cli.ts", location: "src/cli.ts:22", text: "Add unit test" },
+        ],
+      },
+      {
+        to: "chief",
+        spawn: async (cmd) => {
+          spawned.push(cmd);
+          return { exitCode: 0, stdout: JSON.stringify({ id: 108 }), stderr: "" };
+        },
+      }
+    );
+
+    expect(res.ok).toBe(true);
+    expect(res.busId).toBe(108);
+    expect(res.message).toContain("Sent 2 comments #108 -> chief");
+    expect(spawned).toHaveLength(1);
+    const argv = spawned[0]!;
+    expect(argv).toContain("send");
+    expect(argv).toContain("--to=chief");
+    expect(argv).toContain("--state=info");
+    expect(argv).toContain("--task-id=pr-84");
+    const bodyArg = argv.find((a) => a.startsWith("--body="));
+    expect(bodyArg).toBeDefined();
+    const bodyJson = JSON.parse(bodyArg!.slice("--body=".length));
+    expect(bodyJson).toEqual({
+      canvas_id: "pr-84",
+      view: "pr",
+      comments: [
+        { target: "src/app.ts", location: "src/app.ts:10 (@@ -10 +10 @@)", text: "Check {{literal}} guard" },
+        { target: "src/cli.ts", location: "src/cli.ts:22", text: "Add unit test" },
+      ],
+    });
+
+    // --no-bus writes atomic JSON callback file without invoking rex-bus and rejects symlinks
+    const dir = mkdtempSync(path.join(os.tmpdir(), "rex-canvas-comments-"));
+    tempDirs.push(dir);
+    const outFile = path.join(dir, "comments.json");
+    const noBusRes = await flushPinnedComments(
+      {
+        canvas_id: "audit-1",
+        view: "audit",
+        comments: [{ target: "F-CRIT", location: "auth.py:44", text: "Verify signature" }],
+      },
+      {
+        noBus: true,
+        commentsOutPath: outFile,
+        spawn: async () => {
+          throw new Error("rex-bus must not run in --no-bus mode");
+        },
+      }
+    );
+    expect(noBusRes.ok).toBe(true);
+    expect(JSON.parse(readFileSync(outFile, "utf8"))).toEqual({
+      canvas_id: "audit-1",
+      view: "audit",
+      comments: [{ target: "F-CRIT", location: "auth.py:44", text: "Verify signature" }],
+    });
+
+    const targetReal = path.join(dir, "real.json");
+    writeFileSync(targetReal, "{}", "utf8");
+    const symOut = path.join(dir, "sym.json");
+    symlinkSync(targetReal, symOut);
+    const symRes = await flushPinnedComments(
+      { canvas_id: "audit-1", view: "audit", comments: [{ target: "F-1", location: "a.py:1", text: "x" }] },
+      { noBus: true, commentsOutPath: symOut }
+    );
+    expect(symRes.ok).toBe(false);
+    expect(symRes.tone).toBe("danger");
   });
 });

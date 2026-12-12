@@ -790,3 +790,82 @@ def test_fuzz_oversized_nan_and_malformed_inputs(
     (bad_contrib / "contrib_receipt.json").write_text("[1, 2, 3]", encoding="utf-8")
     with pytest.raises(ValueError, match="JSON object"):
         views_mod.load_pr_from_contrib(bad_contrib)
+
+
+def test_open_watch_no_bus_comments_out_and_view_metadata(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    monkeypatch.setenv("REX_CANVAS_STATE_DIR", str(state_dir))
+
+    spec_file = tmp_path / "spec.json"
+    spec_file.write_text(json.dumps(_valid_spec("WatchTest")), encoding="utf-8")
+    comments_out = tmp_path / "comments.json"
+
+    split_cmds: list[list[str]] = []
+
+    def fake_run_json(cmd: list[str], *, timeout: int = 12) -> Any:
+        if cmd[1:3] == ["block", "inspect"]:
+            return {"session_id": "s1", "block": {"block_id": cmd[3], "window_id": "w1"}}
+        if cmd[1:3] == ["ls", "--json"]:
+            return {"sessions": [{"session_id": "s1", "label": "work"}]}
+        if cmd[1:3] == ["session", "inspect"]:
+            return {
+                "session_id": "s1",
+                "windows": [
+                    {
+                        "window_id": "w1",
+                        "label": "chief",
+                        "layers": [{"kind": "tiled", "blocks": [{"block_id": "block:chief", "label": "shell"}]}],
+                    }
+                ],
+            }
+        if cmd[1] == "split":
+            split_cmds.append(cmd)
+            return {"block_ids": ["block:canvas2"], "window_id": "w1"}
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(canvas_mod, "_run_json", fake_run_json)
+    rc = canvas_mod.main(
+        [
+            "open",
+            "--beside",
+            "block:chief",
+            "--spec",
+            str(spec_file),
+            "--name",
+            "review-1",
+            "--no-watch",
+            "--no-bus",
+            "--comments-out",
+            str(comments_out),
+        ]
+    )
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["watch"] is False
+    assert out["no_bus"] is True
+    assert out["comments_out"] == str(comments_out.resolve())
+    assert len(split_cmds) == 1
+    sc = split_cmds[0]
+    assert "--canvas-id" in sc and sc[sc.index("--canvas-id") + 1] == "review-1"
+    assert "--no-watch" in sc
+    assert "--no-bus" in sc
+    assert "--comments-out" in sc and sc[sc.index("--comments-out") + 1] == str(comments_out.resolve())
+
+    # Reject symlink --comments-out
+    real_out = tmp_path / "real_comments.json"
+    real_out.write_text("{}", encoding="utf-8")
+    sym_out = tmp_path / "sym_comments.json"
+    sym_out.symlink_to(real_out)
+    assert canvas_mod.main(["open", "--spec", str(spec_file), "--comments-out", str(sym_out)]) == 1
+    assert "symlink" in capsys.readouterr().err.lower()
+
+    # Built-in views stamp view & canvas_id metadata
+    pr_spec = views_mod.build_pr_spec({"ref": "owner/repo#7", "title": "Fix", "files": []})
+    assert pr_spec["view"] == "pr" and pr_spec["canvas_id"]
+    audit_spec = views_mod.build_audit_spec({"target": "api", "findings": [{"title": "XSS", "severity": "high"}]})
+    assert audit_spec["view"] == "audit" and audit_spec["canvas_id"] == "api"
+    decide_spec = views_mod.build_decide_spec({"title": "Rollout", "options": ["opt-a"]})
+    assert decide_spec["view"] == "decide" and decide_spec["canvas_id"] == "Rollout"

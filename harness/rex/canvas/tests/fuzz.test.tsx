@@ -182,11 +182,39 @@ describe("Surface 2: Path traversal, symlink escape, and CLI flag checks", () =>
     }
   });
 
-  test("parseCliArgs rejects unknown flags and missing flag values", () => {
+  test("parseCliArgs rejects unknown flags, missing flag values, and symlink comments-out", () => {
     expect(() => parseCliArgs(["--unknown"])).toThrow();
     expect(() => parseCliArgs(["--name"])).toThrow();
     expect(() => parseCliArgs(["--spec"])).toThrow();
     expect(() => parseCliArgs(["--spec="])).toThrow();
+    expect(() => parseCliArgs(["--comments-out"])).toThrow();
+    expect(() => parseCliArgs(["--comments-out="])).toThrow();
+    expect(() => parseCliArgs(["--canvas-id"])).toThrow();
+    expect(() => parseCliArgs(["--canvas-id="])).toThrow();
+
+    const dir = makeTempDir();
+    const specFile = path.join(dir, "spec.json");
+    writeFileSync(specFile, '{"title":"A","body":[{"type":"text","content":"x"}]}', "utf8");
+    const parsed = parseCliArgs([
+      "--spec",
+      specFile,
+      "--no-watch",
+      "--no-bus",
+      "--canvas-id",
+      "my\x1b]52;c;x\x07-canvas",
+      "--comments-out",
+      path.join(dir, "out.json"),
+    ]);
+    expect(parsed.watch).toBe(false);
+    expect(parsed.noBus).toBe(true);
+    expect(parsed.canvasId).toBe("my-canvas");
+    expect(parsed.commentsOutPath).toBe(path.join(dir, "out.json"));
+
+    const realOut = path.join(dir, "real-out.json");
+    writeFileSync(realOut, "{}", "utf8");
+    const symOut = path.join(dir, "sym-out.json");
+    symlinkSync(realOut, symOut);
+    expect(() => parseCliArgs(["--spec", specFile, "--comments-out", symOut])).toThrow(/symlink/i);
   });
 
   test("readBoundedUtf8File rejects oversized files, symlinks when requested, and invalid UTF-8", () => {

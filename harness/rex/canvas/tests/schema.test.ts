@@ -250,4 +250,27 @@ describe("schema validation", () => {
     });
     expect(badTheme.ok).toBe(false);
   });
+
+  test("validates optional canvas_id, view, and comments_to metadata safely", () => {
+    const ok = validateSpec({
+      title: "PR #1",
+      canvas_id: "repo-pr-1\x1b]52;c;evil\x07",
+      view: "PR",
+      comments_to: "chief",
+      body: [{ type: "text", content: "hi" }],
+    });
+    expect(ok.ok).toBe(true);
+    if (ok.ok) {
+      expect(ok.spec.canvas_id).toBe("repo-pr-1");
+      expect(ok.spec.view).toBe("pr");
+      expect(ok.spec.comments_to).toBe("chief");
+    }
+
+    const badTo = validateSpec({
+      title: "Bad comments_to",
+      comments_to: "--evil-flag",
+      body: [{ type: "text", content: "hi" }],
+    });
+    expect(badTo.ok).toBe(false);
+  });
 });

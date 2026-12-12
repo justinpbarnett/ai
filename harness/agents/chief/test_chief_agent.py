@@ -171,3 +171,19 @@ def test_antigravity_agents_harnesses_toml_and_symlinks(tmp_path: Path, monkeypa
             dest = live_agents / name
             assert dest.is_symlink(), f"Expected symlink at {dest}"
             assert dest.resolve() == (AGENTS_DIR / name).resolve()
+
+
+def test_chief_and_skill_expose_rex_canvas_trigger_table() -> None:
+    _, body = _parse_frontmatter(CHIEF_MD)
+    for prim in ("| `pr` |", "| `approve` |", "| `fleet` |", "| `decide` |", "| `audit` |"):
+        assert prim in body, f"Missing rex-canvas trigger row {prim!r} in chief/agent.md"
+
+    skill_md = REPO_ROOT / "skills" / "rex-canvas" / "SKILL.md"
+    assert skill_md.is_file(), "Missing skills/rex-canvas/SKILL.md"
+    text = skill_md.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    assert len(lines) <= 35, f"skills/rex-canvas/SKILL.md must be <=35 lines, got {len(lines)}"
+    for prim in ("| `pr` |", "| `approve` |", "| `fleet` |", "| `decide` |", "| `audit` |"):
+        assert prim in text
+    assert "\u2014" not in text and "\u2013" not in text
+    assert " - " not in text and " -- " not in text

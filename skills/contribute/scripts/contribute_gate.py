@@ -22,6 +22,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from collections.abc import Callable
@@ -134,6 +135,18 @@ def sha256_file(path: Path) -> str:
 def compute_receipt_hash(receipt: dict[str, Any]) -> str:
     canonical = {k: v for k, v in receipt.items() if k != "receipt_sha256"}
     return sha256_bytes(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+
+
+_SAFE_REX_BLOCK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$")
+
+
+def build_rex_canvas_pr_hint(workdir: Path, *, block_id: str | None = None) -> str:
+    """Build a ready-to-run `rex-canvas pr --contrib ... --open` review command."""
+    cmd = f"rex-canvas pr --contrib {shlex.quote(str(workdir))}"
+    clean_block = (block_id or "").strip()
+    if clean_block and _SAFE_REX_BLOCK_RE.match(clean_block):
+        cmd += f" --beside {shlex.quote(clean_block)}"
+    return f"{cmd} --open"
 
 
 def parse_diff_stats(diff_text: str) -> dict[str, Any]:
@@ -549,6 +562,7 @@ def evaluate_gate(
         )
 
     verified = len(errors) == 0
+    block_id = (os.environ.get("REX_BLOCK_ID") or os.environ.get("REX_BLOCK") or "").strip()
     receipt: dict[str, Any] = {
         "schema_version": "contribute.proof.v1",
         "generated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -580,6 +594,8 @@ def evaluate_gate(
         },
         "file_hashes_sha256": file_hashes,
     }
+    if verified and submission_path != "PRIVATE_SECURITY_DISCLOSURE":
+        receipt["rex_canvas_pr"] = build_rex_canvas_pr_hint(wd, block_id=block_id or None)
     receipt["receipt_sha256"] = compute_receipt_hash(receipt)
     return receipt
 
@@ -677,6 +693,9 @@ def main(argv: list[str] | None = None) -> int:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(receipt, indent=2))
+    block_id = (os.environ.get("REX_BLOCK_ID") or os.environ.get("REX_BLOCK") or "").strip()
+    if receipt.get("verified") and receipt.get("rex_canvas_pr") and block_id:
+        print(f"Hint: {receipt['rex_canvas_pr']}", file=sys.stderr)
     return 0 if receipt["verified"] else 1
 
 

@@ -7,10 +7,13 @@ import {
   CalcError,
   evaluateCalc,
   executeAction,
+  flushPinnedComments,
   fmtUsd,
   interpolateTemplate,
   type ActionCallbacks,
   type ActionFeedback,
+  type PinnedComment,
+  type PinnedCommentBatchPayload,
   type SpawnFn,
 } from "./actions.ts";
 import {
@@ -50,6 +53,12 @@ export interface AppProps {
   onQuit?: () => void;
   spawnFn?: SpawnFn;
   pollIntervalMs?: number;
+  watch?: boolean;
+  watchDebounceMs?: number;
+  canvasId?: string;
+  noBus?: boolean;
+  commentsOutPath?: string;
+  onFlushComments?: (payload: PinnedCommentBatchPayload) => void | Promise<void>;
 }
 
 interface TableCollection {
@@ -468,6 +477,76 @@ function parseUnifiedDiffLines(raw: string): { lines: ParsedDiffLine[]; added: n
   return { lines: out, added, removed };
 }
 
+function resolveDiffHunkLocation(filePath: string, rawDiff: string, estimatedDiffLine: number): string {
+  const parsed = parseUnifiedDiffLines(rawDiff);
+  const hunks: Array<{ lineIdx: number; header: string; newStart: string }> = [];
+  for (let i = 0; i < parsed.lines.length; i++) {
+    const ln = parsed.lines[i]!;
+    if (ln.kind === "hunk") {
+      const m = HUNK_HEADER_RE.exec(ln.text);
+      hunks.push({ lineIdx: i, header: ln.text, newStart: m?.[3] ?? "" });
+    }
+  }
+  if (hunks.length === 0) return filePath;
+  let chosen = hunks[0]!;
+  for (const hunk of hunks) {
+    if (hunk.lineIdx <= Math.max(0, estimatedDiffLine)) {
+      chosen = hunk;
+    } else {
+      break;
+    }
+  }
+  const cleanHeader = clipText(cleanSingle(chosen.header), 48);
+  return chosen.newStart ? `${filePath}:${chosen.newStart} (${cleanHeader})` : `${filePath} (${cleanHeader})`;
+}
+
+function resolveCanvasView(spec: RexCanvasSpec | null): string {
+  if (!spec) return "canvas";
+  if (spec.view) return cleanSingle(spec.view);
+  const allNodes: RexNode[] = [];
+  collectNodes(spec.body, allNodes);
+  for (const tab of spec.tabs ?? []) {
+    collectNodes(tab.body, allNodes);
+  }
+  const tableIds = new Set(
+    allNodes.filter((n): n is Extract<RexNode, { type: "table" }> => n.type === "table").map((n) => n.id)
+  );
+  const hasDiffFiles = allNodes.some((n) => n.type === "diff_files");
+  const tabIds = new Set((spec.tabs ?? []).map((t) => t.id));
+  const badge = spec.badge?.text?.toUpperCase() ?? "";
+
+  if (hasDiffFiles || tableIds.has("files") || tabIds.has("diff") || ["OPEN", "MERGED", "VERIFIED", "DRAFT", "CLOSED", "LOCAL"].includes(badge)) {
+    return "pr";
+  }
+  if (tableIds.has("findings") || badge === "AUDIT") return "audit";
+  if (tableIds.has("options") || badge === "DECIDE") return "decide";
+  if (tableIds.has("queue") || badge === "APPROVE") return "approve";
+  if (tableIds.has("panes") || spec.title.toLowerCase().includes("fleet")) return "fleet";
+  return "canvas";
+}
+
+function resolveCanvasId(spec: RexCanvasSpec | null, specPath?: string, propCanvasId?: string): string {
+  if (propCanvasId && cleanSingle(propCanvasId).trim()) {
+    return clampString(cleanSingle(propCanvasId).trim(), 128);
+  }
+  if (spec?.canvas_id && cleanSingle(spec.canvas_id).trim()) {
+    return clampString(cleanSingle(spec.canvas_id).trim(), 128);
+  }
+  if (specPath) {
+    const base = path.basename(specPath, path.extname(specPath));
+    const cleanBase = cleanSingle(base).trim();
+    if (cleanBase) return clampString(cleanBase, 128);
+  }
+  if (spec?.title) {
+    const slug = cleanSingle(spec.title)
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    if (slug) return clampString(slug, 64);
+  }
+  return "default";
+}
+
 interface NormalizedDiffFile {
   path: string;
   diff: string;
@@ -668,6 +747,12 @@ export function RexCanvasApp({
   onQuit,
   spawnFn,
   pollIntervalMs = 250,
+  watch: watchEnabled = true,
+  watchDebounceMs,
+  canvasId,
+  noBus = false,
+  commentsOutPath,
+  onFlushComments,
 }: AppProps) {
   const renderer = useRenderer();
   const { width: rawTermWidth, height: rawTermHeight } = useTerminalDimensions();
@@ -713,6 +798,12 @@ export function RexCanvasApp({
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastStatSigRef = useRef<string>("");
   const scrollBoxRef = useRef<ScrollBoxRenderable | null>(null);
+  const [pinnedComments, setPinnedComments] = useState<PinnedComment[]>([]);
+  const [commentComposer, setCommentComposer] = useState<{ target: string; location: string } | null>(null);
+  const [commentDraft, setCommentDraft] = useState<string>("");
+  const commentComposerRef = useRef<{ target: string; location: string } | null>(null);
+  const commentDraftRef = useRef<string>("");
+  const flushingCommentsRef = useRef<boolean>(false);
   const theme = useMemo(() => getTheme(spec?.theme), [spec?.theme]);
 
   useEffect(() => {
@@ -841,6 +932,17 @@ export function RexCanvasApp({
   useEffect(() => {
     if (!specPath) return;
     loadFromDisk(false);
+    if (!watchEnabled) return;
+
+    const effectiveDebounceMs = watchDebounceMs ?? (pollIntervalMs < 150 ? Math.min(5, pollIntervalMs) : 150);
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleReload = () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        loadFromDisk(false);
+      }, effectiveDebounceMs);
+    };
 
     const dir = path.dirname(specPath);
     const base = path.basename(specPath);
@@ -849,7 +951,7 @@ export function RexCanvasApp({
       if (existsSync(dir)) {
         watcher = watch(dir, (_eventType, filename) => {
           if (!filename || String(filename) === base) {
-            loadFromDisk(false);
+            scheduleReload();
           }
         });
       }
@@ -862,7 +964,7 @@ export function RexCanvasApp({
         if (!existsSync(specPath)) return;
         const st = statSync(specPath);
         const sig = `${st.ino}:${st.mtimeMs}:${st.size}`;
-        if (sig !== lastStatSigRef.current) {
+        if (sig !== lastStatSigRef.current && !debounceTimer) {
           loadFromDisk(false);
         }
       } catch {
@@ -871,10 +973,11 @@ export function RexCanvasApp({
     }, pollIntervalMs);
 
     return () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
       clearInterval(timer);
       watcher?.close();
     };
-  }, [specPath, pollIntervalMs, loadFromDisk]);
+  }, [specPath, pollIntervalMs, watchEnabled, watchDebounceMs, loadFromDisk]);
 
   const selectedContext = useMemo(() => {
     const map: Record<string, Record<string, Scalar>> = {};
@@ -984,6 +1087,182 @@ export function RexCanvasApp({
     [form, selectedContext, loadFromDisk, spawnFn, showToast]
   );
 
+  const resolveFocusedCommentTarget = useCallback((): { target: string; location: string } => {
+    const scrollTop = scrollBoxRef.current?.scrollTop ?? 0;
+
+    if (activeDiffFileNodes.length > 0) {
+      const diffNode = activeDiffFileNodes[0]!;
+      const files = normalizeDiffFiles(diffNode);
+      if (files.length > 0) {
+        const idx = resolveDiffFileSelectedIdx(diffNode, selectedDiffFileById, form, files);
+        const file = files[idx] ?? files[0]!;
+        const tableLines = Math.min(diffNode.max_rows ?? 14, files.length) + 4;
+        const estDiffLine = Math.max(0, scrollTop - tableLines);
+        return {
+          target: cleanSingle(file.path),
+          location: resolveDiffHunkLocation(cleanSingle(file.path), file.diff, estDiffLine),
+        };
+      }
+    }
+
+    const rowLocation = (tableId: string, row: Record<string, Scalar> | undefined): { target: string; location: string } => {
+      if (tableId === "findings") {
+        const t = cleanSingle(String(row?.id ?? row?.title ?? "finding"));
+        const rawLoc = row?.loc || (row?.file && row?.line ? `${row.file}:${row.line}` : row?.file) || t;
+        return { target: t, location: cleanSingle(String(rawLoc)) };
+      }
+      if (tableId === "options") {
+        const t = cleanSingle(String(row?.id ?? row?.label ?? "option"));
+        const loc = row?.label ? `${t} (${String(row.label)})` : t;
+        return { target: t, location: cleanSingle(loc) };
+      }
+      if (tableId === "files") {
+        const t = cleanSingle(String(row?.path ?? row?.file ?? "file"));
+        const loc = row?.delta ? `${t} (${String(row.delta)})` : t;
+        return { target: t, location: cleanSingle(loc) };
+      }
+      const t = cleanSingle(String(row?.id ?? row?.path ?? row?.file ?? row?.window ?? row?.label ?? row?.title ?? tableId));
+      const rowIdx = (selectedRowByTable[tableId] ?? 0) + 1;
+      const loc = row?.loc ?? row?.path ?? row?.block_id ?? `${tableId}#${rowIdx}`;
+      return { target: t, location: cleanSingle(String(loc)) };
+    };
+
+    if (activeTableIds.length > 0) {
+      const tableId = activeTableIds[0]!;
+      return rowLocation(tableId, selectedContext[tableId]);
+    }
+
+    const activeDiffNode = collectNodes(activeNodes).find(
+      (n): n is Extract<RexNode, { type: "diff" }> => n.type === "diff"
+    );
+    if (activeDiffNode) {
+      let diffText = activeDiffNode.diff;
+      let targetName = activeDiffNode.title ?? "diff";
+      if (activeDiffNode.filter_file) {
+        const filterTarget = cleanSingle(
+          interpolateTemplate(activeDiffNode.filter_file, { form, selected: selectedContext })
+        ).trim();
+        if (filterTarget) {
+          const parts = splitUnifiedDiffByFile(activeDiffNode.diff);
+          const matched =
+            parts.find((f) => f.path === filterTarget) ??
+            parts.find((f) => f.path.endsWith(filterTarget) || filterTarget.endsWith(f.path));
+          if (matched) {
+            diffText = matched.diff;
+            targetName = matched.path;
+          } else {
+            targetName = filterTarget;
+          }
+        }
+      }
+      const cleanName = cleanSingle(targetName) || "diff";
+      return {
+        target: cleanName,
+        location: resolveDiffHunkLocation(cleanName, diffText, scrollTop),
+      };
+    }
+
+    if (selectedContext.findings) return rowLocation("findings", selectedContext.findings);
+    if (selectedContext.files) return rowLocation("files", selectedContext.files);
+    if (selectedContext.options) return rowLocation("options", selectedContext.options);
+    const firstCtxKey = Object.keys(selectedContext)[0];
+    if (firstCtxKey) return rowLocation(firstCtxKey, selectedContext[firstCtxKey]);
+
+    return {
+      target: cleanSingle(activeTab?.id ?? spec?.canvas_id ?? "canvas"),
+      location: cleanSingle(activeTab?.label ?? spec?.title ?? "canvas"),
+    };
+  }, [
+    activeDiffFileNodes,
+    activeNodes,
+    activeTab,
+    activeTableIds,
+    form,
+    selectedContext,
+    selectedDiffFileById,
+    selectedRowByTable,
+    spec,
+  ]);
+
+  const openCommentComposer = useCallback(() => {
+    const resolved = resolveFocusedCommentTarget();
+    setFocusedInput(null);
+    commentComposerRef.current = resolved;
+    commentDraftRef.current = "";
+    setCommentDraft("");
+    setCommentComposer(resolved);
+  }, [resolveFocusedCommentTarget]);
+
+  const cancelCommentComposer = useCallback(() => {
+    commentComposerRef.current = null;
+    commentDraftRef.current = "";
+    setCommentComposer(null);
+    setCommentDraft("");
+    showToast("info", "Comment cancelled");
+  }, [showToast]);
+
+  const commitPinnedComment = useCallback(() => {
+    const targetCtx = commentComposerRef.current;
+    if (!targetCtx) return;
+    const rawText = commentDraftRef.current;
+    commentComposerRef.current = null;
+    commentDraftRef.current = "";
+    setCommentComposer(null);
+    setCommentDraft("");
+
+    const cleanText = clampString(cleanSingle(rawText), 2048).trim();
+    if (!cleanText) {
+      showToast("info", "Empty comment discarded");
+      return;
+    }
+
+    const nextComment: PinnedComment = {
+      target: cleanSingle(targetCtx.target) || "item",
+      location: cleanSingle(targetCtx.location) || "canvas",
+      text: cleanText,
+    };
+    const nextCount = pinnedComments.length + 1;
+    setPinnedComments((prev) => [...prev, nextComment]);
+    showToast(
+      "success",
+      `Pinned on ${nextComment.target} [${nextCount} comment${nextCount === 1 ? "" : "s"}]`
+    );
+  }, [pinnedComments.length, showToast]);
+
+  const handleFlushPinnedComments = useCallback(async () => {
+    if (flushingCommentsRef.current) return;
+    if (pinnedComments.length === 0) {
+      showToast("info", "No pinned comments to send (press c to comment)");
+      return;
+    }
+    const batch = [...pinnedComments];
+    flushingCommentsRef.current = true;
+    const to = spec?.comments_to ?? "chief";
+    if (!noBus) {
+      showToast("info", `Sending ${batch.length} comment${batch.length === 1 ? "" : "s"} to ${cleanSingle(to)}...`);
+    }
+    try {
+      const payload: PinnedCommentBatchPayload = {
+        canvas_id: resolveCanvasId(spec, specPath, canvasId),
+        view: resolveCanvasView(spec),
+        comments: batch,
+      };
+      const res = await flushPinnedComments(payload, {
+        to,
+        noBus,
+        commentsOutPath,
+        spawn: spawnFn,
+        onFlushComments,
+      });
+      if (res.ok) {
+        setPinnedComments((prev) => prev.slice(batch.length));
+      }
+      showToast(res.tone, res.message);
+    } finally {
+      flushingCommentsRef.current = false;
+    }
+  }, [canvasId, commentsOutPath, noBus, onFlushComments, pinnedComments, showToast, spawnFn, spec, specPath]);
+
   const quitApp = useCallback(() => {
     if (onQuit) {
       onQuit();
@@ -999,6 +1278,18 @@ export function RexCanvasApp({
 
   useKeyboard((key: KeyEvent) => {
     if (key.eventType === "release") return;
+
+    if (commentComposerRef.current !== null) {
+      if (key.name === "escape") {
+        cancelCommentComposer();
+        return;
+      }
+      if (key.name === "return" || key.name === "enter") {
+        commitPinnedComment();
+        return;
+      }
+      return;
+    }
 
     if (focusedInput !== null) {
       if (key.name === "escape" || key.name === "return" || key.name === "enter") {
@@ -1035,6 +1326,14 @@ export function RexCanvasApp({
     }
     if (key.name === "r") {
       loadFromDisk(true);
+      return;
+    }
+    if (key.name === "c" && !key.shift && spec !== null) {
+      openCommentComposer();
+      return;
+    }
+    if ((key.name === "s" && key.shift) || key.sequence === "S") {
+      void handleFlushPinnedComments();
       return;
     }
 
@@ -1832,6 +2131,14 @@ export function RexCanvasApp({
   const badgeText = badge ? clipText(cleanSingle(badge.text), isTiny ? 6 : isCompact ? 10 : 16) : "";
   const showHeaderBadge = Boolean(badge && termWidth >= 24);
   const tabCount = Math.min(9, tabs.length);
+  const pinnedCount = pinnedComments.length;
+  const pinnedBadgeText =
+    pinnedCount > 0
+      ? termWidth < 36
+        ? `[${pinnedCount}c]`
+        : `[${pinnedCount} comment${pinnedCount === 1 ? "" : "s"}]`
+      : "";
+  const showCommentHint = pinnedCount > 0 || spec?.view === "pr" || spec?.view === "audit" || spec?.view === "decide";
   const buildDefaultFooter = (): string => {
     const contextHint =
       activeDiffFileNodes.length > 0
@@ -1843,6 +2150,10 @@ export function RexCanvasApp({
           : null;
     const parts = ["j/k scroll"];
     if (contextHint) parts.push(contextHint);
+    if (showCommentHint) {
+      if (!isNarrow || pinnedCount === 0) parts.push("c comment");
+      if (pinnedCount > 0) parts.push("S send");
+    }
     if (isNarrow) {
       parts.push(tabCount > 1 ? `1-${tabCount}` : "r", "q");
     } else {
@@ -1853,13 +2164,17 @@ export function RexCanvasApp({
     return parts.join(" · ");
   };
   const footerText =
-    focusedInput !== null
+    commentComposer !== null
       ? isNarrow
-        ? `${focusedInput} · Esc/Enter done`
-        : `typing in ${focusedInput} · Esc/Enter done · Tab next`
-      : spec?.footer
-        ? cleanSingle(spec.footer)
-        : buildDefaultFooter();
+        ? "Enter save · Esc cancel"
+        : `comment on ${clipText(cleanSingle(commentComposer.target), 24)} · Enter save · Esc cancel`
+      : focusedInput !== null
+        ? isNarrow
+          ? `${focusedInput} · Esc/Enter done`
+          : `typing in ${focusedInput} · Esc/Enter done · Tab next`
+        : spec?.footer
+          ? cleanSingle(spec.footer)
+          : buildDefaultFooter();
 
   return (
     <box
@@ -1893,6 +2208,13 @@ export function RexCanvasApp({
               <box backgroundColor={badgePal.badgeBg} paddingX={1} flexShrink={0}>
                 <text fg={badgePal.badgeFg} attributes={TextAttributes.BOLD} selectable={false} wrapMode="none">
                   {badgeText}
+                </text>
+              </box>
+            ) : null}
+            {pinnedBadgeText && termWidth >= 24 ? (
+              <box backgroundColor={theme.tones.accent.badgeBg} paddingX={1} flexShrink={0}>
+                <text fg={theme.tones.accent.badgeFg} attributes={TextAttributes.BOLD} selectable={false} wrapMode="none">
+                  {pinnedBadgeText}
                 </text>
               </box>
             ) : null}
@@ -1994,6 +2316,45 @@ export function RexCanvasApp({
           )}
         </box>
       </scrollbox>
+
+      {/* Inline Pattern 26 Comment Composer */}
+      {commentComposer ? (
+        <box
+          border
+          borderStyle={theme.activeBorderStyle}
+          borderColor={theme.borderFocused}
+          backgroundColor={theme.bgInputFocused}
+          title={` Comment: ${clipText(cleanSingle(commentComposer.target), Math.max(8, innerViewportWidth - 16))} `}
+          titleColor={theme.borderFocused}
+          paddingX={1}
+          height={3}
+          flexShrink={0}
+          width="100%"
+        >
+          <input
+            value={commentDraft}
+            placeholder={clipText(
+              `Note on ${cleanSingle(commentComposer.location)} (Enter save, Esc cancel)`,
+              Math.max(12, innerViewportWidth - 6)
+            )}
+            focused={true}
+            width="100%"
+            backgroundColor={theme.bgInputFocused}
+            focusedBackgroundColor={theme.bgInputFocused}
+            textColor={theme.textBright}
+            focusedTextColor={theme.textBright}
+            placeholderColor={theme.textMuted}
+            onInput={(nextVal: string) => {
+              const cleanVal = clampString(stripTerminalEscapes(nextVal, { singleLine: true }), 2048);
+              commentDraftRef.current = cleanVal;
+              setCommentDraft(cleanVal);
+            }}
+            onSubmit={() => {
+              commitPinnedComment();
+            }}
+          />
+        </box>
+      ) : null}
 
       {/* Toast Bar */}
       {toast && toastPal ? (

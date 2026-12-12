@@ -17,12 +17,13 @@ Async CLI & Python engine for cheap external-API LLM swarms (`10`–`1,000+` cal
 
 ## Modes
 
-1. **`map`** — Parallel audit/scoring across heterogeneous panels (`--all-models-per-item`), multi-wave capped blackboard (`--waves W --blackboard-limit K`), Stage-2 cross-family disproving (`--disprove-model auto`), and `--json --schema`:
+1. **`map`** — Parallel audit/scoring across heterogeneous panels (`--all-models-per-item`), multi-wave capped blackboard (`--waves W --blackboard-limit K --blackboard-mode broadcast|for-you --for-you-model jev --for-you-fallback heuristic --consolidate-blackboard`), Stage-2 cross-family disproving (`--disprove-model auto`), and `--json --schema`:
    ```bash
    uv run <skill-dir>/scripts/fanout.py map --glob "src/**/*.py" --system-file rubric.txt \
      --prompt "Audit for real bugs." --panel diverse-3 --all-models-per-item \
-     --waves 2 --blackboard-limit 8 --disprove-model auto --or-preset speed_fp8 \
-     --json --schema schema.json --budget-usd 0.15 --trace-db tmp/audit.db --out tmp/audit.json
+     --waves 2 --blackboard-limit 8 --blackboard-mode for-you --consolidate-blackboard \
+     --disprove-model auto --or-preset speed_fp8 --json --schema schema.json \
+     --budget-usd 0.15 --trace-db tmp/audit.db --out tmp/audit.json
    ```
 2. **`best-of-n`** — Diverse generation + z-score/Borda blind judging, `1x` `--baseline-check` (`swarm_lift_per_dollar`), order-swapped `--pairwise-top-k K`, and `--synthesize`:
    ```bash
@@ -30,13 +31,13 @@ Async CLI & Python engine for cheap external-API LLM swarms (`10`–`1,000+` cal
      --temp-range 0.2:0.9 --panel cheap-fast --baseline-check --pairwise-top-k 4 \
      --synthesize --budget-usd 0.20 --trace-db tmp/bon.db --out tmp/bon.json
    ```
-3. **`evolve`** — Isolated-island hill-climb (`--islands K --migrate-every M --plateau-rounds P`, `--mutation-mode full|diff`, safe `--eval-cmd` via `{candidate_file}`/`$FANOUT_CANDIDATE_FILE`/`stdin`):
+3. **`evolve`** — Isolated-island hill-climb (`--islands K --migrate-every M --plateau-rounds P`, `--mutation-mode full|diff`, `--blackboard-mode broadcast|for-you --consolidate-blackboard`, safe `--eval-cmd` via `{candidate_file}`/`$FANOUT_CANDIDATE_FILE`/`stdin`):
    ```bash
    uv run <skill-dir>/scripts/fanout.py evolve --prompt-file task.md --rounds 5 --agents 6 \
      --panel diverse-3 --islands 3 --migrate-every 2 --plateau-rounds 2 \
      --eval-cmd "python3 verify.py {candidate_file}" --budget-usd 0.20 --trace-db tmp/evo.db --out tmp/evo.json
    ```
-4. **`sim`** — Stateful `N`-agent × `T`-tick simulation with public world prefix, private memory, `--blackboard-limit K`, and append-only `90%`/final-tick wind-down cue:
+4. **`sim`** — Stateful `N`-agent × `T`-tick simulation with public world prefix, private memory, `--blackboard-limit K --blackboard-mode broadcast|for-you --consolidate-blackboard`, and append-only `90%`/final-tick wind-down cue:
    ```bash
    uv run <skill-dir>/scripts/fanout.py sim --resolver <skill-dir>/examples/faction_sim.py:resolve_tick \
      --agents 12 --ticks 6 --panel diverse-3 --blackboard-limit 6 --budget-usd 0.15 --trace-db tmp/sim.db --out tmp/sim.json

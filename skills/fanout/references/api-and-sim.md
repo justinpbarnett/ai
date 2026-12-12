@@ -41,9 +41,10 @@ Low-level batch execution works with `engine.run_batch(tasks: list[AgentTask], s
 Additional v4 library helpers exported from `fanout_engine`:
 - `run_research(engine, models=..., query=..., urls=..., corpus_dir=..., audit_model="auto", report_md=...)`
 - `resolve_panel_preset("diverse-3")` / `load_panel_presets()` / `pick_cross_family_model(models)`
-- `run_map(..., disprove_model="auto", max_disprove=24)`
+- `run_map(..., disprove_model="auto", max_disprove=24, blackboard_mode="for-you", for_you_model="jev", consolidate_blackboard=True)`
 - `run_best_of_n(..., normalize_judges=True, pairwise_top_k=4)` / `compute_judge_normalized_scores(...)`
-- `run_evolve(..., mutation_mode="diff", eval_cmd=...)` / `apply_mutation_patch(parent_text, patch_text)`
+- `run_evolve(..., mutation_mode="diff", eval_cmd=..., blackboard_mode="for-you", consolidate_blackboard=True)` / `apply_mutation_patch(parent_text, patch_text)`
+- `BlackboardEntry(text, scope="global", explicitness="inferred", sources=[], mentions=[])`, `consolidate_blackboard_entries(...)`, `route_for_you_inboxes(...)`
 
 ## Custom Simulation Resolver Contract (`fanout sim`)
 

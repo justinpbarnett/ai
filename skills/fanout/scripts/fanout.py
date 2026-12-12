@@ -266,6 +266,33 @@ def _resolve_models_and_preset_judge(args: argparse.Namespace) -> tuple[list[Mod
     return models, preset_judge
 
 
+def _add_blackboard_flags(p: argparse.ArgumentParser, *, add_limit: bool = False) -> None:
+    if add_limit:
+        p.add_argument("--blackboard-limit", type=int, default=0, help="Optional capped SQLite WAL blackboard entries shared across rounds")
+    p.add_argument(
+        "--blackboard-mode",
+        choices=["broadcast", "for-you"],
+        default="broadcast",
+        help="Blackboard distribution mode: broadcast (default) or personalized for-you feed",
+    )
+    p.add_argument(
+        "--for-you-model",
+        default="jev",
+        help="Relevance scorer model for --blackboard-mode for-you ('jev', 'heuristic', or model spec; default: jev)",
+    )
+    p.add_argument(
+        "--for-you-fallback",
+        choices=["heuristic", "none"],
+        default="heuristic",
+        help="Fallback scorer when --for-you-model is offline/unavailable (default: heuristic)",
+    )
+    p.add_argument(
+        "--consolidate-blackboard",
+        action="store_true",
+        help="Merge overlapping blackboard entries within each scope (retaining highest explicitness and union of sources)",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="fanout", description="Cheap, large, single- or multi-provider LLM agent swarms.")
     parser.add_argument("--list-presets", action="store_true", help="List built-in and ~/.config/fanout/presets.json panel presets and exit")
@@ -288,6 +315,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_map.add_argument("--all-models-per-item", action="store_true", help="Run EVERY model in --models/--panel on every item")
     p_map.add_argument("--waves", type=int, default=1, help="Number of map waves (waves > 1 auto-enable capped SQLite WAL blackboard)")
     p_map.add_argument("--blackboard-limit", type=int, default=0, help="Max deduped prior-wave findings injected per item (default: 8 when --waves > 1)")
+    _add_blackboard_flags(p_map)
     p_map.add_argument("--disprove-model", default=None, help="Optional Stage-2 cross-family falsifier ('auto' or model spec)")
     p_map.add_argument("--max-disprove", type=int, default=24, help="Max Stage-1 findings sent to Stage-2 disprover (default: 24)")
     p_map.add_argument("--json", action="store_true", dest="expect_json", help="Require & extract JSON output")
@@ -335,6 +363,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_evo.add_argument("--baseline-model", default=None, help="Optional dedicated 1x single-call baseline model spec")
     p_evo.add_argument("--no-baseline-check", action="store_true", help="Disable 1x baseline vs swarm lift check")
     p_evo.add_argument("--no-wind-down-cue", action="store_true", help="Disable append-only final-round/90%%-budget wind-down cue")
+    _add_blackboard_flags(p_evo, add_limit=True)
     p_evo.add_argument("--eval-cmd", default=None, help="Shell verifier (receives candidate via $FANOUT_CANDIDATE_FILE, {candidate_file}/{file}, AND stdin)")
     p_evo.add_argument("--judge-model", default=None, help="LLM judge model when --eval-cmd is not set")
     p_evo.add_argument("--rubric", default="", help="Rubric for LLM judge")
@@ -350,6 +379,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sim.add_argument("--system-file", default=None, help="Override simulation system prompt from file")
     p_sim.add_argument("--config-json", default=None, help="JSON string or file path passed as config to init_world")
     p_sim.add_argument("--blackboard-limit", type=int, default=0, help="Optional capped SQLite WAL blackboard entries shared across ticks")
+    _add_blackboard_flags(p_sim)
     p_sim.add_argument("--no-wind-down-cue", action="store_true", help="Disable append-only final-tick/90%%-budget wind-down cue")
 
     # 5. research
@@ -432,6 +462,10 @@ async def _dispatch_async(args: argparse.Namespace) -> dict[str, Any]:
                 all_models_per_item=args.all_models_per_item,
                 waves=args.waves,
                 blackboard_limit=args.blackboard_limit,
+                blackboard_mode=args.blackboard_mode,
+                for_you_model=args.for_you_model,
+                for_you_fallback=args.for_you_fallback,
+                consolidate_blackboard=args.consolidate_blackboard,
                 disprove_model=disprove_spec,
                 max_disprove=args.max_disprove,
                 max_tokens=args.max_tokens,
@@ -504,6 +538,11 @@ async def _dispatch_async(args: argparse.Namespace) -> dict[str, Any]:
                 baseline_check=not args.no_baseline_check,
                 baseline_model=base_m,
                 wind_down_cue=not args.no_wind_down_cue,
+                blackboard_limit=args.blackboard_limit,
+                blackboard_mode=args.blackboard_mode,
+                for_you_model=args.for_you_model,
+                for_you_fallback=args.for_you_fallback,
+                consolidate_blackboard=args.consolidate_blackboard,
                 eval_cmd=args.eval_cmd,
                 judge_model=judge,
                 rubric=args.rubric,
@@ -527,6 +566,10 @@ async def _dispatch_async(args: argparse.Namespace) -> dict[str, Any]:
                 system_prompt=sys_prompt,
                 sim_config=sim_cfg,
                 blackboard_limit=args.blackboard_limit,
+                blackboard_mode=args.blackboard_mode,
+                for_you_model=args.for_you_model,
+                for_you_fallback=args.for_you_fallback,
+                consolidate_blackboard=args.consolidate_blackboard,
                 wind_down_cue=not args.no_wind_down_cue,
                 temperature=args.temp,
                 max_tokens=args.max_tokens,
@@ -608,6 +651,12 @@ async def _dispatch_async(args: argparse.Namespace) -> dict[str, Any]:
             bb = res["blackboard"]
             brief["blackboard_overview"] = {
                 "limit": bb.get("limit"),
+                "blackboard_mode": bb.get("blackboard_mode"),
+                "for_you_scorer": bb.get("for_you_scorer"),
+                "for_you_drop_rate": bb.get("for_you_drop_rate"),
+                "avg_inbox_items": bb.get("avg_inbox_items"),
+                "consolidated_before": bb.get("consolidated_before"),
+                "consolidated_after": bb.get("consolidated_after"),
                 "entries": len(bb.get("entries") or []),
                 "wave_history": bb.get("wave_history"),
             }

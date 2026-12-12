@@ -1,6 +1,18 @@
 """fanout_engine: Composable async engine for cheap, large, single- or multi-provider LLM swarms."""
 
-from .analysis import analyze_disagreement, dedupe_blackboard_entries, format_blackboard_block
+from .analysis import (
+    EXPLICITNESS_RANK,
+    BlackboardEntry,
+    analyze_disagreement,
+    cap_blackboard_entries,
+    consolidate_blackboard_entries,
+    dedupe_blackboard_entries,
+    extract_mentions,
+    format_blackboard_block,
+    normalize_blackboard_entry,
+    route_for_you_inboxes,
+    score_for_you_heuristic,
+)
 from .engine import AgentTask, SwarmEngine, TaskOutcome
 from .models import (
     BUILTIN_PANEL_PRESETS,
@@ -39,7 +51,9 @@ __all__ = [
     "AIMDLimiter",
     "AgentTask",
     "BUILTIN_PANEL_PRESETS",
+    "BlackboardEntry",
     "CallResult",
+    "EXPLICITNESS_RANK",
     "ModelSpec",
     "SpendGuard",
     "SwarmEngine",
@@ -50,11 +64,14 @@ __all__ = [
     "apply_mutation_patch",
     "audit_traces",
     "build_wind_down_cue",
+    "cap_blackboard_entries",
     "check_quote_grounding",
     "compute_judge_normalized_scores",
+    "consolidate_blackboard_entries",
     "dedupe_blackboard_entries",
     "estimate_call_cost",
     "extract_json",
+    "extract_mentions",
     "format_audit_report",
     "format_blackboard_block",
     "gather_sources",
@@ -62,15 +79,18 @@ __all__ = [
     "load_dotenv_candidates",
     "load_panel_presets",
     "load_resolver_hook",
+    "normalize_blackboard_entry",
     "parse_model_panel",
     "parse_model_spec",
     "pick_cross_family_model",
     "render_research_markdown",
     "resolve_panel_preset",
+    "route_for_you_inboxes",
     "run_best_of_n",
     "run_evolve",
     "run_map",
     "run_research",
     "run_sim",
+    "score_for_you_heuristic",
     "validate_json_schema",
 ]

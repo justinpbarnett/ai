@@ -16,9 +16,20 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from .analysis import analyze_disagreement, dedupe_blackboard_entries, format_blackboard_block
+from .analysis import (
+    _extract_raw_blackboard_items,
+    analyze_disagreement,
+    cap_blackboard_entries,
+    consolidate_blackboard_entries,
+    dedupe_blackboard_entries,
+    format_blackboard_block,
+    normalize_blackboard_entry,
+    route_for_you_inboxes,
+    score_for_you_heuristic,
+)
 from .engine import AgentTask, SwarmEngine, TaskOutcome, parse_safe_command_argv
-from .models import ModelSpec, allocate_weighted_models, pick_cross_family_model
+from .models import ModelSpec, allocate_weighted_models, get_api_key, parse_model_spec, pick_cross_family_model
+from .traces import TraceStore
 
 
 def build_wind_down_cue(
@@ -159,6 +170,230 @@ def _outcome_to_dict(o: TaskOutcome) -> dict[str, Any]:
     }
 
 
+_FOR_YOU_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["relevant", "relevance"],
+    "properties": {
+        "relevant": {
+            "type": "boolean",
+            "description": "True if this blackboard entry is directly relevant to the recipient agent's file, module, island, or task.",
+        },
+        "relevance": {
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0,
+            "description": "Relevance score from 0.0 (unrelated) to 1.0 (critical for this recipient).",
+        },
+    },
+}
+
+_FOR_YOU_SYSTEM_PROMPT = (
+    "You are a fast swarm blackboard router. Score whether a published blackboard finding "
+    "is personally relevant to a specific recipient agent's file, module, island, role, or current task."
+)
+
+
+def _normalize_blackboard_mode(raw: str | None) -> str:
+    mode = str(raw or "broadcast").strip().lower()
+    if mode not in ("broadcast", "for-you"):
+        raise ValueError(f"Invalid blackboard_mode '{raw}'; expected 'broadcast' or 'for-you'")
+    return mode
+
+
+def _normalize_for_you_fallback(raw: str | None) -> str:
+    fb = str(raw or "heuristic").strip().lower()
+    if fb not in ("heuristic", "none"):
+        raise ValueError(f"Invalid for_you_fallback '{raw}'; expected 'heuristic' or 'none'")
+    return fb
+
+
+def _map_heuristic_to_router_scale(h_score: float) -> float:
+    """Align deterministic heuristic threshold (0.20) onto Jev/LLM threshold (0.45)."""
+    if h_score >= 0.20:
+        return round(min(1.0, 0.45 + 0.55 * (h_score - 0.20) / 0.80), 4)
+    return round(max(0.0, h_score * 0.44 / 0.20), 4)
+
+
+async def resolve_for_you_routing(
+    engine: SwarmEngine,
+    recipients: list[dict[str, Any]],
+    entries: list[dict[str, Any]],
+    *,
+    limit: int,
+    for_you_model: str = "jev",
+    for_you_fallback: str = "heuristic",
+    step_tag: str = "step",
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
+    """Score published blackboard entries per recipient via `--for-you-model` (or heuristic fallback) and build personal inboxes."""
+    if not entries or not recipients:
+        return {
+            str(r.get("recipient_id") or r.get("agent_id") or f"rec_{i}"): []
+            for i, r in enumerate(recipients)
+        }, {
+            "candidates_total": 0,
+            "delivered_total": 0,
+            "mentions_routed": 0,
+            "for_you_drop_rate": 0.0,
+            "avg_inbox_items": 0.0,
+            "scorer": "none",
+            "outcomes": [],
+        }
+
+    norm_entries = [normalize_blackboard_entry(e) for e in entries]
+    model_arg = (for_you_model or "jev").strip()
+    fb_mode = _normalize_for_you_fallback(for_you_fallback)
+
+    if model_arg.lower() == "heuristic":
+        inboxes, tel = route_for_you_inboxes(
+            recipients,
+            norm_entries,
+            limit=limit,
+            relevance_threshold=0.20,
+        )
+        return inboxes, {**tel, "scorer": "heuristic", "outcomes": []}
+
+    router_spec = parse_model_spec(model_arg)
+    can_call = (
+        engine.call_fn is not None
+        or router_spec.provider == "local"
+        or bool(get_api_key(router_spec.provider))
+    )
+    if not can_call:
+        if fb_mode == "heuristic":
+            inboxes, tel = route_for_you_inboxes(
+                recipients,
+                norm_entries,
+                limit=limit,
+                relevance_threshold=0.20,
+            )
+            return inboxes, {**tel, "scorer": f"{router_spec.canonical}->heuristic_fallback", "outcomes": []}
+        raise RuntimeError(
+            f"Missing API key for --for-you-model '{router_spec.canonical}' and --for-you-fallback is 'none'"
+        )
+
+    sys_p = _FOR_YOU_SYSTEM_PROMPT
+    if not router_spec.is_system_one:
+        sys_p = (
+            f"{_FOR_YOU_SYSTEM_PROMPT}\n"
+            f'Return STRICT JSON ONLY: {{"relevant": true|false, "relevance": <0.0-1.0>}}'
+        )
+
+    tasks: list[AgentTask] = []
+    task_map: list[tuple[str, int, float]] = []
+    for r_idx, rec in enumerate(recipients):
+        rid = str(rec.get("recipient_id") or rec.get("agent_id") or f"rec_{r_idx}")
+        rec_ctx = (
+            f"=== RECIPIENT AGENT ({rid}) ===\n"
+            f"Scope: {rec.get('scope', 'global')} | Item: {rec.get('item_id', '')}\n"
+            f"{str(rec.get('context') or '')[:600]}"
+        )
+        for e_idx, ent in enumerate(norm_entries):
+            h_score, is_mention = score_for_you_heuristic(rec, ent)
+            if is_mention:
+                continue  # Urgent @mentions always route directly without spending router tokens
+            up = (
+                "Score whether the candidate blackboard entry is relevant to the recipient agent.\n\n"
+                f"=== ITEM (candidate_{e_idx}) ===\n"
+                f"=== CANDIDATE BLACKBOARD ENTRY ===\n"
+                f"Scope: {ent['scope']} | Explicitness: {ent['explicitness']} | Item: {ent['item_id']}\n"
+                f"Content: {ent['text'][:400]}"
+            )
+            tasks.append(
+                AgentTask(
+                    item_key=f"bb:foryou:{step_tag}:{r_idx:03d}:{e_idx:03d}:{router_spec.canonical}",
+                    agent_id=f"router_{rid}",
+                    item_id=str(ent.get("item_id") or f"bb_{e_idx}"),
+                    spec=router_spec,
+                    system_prompt=sys_p,
+                    shared_context=rec_ctx,
+                    user_prompt=up,
+                    phase="for_you_route",
+                    round_or_tick=0,
+                    max_tokens=64,
+                    temperature=0.0,
+                    expect_json=True,
+                    json_schema=_FOR_YOU_SCHEMA,
+                    metadata={"recipient_id": rid, "entry_idx": e_idx},
+                )
+            )
+            task_map.append((rid, e_idx, h_score))
+
+    routing_outs: list[TaskOutcome] = []
+    if tasks:
+        routing_outs = await engine.run_batch(tasks, session_scope=f"for-you-{step_tag}")
+
+    score_overrides: dict[tuple[str, int], float] = {}
+    used_fallback = False
+    for (rid, e_idx, h_score), out in zip(task_map, routing_outs, strict=True):
+        parsed_score: float | None = None
+        if out.status == "ok" and out.parse_ok and isinstance(out.parsed, dict):
+            raw_rel = out.parsed.get("relevance")
+            if isinstance(raw_rel, (int, float)) and not isinstance(raw_rel, bool):
+                val = float(raw_rel)
+                if val > 1.0:
+                    val = val / 10.0
+                parsed_score = max(0.0, min(1.0, val))
+                if out.parsed.get("relevant") is False:
+                    parsed_score = min(parsed_score, 0.25)
+            elif "relevant" in out.parsed and isinstance(out.parsed["relevant"], bool):
+                parsed_score = 0.85 if out.parsed["relevant"] else 0.10
+            elif "score" in out.parsed and isinstance(out.parsed["score"], (int, float)):
+                val = float(out.parsed["score"])
+                parsed_score = max(0.0, min(1.0, val / 10.0 if val > 1.0 else val))
+        if parsed_score is not None:
+            score_overrides[(rid, e_idx)] = parsed_score
+        elif fb_mode == "heuristic":
+            used_fallback = True
+            score_overrides[(rid, e_idx)] = _map_heuristic_to_router_scale(h_score)
+        else:
+            score_overrides[(rid, e_idx)] = 0.0
+
+    inboxes, tel = route_for_you_inboxes(
+        recipients,
+        norm_entries,
+        limit=limit,
+        score_overrides=score_overrides,
+        relevance_threshold=0.45,
+    )
+    scorer_lbl = f"{router_spec.canonical}+heuristic_fallback" if used_fallback else router_spec.canonical
+    return inboxes, {**tel, "scorer": scorer_lbl, "outcomes": routing_outs}
+
+
+def _advance_blackboard(
+    bb_entries: list[dict[str, Any]],
+    wave_recs: list[dict[str, Any]],
+    *,
+    wave: int,
+    limit: int,
+    per_item: bool,
+    consolidate: bool,
+    store: TraceStore | None,
+    run_id: str,
+) -> tuple[list[dict[str, Any]], int, int, int]:
+    """Update blackboard entries between waves/ticks/rounds with dedup and optional scope-preserving consolidation.
+
+    Returns `(updated_bb_entries, novel_count, dup_count, raw_extracted_count)`.
+    """
+    novel_entries, novel_cnt, dup_cnt = dedupe_blackboard_entries(
+        bb_entries,
+        wave_recs,
+        wave=wave,
+        limit=limit,
+        per_item=per_item,
+    )
+    raw_items = _extract_raw_blackboard_items(wave_recs, wave=wave, per_item=per_item)
+    if consolidate:
+        consolidated = consolidate_blackboard_entries([*bb_entries, *raw_items], per_item_scope=per_item)
+        updated = cap_blackboard_entries(consolidated, limit=limit, per_scope=True)
+        if store is not None:
+            store.replace_blackboard(run_id, updated)
+    else:
+        updated = [*bb_entries, *novel_entries]
+        if novel_entries and store is not None:
+            store.append_blackboard(run_id, novel_entries)
+    return updated, novel_cnt, dup_cnt, len(raw_items)
+
+
 # ---------------------------------------------------------------------------
 # Mode 1: map (Audit / Bug-Hunting / Scoring / Personas)
 # ---------------------------------------------------------------------------
@@ -219,6 +454,10 @@ async def run_map(
     all_models_per_item: bool = False,
     waves: int = 1,
     blackboard_limit: int = 0,
+    blackboard_mode: str = "broadcast",
+    for_you_model: str = "jev",
+    for_you_fallback: str = "heuristic",
+    consolidate_blackboard: bool = False,
     disprove_model: ModelSpec | str | None = None,
     max_disprove: int = 24,
     max_tokens: int = 1024,
@@ -228,10 +467,16 @@ async def run_map(
     json_schema: dict[str, Any] | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Fan out over (items x personas) or N replicated agents, with optional multi-wave capped blackboard and Stage-2 disprover."""
+    """Fan out over (items x personas) or N replicated agents, with optional multi-wave scoped/for-you blackboard and Stage-2 disprover."""
     t0 = time.monotonic()
     total_waves = max(1, int(waves))
-    eff_bb_limit = int(blackboard_limit) if blackboard_limit > 0 else (8 if total_waves > 1 else 0)
+    bb_mode = _normalize_blackboard_mode(blackboard_mode)
+    fb_mode = _normalize_for_you_fallback(for_you_fallback)
+    eff_bb_limit = (
+        int(blackboard_limit)
+        if blackboard_limit > 0
+        else (8 if (total_waves > 1 or bb_mode == "for-you" or consolidate_blackboard) else 0)
+    )
     engine.register_run(
         "map",
         {
@@ -240,6 +485,9 @@ async def run_map(
             "all_models_per_item": all_models_per_item,
             "waves": total_waves,
             "blackboard_limit": eff_bb_limit,
+            "blackboard_mode": bb_mode,
+            "for_you_model": for_you_model,
+            "consolidate_blackboard": consolidate_blackboard,
         },
     )
 
@@ -264,8 +512,9 @@ async def run_map(
         )
         effective_system = (effective_system + schema_note).strip()
 
-    def _build_wave_tasks(wave_idx: int, bb_by_item: dict[str, list[dict[str, Any]]]) -> list[AgentTask]:
+    def _build_base_wave_tasks(wave_idx: int) -> tuple[list[AgentTask], list[dict[str, Any]]]:
         w_tasks: list[AgentTask] = []
+        rec_metas: list[dict[str, Any]] = []
         w_suffix = f":w{wave_idx}" if wave_idx > 0 else ""
         phase_name = "map" if wave_idx == 0 else f"map_w{wave_idx}"
         if all_models_per_item:
@@ -285,13 +534,10 @@ async def run_map(
                         parts.append(f"=== ITEM ({it_id}) ===\n{it['content']}")
                     if per and per.get("content"):
                         parts.append(f"=== PERSONA ({per_id}) ===\n{per['content']}")
-                    if wave_idx > 0 and eff_bb_limit > 0:
-                        bb_block = format_blackboard_block(bb_by_item.get(it_id, []), limit=eff_bb_limit)
-                        if bb_block:
-                            parts.append(bb_block)
+                    ikey = f"map:{spec.canonical}:{it_id}:{per_id}{w_suffix}"
                     w_tasks.append(
                         AgentTask(
-                            item_key=f"map:{spec.canonical}:{it_id}:{per_id}{w_suffix}",
+                            item_key=ikey,
                             agent_id=agent_id,
                             item_id=it_id,
                             spec=spec,
@@ -307,8 +553,19 @@ async def run_map(
                             metadata={"persona_id": per_id if per else None, "wave": wave_idx},
                         )
                     )
+                    ctx_txt = f"item={it_id} model={spec.canonical}\n{str(it.get('content') or '')[:450]}\n{str(per.get('content') or '')[:250] if per else ''}\n{prompt[:150]}"
+                    rec_metas.append(
+                        {
+                            "recipient_id": ikey,
+                            "agent_id": agent_id,
+                            "item_id": it_id,
+                            "scope": f"item:{it_id}" if items else (f"persona:{per_id}" if per else "global"),
+                            "context": ctx_txt.strip(),
+                            "mention_aliases": [agent_id, it_id, *([per_id] if per else [])],
+                        }
+                    )
         else:
-            units: list[tuple[str, str, str, dict[str, Any]]] = []
+            units: list[tuple[str, str, str, dict[str, Any], str, str]] = []
             if norm_personas:
                 for it_idx, it in enumerate(norm_items):
                     it_id = str(it.get("id") or f"item_{it_idx}")
@@ -319,42 +576,32 @@ async def run_map(
                             parts.append(f"=== ITEM ({it_id}) ===\n{it['content']}")
                         if per.get("content"):
                             parts.append(f"=== PERSONA ({per_id}) ===\n{per['content']}")
-                        if wave_idx > 0 and eff_bb_limit > 0:
-                            bb_block = format_blackboard_block(bb_by_item.get(it_id, []), limit=eff_bb_limit)
-                            if bb_block:
-                                parts.append(bb_block)
-                        units.append((it_id, per_id, "\n\n".join(p for p in parts if p), {"persona_id": per_id, "wave": wave_idx}))
+                        ctx_txt = f"item={it_id} persona={per_id}\n{str(it.get('content') or '')[:450]}\n{str(per.get('content') or '')[:250]}\n{prompt[:150]}"
+                        units.append((it_id, per_id, "\n\n".join(p for p in parts if p), {"persona_id": per_id, "wave": wave_idx}, f"item:{it_id}" if items else f"persona:{per_id}", ctx_txt))
             elif items:
                 reps = max(1, agents)
                 for it_idx, it in enumerate(norm_items):
                     it_id = str(it.get("id") or f"item_{it_idx}")
                     parts = [prompt, f"=== ITEM ({it_id}) ===\n{it.get('content', '')}"]
-                    if wave_idx > 0 and eff_bb_limit > 0:
-                        bb_block = format_blackboard_block(bb_by_item.get(it_id, []), limit=eff_bb_limit)
-                        if bb_block:
-                            parts.append(bb_block)
                     body = "\n\n".join(p for p in parts if p).strip()
+                    ctx_txt = f"item={it_id}\n{str(it.get('content') or '')[:500]}\n{prompt[:150]}"
                     for r_idx in range(reps):
-                        units.append((it_id, f"a{r_idx}", body, {"replica": r_idx, "wave": wave_idx}))
+                        units.append((it_id, f"a{r_idx}", body, {"replica": r_idx, "wave": wave_idx}, f"item:{it_id}", ctx_txt))
             else:
                 reps = max(1, agents)
-                bb_block = (
-                    format_blackboard_block(bb_by_item.get("shared", []), limit=eff_bb_limit)
-                    if (wave_idx > 0 and eff_bb_limit > 0)
-                    else ""
-                )
                 for r_idx in range(reps):
-                    parts = [f"{prompt}\n\n(Agent #{r_idx + 1} of {reps})".strip()]
-                    if bb_block:
-                        parts.append(bb_block)
-                    units.append(("shared", f"agent_{r_idx:03d}", "\n\n".join(parts), {"replica": r_idx, "wave": wave_idx}))
+                    ag_id = f"agent_{r_idx:03d}"
+                    body = f"{prompt}\n\n(Agent #{r_idx + 1} of {reps})".strip()
+                    ctx_txt = f"agent={ag_id}\n{prompt[:400]}"
+                    units.append(("shared", ag_id, body, {"replica": r_idx, "wave": wave_idx}, f"agent:{ag_id}", ctx_txt))
 
             allocated = allocate_weighted_models(models, len(units))
             temps = compute_temp_schedule(len(units), temp=temperature, temp_range=temp_range)
-            for idx, ((it_id, ag_id, uprompt, meta), spec) in enumerate(zip(units, allocated, strict=True)):
+            for idx, ((it_id, ag_id, uprompt, meta, r_scope, ctx_txt), spec) in enumerate(zip(units, allocated, strict=True)):
+                ikey = f"map:{idx:04d}:{spec.canonical}:{it_id}:{ag_id}{w_suffix}"
                 w_tasks.append(
                     AgentTask(
-                        item_key=f"map:{idx:04d}:{spec.canonical}:{it_id}:{ag_id}{w_suffix}",
+                        item_key=ikey,
                         agent_id=ag_id,
                         item_id=it_id,
                         spec=spec,
@@ -370,25 +617,86 @@ async def run_map(
                         metadata=meta,
                     )
                 )
-        return w_tasks
+                rec_metas.append(
+                    {
+                        "recipient_id": ikey,
+                        "agent_id": ag_id,
+                        "item_id": it_id,
+                        "scope": r_scope,
+                        "context": ctx_txt.strip(),
+                        "mention_aliases": [ag_id, it_id, *([str(meta.get("persona_id"))] if meta.get("persona_id") else [])],
+                    }
+                )
+        return w_tasks, rec_metas
 
     if dry_run:
         dry_tasks: list[AgentTask] = []
         for w in range(total_waves):
-            dry_tasks.extend(_build_wave_tasks(w, {}))
-        return engine.dry_run_estimate(dry_tasks)
+            wt, _ = _build_base_wave_tasks(w)
+            dry_tasks.extend(wt)
+        est = engine.dry_run_estimate(dry_tasks)
+        est["blackboard_mode"] = bb_mode
+        est["for_you_model"] = for_you_model if bb_mode == "for-you" else None
+        est["consolidate_blackboard"] = consolidate_blackboard
+        return est
 
     outcomes: list[TaskOutcome] = []
+    routing_outcomes: list[TaskOutcome] = []
     bb_entries: list[dict[str, Any]] = []
     if eff_bb_limit > 0 and engine.store is not None:
         bb_entries = engine.store.fetch_blackboard(engine.run_id, limit=eff_bb_limit * max(1, len(norm_items)))
     wave_history: list[dict[str, Any]] = []
+    total_unconsolidated = len(bb_entries)
+    total_candidates_considered = 0
+    total_routed = 0
+    total_recipients_routed = 0
+    last_scorer = "none"
 
     for wave_idx in range(total_waves):
-        bb_by_item: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for ent in bb_entries:
-            bb_by_item[str(ent.get("item_id") or "")].append(ent)
-        wave_tasks = _build_wave_tasks(wave_idx, bb_by_item)
+        wave_tasks, rec_metas = _build_base_wave_tasks(wave_idx)
+        if wave_idx > 0 and eff_bb_limit > 0 and bb_entries:
+            if bb_mode == "for-you":
+                inboxes, r_tel = await resolve_for_you_routing(
+                    engine,
+                    rec_metas,
+                    bb_entries,
+                    limit=eff_bb_limit,
+                    for_you_model=for_you_model,
+                    for_you_fallback=fb_mode,
+                    step_tag=f"map-w{wave_idx}",
+                )
+                routing_outcomes.extend(r_tel.get("outcomes") or [])
+                total_candidates_considered += int(r_tel.get("candidates_total", 0))
+                total_routed += int(r_tel.get("delivered_total", 0))
+                total_recipients_routed += len(rec_metas)
+                last_scorer = str(r_tel.get("scorer") or last_scorer)
+                for task, rmeta in zip(wave_tasks, rec_metas, strict=True):
+                    inbox = inboxes.get(rmeta["recipient_id"], [])
+                    if inbox:
+                        bb_block = format_blackboard_block(
+                            inbox,
+                            limit=eff_bb_limit,
+                            header="=== SHARED BLACKBOARD (FOR YOU INBOX — RELEVANT & @MENTIONS) ===",
+                        )
+                        if bb_block:
+                            task.user_prompt = f"{task.user_prompt}\n\n{bb_block}" if task.user_prompt else bb_block
+            else:
+                bb_by_item: dict[str, list[dict[str, Any]]] = defaultdict(list)
+                global_bb: list[dict[str, Any]] = []
+                for ent in bb_entries:
+                    iid = str(ent.get("item_id") or "")
+                    if not iid and str(ent.get("scope") or "") == "global":
+                        global_bb.append(ent)
+                    else:
+                        bb_by_item[iid].append(ent)
+                for task in wave_tasks:
+                    scoped_list = [*bb_by_item.get(task.item_id, []), *global_bb]
+                    bb_block = format_blackboard_block(scoped_list, limit=eff_bb_limit)
+                    if bb_block:
+                        task.user_prompt = f"{task.user_prompt}\n\n{bb_block}" if task.user_prompt else bb_block
+                    total_routed += min(eff_bb_limit, len(scoped_list))
+                    total_recipients_routed += 1
+
         # Keep stable session_scope="map" across waves so system_prompt + shared_context stay hot in KV cache!
         wave_outs = await engine.run_batch(wave_tasks, session_scope="map")
         outcomes.extend(wave_outs)
@@ -405,17 +713,17 @@ async def run_map(
                 for o in wave_outs
                 if o.status == "ok" and o.parse_ok and o.parsed is not None
             ]
-            novel_entries, novel_cnt, dup_cnt = dedupe_blackboard_entries(
+            bb_entries, novel_cnt, dup_cnt, raw_cnt = _advance_blackboard(
                 bb_entries,
                 wave_recs,
                 wave=wave_idx,
                 limit=eff_bb_limit,
                 per_item=True,
+                consolidate=consolidate_blackboard,
+                store=engine.store,
+                run_id=engine.run_id,
             )
-            if novel_entries:
-                bb_entries.extend(novel_entries)
-                if engine.store is not None:
-                    engine.store.append_blackboard(engine.run_id, novel_entries)
+            total_unconsolidated += raw_cnt
             total_extracted = novel_cnt + dup_cnt
             wave_history.append(
                 {
@@ -446,7 +754,7 @@ async def run_map(
 
     # Optional Stage-2 Cross-Family Disprover on clustered findings
     disprover_report: dict[str, Any] | None = None
-    all_outcomes: list[TaskOutcome] = list(outcomes)
+    all_outcomes: list[TaskOutcome] = [*outcomes, *routing_outcomes]
     if disprove_model:
         d_spec = (
             disprove_model
@@ -569,8 +877,21 @@ async def run_map(
     if disprover_report is not None:
         result["disprover_report"] = disprover_report
     if eff_bb_limit > 0:
+        drop_rate = (
+            round(max(0, total_candidates_considered - total_routed) / total_candidates_considered, 4)
+            if (bb_mode == "for-you" and total_candidates_considered > 0)
+            else 0.0
+        )
+        avg_inbox = round(total_routed / total_recipients_routed, 4) if total_recipients_routed > 0 else 0.0
         result["blackboard"] = {
             "limit": eff_bb_limit,
+            "blackboard_mode": bb_mode,
+            "for_you_model": for_you_model if bb_mode == "for-you" else None,
+            "for_you_scorer": last_scorer if bb_mode == "for-you" else "broadcast",
+            "for_you_drop_rate": drop_rate,
+            "avg_inbox_items": avg_inbox,
+            "consolidated_before": total_unconsolidated,
+            "consolidated_after": len(bb_entries),
             "waves_completed": len(wave_history),
             "entries": bb_entries,
             "wave_history": wave_history,
@@ -1356,6 +1677,11 @@ async def run_evolve(
     baseline_check: bool = True,
     baseline_model: ModelSpec | None = None,
     wind_down_cue: bool = True,
+    blackboard_limit: int = 0,
+    blackboard_mode: str = "broadcast",
+    for_you_model: str = "jev",
+    for_you_fallback: str = "heuristic",
+    consolidate_blackboard: bool = False,
     eval_cmd: str | None = None,
     judge_model: ModelSpec | None = None,
     rubric: str = "",
@@ -1364,13 +1690,20 @@ async def run_evolve(
     max_tokens: int = 1000,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Run R rounds of evolutionary hill-climbing with optional isolated islands, plateau flush-and-fork, wind-down cue, and 1x baseline check."""
+    """Run R rounds of evolutionary hill-climbing with optional isolated islands, scoped/for-you blackboard, plateau flush-and-fork, wind-down cue, and 1x baseline check."""
     t0 = time.monotonic()
     sys_one_gens = [m.canonical for m in models if m.is_system_one]
     if sys_one_gens:
         raise ValueError(
             f"evolve requires generative text/code models; System One classifier(s) {sys_one_gens} only support `map` classification"
         )
+    bb_mode = _normalize_blackboard_mode(blackboard_mode)
+    fb_mode = _normalize_for_you_fallback(for_you_fallback)
+    eff_bb_limit = (
+        int(blackboard_limit)
+        if blackboard_limit > 0
+        else (6 if (bb_mode == "for-you" or consolidate_blackboard) else 0)
+    )
     num_islands = max(1, min(int(islands), max(1, pop_size)))
     mig_interval = max(0, int(migrate_every))
     plat_rounds = max(0, int(plateau_rounds))
@@ -1388,6 +1721,10 @@ async def run_evolve(
             "plateau_rounds": plat_rounds,
             "plateau_eps": plat_eps,
             "baseline_check": baseline_check,
+            "blackboard_limit": eff_bb_limit,
+            "blackboard_mode": bb_mode,
+            "for_you_model": for_you_model,
+            "consolidate_blackboard": consolidate_blackboard,
         },
     )
     if not eval_cmd and not judge_model:
@@ -1442,7 +1779,11 @@ async def run_evolve(
                             expect_json=True,
                         )
                     )
-        return engine.dry_run_estimate(mock_tasks)
+        est = engine.dry_run_estimate(mock_tasks)
+        est["blackboard_mode"] = bb_mode
+        est["for_you_model"] = for_you_model if bb_mode == "for-you" else None
+        est["consolidate_blackboard"] = consolidate_blackboard
+        return est
 
     elites: list[dict[str, Any]] = []
     island_elites: dict[int, list[dict[str, Any]]] = {k: [] for k in range(num_islands)}
@@ -1455,12 +1796,22 @@ async def run_evolve(
     baseline_cost_usd = 0.0
     per_island_k = max(1, (top_k + num_islands - 1) // num_islands) if num_islands > 1 else max(1, top_k)
 
+    bb_entries: list[dict[str, Any]] = []
+    if eff_bb_limit > 0 and engine.store is not None:
+        bb_entries = engine.store.fetch_blackboard(engine.run_id, limit=eff_bb_limit * max(1, num_islands))
+    total_unconsolidated = len(bb_entries)
+    total_candidates_considered = 0
+    total_routed = 0
+    total_recipients_routed = 0
+    last_scorer = "none"
+
     for r in range(rounds):
         migration_occurred = False
         migrations_log: list[dict[str, Any]] = []
         if num_islands > 1 and mig_interval > 0 and r > 0 and (r % mig_interval == 0):
             # Ring migration: copy top-1 elite from island (k-1) % K into island k
             migrants = {k: island_elites[k][0] for k in range(num_islands) if island_elites[k]}
+            mig_bb_recs: list[dict[str, Any]] = []
             for k in range(num_islands):
                 src_k = (k - 1) % num_islands
                 mig = migrants.get(src_k)
@@ -1473,6 +1824,38 @@ async def run_evolve(
                     migrations_log.append(
                         {"from_island": src_k, "to_island": k, "score": mig["score"], "model": mig["model"]}
                     )
+                    if eff_bb_limit > 0:
+                        mig_bb_recs.append(
+                            {
+                                "item_id": f"island_{k}",
+                                "agent_id": str(mig.get("agent_id") or f"island_{src_k}"),
+                                "model": str(mig.get("model") or ""),
+                                "model_family": str(mig.get("model_family") or ""),
+                                "scope": f"island:{k}",
+                                "explicitness": "verified" if eval_cmd else "traced",
+                                "sources": [str(mig.get("agent_id") or f"island_{src_k}")],
+                                "parsed": {
+                                    "insight": (
+                                        f"@island_{k} Migrated elite from island_{src_k} (score={mig['score']:.2f}): "
+                                        f"{str(mig.get('feedback') or mig.get('output', ''))[:120]}"
+                                    ),
+                                    "scope": f"island:{k}",
+                                    "mentions": [f"@island_{k}"],
+                                },
+                            }
+                        )
+            if eff_bb_limit > 0 and mig_bb_recs:
+                bb_entries, _, _, mig_raw = _advance_blackboard(
+                    bb_entries,
+                    mig_bb_recs,
+                    wave=r,
+                    limit=eff_bb_limit,
+                    per_item=False,
+                    consolidate=consolidate_blackboard,
+                    store=engine.store,
+                    run_id=engine.run_id,
+                )
+                total_unconsolidated += mig_raw
 
         cue = (
             build_wind_down_cue(
@@ -1524,6 +1907,9 @@ async def run_evolve(
         fork_slots = max(1, (pop_size + 1) // 2) if plateau_flush_triggered else 0
         fork_alloc = allocate_weighted_models(fork_specs, fork_slots) if (plateau_flush_triggered and fork_specs) else []
 
+        pending_specs: list[tuple[int, int, ModelSpec, str, str, str, float, bool, dict[str, Any]]] = []
+        evo_recipients: list[dict[str, Any]] = []
+
         for idx, (isl_id, base_spec) in enumerate(island_assignments):
             ag_id = f"r{r}_cand_{idx:03d}"
             is_fork_slot = plateau_flush_triggered and idx < fork_slots and idx < len(fork_alloc)
@@ -1532,6 +1918,7 @@ async def run_evolve(
             task_shared = shared_context
             is_inline_base = (r == 0 and idx == 0 and baseline_check and baseline_model is None)
             t_val = 0.2 if is_inline_base else temps[idx]
+            parent_fb = ""
 
             if r == 0 or not local_elites:
                 up = (
@@ -1549,6 +1936,7 @@ async def run_evolve(
                 )
             else:
                 parent = local_elites[idx % len(local_elites)]
+                parent_fb = str(parent.get("feedback") or "")
                 parent_by_agent[ag_id] = parent["output"]
                 other = local_elites[(idx + 1) % len(local_elites)] if len(local_elites) > 1 else None
                 crossover = (
@@ -1575,6 +1963,57 @@ async def run_evolve(
                         "Mutate and improve the parent to fix every weakness and raise the score."
                     )
 
+            meta = {
+                "island_id": isl_id,
+                "is_baseline": is_inline_base,
+                "plateau_fork": plateau_flush_triggered,
+            }
+            pending_specs.append((idx, isl_id, spec, ag_id, task_shared, up, t_val, is_inline_base, meta))
+            evo_recipients.append(
+                {
+                    "recipient_id": ag_id,
+                    "agent_id": ag_id,
+                    "item_id": f"island_{isl_id}" if num_islands > 1 else f"cand_{idx:03d}",
+                    "scope": f"island:{isl_id}" if num_islands > 1 else "global",
+                    "island_id": f"island_{isl_id}",
+                    "context": f"island={isl_id} model={spec.canonical} prompt={prompt[:200]} feedback={parent_fb[:250]}",
+                    "mention_aliases": [ag_id, f"cand_{idx:03d}", f"island_{isl_id}", f"island:{isl_id}", spec.family],
+                }
+            )
+
+        inboxes_by_rec: dict[str, list[dict[str, Any]]] = {}
+        if r > 0 and eff_bb_limit > 0 and bb_entries:
+            if bb_mode == "for-you":
+                inboxes_by_rec, r_tel = await resolve_for_you_routing(
+                    engine,
+                    evo_recipients,
+                    bb_entries,
+                    limit=eff_bb_limit,
+                    for_you_model=for_you_model,
+                    for_you_fallback=fb_mode,
+                    step_tag=f"evo-r{r}",
+                )
+                all_outcomes.extend(r_tel.get("outcomes") or [])
+                total_candidates_considered += int(r_tel.get("candidates_total", 0))
+                total_routed += int(r_tel.get("delivered_total", 0))
+                total_recipients_routed += len(evo_recipients)
+                last_scorer = str(r_tel.get("scorer") or last_scorer)
+            else:
+                for rec in evo_recipients:
+                    inboxes_by_rec[rec["recipient_id"]] = bb_entries
+                    total_routed += min(eff_bb_limit, len(bb_entries))
+                    total_recipients_routed += 1
+
+        for idx, _isl_id, spec, ag_id, task_shared, up, t_val, _is_inline_base, meta in pending_specs:
+            if r > 0 and eff_bb_limit > 0 and inboxes_by_rec.get(ag_id):
+                hdr = (
+                    "=== SHARED BLACKBOARD (FOR YOU INBOX — RELEVANT & @MENTIONS) ==="
+                    if bb_mode == "for-you"
+                    else "=== SHARED BLACKBOARD — ALREADY FOUND (DO NOT REPEAT; FIND NEW ISSUES ONLY) ==="
+                )
+                bb_block = format_blackboard_block(inboxes_by_rec[ag_id], limit=eff_bb_limit, header=hdr)
+                if bb_block:
+                    up = f"{up}\n\n{bb_block}"
             if cue:
                 up = f"{up}\n\n{cue}"
 
@@ -1591,11 +2030,7 @@ async def run_evolve(
                     round_or_tick=r,
                     max_tokens=max_tokens,
                     temperature=t_val,
-                    metadata={
-                        "island_id": isl_id,
-                        "is_baseline": is_inline_base,
-                        "plateau_fork": plateau_flush_triggered,
-                    },
+                    metadata=meta,
                 )
             )
 
@@ -1678,6 +2113,38 @@ async def run_evolve(
                 if entry["island_id"] >= 0:
                     scored_round.append(entry)
 
+        if eff_bb_limit > 0 and scored_round:
+            evo_bb_recs: list[dict[str, Any]] = []
+            for entry in scored_round:
+                isl_scope = f"island:{entry['island_id']}" if num_islands > 1 else "global"
+                lesson = entry["feedback"].strip() or entry["output"].strip()[:140]
+                evo_bb_recs.append(
+                    {
+                        "item_id": f"island_{entry['island_id']}" if num_islands > 1 else f"r{r}",
+                        "agent_id": entry["agent_id"],
+                        "model": entry["model"],
+                        "model_family": entry["model_family"],
+                        "scope": isl_scope,
+                        "explicitness": "verified" if eval_cmd else "inferred",
+                        "sources": [entry["agent_id"]],
+                        "parsed": {
+                            "insight": f"[{entry['model_family']} score={entry['score']:.2f}] {lesson}",
+                            "scope": isl_scope,
+                        },
+                    }
+                )
+            bb_entries, _, _, raw_cnt = _advance_blackboard(
+                bb_entries,
+                evo_bb_recs,
+                wave=r,
+                limit=eff_bb_limit,
+                per_item=False,
+                consolidate=consolidate_blackboard,
+                store=engine.store,
+                run_id=engine.run_id,
+            )
+            total_unconsolidated += raw_cnt
+
         # Update per-island elites and global elites
         if num_islands > 1:
             for k in range(num_islands):
@@ -1758,6 +2225,24 @@ async def run_evolve(
         result["baseline_comparison"] = baseline_comparison
     if num_islands > 1:
         result["island_elites"] = {f"island_{k}": v for k, v in island_elites.items()}
+    if eff_bb_limit > 0:
+        drop_rate = (
+            round(max(0, total_candidates_considered - total_routed) / total_candidates_considered, 4)
+            if (bb_mode == "for-you" and total_candidates_considered > 0)
+            else 0.0
+        )
+        avg_inbox = round(total_routed / total_recipients_routed, 4) if total_recipients_routed > 0 else 0.0
+        result["blackboard"] = {
+            "limit": eff_bb_limit,
+            "blackboard_mode": bb_mode,
+            "for_you_model": for_you_model if bb_mode == "for-you" else None,
+            "for_you_scorer": last_scorer if bb_mode == "for-you" else "broadcast",
+            "for_you_drop_rate": drop_rate,
+            "avg_inbox_items": avg_inbox,
+            "consolidated_before": total_unconsolidated,
+            "consolidated_after": len(bb_entries),
+            "entries": bb_entries,
+        }
     engine.update_summary(summary)
     return result
 
@@ -1813,18 +2298,28 @@ async def run_sim(
     system_prompt: str = "",
     sim_config: dict[str, Any] | None = None,
     blackboard_limit: int = 0,
+    blackboard_mode: str = "broadcast",
+    for_you_model: str = "jev",
+    for_you_fallback: str = "heuristic",
+    consolidate_blackboard: bool = False,
     wind_down_cue: bool = True,
     temperature: float = 0.4,
     max_tokens: int = 400,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Run N stateful agents across T ticks with public world state, private memory, optional capped blackboard, append-only wind-down cue, and deterministic resolver."""
+    """Run N stateful agents across T ticks with public world state, private memory, scoped/for-you blackboard, append-only wind-down cue, and deterministic resolver."""
     t0 = time.monotonic()
     hooks = load_resolver_hook(resolver) if isinstance(resolver, str) else resolver
     cfg = dict(sim_config or {})
     cfg.setdefault("ticks", ticks)
     cfg.setdefault("agents", agents)
-    eff_bb_limit = max(0, int(blackboard_limit))
+    bb_mode = _normalize_blackboard_mode(blackboard_mode)
+    fb_mode = _normalize_for_you_fallback(for_you_fallback)
+    eff_bb_limit = (
+        int(blackboard_limit)
+        if blackboard_limit > 0
+        else (6 if (bb_mode == "for-you" or consolidate_blackboard) else 0)
+    )
 
     engine.register_run(
         "sim",
@@ -1833,6 +2328,9 @@ async def run_sim(
             "agents": agents,
             "ticks": ticks,
             "blackboard_limit": eff_bb_limit,
+            "blackboard_mode": bb_mode,
+            "for_you_model": for_you_model,
+            "consolidate_blackboard": consolidate_blackboard,
             "wind_down_cue": wind_down_cue,
         },
     )
@@ -1870,15 +2368,9 @@ async def run_sim(
     view_fn = hooks.get("build_agent_view")
     resolve_fn = hooks["resolve_tick"]
 
-    def _build_tick_tasks(
-        cur_world: dict[str, Any],
-        tick: int,
-        bb_entries: list[dict[str, Any]] | None = None,
-        cue: str = "",
-    ) -> list[AgentTask]:
-        tick_tasks: list[AgentTask] = []
+    def _build_base_tick_views(cur_world: dict[str, Any], tick: int) -> list[tuple[dict[str, Any], str, str]]:
         default_public = f"=== PUBLIC WORLD STATE (TICK {tick}) ===\n{json.dumps(cur_world.get('public', cur_world), default=str)}"
-        bb_block = format_blackboard_block(bb_entries or [], limit=eff_bb_limit) if eff_bb_limit > 0 else ""
+        views: list[tuple[dict[str, Any], str, str]] = []
         for ag in agent_roster:
             ag_clean = {k: v for k, v in ag.items() if k != "spec"}
             if callable(view_fn):
@@ -1894,7 +2386,35 @@ async def run_sim(
                 priv_mem = (cur_world.get("private") or {}).get(ag["agent_id"], [])
                 shared_pub = default_public
                 priv = f"=== YOUR AGENT ({ag['agent_id']} | {ag['model_family']}) ===\nPrivate memory: {json.dumps(priv_mem, default=str)}\nReturn your JSON action."
+            views.append((ag, shared_pub, priv))
+        return views
 
+    def _assemble_tick_tasks(
+        views: list[tuple[dict[str, Any], str, str]],
+        tick: int,
+        inboxes: dict[str, list[dict[str, Any]]] | None = None,
+        broadcast_entries: list[dict[str, Any]] | None = None,
+        cue: str = "",
+    ) -> list[AgentTask]:
+        tick_tasks: list[AgentTask] = []
+        broadcast_block = (
+            format_blackboard_block(broadcast_entries or [], limit=eff_bb_limit)
+            if (eff_bb_limit > 0 and bb_mode == "broadcast")
+            else ""
+        )
+        for ag, shared_pub, priv in views:
+            bb_block = broadcast_block
+            if eff_bb_limit > 0 and bb_mode == "for-you" and inboxes is not None:
+                ag_inbox = inboxes.get(ag["agent_id"], [])
+                bb_block = (
+                    format_blackboard_block(
+                        ag_inbox,
+                        limit=eff_bb_limit,
+                        header="=== SHARED BLACKBOARD (FOR YOU INBOX — RELEVANT & @MENTIONS) ===",
+                    )
+                    if ag_inbox
+                    else ""
+                )
             # Append capped blackboard & wind-down cue STRICTLY to variable suffix `priv` (never `shared_pub` or `resolved_sys`)!
             if bb_block:
                 priv = f"{priv}\n\n{bb_block}"
@@ -1921,13 +2441,16 @@ async def run_sim(
         return tick_tasks
 
     if dry_run:
-        sample_tasks = _build_tick_tasks(world, 0)
+        sample_tasks = _assemble_tick_tasks(_build_base_tick_views(world, 0), 0)
         est_one = engine.dry_run_estimate(sample_tasks)
         return {
             "dry_run": True,
             "mode": "sim",
             "ticks": ticks,
             "agents": agents,
+            "blackboard_mode": bb_mode,
+            "for_you_model": for_you_model if bb_mode == "for-you" else None,
+            "consolidate_blackboard": consolidate_blackboard,
             "single_tick_estimate": est_one,
             "est_total_calls": est_one["total_calls"] * ticks,
             "est_total_cost_usd": round(est_one["est_cost_usd"] * ticks, 6),
@@ -1939,6 +2462,11 @@ async def run_sim(
     bb_entries: list[dict[str, Any]] = []
     if eff_bb_limit > 0 and engine.store is not None:
         bb_entries = engine.store.fetch_blackboard(engine.run_id, limit=eff_bb_limit)
+    total_unconsolidated = len(bb_entries)
+    total_candidates_considered = 0
+    total_routed = 0
+    total_recipients_routed = 0
+    last_scorer = "none"
 
     for tick in range(ticks):
         cue = (
@@ -1952,7 +2480,46 @@ async def run_sim(
             if wind_down_cue
             else ""
         )
-        tick_tasks = _build_tick_tasks(world, tick, bb_entries=bb_entries, cue=cue)
+        views = _build_base_tick_views(world, tick)
+        inboxes: dict[str, list[dict[str, Any]]] | None = None
+        if eff_bb_limit > 0 and bb_entries:
+            if bb_mode == "for-you":
+                sim_recipients = [
+                    {
+                        "recipient_id": ag["agent_id"],
+                        "agent_id": ag["agent_id"],
+                        "item_id": ag["agent_id"],
+                        "scope": f"agent:{ag['agent_id']}",
+                        "context": f"agent={ag['agent_id']} faction={ag['model_family']}\n{priv[:600]}",
+                        "mention_aliases": [ag["agent_id"], f"faction:{ag['model_family']}", ag["model_family"]],
+                    }
+                    for ag, _, priv in views
+                ]
+                inboxes, r_tel = await resolve_for_you_routing(
+                    engine,
+                    sim_recipients,
+                    bb_entries,
+                    limit=eff_bb_limit,
+                    for_you_model=for_you_model,
+                    for_you_fallback=fb_mode,
+                    step_tag=f"sim-t{tick:02d}",
+                )
+                all_outcomes.extend(r_tel.get("outcomes") or [])
+                total_candidates_considered += int(r_tel.get("candidates_total", 0))
+                total_routed += int(r_tel.get("delivered_total", 0))
+                total_recipients_routed += len(sim_recipients)
+                last_scorer = str(r_tel.get("scorer") or last_scorer)
+            else:
+                total_routed += min(eff_bb_limit, len(bb_entries)) * len(views)
+                total_recipients_routed += len(views)
+
+        tick_tasks = _assemble_tick_tasks(
+            views,
+            tick,
+            inboxes=inboxes,
+            broadcast_entries=bb_entries,
+            cue=cue,
+        )
         # Reuse a stable session_scope across ticks so identical system_prompt + rules stay hot in KV cache!
         tick_outcomes = await engine.run_batch(tick_tasks, session_scope="sim-world")
         all_outcomes.extend(tick_outcomes)
@@ -1982,17 +2549,17 @@ async def run_sim(
                 )
 
         if eff_bb_limit > 0 and bb_recs:
-            novel_bb, _, _ = dedupe_blackboard_entries(
+            bb_entries, _, _, raw_cnt = _advance_blackboard(
                 bb_entries,
                 bb_recs,
                 wave=tick,
                 limit=eff_bb_limit,
                 per_item=False,
+                consolidate=consolidate_blackboard,
+                store=engine.store,
+                run_id=engine.run_id,
             )
-            if novel_bb:
-                bb_entries.extend(novel_bb)
-                if engine.store is not None:
-                    engine.store.append_blackboard(engine.run_id, novel_bb)
+            total_unconsolidated += raw_cnt
 
         world, tick_summary = resolve_fn(world, actions, tick)
         replay_ticks.append(
@@ -2021,6 +2588,22 @@ async def run_sim(
         "shard_telemetry": engine.shard_telemetry,
     }
     if eff_bb_limit > 0:
-        result["blackboard"] = {"limit": eff_bb_limit, "entries": bb_entries}
+        drop_rate = (
+            round(max(0, total_candidates_considered - total_routed) / total_candidates_considered, 4)
+            if (bb_mode == "for-you" and total_candidates_considered > 0)
+            else 0.0
+        )
+        avg_inbox = round(total_routed / total_recipients_routed, 4) if total_recipients_routed > 0 else 0.0
+        result["blackboard"] = {
+            "limit": eff_bb_limit,
+            "blackboard_mode": bb_mode,
+            "for_you_model": for_you_model if bb_mode == "for-you" else None,
+            "for_you_scorer": last_scorer if bb_mode == "for-you" else "broadcast",
+            "for_you_drop_rate": drop_rate,
+            "avg_inbox_items": avg_inbox,
+            "consolidated_before": total_unconsolidated,
+            "consolidated_after": len(bb_entries),
+            "entries": bb_entries,
+        }
     engine.update_summary(summary)
     return result

@@ -61,6 +61,11 @@ CREATE TABLE IF NOT EXISTS blackboard (
     item_id TEXT NOT NULL DEFAULT '',
     location TEXT NOT NULL DEFAULT '',
     summary TEXT NOT NULL,
+    text TEXT NOT NULL DEFAULT '',
+    scope TEXT NOT NULL DEFAULT 'global',
+    explicitness TEXT NOT NULL DEFAULT 'inferred',
+    sources_json TEXT NOT NULL DEFAULT '[]',
+    mentions_json TEXT NOT NULL DEFAULT '[]',
     source_model TEXT NOT NULL DEFAULT '',
     source_family TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL
@@ -86,6 +91,17 @@ class TraceStore:
         cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(traces)").fetchall()}
         if "finish_reason" not in cols:
             self._conn.execute("ALTER TABLE traces ADD COLUMN finish_reason TEXT NOT NULL DEFAULT ''")
+        # Backward-compatible migration for structured blackboard columns
+        bb_cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(blackboard)").fetchall()}
+        for col_name, col_def in (
+            ("text", "TEXT NOT NULL DEFAULT ''"),
+            ("scope", "TEXT NOT NULL DEFAULT 'global'"),
+            ("explicitness", "TEXT NOT NULL DEFAULT 'inferred'"),
+            ("sources_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("mentions_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ):
+            if col_name not in bb_cols:
+                self._conn.execute(f"ALTER TABLE blackboard ADD COLUMN {col_name} {col_def}")
         self._conn.commit()
 
     def close(self) -> None:
@@ -209,21 +225,22 @@ class TraceStore:
             rows = self._conn.execute("SELECT * FROM traces ORDER BY id ASC").fetchall()
         return [dict(r) for r in rows]
 
-    def append_blackboard(self, run_id: str, entries: list[dict[str, Any]]) -> int:
-        """Persist novel deduplicated blackboard entries into SQLite WAL."""
-        if not entries:
-            return 0
+    def _insert_blackboard_rows(self, run_id: str, entries: list[dict[str, Any]]) -> int:
         now = time.time()
         inserted = 0
         for ent in entries:
-            summary = str(ent.get("summary") or "").strip()
+            text_val = str(ent.get("text") or ent.get("summary") or "").strip()
+            summary = str(ent.get("summary") or text_val).strip()
             if not summary:
                 continue
+            sources = ent.get("sources") or []
+            mentions = ent.get("mentions") or []
             self._conn.execute(
                 """
                 INSERT INTO blackboard (
-                    run_id, wave, item_id, location, summary, source_model, source_family, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    run_id, wave, item_id, location, summary, text, scope,
+                    explicitness, sources_json, mentions_json, source_model, source_family, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -231,14 +248,48 @@ class TraceStore:
                     str(ent.get("item_id", "")),
                     str(ent.get("location", "")),
                     summary[:240],
+                    text_val,
+                    str(ent.get("scope") or "global"),
+                    str(ent.get("explicitness") or "inferred"),
+                    json.dumps(list(sources), default=str),
+                    json.dumps(list(mentions), default=str),
                     str(ent.get("source_model", "")),
                     str(ent.get("source_family", "")),
-                    float(ent.get("created_at", now)),
+                    float(ent.get("created_at") or now),
                 ),
             )
             inserted += 1
+        return inserted
+
+    def append_blackboard(self, run_id: str, entries: list[dict[str, Any]]) -> int:
+        """Persist novel deduplicated blackboard entries into SQLite WAL."""
+        if not entries:
+            return 0
+        inserted = self._insert_blackboard_rows(run_id, entries)
         self._conn.commit()
         return inserted
+
+    def replace_blackboard(self, run_id: str, entries: list[dict[str, Any]]) -> int:
+        """Atomically replace persisted blackboard rows for a run after consolidation."""
+        self._conn.execute("DELETE FROM blackboard WHERE run_id = ?", (run_id,))
+        inserted = self._insert_blackboard_rows(run_id, entries) if entries else 0
+        self._conn.commit()
+        return inserted
+
+    @staticmethod
+    def _hydrate_blackboard_row(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["text"] = str(d.get("text") or d.get("summary") or "")
+        d["scope"] = str(d.get("scope") or "global")
+        d["explicitness"] = str(d.get("explicitness") or "inferred")
+        for src_col, dst_key in (("sources_json", "sources"), ("mentions_json", "mentions")):
+            raw_j = d.pop(src_col, "[]")
+            try:
+                parsed = json.loads(raw_j) if isinstance(raw_j, str) else raw_j
+                d[dst_key] = list(parsed) if isinstance(parsed, list) else []
+            except (json.JSONDecodeError, TypeError):
+                d[dst_key] = []
+        return d
 
     def fetch_blackboard(
         self,
@@ -259,7 +310,7 @@ class TraceStore:
                 "SELECT * FROM blackboard WHERE run_id = ? ORDER BY id ASC LIMIT ?",
                 (run_id, cap),
             ).fetchall()
-        return [dict(r) for r in rows]
+        return [self._hydrate_blackboard_row(r) for r in rows]
 
 
 def _percentile(values: list[float], pct: float) -> float:

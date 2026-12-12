@@ -19,6 +19,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 from fanout_engine import (  # noqa: E402
     AgentTask,
     AIMDLimiter,
+    BlackboardEntry,
     CallResult,
     ModelSpec,
     SpendGuard,
@@ -31,8 +32,10 @@ from fanout_engine import (  # noqa: E402
     build_wind_down_cue,
     check_quote_grounding,
     compute_judge_normalized_scores,
+    consolidate_blackboard_entries,
     dedupe_blackboard_entries,
     extract_json,
+    extract_mentions,
     format_audit_report,
     format_blackboard_block,
     html_to_clean_text,
@@ -41,6 +44,7 @@ from fanout_engine import (  # noqa: E402
     parse_model_spec,
     pick_cross_family_model,
     resolve_panel_preset,
+    route_for_you_inboxes,
     run_best_of_n,
     run_evolve,
     run_map,
@@ -2525,3 +2529,361 @@ def test_analysis_models_traces_edge_case_regressions(tmp_path: Path) -> None:
         assert len(store.fetch_traces(run_id="r1")) == 1
         assert store.fetch_traces(run_id="") == []
     assert audit_traces(db, run_id="")["total_calls"] == 0
+
+
+def test_scoped_blackboard_consolidation_explicitness_and_scope_isolation(tmp_path: Path) -> None:
+    """Invariant: same-scope overlaps merge (max explicitness + union sources), distinct scopes never overwrite."""
+    import sqlite3
+
+    # Emails must not be misparsed as @mentions, while @agent_id mentions are extracted cleanly
+    assert extract_mentions("Ping @agent_01 and @island_2; mail dev@example.com") == ["@agent_01", "@island_2"]
+
+    e_heur = BlackboardEntry(
+        text="JWT signature check missing in verify_token",
+        scope="module:auth",
+        explicitness="heuristic",
+        sources=["agent_00"],
+        location="verify_token",
+    )
+    e_ver = BlackboardEntry(
+        text="Verified missing JWT signature check in verify_token @agent_02",
+        scope="module:auth",
+        explicitness="verified",
+        sources=["agent_01", "auth.py"],
+        location="verify_token",
+    )
+    e_traced = BlackboardEntry(
+        text="Missing signature check in verify_token",
+        scope="module:auth",
+        explicitness="traced",
+        sources=["agent_03"],
+        location="verify_token",
+    )
+    # Contradictory/identical findings in DIFFERENT scopes MUST remain isolated!
+    e_other_scope = BlackboardEntry(
+        text="JWT signature check missing in verify_token",
+        scope="module:billing",
+        explicitness="inferred",
+        sources=["agent_04"],
+        location="verify_token",
+    )
+    e_global = BlackboardEntry(
+        text="JWT signature check missing in verify_token",
+        scope="global",
+        explicitness="inferred",
+        sources=["agent_05"],
+        location="verify_token",
+    )
+
+    consolidated = consolidate_blackboard_entries([e_heur, e_ver, e_traced, e_other_scope, e_global])
+    assert len(consolidated) == 3  # 3 module:auth merged into 1; module:billing + global untouched!
+    by_scope = {e["scope"]: e for e in consolidated}
+    assert set(by_scope.keys()) == {"module:auth", "module:billing", "global"}
+    auth_e = by_scope["module:auth"]
+    assert auth_e["explicitness"] == "verified"
+    assert "Verified missing JWT" in auth_e["text"]
+    assert set(auth_e["sources"]) == {"agent_00", "agent_01", "auth.py", "agent_03"}
+    assert auth_e["mentions"] == ["@agent_02"]
+    assert by_scope["module:billing"]["sources"] == ["agent_04"]
+    assert by_scope["global"]["sources"] == ["agent_05"]
+
+    # Backwards-compat TraceStore schema migration on legacy DB lacking structured blackboard columns
+    legacy_db = tmp_path / "legacy_bb.db"
+    conn = sqlite3.connect(str(legacy_db))
+    conn.executescript(
+        """
+        CREATE TABLE runs (run_id TEXT PRIMARY KEY, mode TEXT NOT NULL, created_at REAL NOT NULL, config_json TEXT NOT NULL, summary_json TEXT);
+        CREATE TABLE traces (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, item_key TEXT NOT NULL, phase TEXT NOT NULL, round_or_tick INTEGER NOT NULL DEFAULT 0, agent_id TEXT NOT NULL, item_id TEXT NOT NULL DEFAULT '', provider TEXT NOT NULL, model TEXT NOT NULL, model_family TEXT NOT NULL, routed_provider TEXT NOT NULL DEFAULT '', temperature REAL NOT NULL DEFAULT 0.2, prompt_tokens INTEGER NOT NULL DEFAULT 0, cached_tokens INTEGER NOT NULL DEFAULT 0, completion_tokens INTEGER NOT NULL DEFAULT 0, latency_ms REAL NOT NULL DEFAULT 0.0, cost_usd REAL NOT NULL DEFAULT 0.0, status TEXT NOT NULL, http_status INTEGER NOT NULL DEFAULT 0, retries INTEGER NOT NULL DEFAULT 0, parse_ok INTEGER NOT NULL DEFAULT 1, raw_output TEXT NOT NULL DEFAULT '', parsed_json TEXT, error TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, UNIQUE(run_id, item_key));
+        CREATE TABLE blackboard (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, wave INTEGER NOT NULL DEFAULT 0, item_id TEXT NOT NULL DEFAULT '', location TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL, source_model TEXT NOT NULL DEFAULT '', source_family TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL);
+        INSERT INTO blackboard (run_id, wave, item_id, location, summary, source_model, source_family, created_at) VALUES ('old-run', 0, 'a.py', 'fn', 'Legacy summary', 'm', 'deepseek', 1.0);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    with TraceStore(legacy_db) as store:
+        old_rows = store.fetch_blackboard("old-run", limit=5)
+        assert len(old_rows) == 1
+        assert old_rows[0]["text"] == "Legacy summary"
+        assert old_rows[0]["scope"] == "global"
+        assert old_rows[0]["explicitness"] == "inferred"
+        assert old_rows[0]["sources"] == []
+        store.replace_blackboard("old-run", consolidated)
+        new_rows = store.fetch_blackboard("old-run", limit=10)
+        assert len(new_rows) == 3
+        assert any(r["explicitness"] == "verified" and "@agent_02" in r["mentions"] for r in new_rows)
+
+
+def test_for_you_routing_mentions_prefix_cache_and_jev_mock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify For-You routing (Jev mocked + heuristic fallback), @mention bypass, and sticky prefix-cache invariance."""
+    from fanout_engine import transport as tr
+
+    # 1. Direct heuristic routing + urgent @mention guarantee even with zero lexical overlap
+    recipients = [
+        {"recipient_id": "r_auth", "agent_id": "agent_auth", "item_id": "auth.py", "scope": "item:auth.py", "context": "JWT token verification auth middleware"},
+        {"recipient_id": "r_ui", "agent_id": "agent_ui", "item_id": "button.tsx", "scope": "item:button.tsx", "context": "CSS button padding react component"},
+    ]
+    entries = [
+        BlackboardEntry(text="SQLite connection leak in db pool", scope="item:db.py", item_id="db.py", sources=["a0"]).to_dict(),
+        BlackboardEntry(text="JWT token verification missing signature check", scope="item:auth.py", item_id="auth.py", explicitness="verified", sources=["a1"]).to_dict(),
+        BlackboardEntry(text="Padding overflow in react button", scope="item:button.tsx", item_id="button.tsx", sources=["a2"]).to_dict(),
+        BlackboardEntry(text="Urgent ping @agent_ui check shared secret rotation", scope="global", explicitness="traced", sources=["a3"]).to_dict(),
+    ]
+    inboxes, tel = route_for_you_inboxes(recipients, entries, limit=1)
+    assert len(inboxes["r_auth"]) == 1 and "JWT" in inboxes["r_auth"][0]["text"]
+    assert any("@agent_ui" in e["text"] for e in inboxes["r_ui"])
+    assert any("react button" in e["text"] for e in inboxes["r_ui"])
+    assert tel["for_you_drop_rate"] > 0.5
+
+    # 2. End-to-end run_map with --blackboard-mode for-you --for-you-model jev --consolidate-blackboard (mocked Jev)
+    static_sys = "STATIC_SYS_RULES_" + ("X" * 200)
+    static_ctx = "STATIC_SHARED_CTX_" + ("Y" * 200)
+    seen_map_calls: list[dict[str, Any]] = []
+    jev_posts: list[dict[str, Any]] = []
+
+    async def fake_post(session: Any, url: str, payload: dict[str, Any], headers: dict[str, str], timeout_s: float = 60.0) -> tuple[int, str, dict[str, str]]:
+        if url.endswith("/systemone"):
+            jev_posts.append(payload)
+            st = str(payload.get("state") or "").lower()
+            rec_part, _, cand_part = st.partition("=== candidate blackboard entry ===")
+            is_match = ("auth.py" in rec_part and "jwt" in cand_part) or ("sql.py" in rec_part and "sql" in cand_part)
+            return 200, json.dumps({
+                "answers": {
+                    "relevant": {"type": "noul", "noul": 0.92 if is_match else 0.08},
+                    "relevance": {"type": "score", "score": 3.8 if is_match else 0.2},
+                },
+                "usage": {"input_tokens": 90, "output_tokens": 0, "cost": 0.000004},
+            }), {}
+
+        msgs = payload.get("messages") or []
+        sys_msg = str(msgs[0]["content"]) if msgs else ""
+        usr_msg = str(msgs[-1]["content"]) if msgs else ""
+        seen_map_calls.append({"sys": sys_msg, "user": usr_msg})
+        is_w1 = "SHARED BLACKBOARD" in usr_msg
+        if "auth.py" in usr_msg:
+            findings = [
+                {"location": "verify_jwt", "explicitness": "inferred" if not is_w1 else "verified", "title": "Missing JWT signature check", "scope": "item:auth.py"}
+            ]
+        else:
+            findings = [
+                {"location": "run_query", "explicitness": "traced", "title": "Unescaped SQL query @auth_reviewer", "scope": "item:sql.py"}
+            ]
+        return 200, json.dumps({
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"findings": findings})}}],
+            "usage": {"prompt_tokens": 300, "cached_tokens": 200, "completion_tokens": 40, "cost": 0.0001},
+        }), {}
+
+    monkeypatch.setattr(tr, "_http_post_json", fake_post)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-mock-key")
+    db = tmp_path / "map_foryou.db"
+    eng = SwarmEngine(run_id="map-fy", budget_usd=0.5, trace_db=db, warmup=False)
+    try:
+        res = asyncio.run(
+            run_map(
+                eng,
+                models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017")],
+                prompt="Audit file",
+                system_prompt=static_sys,
+                shared_context=static_ctx,
+                items=[
+                    {"id": "auth.py", "content": "def verify_jwt(tok): pass"},
+                    {"id": "sql.py", "content": "def run_query(q): pass"},
+                ],
+                waves=2,
+                blackboard_limit=1,
+                blackboard_mode="for-you",
+                for_you_model="jev",
+                for_you_fallback="heuristic",
+                consolidate_blackboard=True,
+                expect_json=True,
+            )
+        )
+    finally:
+        eng.close()
+
+    assert jev_posts  # Jev System One endpoint was called for For-You routing
+    bb = res["blackboard"]
+    assert bb["blackboard_mode"] == "for-you"
+    assert bb["for_you_scorer"] == "jev:typesafe/jev-1.14"
+    assert bb["for_you_drop_rate"] > 0.0
+    assert bb["avg_inbox_items"] <= 1.0
+    assert bb["consolidated_before"] >= bb["consolidated_after"]
+    # auth.py wave 1 got JWT finding (upgraded to verified), NOT SQL finding; sql.py wave 1 got SQL finding
+    w1_auth = next(c for c in seen_map_calls[2:] if "auth.py" in c["user"])
+    w1_sql = next(c for c in seen_map_calls[2:] if "sql.py" in c["user"])
+    assert "JWT signature" in w1_auth["user"] and "Unescaped SQL" not in w1_auth["user"]
+    assert "Unescaped SQL" in w1_sql["user"] and "JWT signature" not in w1_sql["user"]
+    # Prefix-cache invariant: static system_prompt and shared_context are 100% immutable and FIRST!
+    assert len({c["sys"] for c in seen_map_calls}) == 1
+    assert all("SHARED BLACKBOARD" not in c["sys"] for c in seen_map_calls)
+    assert all(c["user"].startswith(static_ctx) for c in seen_map_calls)
+
+    # 3. Offline heuristic fallback when OPENROUTER_API_KEY is absent & for_you_fallback="heuristic" vs "none"
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+
+    async def fake_local_only(session: Any, url: str, payload: dict[str, Any], headers: dict[str, str], timeout_s: float = 60.0) -> tuple[int, str, dict[str, str]]:
+        if url.endswith("/systemone"):
+            raise AssertionError("System One should not be called without OPENROUTER_API_KEY")
+        msgs = payload.get("messages") or []
+        usr = str(msgs[-1]["content"]) if msgs else ""
+        return 200, json.dumps({
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"findings": [{"location": "fn", "title": "auth bug" if "auth.py" in usr else "sql bug"}]})}}],
+            "usage": {"prompt_tokens": 100, "cached_tokens": 0, "completion_tokens": 20, "cost": 0.0},
+        }), {}
+
+    monkeypatch.setattr(tr, "_http_post_json", fake_local_only)
+
+    eng_fb = SwarmEngine(budget_usd=0.2, warmup=False)
+    try:
+        res_fb = asyncio.run(
+            run_map(
+                eng_fb,
+                models=[ModelSpec("local", "qwen3-8b")],
+                prompt="Audit",
+                items=[{"id": "auth.py", "content": "auth token"}, {"id": "sql.py", "content": "sql query"}],
+                waves=2,
+                blackboard_limit=1,
+                blackboard_mode="for-you",
+                for_you_model="jev",
+                for_you_fallback="heuristic",
+                expect_json=True,
+            )
+        )
+    finally:
+        eng_fb.close()
+    assert res_fb["blackboard"]["for_you_scorer"].endswith("->heuristic_fallback")
+
+    eng_strict = SwarmEngine(budget_usd=0.2, warmup=False)
+    try:
+        with pytest.raises(RuntimeError, match="Missing API key"):
+            asyncio.run(
+                run_map(
+                    eng_strict,
+                    models=[ModelSpec("local", "qwen3-8b")],
+                    prompt="Audit",
+                    items=[{"id": "auth.py", "content": "auth token"}],
+                    waves=2,
+                    blackboard_limit=1,
+                    blackboard_mode="for-you",
+                    for_you_model="jev",
+                    for_you_fallback="none",
+                    expect_json=True,
+                )
+            )
+    finally:
+        eng_strict.close()
+
+
+def test_sim_evolve_for_you_blackboard_and_cli_dry_run(tmp_path: Path, capsys: Any) -> None:
+    """Verify sim and evolve --islands K support for-you routing, consolidation, prefix invariance, and CLI --dry-run."""
+    import fanout as fanout_cli
+
+    # 1. sim with for-you + @agent_01 mention + prefix invariance
+    sim_seen: list[dict[str, Any]] = []
+
+    async def mock_sim(*, agent_id: str = "", system_prompt: str, user_prompt: str, **_: Any) -> CallResult:
+        sim_seen.append({"agent": agent_id or ("agent_00" if "agent_00" in user_prompt else "agent_01"), "sys": system_prompt, "user": user_prompt})
+        if "agent_00" in user_prompt:
+            note = "@agent_01 coordinate harvest on Gamma now"
+        else:
+            note = "Fortify Alpha storage vault"
+        return CallResult(
+            status="ok",
+            raw_output=json.dumps({"action": "harvest", "target": "Gamma", "rationale": note}),
+            prompt_tokens=200, completion_tokens=30, cost_usd=0.0001, http_status=200,
+        )
+
+    def resolve_tick(world: dict[str, Any], actions: dict[str, Any], tick: int) -> tuple[dict[str, Any], dict[str, Any]]:
+        world["tick"] = tick + 1
+        return world, {"tick": tick}
+
+    def build_view(world: dict[str, Any], agent: dict[str, Any], tick: int) -> tuple[str, str]:
+        return ("IMMUTABLE_WORLD_PREFIX", f"Private view for {agent['agent_id']} at tick {tick}")
+
+    e_sim = SwarmEngine(budget_usd=0.5, trace_db=tmp_path / "sim_fy.db", call_fn=mock_sim, warmup=False)
+    try:
+        r_sim = asyncio.run(
+            run_sim(
+                e_sim,
+                models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017")],
+                resolver={"resolve_tick": resolve_tick, "build_agent_view": build_view},
+                agents=3,
+                ticks=2,
+                blackboard_limit=2,
+                blackboard_mode="for-you",
+                for_you_model="heuristic",
+                consolidate_blackboard=True,
+                wind_down_cue=True,
+            )
+        )
+    finally:
+        e_sim.close()
+
+    assert r_sim["blackboard"]["blackboard_mode"] == "for-you"
+    assert r_sim["blackboard"]["consolidated_before"] >= r_sim["blackboard"]["consolidated_after"]
+    assert all(c["user"].startswith("IMMUTABLE_WORLD_PREFIX\n\n") for c in sim_seen)
+    assert all("SHARED BLACKBOARD" not in c["sys"] for c in sim_seen)
+    # agent_01 on tick 1 received @agent_01 direct mention
+    t1_a1 = next(c for c in sim_seen if "agent_01 at tick 1" in c["user"])
+    assert "@agent_01" in t1_a1["user"] and "URGENT MENTION" in t1_a1["user"]
+
+    # 2. evolve --islands 2 with migrate-every 1 + for-you + consolidate-blackboard
+    evo_seen: list[dict[str, Any]] = []
+
+    async def mock_evo(*, system_prompt: str, user_prompt: str, **_: Any) -> CallResult:
+        evo_seen.append({"sys": system_prompt, "user": user_prompt})
+        return CallResult(
+            status="ok",
+            raw_output="SCORE=8.0",
+            prompt_tokens=150, completion_tokens=20, cost_usd=0.0001, http_status=200,
+        )
+
+    e_evo = SwarmEngine(budget_usd=0.5, trace_db=tmp_path / "evo_fy.db", call_fn=mock_evo, warmup=False)
+    try:
+        r_evo = asyncio.run(
+            run_evolve(
+                e_evo,
+                models=[
+                    ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017"),
+                    ModelSpec("openrouter", "qwen/qwen3.7-flash"),
+                ],
+                prompt="Optimize score",
+                system_prompt="EVO_STATIC_SYS",
+                shared_context="EVO_STATIC_SHARED",
+                rounds=3,
+                pop_size=4,
+                top_k=2,
+                islands=2,
+                migrate_every=1,
+                blackboard_limit=2,
+                blackboard_mode="for-you",
+                for_you_model="heuristic",
+                consolidate_blackboard=True,
+                eval_cmd='python3 -c "import sys; s=sys.stdin.read(); print(8.0)"',
+            )
+        )
+    finally:
+        e_evo.close()
+
+    assert r_evo["blackboard"]["blackboard_mode"] == "for-you"
+    assert r_evo["blackboard"]["consolidated_before"] >= r_evo["blackboard"]["consolidated_after"]
+    assert all(c["sys"] == "EVO_STATIC_SYS" for c in evo_seen)
+    assert all(c["user"].startswith("EVO_STATIC_SHARED\n\n") for c in evo_seen)
+    assert any("SHARED BLACKBOARD" in c["user"] for c in evo_seen)
+
+    # 3. CLI parser + --dry-run smoke across map, evolve, sim
+    item_f = tmp_path / "items.json"
+    item_f.write_text(json.dumps([{"id": "a.py", "content": "x = 1"}]), encoding="utf-8")
+    resolver_p = SKILL_DIR / "examples" / "faction_sim.py"
+
+    for cli_args in (
+        ["map", "--items", str(item_f), "--prompt", "Audit", "--waves", "2", "--blackboard-mode", "for-you", "--for-you-model", "jev", "--for-you-fallback", "heuristic", "--consolidate-blackboard", "--dry-run"],
+        ["evolve", "--prompt", "Opt", "--islands", "2", "--blackboard-limit", "4", "--blackboard-mode", "for-you", "--consolidate-blackboard", "--dry-run"],
+        ["sim", "--resolver", f"{resolver_p}:resolve_tick", "--agents", "4", "--ticks", "2", "--blackboard-limit", "4", "--blackboard-mode", "for-you", "--consolidate-blackboard", "--dry-run"],
+    ):
+        assert fanout_cli.main(cli_args) == 0
+        out_txt = capsys.readouterr().out
+        parsed_dry = json.loads(out_txt)
+        assert parsed_dry["dry_run"] is True
+        assert parsed_dry["blackboard_mode"] == "for-you"
+        assert parsed_dry["consolidate_blackboard"] is True

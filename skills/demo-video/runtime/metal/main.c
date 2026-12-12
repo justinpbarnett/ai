@@ -1,4 +1,5 @@
 #include "ffmpeg_pipe.h"
+#include "metal_preview.h"
 #include "metal_renderer.h"
 #include "scene.h"
 
@@ -88,6 +89,10 @@ static void print_usage(const char *prog) {
         "  --audio <wav>           Optional 48 kHz WAV audio to mux\n"
         "  --debug-passes          Render 2x2 Scene/Depth/CoC/Final breakdown\n"
         "  --preview               Render preview keyframe PNGs to <dir>/frames3d/\n"
+        "  --serve                 Open native macOS NSWindow + MTKView live studio\n"
+        "  --serve-test-frames <n> Headless smoke test for --serve (renders n frames & exits)\n"
+        "  --bloom <amt>           Subtle highlight bloom intensity (default 0.0)\n"
+        "  --hdr                   Enable HDR10 Rec.2020 PQ transfer (for --codec hevc10)\n"
         "  --out-frames-dir <dir>  Output directory for PNG frames\n"
         "  --keep-3d               Also save PNG frames during video render\n"
         "  --still <t_sec>         Render a single timestamp to --still-out\n"
@@ -109,9 +114,14 @@ int main(int argc, char **argv) {
     bool four_k = false;
     bool debug_passes = false;
     bool preview = false;
+    bool serve = false;
+    int serve_test_frames = 0;
     bool keep_3d = false;
     bool benchmark = false;
     bool has_still = false;
+    bool has_bloom_arg = false;
+    float bloom_arg = 0.0f;
+    bool hdr_arg = false;
     float still_t = 0.0f;
     int width_arg = 0;
     int height_arg = 0;
@@ -158,6 +168,16 @@ int main(int argc, char **argv) {
             debug_passes = true;
         } else if (strcmp(a, "--preview") == 0) {
             preview = true;
+        } else if (strcmp(a, "--serve") == 0) {
+            serve = true;
+        } else if (strcmp(a, "--serve-test-frames") == 0 && i + 1 < argc) {
+            serve = true;
+            serve_test_frames = atoi(argv[++i]);
+        } else if (strcmp(a, "--bloom") == 0 && i + 1 < argc) {
+            has_bloom_arg = true;
+            bloom_arg = (float)atof(argv[++i]);
+        } else if (strcmp(a, "--hdr") == 0) {
+            hdr_arg = true;
         } else if (strcmp(a, "--keep-3d") == 0) {
             keep_3d = true;
         } else if (strcmp(a, "--benchmark") == 0) {
@@ -191,13 +211,20 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (has_bloom_arg) {
+        cfg.bloom = dm_clampf(bloom_arg, 0.0f, 2.0f);
+    }
+    if (hdr_arg) {
+        cfg.hdr = true;
+    }
+
     int width = four_k ? 3840 : (width_arg > 0 ? width_arg : cfg.width);
     int height = four_k ? 2160 : (height_arg > 0 ? height_arg : cfg.height);
     int fps = fps_arg > 0 ? fps_arg : cfg.fps;
     int total_frames = (int)llround((double)fps * (double)cfg.duration);
     if (total_frames < 1) total_frames = 1;
 
-    bool want_png_only = preview || has_still;
+    bool want_png_only = preview || has_still || serve;
     bool is_16bit = (!want_png_only && !keep_3d && !benchmark && (codec == DM_CODEC_HEVC10 || codec == DM_CODEC_PRORES4444));
     bool use_nv12 = (!want_png_only && !keep_3d && !benchmark && codec == DM_CODEC_H264 && (width % 2 == 0) && (height % 2 == 0));
     DmReadbackFormat rb_fmt = is_16bit ? DM_PIX_RGBA16 : (use_nv12 ? DM_PIX_NV12 : DM_PIX_RGBA8);
@@ -208,6 +235,16 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Metal renderer init failed: %s\n", err_buf);
         dm_scene_free(&cfg);
         return 1;
+    }
+
+    /* Mode 0: Native Interactive Preview (--serve -> NSWindow + MTKView) */
+    if (serve) {
+        int rc = dm_run_native_preview(
+            renderer, &cfg, project_dir, override_image, fps, total_frames, debug_passes, serve_test_frames
+        );
+        dm_renderer_destroy(renderer);
+        dm_scene_free(&cfg);
+        return rc;
     }
 
     /* Mode 1: Single still render */
@@ -356,7 +393,8 @@ int main(int argc, char **argv) {
     }
 
     DmFfmpegPipe ff;
-    if (!dm_ffmpeg_open(&ff, width, height, fps, codec, use_nv12, out_video, audio_path, err_buf, sizeof(err_buf))) {
+    bool hdr_pq = (cfg.hdr && codec == DM_CODEC_HEVC10);
+    if (!dm_ffmpeg_open(&ff, width, height, fps, codec, use_nv12, hdr_pq, out_video, audio_path, err_buf, sizeof(err_buf))) {
         fprintf(stderr, "Failed to open ffmpeg pipe: %s\n", err_buf);
         dm_renderer_destroy(renderer);
         dm_scene_free(&cfg);

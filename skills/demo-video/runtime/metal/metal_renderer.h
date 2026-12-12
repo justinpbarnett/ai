@@ -47,8 +47,21 @@ bool dm_renderer_submit_frame(
 );
 
 /* Wait for slot to finish GPU execution and return read-only pointer to
- * tightly packed RGBA8 (4 Bpp) or RGBA16Unorm (8 Bpp) pixels. */
+ * tightly packed RGBA8 (4 Bpp), RGBA16Unorm (8 Bpp), or NV12 pixels. */
 const void *dm_renderer_wait_slot(DmMetalRenderer *r, int slot, size_t *out_bytes);
+
+/* Interactive MTKView presentation hooks (Objective-C callers pass id<MTLTexture>/id<MTLDrawable>) */
+void *dm_renderer_mtl_device(DmMetalRenderer *r);
+bool dm_renderer_present_frame(
+    DmMetalRenderer *r,
+    const DmSceneConfig *cfg,
+    const DmFrameState *state,
+    bool debug_passes,
+    void *mtl_target_texture,
+    void *mtl_drawable,
+    char *err_buf,
+    size_t err_buf_len
+);
 
 /* Write tightly packed RGBA8 pixels to a PNG file via ImageIO. */
 bool dm_write_png_rgba8(

@@ -28,6 +28,7 @@ bool dm_ffmpeg_open(
     int fps,
     DmCodec codec,
     bool input_nv12,
+    bool hdr_pq,
     const char *out_path,
     const char *audio_wav_path,
     char *err_buf,

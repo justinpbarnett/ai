@@ -57,23 +57,35 @@ def find_metal_bin() -> Path | None:
     return None
 
 
+def find_capture_bin() -> Path | None:
+    """Locate a prebuilt demo-capture (WKWebView) binary in runtime/metal/ or on PATH."""
+    local_bin = METAL_SRC_DIR / "demo-capture"
+    if local_bin.is_file():
+        return local_bin
+    found = shutil.which("demo-capture")
+    if found:
+        return Path(found)
+    return None
+
+
 def ensure_metal_bin() -> Path:
-    """Locate or auto-build the clean-room C99 + Apple Metal demo-metal binary."""
+    """Locate or auto-build the clean-room C99 + Apple Metal demo-metal & demo-capture binaries."""
     if sys.platform != "darwin":
         raise RuntimeError("Requested --backend metal, which requires macOS with Apple Metal.")
     local_bin = METAL_SRC_DIR / "demo-metal"
+    cap_bin = METAL_SRC_DIR / "demo-capture"
     makefile = METAL_SRC_DIR / "Makefile"
     if makefile.is_file():
         src_files = [
             p for p in METAL_SRC_DIR.iterdir()
             if p.is_file() and p.suffix in {".c", ".m", ".h"}
         ]
-        needs_build = not local_bin.is_file()
+        needs_build = (not local_bin.is_file()) or (not cap_bin.is_file())
         if not needs_build and src_files:
-            bin_mtime = local_bin.stat().st_mtime
-            needs_build = any(p.stat().st_mtime > bin_mtime for p in src_files)
+            oldest_bin = min(local_bin.stat().st_mtime, cap_bin.stat().st_mtime)
+            needs_build = any(p.stat().st_mtime > oldest_bin for p in src_files)
         if needs_build:
-            print(f"Building clean-room C99 + Metal binary in {METAL_SRC_DIR}...", flush=True)
+            print(f"Building clean-room C99 + Metal & WKWebView binaries in {METAL_SRC_DIR}...", flush=True)
             subprocess.run(["make", "-C", str(METAL_SRC_DIR), "release"], check=True)
         if local_bin.is_file():
             return local_bin
@@ -92,8 +104,10 @@ def resolve_backend(
     has_url_or_image: bool,
     dolly_bin: Path | None,
     metal_bin: Path | None = None,
+    platform: str | None = None,
 ) -> str:
-    """Choose between native 'metal', native 'dolly', and Playwright/Three.js 'three' backends."""
+    """Choose between native 'metal' (macOS default), 'dolly', and Playwright/Three.js 'three'."""
+    plat = platform or sys.platform
     if requested == "metal":
         if not metal_bin:
             raise RuntimeError(
@@ -108,8 +122,15 @@ def resolve_backend(
         return "dolly"
     if requested == "three":
         return "three"
-    # Auto selection: prefer Dolly when stage.json exists or for static URL/image fast path without app.html.
-    if dolly_bin and ((project_dir / "stage.json").exists() or (has_url_or_image and not (project_dir / "app.html").exists())):
+    # Auto selection:
+    # 1. Explicit Dolly project (stage.json present with dolly installed) -> dolly
+    if dolly_bin and (project_dir / "stage.json").exists():
+        return "dolly"
+    # 2. On macOS, default to 100% clean-room C99 + Apple Metal (+ WKWebView capture)
+    if plat == "darwin" and metal_bin:
+        return "metal"
+    # 3. Non-macOS fallback: Dolly for static URL/image fast path, else Three.js
+    if dolly_bin and has_url_or_image and not (project_dir / "app.html").exists():
         return "dolly"
     return "three"
 
@@ -360,7 +381,9 @@ def _run_dolly_backend(args: argparse.Namespace, project_dir: Path, dolly_bin: P
 
 
 def _run_metal_backend(args: argparse.Namespace, project_dir: Path, metal_bin: Path) -> int:
-    """Render via clean-room C99 + Apple Metal binary (zero npm/Chromium for image/frames2d paths)."""
+    """100% clean-room macOS pipeline: native WKWebView capture + C99/Metal 3D + ffmpeg pipe.
+    Zero Node, zero npm, zero Playwright, zero Chromium.
+    """
     t0 = time.time()
     project_dir.mkdir(parents=True, exist_ok=True)
     frames_2d = project_dir / "frames2d"
@@ -405,6 +428,7 @@ def _run_metal_backend(args: argparse.Namespace, project_dir: Path, metal_bin: P
     if static_source_rel is None and scene.get("source_image"):
         static_source_rel = str(scene["source_image"]).lstrip("/")
     source_url = args.url or scene.get("source_url")
+    theme = str(scene.get("theme", "dark")).lower()
 
     width, height = (3840, 2160) if args.four_k else (int(scene.get("width", 1920)), int(scene.get("height", 1080)))
     fps = int(args.fps or scene.get("fps", 30))
@@ -412,46 +436,95 @@ def _run_metal_backend(args: argparse.Namespace, project_dir: Path, metal_bin: P
     total_frames = int(round(fps * duration))
     frame_indices = compute_preview_indices(scene, fps, total_frames) if args.preview else list(range(total_frames))
 
-    # Optional Pass 1 via Playwright only if live URL capture or uncaptured app.html is required
-    need_url_cap = bool(source_url and not args.image and not (project_dir / (static_source_rel or "frames2d/source.png")).is_file())
+    # Pass 1 via native macOS WKWebView (demo-capture) when URL or uncaptured app.html frames are needed
+    need_url_cap = bool(
+        source_url
+        and not args.image
+        and not (project_dir / (static_source_rel or "frames2d/source.png")).is_file()
+    )
+    missing_indices = [
+        idx for idx in frame_indices if not (frames_2d / f"frame_{idx:04d}.png").is_file()
+    ]
     need_app_cap = bool(
         not static_source_rel
         and not source_url
         and (project_dir / "app.html").is_file()
-        and any(not (frames_2d / f"frame_{idx:04d}.png").is_file() for idx in frame_indices)
+        and len(missing_indices) > 0
     )
-    if need_url_cap or need_app_cap:
-        from playwright.sync_api import sync_playwright
 
-        mounts = parse_mounts(scene.get("asset_roots", []) + args.asset_root)
-        server, port = start_server(project_dir, RUNTIME_DIR, mounts)
-        base_url = f"http://127.0.0.1:{port}"
-        with sync_playwright() as p:
-            browser = launch_browser(p)
-            if need_url_cap:
-                capture_scale = 2 if args.four_k else 1
-                ctx_cap = browser.new_context(viewport={"width": 1920, "height": 1080}, device_scale_factor=capture_scale)
-                cap_page = ctx_cap.new_page()
-                print(f"Pass 1 (metal URL capture): @{capture_scale}x -> frames2d/source.png...", flush=True)
-                cap_page.goto(source_url, wait_until="networkidle")
-                cap_page.evaluate("() => document.fonts.ready")
-                cap_page.screenshot(path=str(frames_2d / "source.png"))
-                cap_page.close()
-                ctx_cap.close()
-                static_source_rel = "frames2d/source.png"
-            else:
-                ctx_2d = browser.new_context(viewport={"width": 1920, "height": 1080}, device_scale_factor=1)
-                page2d = ctx_2d.new_page()
-                page2d.goto(f"{base_url}/app.html", wait_until="networkidle")
-                page2d.evaluate("() => document.fonts.ready")
-                print(f"Pass 1: capturing {len(frame_indices)} 2D frames from app.html...", flush=True)
-                for idx in frame_indices:
-                    page2d.evaluate("(t) => window.setTime(t)", idx / fps)
-                    page2d.screenshot(path=str(frames_2d / f"frame_{idx:04d}.png"))
-                page2d.close()
-                ctx_2d.close()
-            browser.close()
-        server.shutdown()
+    if need_url_cap or need_app_cap:
+        cap_bin = find_capture_bin()
+        if not cap_bin:
+            ensure_metal_bin()
+            cap_bin = find_capture_bin()
+        if not cap_bin:
+            raise RuntimeError("Native WKWebView capture binary 'demo-capture' not found.")
+
+        if need_url_cap:
+            capture_scale = 2 if args.four_k else 1
+            out_src = frames_2d / "source.png"
+            print(f"Pass 1 (native WKWebView URL capture @{capture_scale}x) -> {out_src}...", flush=True)
+            subprocess.run(
+                [
+                    str(cap_bin),
+                    "--url", source_url,
+                    "--out", str(out_src),
+                    "--width", "1920",
+                    "--height", "1080",
+                    "--scale", str(capture_scale),
+                    "--theme", theme,
+                ],
+                check=True,
+            )
+            static_source_rel = "frames2d/source.png"
+        else:
+            mounts = parse_mounts(scene.get("asset_roots", []) + args.asset_root)
+            server, port = start_server(project_dir, RUNTIME_DIR, mounts)
+            base_url = f"http://127.0.0.1:{port}"
+            try:
+                print(
+                    f"Pass 1 (native WKWebView): capturing {len(missing_indices)} 2D frames from app.html...",
+                    flush=True,
+                )
+                cap_cmd = [
+                    str(cap_bin),
+                    "--url", f"{base_url}/app.html",
+                    "--frames-dir", str(frames_2d),
+                    "--fps", str(fps),
+                    "--width", "1920",
+                    "--height", "1080",
+                    "--scale", "1",
+                    "--theme", theme,
+                    "--timeout", str(max(60, len(missing_indices) * 2)),
+                ]
+                if len(missing_indices) == total_frames and missing_indices == list(range(total_frames)):
+                    cap_cmd.extend(["--total-frames", str(total_frames)])
+                else:
+                    cap_cmd.extend(["--indices", ",".join(str(i) for i in missing_indices)])
+                subprocess.run(cap_cmd, check=True)
+            finally:
+                server.shutdown()
+
+    # Interactive native NSWindow + MTKView studio (--serve)
+    if args.serve:
+        serve_cmd = [
+            str(metal_bin),
+            "--dir", str(project_dir),
+            "--width", str(width),
+            "--height", str(height),
+            "--fps", str(fps),
+            "--serve",
+        ]
+        if static_source_rel:
+            serve_cmd.extend(["--image", str(project_dir / static_source_rel)])
+        if args.debug_passes:
+            serve_cmd.append("--debug-passes")
+        if args.bloom is not None:
+            serve_cmd.extend(["--bloom", str(args.bloom)])
+        if args.serve_test_frames > 0:
+            serve_cmd.extend(["--serve-test-frames", str(args.serve_test_frames)])
+        subprocess.run(serve_cmd, check=True)
+        return 0
 
     audio_info: dict[str, Any] | None = None
     if args.scored or scene.get("audio"):
@@ -475,6 +548,10 @@ def _run_metal_backend(args: argparse.Namespace, project_dir: Path, metal_bin: P
         cmd.extend(["--image", str(project_dir / static_source_rel)])
     if args.debug_passes:
         cmd.append("--debug-passes")
+    if args.bloom is not None:
+        cmd.extend(["--bloom", str(args.bloom)])
+    if args.hdr:
+        cmd.append("--hdr")
 
     if args.preview:
         frames_3d.mkdir(exist_ok=True)
@@ -494,6 +571,7 @@ def _run_metal_backend(args: argparse.Namespace, project_dir: Path, metal_bin: P
 
     print(
         f"Rendering via clean-room Metal ({width}x{height} @ {fps}fps, codec={args.codec}"
+        f"{', HDR10-PQ' if args.hdr else ''}"
         f"{', passes' if args.debug_passes else ''})...",
         flush=True,
     )
@@ -508,7 +586,7 @@ def main() -> int:
         "--backend",
         choices=("auto", "metal", "dolly", "three"),
         default="auto",
-        help="Renderer backend: auto (default), metal (native C99 + Apple Metal 4K), dolly (Zig/SDL3), or three (HTML/Three.js)",
+        help="Renderer backend: auto (metal on macOS), metal (clean-room C99+Metal+WKWebView), dolly, or three",
     )
     parser.add_argument("--url", default=None, help="Fast path: capture a live URL directly (skips app.html)")
     parser.add_argument("--image", default=None, help="Fast path: render a screenshot PNG/JPG directly (skips app.html)")
@@ -526,10 +604,13 @@ def main() -> int:
         default="h264",
         help="Output codec (metal & dolly backends support h264, hevc10, prores4444)",
     )
+    parser.add_argument("--bloom", type=float, default=None, help="Subtle highlight bloom intensity (Metal backend, default 0.0)")
+    parser.add_argument("--hdr", action="store_true", help="Enable HDR10 Rec.2020 PQ transfer with --codec hevc10 (Metal backend)")
     parser.add_argument("--scored", action="store_true", help="Synthesize EBU R128 48 kHz audio + inspectable Sound Sheet PNG")
     parser.add_argument("--debug-passes", action="store_true", help="Render 2x2 shader passes view (Scene/Depth/CoC/Final)")
     parser.add_argument("--preview", action="store_true", help="Render chapter preview keyframes only")
-    parser.add_argument("--serve", action="store_true", help="Serve interactive studio in browser (or Dolly studio)")
+    parser.add_argument("--serve", action="store_true", help="Open native Metal studio (macOS) or browser/Dolly studio")
+    parser.add_argument("--serve-test-frames", type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument("--port", type=int, default=0, help="Port for --serve (Three.js backend, default random)")
     parser.add_argument("--asset-root", action="append", default=[], help="Read-only static mount prefix=path")
     parser.add_argument("--out", default=None, help="Output MP4 filename (relative to --dir or absolute)")
@@ -539,7 +620,15 @@ def main() -> int:
 
     project_dir = Path(args.dir).expanduser().resolve()
     dolly_bin = find_dolly_bin()
-    metal_bin = ensure_metal_bin() if args.backend == "metal" else find_metal_bin()
+    want_metal_build = (
+        args.backend == "metal"
+        or (
+            args.backend == "auto"
+            and sys.platform == "darwin"
+            and not (dolly_bin and (project_dir / "stage.json").exists())
+        )
+    )
+    metal_bin = ensure_metal_bin() if want_metal_build else find_metal_bin()
     backend = resolve_backend(
         args.backend,
         project_dir,

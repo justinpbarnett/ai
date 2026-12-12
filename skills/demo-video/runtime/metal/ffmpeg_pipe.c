@@ -19,6 +19,7 @@ bool dm_ffmpeg_open(
     int fps,
     DmCodec codec,
     bool input_nv12,
+    bool hdr_pq,
     const char *out_path,
     const char *audio_wav_path,
     char *err_buf,
@@ -111,6 +112,20 @@ bool dm_ffmpeg_open(
         argv[argc++] = "p010le";
         argv[argc++] = "-tag:v";
         argv[argc++] = "hvc1";
+        if (hdr_pq) {
+            argv[argc++] = "-vf";
+            argv[argc++] = "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv";
+            argv[argc++] = "-color_range";
+            argv[argc++] = "tv";
+            argv[argc++] = "-colorspace";
+            argv[argc++] = "bt2020nc";
+            argv[argc++] = "-color_primaries";
+            argv[argc++] = "bt2020";
+            argv[argc++] = "-color_trc";
+            argv[argc++] = "smpte2084";
+            argv[argc++] = "-bsf:v";
+            argv[argc++] = "hevc_metadata=colour_primaries=9:transfer_characteristics=16:matrix_coefficients=9";
+        }
     } else {
         /* DM_CODEC_PRORES4444 */
         argv[argc++] = "-c:v";

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
+import http.server
 import json
+import os
 import re
 import struct
 import subprocess
 import sys
+import threading
 import wave
 import zlib
 from pathlib import Path
@@ -70,15 +74,25 @@ def test_validate_animated_app_checks_clock_and_privacy(tmp_path: Path) -> None:
 
 def test_backend_resolution_matrix(tmp_path: Path) -> None:
     fake_dolly = Path("/usr/local/bin/dolly")
-    assert render.resolve_backend("auto", tmp_path, has_url_or_image=True, dolly_bin=fake_dolly) == "dolly"
-    assert render.resolve_backend("auto", tmp_path, has_url_or_image=True, dolly_bin=None) == "three"
-    assert render.resolve_backend("three", tmp_path, has_url_or_image=True, dolly_bin=fake_dolly) == "three"
+    fake_metal = Path("/tmp/demo-metal")
+
+    # macOS (darwin): metal is the default for --url/--image and app.html unless stage.json + dolly exists
+    assert render.resolve_backend("auto", tmp_path, has_url_or_image=True, dolly_bin=fake_dolly, metal_bin=fake_metal, platform="darwin") == "metal"
+    assert render.resolve_backend("auto", tmp_path, has_url_or_image=True, dolly_bin=None, metal_bin=fake_metal, platform="darwin") == "metal"
+    assert render.resolve_backend("three", tmp_path, has_url_or_image=True, dolly_bin=fake_dolly, metal_bin=fake_metal, platform="darwin") == "three"
+    assert render.resolve_backend("dolly", tmp_path, has_url_or_image=True, dolly_bin=fake_dolly, metal_bin=fake_metal, platform="darwin") == "dolly"
+
+    # Non-macOS fallback: dolly on static URL/image without app.html, else three
+    assert render.resolve_backend("auto", tmp_path, has_url_or_image=True, dolly_bin=fake_dolly, metal_bin=None, platform="linux") == "dolly"
+    assert render.resolve_backend("auto", tmp_path, has_url_or_image=True, dolly_bin=None, metal_bin=None, platform="linux") == "three"
 
     (tmp_path / "app.html").write_text("window.setTime = () => {};", encoding="utf-8")
-    assert render.resolve_backend("auto", tmp_path, has_url_or_image=False, dolly_bin=fake_dolly) == "three"
+    assert render.resolve_backend("auto", tmp_path, has_url_or_image=False, dolly_bin=fake_dolly, metal_bin=fake_metal, platform="darwin") == "metal"
+    assert render.resolve_backend("auto", tmp_path, has_url_or_image=False, dolly_bin=fake_dolly, metal_bin=None, platform="linux") == "three"
 
+    # Explicit Dolly stage.json takes priority over metal default when dolly is installed
     (tmp_path / "stage.json").write_text("{}", encoding="utf-8")
-    assert render.resolve_backend("auto", tmp_path, has_url_or_image=False, dolly_bin=fake_dolly) == "dolly"
+    assert render.resolve_backend("auto", tmp_path, has_url_or_image=False, dolly_bin=fake_dolly, metal_bin=fake_metal, platform="darwin") == "dolly"
 
     with pytest.raises(RuntimeError, match="no 'dolly' binary"):
         render.resolve_backend("dolly", tmp_path, has_url_or_image=False, dolly_bin=None)
@@ -309,3 +323,253 @@ def test_metal_scored_h264_hevc10_and_prores_ffprobe(tmp_path: Path) -> None:
     v_pr = [s for s in json.loads(probe_pr.stdout)["streams"] if s["codec_type"] == "video"][0]
     assert v_pr["codec_name"] == "prores"
     assert v_pr["pix_fmt"] in {"yuva444p10le", "yuva444p12le"}
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Apple Metal backend requires macOS")
+def test_metal_hdr10_pq_and_bloom_ffprobe(tmp_path: Path) -> None:
+    src_png = tmp_path / "bright.png"
+    _write_test_png(src_png, 320, 180)
+    proj = tmp_path / "hdr_proj"
+    (proj / "frames2d").mkdir(parents=True)
+    (proj / "frames2d" / "source.png").write_bytes(src_png.read_bytes())
+    scene = render.default_fast_path_scene(source_image="frames2d/source.png", duration=1.0, fps=15)
+    scene["width"] = 320
+    scene["height"] = 180
+    scene["keyframes"] = [
+        {"t": 0.0, "cam": [-1.0, 0.5, 16.0], "look": [0.0, 0.0, 0.0], "aperture": 0.35},
+        {"t": 1.0, "cam": [1.0, 0.5, 16.0], "look": [0.0, 0.0, 0.0], "aperture": 0.35},
+    ]
+    _write_scene(proj, scene)
+
+    out_hdr = proj / "out_hdr10.mp4"
+    subprocess.run(
+        [
+            sys.executable, str(RUNTIME_DIR / "render.py"),
+            "--dir", str(proj),
+            "--backend", "metal",
+            "--codec", "hevc10",
+            "--hdr",
+            "--bloom", "0.18",
+            "--out", str(out_hdr),
+        ],
+        check=True,
+    )
+    probe = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=codec_name,pix_fmt,color_space,color_primaries,color_transfer",
+            "-of", "json", str(out_hdr),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    vs = json.loads(probe.stdout)["streams"][0]
+    assert vs["codec_name"] == "hevc"
+    assert vs["pix_fmt"] == "yuv420p10le"
+    assert vs["color_space"] == "bt2020nc"
+    assert vs["color_primaries"] == "bt2020"
+    assert vs["color_transfer"] == "smpte2084"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Apple Metal backend requires macOS")
+def test_metal_serve_headless_smoke(tmp_path: Path) -> None:
+    src_png = tmp_path / "hero.png"
+    _write_test_png(src_png, 320, 180)
+    proj = tmp_path / "serve_proj"
+    (proj / "frames2d").mkdir(parents=True)
+    (proj / "frames2d" / "source.png").write_bytes(src_png.read_bytes())
+    scene = render.default_fast_path_scene(source_image="frames2d/source.png", duration=2.0, fps=30)
+    scene["width"] = 320
+    scene["height"] = 180
+    scene["keyframes"] = [
+        {"t": 0.0, "cam": [-1.0, 0.5, 16.0], "look": [0.0, 0.0, 0.0], "aperture": 0.35},
+        {"t": 2.0, "cam": [1.0, 0.5, 16.0], "look": [0.0, 0.0, 0.0], "aperture": 0.35},
+    ]
+    _write_scene(proj, scene)
+
+    proc = subprocess.run(
+        [
+            sys.executable, str(RUNTIME_DIR / "render.py"),
+            "--dir", str(proj),
+            "--serve",
+            "--serve-test-frames", "3",
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    assert "Native Metal preview smoke OK" in proc.stdout
+
+
+def test_metal_backend_static_zero_playwright_node_guard() -> None:
+    """Static AST guard: _run_metal_backend must never import playwright or invoke Node/Chromium."""
+    src = (RUNTIME_DIR / "render.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    fn_node = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_run_metal_backend")
+    forbidden = ("playwright", "ensure_three_build", "launch_browser", "chromium", "npm")
+    doc_node = (
+        fn_node.body[0]
+        if fn_node.body
+        and isinstance(fn_node.body[0], ast.Expr)
+        and isinstance(fn_node.body[0].value, ast.Constant)
+        and isinstance(fn_node.body[0].value.value, str)
+        else None
+    )
+    for node in ast.walk(fn_node):
+        if node is doc_node or (doc_node is not None and node is doc_node.value):
+            continue
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            mod = (getattr(node, "module", "") or "").lower()
+            names = [a.name.lower() for a in node.names]
+            assert "playwright" not in mod and all("playwright" not in nm for nm in names)
+        elif isinstance(node, ast.Name):
+            for bad in forbidden:
+                assert bad not in node.id.lower(), f"_run_metal_backend references forbidden symbol {node.id!r}"
+        elif isinstance(node, ast.Attribute):
+            for bad in forbidden:
+                assert bad not in node.attr.lower(), f"_run_metal_backend references forbidden attribute {node.attr!r}"
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            for bad in forbidden:
+                assert bad not in node.value.lower(), f"_run_metal_backend references forbidden string {node.value!r}"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Apple Metal + WKWebView clean-room pipeline requires macOS")
+def test_macos_auto_zero_node_zero_playwright_end_to_end_guard(tmp_path: Path) -> None:
+    """Runtime guard: --backend auto on macOS renders --image, --url, and app.html
+    with ZERO playwright imports and ZERO node/npm/npx/playwright/chromium executions.
+    """
+    # 1. Poison PYTHONPATH to crash immediately if playwright is ever imported
+    guard_py = tmp_path / "py_guard"
+    guard_py.mkdir()
+    (guard_py / "sitecustomize.py").write_text(
+        "import sys\n"
+        "class _BlockPlaywright:\n"
+        "    def find_spec(self, fullname, path, target=None):\n"
+        "        if fullname == 'playwright' or fullname.startswith('playwright.'):\n"
+        "            raise AssertionError('FORBIDDEN IMPORT: playwright must not be imported on macOS default metal path')\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _BlockPlaywright())\n",
+        encoding="utf-8",
+    )
+
+    # 2. Poison PATH with failing trap scripts for node/npm/npx/playwright/chromium
+    trap_bin = tmp_path / "trap_bin"
+    trap_bin.mkdir()
+    for tool in ("node", "npm", "npx", "playwright", "chromium", "google-chrome"):
+        p = trap_bin / tool
+        p.write_text(f"#!/bin/sh\necho 'FORBIDDEN TOOL INVOKED: {tool}' >&2\nexit 99\n", encoding="utf-8")
+        p.chmod(0o755)
+
+    env = os.environ.copy()
+    env["PATH"] = f"{trap_bin}:{env.get('PATH', '')}"
+    env["PYTHONPATH"] = f"{guard_py}:{env.get('PYTHONPATH', '')}" if env.get("PYTHONPATH") else str(guard_py)
+
+    # Local stdlib HTTP server for --url test
+    web_dir = tmp_path / "web"
+    web_dir.mkdir()
+    (web_dir / "index.html").write_text(
+        "<!doctype html><html><body style='margin:0;width:1920px;height:1080px;"
+        "background:#0f172a;color:#38bdf8;display:flex;align-items:center;justify-content:center;"
+        "font:700 96px -apple-system,sans-serif;'>Clean-Room WKWebView URL</body></html>",
+        encoding="utf-8",
+    )
+
+    class QuietHandler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, directory=str(web_dir), **kw)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    try:
+        # Case A: --image fast path (--backend auto -> metal)
+        src_img = tmp_path / "src.png"
+        _write_test_png(src_img, 320, 180)
+        dir_img = tmp_path / "case_img"
+        subprocess.run(
+            [
+                sys.executable, str(RUNTIME_DIR / "render.py"),
+                "--dir", str(dir_img),
+                "--image", str(src_img),
+                "--preview",
+            ],
+            env=env,
+            check=True,
+        )
+        assert any((dir_img / "frames3d").glob("frame_*.png"))
+
+        # Case B: --url fast path (native WKWebView capture -> Metal -> MP4)
+        dir_url = tmp_path / "case_url"
+        url_mp4 = dir_url / "url_out.mp4"
+        subprocess.run(
+            [
+                sys.executable, str(RUNTIME_DIR / "render.py"),
+                "--dir", str(dir_url),
+                "--url", f"http://127.0.0.1:{port}/index.html",
+                "--fps", "10",
+                "--out", str(url_mp4),
+            ],
+            env=env,
+            check=True,
+        )
+        assert (dir_url / "frames2d" / "source.png").is_file()
+        assert url_mp4.is_file()
+        probe_u = json.loads(
+            subprocess.run(
+                ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(url_mp4)],
+                capture_output=True, text=True, check=True,
+            ).stdout
+        )
+        assert any(s["codec_type"] == "video" and s["codec_name"] == "h264" for s in probe_u["streams"])
+
+        # Case C: interactive app.html (window.setTime(t)) -> WKWebView multi-frame -> Metal -> scored MP4
+        dir_app = tmp_path / "case_app"
+        dir_app.mkdir()
+        (dir_app / "app.html").write_text(
+            "<!doctype html><html><body style='margin:0;width:1920px;height:1080px;background:#0b1120;"
+            "color:#f8fafc;display:flex;align-items:center;justify-content:center;"
+            "font:700 84px -apple-system,sans-serif;'><div id='t'>0.00</div>"
+            "<script>window.setTime=async (t)=>{await new Promise(r=>setTimeout(r,5));"
+            "document.getElementById('t').textContent=t.toFixed(2);"
+            "document.body.style.background=t>0.4?'#1e293b':'#0b1120';};</script></body></html>",
+            encoding="utf-8",
+        )
+        scene_app = {
+            "theme": "dark",
+            "surface": "oled",
+            "duration": 1.0,
+            "fps": 4,
+            "width": 640,
+            "height": 360,
+            "output": "app_out.mp4",
+            "keyframes": [
+                {"t": 0.0, "cam": [-1.2, 0.4, 16.0], "look": [0.0, 0.0, 0.0], "aperture": 0.36},
+                {"t": 1.0, "cam": [1.2, 0.4, 16.0], "look": [0.0, 0.0, 0.0], "aperture": 0.36},
+            ],
+        }
+        _write_scene(dir_app, scene_app)
+        subprocess.run(
+            [
+                sys.executable, str(RUNTIME_DIR / "render.py"),
+                "--dir", str(dir_app),
+                "--scored",
+            ],
+            env=env,
+            check=True,
+        )
+        f0 = (dir_app / "frames2d" / "frame_0000.png").read_bytes()
+        f3 = (dir_app / "frames2d" / "frame_0003.png").read_bytes()
+        assert f0 != f3, "WKWebView window.setTime(t) frames must reflect timeline state changes"
+        app_mp4 = dir_app / "app_out.mp4"
+        assert app_mp4.is_file() and (dir_app / "sound-sheet.png").is_file()
+        probe_a = json.loads(
+            subprocess.run(
+                ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(app_mp4)],
+                capture_output=True, text=True, check=True,
+            ).stdout
+        )
+        assert any(s["codec_type"] == "video" and s["codec_name"] == "h264" for s in probe_a["streams"])
+        assert any(s["codec_type"] == "audio" for s in probe_a["streams"])
+    finally:
+        srv.shutdown()

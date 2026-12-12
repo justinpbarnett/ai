@@ -13,27 +13,27 @@ Runtime tools live beside this skill under `runtime/` (`render.py`, `studio.html
 
 | Goal | Workflow | Backend |
 | --- | --- | --- |
-| **60-second launch reel** from a live URL or screenshot (macro reveal, orbit, hero tilt, 4K 60fps HDR) | `--url <url>` or `--image <path>` fast path | Auto-selects native **`dolly`** if installed (`~/.local/bin/dolly`), else **`three`**; pass **`--backend metal`** for zero-dep C99 + Apple Metal 4K rendering |
-| **Interactive feature walkthrough** (animated cursors, clicks, DOM state changes, multi-chapter callouts) | Deterministic `app.html` (`window.setTime(t)`) + `scene.json` | **`three`** (Three.js 3D DoF + `sound_sheet.py`) or **`--backend metal`** (native GPU pass after 2D capture or with declarative `cursor`/`clicks`) |
-| **Interactive co-direction** in a native 3D cinema studio (agent + human live editing) | `dolly open <dir>` + `dolly mcp <dir> --attach` | **`dolly`** |
+| **60-second launch reel** from a live URL or screenshot (macro reveal, orbit, 4K 60fps, HDR10 PQ) | `--url <url>` or `--image <path>` fast path | Default **`metal`** on macOS (clean-room `WKWebView` + C99/Metal, zero Node/Playwright/Chromium); **`dolly`** or **`three`** as fallback |
+| **Interactive feature walkthrough** (`app.html` `window.setTime(t)` + `scene.json`) | Deterministic `app.html` + `scene.json` | Default **`metal`** on macOS (native `WKWebView` Pass 1 + Metal 3D DoF + `sound_sheet.py`); **`--backend three`** on non-macOS |
+| **Interactive studio preview** | `--serve` (or `dolly open` + `dolly mcp --attach`) | Default **`metal`** opens native `NSWindow` + `MTKView` studio (`Space` play, `Left`/`Right` step, `P` passes); **`dolly`** if `stage.json` exists |
 
 ## Fast Path: 60-second `--url` or `--image` reel
 
-Skip authoring `app.html` completely when turning a live app URL or high-res screenshot into a 3D launch clip:
+Skip authoring `app.html` completely when turning a live app URL or high-res screenshot into a 3D launch clip (on macOS, `--backend auto` defaults to **`metal`** — zero npm, zero Playwright, zero Chromium):
 
 ```bash
 # Preview keyframes + 2x2 shader passes + Sound Sheet PNG first (~1-3s)
 python3 <skill-dir>/runtime/render.py \
-  --dir build/demos/<slug> --image path/to/screenshot.png \
-  --backend metal --scored --preview --debug-passes
+  --dir build/demos/<slug> --url https://your-app.example.com \
+  --scored --preview --debug-passes
 
-# Full 4K 60fps scored render via clean-room Apple Metal (zero npm/Playwright/Chromium)
+# Full 4K 60fps scored render (auto-builds runtime/metal/demo-metal & demo-capture on macOS)
 python3 <skill-dir>/runtime/render.py \
   --dir build/demos/<slug> --image path/to/screenshot.png \
-  --backend metal --4k --fps 60 --codec h264 --scored
+  --4k --fps 60 --codec h264 --scored
 ```
 
-Pass `--backend metal` (zero-dependency C99 + Apple Metal offline 4K renderer, auto-built from `runtime/metal/`, supporting `--codec h264|hevc10|prores4444`, `--debug-passes`, `--preview`, `--scored`), `--backend dolly` (native Zig/SDL3), or `--backend three` explicitly to override auto-detection.
+Pass `--codec hevc10 --hdr` for 10-bit Rec.2020 PQ HDR, `--bloom 0.15` for subtle highlight bloom, or `--backend dolly` / `--backend three` explicitly to override macOS's `metal` default.
 
 ## Full Walkthrough Pipeline (`app.html` + `scene.json`)
 
@@ -84,7 +84,7 @@ Fix every reported pacing, framing, surface, audio-cue, cursor, or privacy issue
 Render chapter keyframes (plus optional `--debug-passes` 2×2 Scene/Depth/CoC/Final grid and `--scored` Sound Sheet PNG):
 
 ```bash
-uv run --with playwright python <skill-dir>/runtime/render.py --dir <project-dir> --preview --scored
+python3 <skill-dir>/runtime/render.py --dir <project-dir> --preview --scored
 ```
 
 Open and visually inspect **every** preview PNG in `<project-dir>/frames3d/` (and `<project-dir>/sound-sheet.png` when scored) using `read_file`. Check:
@@ -99,10 +99,10 @@ Iterate on `app.html` or `scene.json` and re-run `--preview` until every check p
 
 ### 6. Render final video & verify output
 
-Run the full render (supports `--4k`, `--fps 60`, `--scored`, `--codec h264|hevc10|prores4444` on Dolly):
+Run the full render (supports `--4k`, `--fps 60`, `--scored`, `--codec h264|hevc10|prores4444`, `--hdr`, `--bloom`, `--serve`):
 
 ```bash
-uv run --with playwright python <skill-dir>/runtime/render.py --dir <project-dir> --scored
+python3 <skill-dir>/runtime/render.py --dir <project-dir> --scored
 ```
 
 Verify the final video with `ffprobe` (exact resolution, fps, duration, and audio stream when scored) and report the clickable `file://` path plus the `--serve` command (or `dolly mcp <dir> --attach` for Dolly projects) if the user wants live studio tweaking.

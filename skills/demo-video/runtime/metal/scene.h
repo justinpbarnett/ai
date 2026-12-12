@@ -64,6 +64,8 @@ typedef struct {
     float fov;
     int width;
     int height;
+    float bloom;     /* 0.0 (default, bit-exact SDR parity) .. 1.0 subtle highlight bloom */
+    bool hdr;        /* false (default SDR) | true (HDR10 Rec.2020 PQ for hevc10) */
     char output[DM_MAX_PATH];
     char source_image[DM_MAX_PATH];
 

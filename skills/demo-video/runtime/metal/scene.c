@@ -632,6 +632,12 @@ bool dm_scene_parse_json(const char *json_text, DmSceneConfig *out_cfg, char *er
     if ((v = jobj_get(root, "height")) && v->type == J_NUM && v->u.num >= 64.0) {
         out_cfg->height = (int)llround(v->u.num);
     }
+    if ((v = jobj_get(root, "bloom")) && v->type == J_NUM && v->u.num >= 0.0) {
+        out_cfg->bloom = dm_clampf((float)v->u.num, 0.0f, 2.0f);
+    }
+    if ((v = jobj_get(root, "hdr")) && v->type == J_BOOL) {
+        out_cfg->hdr = v->u.b;
+    }
     if ((v = jobj_get(root, "output")) && v->type == J_STR) {
         copy_str_safe(out_cfg->output, sizeof(out_cfg->output), v->u.str);
     }

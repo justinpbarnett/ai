@@ -12,7 +12,6 @@ import csv
 import hashlib
 import json
 import math
-import random
 import re
 import statistics
 import sys
@@ -1109,6 +1108,8 @@ def fit_calibration_profile(
     include_struct: bool = True,
     seed: int = 20261208,
     existing_profile: dict[str, Any] | None = None,
+    backend: str = "auto",
+    bootstrap_samples: int = 0,
 ) -> dict[str, Any]:
     """Optimize X Heavy-Ranker weights + macro archetype multipliers on Train and validate on Holdout."""
     prev_memory = [
@@ -1181,62 +1182,27 @@ def fit_calibration_profile(
     before_train = eval_split(train, baseline_weights, baseline_macro)
     before_holdout = eval_split(holdout, baseline_weights, baseline_macro)
 
-    # Regularized rank optimization strictly on Train
-    lv_ranks = average_ranks([math.log1p(p["views"]) for p in train])
-    lbm_ranks = average_ranks([math.log1p(p["bookmarks"]) for p in train])
+    # Import lazily so the standalone scoring helpers remain usable on their own.
+    import windsim_kernel as kernel
+
     tr_lv = [math.log1p(p["views"]) for p in train]
     tr_lbm = [math.log1p(p["bookmarks"]) for p in train]
-
-    tunable_keys = [
-        "w_stop", "w_bm", "w_copy", "w_repost", "w_like", "w_reply", "w_debate",
-        "w_follow", "w_dwell", "w_dunk", "w_neg", "skip_exp",
-    ]
-    if include_struct:
-        tunable_keys.extend(["w_media", "w_article", "w_ext_url"])
-
+    lv_ranks, lbm_ranks = average_ranks(tr_lv), average_ranks(tr_lbm)
     feats_tr = featurize(train, baseline_macro)
-
-    def objective(w: dict[str, float], fs: list[dict[str, float]]) -> float:
-        preds = [compute_x_algo_score(f, w, include_struct=include_struct)["raw_score"] for f in fs]
-        s_lv = spearman_rank_corr(preds, tr_lv)
-        p_lv = pearson_corr(preds, lv_ranks)
-        s_bm = spearman_rank_corr(preds, tr_lbm)
-        p_bm = pearson_corr(preds, lbm_ranks)
-        l2 = 0.0015 * sum((w[k] - baseline_weights[k]) ** 2 for k in tunable_keys)
-        return 0.55 * p_lv + 0.25 * s_lv + 0.15 * s_bm + 0.05 * p_bm - l2
-
-    best_w = dict(baseline_weights)
+    fit = kernel.calibrate_weights_fast(
+        feats_tr, tr_lv, tr_lbm, lv_ranks, lbm_ranks, baseline_weights,
+        include_struct=include_struct, seed=seed, backend=backend, n_bootstrap=bootstrap_samples,
+        holdout_features=featurize(holdout, baseline_macro) if bootstrap_samples else [],
+        holdout_lv=[math.log1p(p["views"]) for p in holdout] if bootstrap_samples else [],
+    )
+    best_w = fit["algo_weights"]
     best_m = dict(baseline_macro)
-    best_obj = objective(best_w, feats_tr)
-    rng = random.Random(seed)
 
-    for restart in range(20):
-        cur = dict(baseline_weights)
-        if restart > 0:
-            for k in tunable_keys:
-                if k == "skip_exp":
-                    cur[k] = rng.choice([0.0, 0.25, 0.5, 1.0])
-                elif k in ("w_dunk", "w_article"):
-                    cur[k] = rng.uniform(-4.0, 4.0)
-                else:
-                    cur[k] = max(0.0, baseline_weights[k] * rng.uniform(0.3, 2.2) + rng.uniform(-0.2, 0.6))
-        cur_obj = objective(cur, feats_tr)
-        for step_scale in (0.5, 0.2, 0.08):
-            for _ in range(2):
-                for k in tunable_keys:
-                    step = step_scale * max(1.0, abs(cur[k]))
-                    for delta in (-step, step):
-                        cand = dict(cur)
-                        cand[k] = cand[k] + delta
-                        if k == "skip_exp":
-                            cand[k] = min(2.0, max(0.0, cand[k]))
-                        elif k not in ("w_dunk", "w_article"):
-                            cand[k] = max(0.0, cand[k])
-                        val = objective(cand, feats_tr)
-                        if val > cur_obj:
-                            cur, cur_obj = cand, val
-        if cur_obj > best_obj:
-            best_w, best_obj = cur, cur_obj
+    def objective(fs: list[dict[str, float]]) -> float:
+        return kernel.objective(fs, best_w, baseline_weights, lv_ranks, lbm_ranks, include_struct)
+
+    # Compare macro candidates with the same Python reductions even after a native fit.
+    best_obj = objective(feats_tr)
 
     # Tune 4 macro-cohort multipliers on Train only (bounded in [0.35, 2.2])
     for step in (0.35, 0.15):
@@ -1245,7 +1211,7 @@ def fit_calibration_profile(
                 cand_m = dict(best_m)
                 cand_m[mk] = min(2.2, max(0.35, cand_m[mk] * mult))
                 cand_f = featurize(train, cand_m)
-                val = objective(best_w, cand_f)
+                val = objective(cand_f)
                 if val > best_obj:
                     best_m, best_obj = cand_m, val
 
@@ -1262,6 +1228,7 @@ def fit_calibration_profile(
 
     return {
         "status": "calibrated",
+        **({"bootstrap_ci": fit["bootstrap_ci"]} if bootstrap_samples > 0 else {}),
         "n_posts": len(nonzero),
         "train_n": len(train),
         "holdout_n": len(holdout),
@@ -1283,6 +1250,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--sim-results", required=True, help="Path to cached Wind Tunnel raw simulation JSON.")
     p.add_argument("--profile-out", required=True, help="Output path for tuned local profile JSON.")
     p.add_argument("--existing-profile", default=None, help="Optional prior profile JSON to preserve/invalidate scoped memory.")
+    p.add_argument("--bootstrap", type=int, default=0, metavar="N", help="Train resamples for 95%% intervals.")
+    p.add_argument("--backend", choices=("auto", "c", "python"), default="auto")
     p.add_argument("--no-struct", action="store_true", help="Exclude structural metadata weights (media/article/ext_url).")
     return p.parse_args(argv)
 
@@ -1303,7 +1272,8 @@ def main(argv: list[str] | None = None) -> int:
     prior_path = Path(args.existing_profile) if args.existing_profile else (out_path if out_path.is_file() else None)
     existing_profile = json.loads(prior_path.read_text(encoding="utf-8")) if (prior_path and prior_path.is_file()) else None
     profile = fit_calibration_profile(
-        posts, by_post, include_struct=not args.no_struct, existing_profile=existing_profile
+        posts, by_post, include_struct=not args.no_struct, existing_profile=existing_profile,
+        backend=args.backend, bootstrap_samples=args.bootstrap,
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(profile, indent=2), encoding="utf-8")

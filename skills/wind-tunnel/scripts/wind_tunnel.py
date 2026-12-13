@@ -59,6 +59,7 @@ from calibrate import (  # noqa: E402
     propagate_distribution_ticks,
     summarize_scoped_rules_for_mode,
 )
+from windsim_kernel import monte_carlo_cascade  # noqa: E402
 from multi_provider import (  # noqa: E402
     PANEL_PRESETS,
     ModelSpec,
@@ -1024,6 +1025,14 @@ def load_profile_with_memory(
     return {**DEFAULT_ARCHETYPE_WEIGHTS, **arch_w}, {**DEFAULT_ALGO_WEIGHTS, **algo_w}, scoped
 
 
+def _simulation_args(args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "monte_carlo": getattr(args, "monte_carlo", 0),
+        "backend": getattr(args, "backend", "auto"),
+        "exposure_priors": getattr(args, "exposure_priors", None),
+    }
+
+
 def _resolve_distribution_args(args: argparse.Namespace) -> tuple[str, int]:
     raw_gate = str(getattr(args, "distribution_gate", "off") or "off").strip().lower()
     if raw_gate not in ("off", "jev", "heuristic"):
@@ -1180,6 +1189,9 @@ async def evaluate_draft(
     call_fn: CallFn | None = None,
     distribution_gate: str = "off",
     propagation_ticks: int = 0,
+    monte_carlo: int = 0,
+    backend: str = "auto",
+    exposure_priors: dict[str, float] | None = None,
     scoped_rules: list[dict[str, Any]] | None = None,
     draft_mode: str | None = None,
 ) -> dict[str, Any]:
@@ -1278,11 +1290,14 @@ async def evaluate_draft(
 
     async def run_all(session: Any) -> list[dict[str, Any]]:
         nonlocal p_shown_t0, p_shown_final, gate_metrics, gate_scorer
-        if gate_mode == "off":
+        if gate_mode == "off" and not exposure_priors:
             return await _eval_persona_subset(session, panel)
 
         panel_archs = list(dict.fromkeys(p.archetype for p in panel))
-        if gate_mode == "jev":
+        if exposure_priors:
+            p_shown_t0 = {a: min(1.0, max(0.0, float(x))) for a, x in exposure_priors.items()}
+            gate_scorer = "priors"
+        elif gate_mode == "jev":
             p_shown_t0, gate_scorer = await call_jev_distribution_gate(
                 panel_archs,
                 text,
@@ -1342,7 +1357,7 @@ async def evaluate_draft(
         results,
         post_signals=signals,
         archetype_weights=archetype_weights,
-        exposure_by_archetype=p_shown_final if gate_mode != "off" else None,
+        exposure_by_archetype=p_shown_final,
         scoped_rules=scoped_rules,
         draft_mode=resolved_mode,
     )
@@ -1399,7 +1414,7 @@ async def evaluate_draft(
         "parse_ok_rate": guard.parse_ok_rate,
         "truncated_calls": guard.truncated_calls,
     }
-    metrics_out: dict[str, float] = {**agg, **scores}
+    metrics_out: dict[str, Any] = {**agg, **scores}
     if gate_metrics is not None:
         metrics_out.update(gate_metrics)
 
@@ -1427,6 +1442,13 @@ async def evaluate_draft(
             "p_shown_final": p_shown_final,
             **gate_metrics,
         }
+        if monte_carlo > 0:
+            summary = monte_carlo_cascade(
+                p_shown_t0, compute_archetype_engagement_signal(results), archetype_weights,
+                ticks=prop_ticks, n_simulations=monte_carlo, seed=seed if seed is not None else 20261208,
+                backend=backend,
+            )
+            out_dict["distribution_gate"]["monte_carlo"] = metrics_out["monte_carlo"] = summary
     if scoped_rules:
         applied_summaries = summarize_scoped_rules_for_mode(scoped_rules, mode=resolved_mode)
         if applied_summaries:
@@ -2844,6 +2866,7 @@ async def run_diagnose_cmd(args: argparse.Namespace, *, call_fn: CallFn | None =
         call_fn=call_fn,
         distribution_gate=dist_gate,
         propagation_ticks=prop_ticks,
+        **_simulation_args(args),
         scoped_rules=scoped_rules,
         draft_mode=draft_mode,
     )
@@ -2911,6 +2934,7 @@ async def run_ab_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None)
             call_fn=call_fn,
             distribution_gate=dist_gate,
             propagation_ticks=prop_ticks,
+            **_simulation_args(args),
             scoped_rules=scoped_rules,
             draft_mode=arm_mode,
         )
@@ -3028,7 +3052,7 @@ async def run_ab_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None)
             lines.append(
                 f"| {st['id']} | `{st['label']}` | {int(st['wins'])} | {int(st['ties'])} | {int(st['losses'])} | {st['points']:.1f} |"
             )
-    if dist_gate != "off" and ranked:
+    if ranked and "distribution_gate" in ranked[0]:
         lines.extend([
             "",
             f"## For-You Distribution Gate (`{dist_gate}` · ticks=`{prop_ticks}`)",
@@ -3070,11 +3094,12 @@ async def run_ab_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None)
     }
     if pairwise_finals is not None:
         payload["pairwise_finals"] = pairwise_finals
-    if dist_gate != "off" and ranked:
+    if ranked and "distribution_gate" in ranked[0]:
         w_dg = ranked[0].get("distribution_gate") or {}
         payload["distribution_gate"] = {
             "mode": dist_gate,
             "scorer": w_dg.get("scorer", dist_gate),
+            **({"monte_carlo": w_dg["monte_carlo"]} if "monte_carlo" in w_dg else {}),
             "propagation_ticks": prop_ticks,
             "effective_reach": ranked[0]["metrics"].get("effective_reach", 1.0),
             "for_you_drop_rate": ranked[0]["metrics"].get("for_you_drop_rate", 0.0),
@@ -3238,6 +3263,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
         quoted_text=qtxt, session_key=session_key,
         temperature=temp, seed=args.seed, title_only=full_title_only, call_fn=call_fn,
         distribution_gate=dist_gate, propagation_ticks=prop_ticks,
+        **_simulation_args(args),
         scoped_rules=scoped_rules, draft_mode=draft_format,
     )
     cur_eval["truncated"] = truncated
@@ -3272,6 +3298,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                     quoted_text=qtxt, session_key=session_key,
                     temperature=temp, seed=round_seed, title_only=eval_title_only, call_fn=call_fn,
                     distribution_gate=dist_gate, propagation_ticks=prop_ticks,
+                    **_simulation_args(args),
                     scoped_rules=scoped_rules, draft_mode=draft_format,
                 )
                 cur_eval["truncated"] = truncated
@@ -3466,6 +3493,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                     quoted_text=qtxt, session_key=session_key,
                     temperature=temp, seed=round_seed, title_only=c_title_only, call_fn=call_fn,
                     distribution_gate=dist_gate, propagation_ticks=prop_ticks,
+                    **_simulation_args(args),
                     scoped_rules=scoped_rules, draft_mode=draft_format,
                 )
                 ok_accept, rej_reason = accept_hillclimb_candidate(
@@ -3615,6 +3643,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
             quoted_text=qtxt, session_key=session_key,
             temperature=temp, seed=args.seed, call_fn=call_fn,
             distribution_gate=dist_gate, propagation_ticks=prop_ticks,
+            **_simulation_args(args),
             scoped_rules=scoped_rules, draft_mode=draft_format,
         )
         cur_eval["truncated"] = truncated
@@ -3643,6 +3672,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
             quoted_text=qtxt, session_key=f"wt-sealed-final-{holdout_seed}",
             temperature=temp, seed=holdout_seed, call_fn=call_fn,
             distribution_gate=dist_gate, propagation_ticks=prop_ticks,
+            **_simulation_args(args),
             scoped_rules=scoped_rules, draft_mode=draft_format,
         )
         holdout_metrics = holdout_eval["metrics"]
@@ -3677,6 +3707,7 @@ async def run_hillclimb_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                 quoted_text=qtxt, session_key=f"wt-sealed-v0-{holdout_seed}",
                 temperature=temp, seed=holdout_seed, call_fn=call_fn,
                 distribution_gate=dist_gate, propagation_ticks=prop_ticks,
+                **_simulation_args(args),
                 scoped_rules=scoped_rules, draft_mode=draft_format,
             )
             v0_hm = v0_holdout_eval["metrics"]
@@ -3808,6 +3839,7 @@ async def run_calibrate_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
         api_key = "mock-key" if call_fn is not None else load_openrouter_key()
         panel = build_panel(args.panel_size, seed=args.seed)
         all_rows: list[dict[str, Any]] = []
+        dist_gate, prop_ticks = _resolve_distribution_args(args)
         for p in posts:
             if guard.cap_reached:
                 break
@@ -3815,6 +3847,8 @@ async def run_calibrate_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
                 p["text"], panel, api_key=api_key, guard=guard, model=args.model,
                 has_media=bool(p.get("has_media")), is_article=bool(p.get("is_article")),
                 session_key=f"wt-cal-{args.seed}",
+                distribution_gate=dist_gate, propagation_ticks=prop_ticks,
+                **_simulation_args(args),
                 temperature=temp, seed=args.seed, call_fn=call_fn,
             )
             for row in res["raw_results"]:
@@ -3837,6 +3871,8 @@ async def run_calibrate_cmd(args: argparse.Namespace, *, call_fn: CallFn | None 
         include_struct=not args.no_struct,
         seed=args.seed,
         existing_profile=existing_profile,
+        backend=getattr(args, "backend", "auto"),
+        bootstrap_samples=getattr(args, "bootstrap", 0),
     )
     profile["spend_usd"] = round(guard.spent_usd, 6)
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -3871,6 +3907,8 @@ def build_parser() -> argparse.ArgumentParser:
             default=0,
             help="Simulate 0..2 quote/reply spillover ticks across bridged cohorts when distribution gate is active (default: 0).",
         )
+        sp.add_argument("--monte-carlo", type=int, default=0, metavar="N", help="Simulate N stochastic cascades per gated draft.")
+        sp.add_argument("--backend", choices=("auto", "c", "python"), default="auto")
         sp.add_argument("--has-media", action="store_true")
         sp.add_argument("--is-article", action="store_true")
         sp.add_argument(
@@ -3936,6 +3974,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_cal.add_argument("posts", help="Path to CSV, JSONL, or JSON post history.")
     sp_cal.add_argument("--profile-out", required=True, help="Output path for tuned profile JSON.")
     sp_cal.add_argument("--sim-cache", default=None, help="Optional cached simulation JSON path.")
+    sp_cal.add_argument("--bootstrap", type=int, default=0, metavar="N", help="Train resamples for 95%% intervals.")
     sp_cal.add_argument("--no-struct", action="store_true")
     add_common(sp_cal)
     sp_cal.set_defaults(panel_size=20, budget_usd=0.60)

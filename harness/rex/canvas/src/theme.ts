@@ -277,3 +277,18 @@ export function getMarkdownSyntaxStyles(
 
 export const MARKDOWN_SYNTAX_STYLES: Record<string, StyleDefinitionInput> =
   getMarkdownSyntaxStyles(PATTERN26_THEME);
+
+// Workshop V2. Keep the standard Slate palette unchanged for other canvas views.
+export const TASKS_THEME = {
+  ...SLATE_THEME,
+  bgRoot: "#0C0E10",
+  bgPanel: "#141619",
+  bgRowSelected: "#191F24",
+  borderSubtle: "#262A30",
+  borderMuted: "#435059",
+  textPrimary: "#EDEDEF",
+  textMuted: "#8A9099",
+  borderFocused: "#E5A93C",
+  diffAddedFg: "#22C55E",
+  diffRemovedFg: "#E5484D",
+};

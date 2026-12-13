@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import json
 import re
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -869,3 +870,220 @@ def test_open_watch_no_bus_comments_out_and_view_metadata(
     assert audit_spec["view"] == "audit" and audit_spec["canvas_id"] == "api"
     decide_spec = views_mod.build_decide_spec({"title": "Rollout", "options": ["opt-a"]})
     assert decide_spec["view"] == "decide" and decide_spec["canvas_id"] == "Rollout"
+
+
+TASKS_FIXTURE = REX_DIR / "canvas/tests/tasks-board.json"
+
+
+def test_tasks_board_spec_and_ascii_contract() -> None:
+    data = json.loads(TASKS_FIXTURE.read_text())
+    review = data["approve_review"][0]
+    review["reply_draft"] = "Draft " + chr(0x2014) + " ready\x1b]52;c;evil\x07"
+    review["title"] += "\x1b[2J"
+    review["command"] = "never copy this field"
+    spec = views_mod.build_tasks_spec(data)
+    raw = json.dumps(spec, ensure_ascii=False)
+    _assert_spec_validates_cleanly(raw)
+    assert chr(0x2014) not in raw
+    assert "evil" not in raw and "\\u001b" not in raw and "never copy" not in raw
+    assert spec["title"] == "REX-CANVAS // TASKS"
+    assert spec["theme"] == "slate" and spec["initial_form"]["wins_today"] == 2
+    board, projects, gate = spec["tabs"]
+    assert [t["title"] for t in board["body"]] == ["MY HANDS (4/5) [■■■■_]", "APPROVE (4)", "BLOCKED (1)"]
+    assert board["body"][0]["rows"][1]["urgent"] is True
+    assert board["body"][0]["rows"][3]["project"] == "PLE Checkpoint 1"
+    inspect = board["body"][1]["rows"][0]
+    assert inspect["source"] == review["source_url"] and inspect["claimed_by"] == "worker-pro"
+    assert inspect["receipt"] == "[PASS] go test -race ./internal/command/deploy\n[PASS] ste-lint 0 offenders"
+    assert inspect["diff_snippet"] == review["diff_snippet"]
+    assert inspect["reply_draft"] == "Draft - ready"
+    assert board["body"][2]["rows"][0]["blocked_host"] == "LOCAL"
+    assert projects["label"] == "Projects" and gate["label"] == "Gate"
+    project = projects["body"][0]["rows"][0]
+    assert project["progress"] == "[■■■■■■____] 62%" and project["counts"] == "1 Hands | 0 Approve | 1 Agent"
+    assert gate["body"][0]["rows"][0]["status"] == "LIVE"
+    assert gate["body"][1]["rows"][0]["route"] == "HEY -> MY HANDS"
+    assert gate["body"][2]["title"] == "AUTO-FILTERED NOISE (43) | TTL 14d"
+    for path in (
+        TASKS_FIXTURE,
+        VIEWS_SCRIPT,
+        CANVAS_SCRIPT,
+        Path(__file__),
+        *REX_DIR.glob("canvas/src/*.ts*"),
+        *REX_DIR.glob("canvas/tests/tasks*.ts*"),
+    ):
+        assert chr(0x2014) not in path.read_text(), path
+
+
+@pytest.mark.parametrize(
+    ("scope", "hands", "reviews", "projects"),
+    [
+        ("all", 4, 4, 2),
+        ("work", 1, 1, 1),
+        ("personal", 3, 3, 1),
+    ],
+)
+def test_tasks_dry_run_and_validate(tmp_path: Path, scope: str, hands: int, reviews: int, projects: int) -> None:
+    source = "-" if scope == "personal" else str(TASKS_FIXTURE)
+    raw = subprocess.run(
+        [CANVAS_SCRIPT, "tasks", "--dry-run", "--input", source, "--scope", scope, "--theme", "pattern26"],
+        text=True,
+        capture_output=True,
+        input=TASKS_FIXTURE.read_text() if source == "-" else None,
+        check=True,
+    ).stdout
+    spec = json.loads(raw)
+    assert spec["theme"] == "pattern26" and spec["initial_form"]["scope"] == scope
+    board, group, _ = spec["tabs"]
+    assert len(board["body"][0]["rows"]) == hands
+    assert len(board["body"][1]["rows"]) == reviews
+    assert len(group["body"][0]["rows"]) == projects
+    if scope != "all":
+        assert all(row["scope"] == scope for table in board["body"] for row in table["rows"])
+    dest = tmp_path / "tasks.json"
+    dest.write_text(raw)
+    check = subprocess.run([CANVAS_SCRIPT, "validate", dest], text=True, capture_output=True, check=True)
+    assert "VALID: REX-CANVAS // TASKS (tabs=3" in check.stdout
+
+
+def test_tasks_sqlite_read_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(views_mod, "resolve_tasks_cli", lambda cli: None)
+    path = tmp_path / "todo ?#.db"
+    missing = views_mod.load_tasks_data(db=path)
+    assert missing["note"] and not missing["my_hands"] and not path.exists()
+    _assert_spec_validates_cleanly(json.dumps(views_mod.build_tasks_spec(missing)))
+    db = sqlite3.connect(path)
+    try:
+        db.execute("PRAGMA user_version=1")
+        assert views_mod.load_tasks_data(db=path)["note"]
+        db.executescript("""
+            PRAGMA user_version=2;
+            CREATE TABLE tasks (id INTEGER PRIMARY KEY, title, lane, status, scope, project_id, priority,
+                                proof_badges_json, completed_at, filter_category);
+            INSERT INTO tasks VALUES
+              (1,'Open','my_hands','open','work','abc',2,NULL,NULL,NULL),
+              (2,'Wait','my_hands','snoozed','work','abc',1,NULL,NULL,NULL),
+              (3,'Review','approve_review','waiting_approval','work','abc',1,'["lint"]',NULL,NULL),
+              (4,'Stuck','agents_handling','blocked','personal',NULL,2,NULL,NULL,NULL),
+              (5,'Working','agents_handling','in_progress','work','abc',2,NULL,NULL,NULL),
+              (6,'Old','done','done','work','abc',2,NULL,'2000-01-01',NULL),
+              (7,'Win','done','done','personal',NULL,1,NULL,datetime('now'),NULL),
+              (8,'Noise','noise_filtered','open','work',NULL,1,NULL,NULL,'Marketing');
+            CREATE TABLE projects (id, name, scope, status, progress_pct);
+            INSERT INTO projects VALUES ('abc','Rock','work','active',30);
+            CREATE TABLE connectors (id, label, status);
+            INSERT INTO connectors VALUES ('hey','HEY','live');
+            CREATE TABLE gate_events (task_id, source_type, title, to_lane, undone, created_at);
+            INSERT INTO gate_events VALUES
+              (1,'HEY','Open','my_hands',0,datetime('now')),
+              (2,'HEY','Undo','my_hands',1,datetime('now')),
+              (3,'GIT','Old','approve_review',0,'2000-01-01');
+        """)
+    finally:
+        db.close()
+    before = path.read_bytes()
+    connect = sqlite3.connect
+
+    def readonly(database: str, **kwargs: Any) -> sqlite3.Connection:
+        assert database == path.resolve().as_uri() + "?mode=ro" and kwargs["uri"] is True
+        return connect(database, **kwargs)
+
+    monkeypatch.setattr(views_mod.sqlite3, "connect", readonly)
+    data = views_mod.load_tasks_data(db=path)
+    assert data["wins_today"] == 1 and [t["id"] for t in data["my_hands"]] == [1]
+    assert data["blocked"][0]["id"] == 4 and data["agents_active"][0]["id"] == 5
+    spec = _assert_spec_validates_cleanly(json.dumps(views_mod.build_tasks_spec(data)))
+    board, projects, gate = spec["tabs"]
+    assert board["body"][1]["rows"][0]["receipt"] == "[PASS] lint"
+    assert projects["body"][0]["rows"][0]["counts"] == "1 Hands | 1 Approve | 1 Agent"
+    assert len(gate["body"][1]["rows"]) == 1
+    assert gate["body"][2]["rows"] == [{"category": "Marketing", "count": 1}]
+    work = views_mod.load_tasks_data(db=path, scope="work")
+    assert work["wins_today"] == 0 and work["blocked"] == []
+    assert before == path.read_bytes()
+
+
+def test_tasks_cli_loader_and_argv_only_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    binary = tmp_path / "tasks-cli with spaces"
+    db = tmp_path / "todo; echo injected.db"
+    log = tmp_path / "calls.jsonl"
+    binary.write_text(f"""#!{sys.executable}
+import json, sys
+with open({str(log)!r}, "a") as file:
+    print(json.dumps(sys.argv[1:]), file=file)
+if sys.argv[1] == 'board':
+    print(open({str(TASKS_FIXTURE)!r}).read())
+else:
+    print(json.dumps({{"connectors": [{{"label": "JIRA", "status": "live"}}]}}))
+""")
+    binary.chmod(0o700)
+    monkeypatch.setenv("TASKS_CLI", str(binary))
+    data = views_mod.load_tasks_data(db=db, scope="work")
+    assert data["my_hands"][0]["id"] == 2 and data["gate"]["connectors"][0]["label"] == "JIRA"
+    views_mod.load_tasks_data(cli=binary, input_arg=str(TASKS_FIXTURE))
+    subprocess.run(
+        [
+            canvas_mod._bun_bin(),
+            "-e",
+            """
+        import { dispatchTask } from "./src/actions.ts";
+        const runtime = {cli: process.env.TASKS_CLI, db: process.argv.at(-1)};
+        for (const id of ["5; echo unsafe", "5", -1, 0, true, 1.5]) {
+          try { await dispatchTask("approve", id, runtime); }
+          catch (err) { if (err.message.includes("Invalid task ID")) continue; throw err; }
+          throw new Error("Accepted invalid ID");
+        }
+        if (!(await dispatchTask("approve", 5, runtime)).changed) throw new Error("Dispatch failed");
+    """,
+            str(db),
+        ],
+        cwd=REX_DIR / "canvas",
+        check=True,
+    )
+    assert [json.loads(line) for line in log.read_text().splitlines()] == [
+        ["board", "--scope", "work", "--json", "--db", str(db)],
+        ["gate", "status", "--json", "--db", str(db)],
+        ["approve", "--task-id", "5", "--db", str(db)],
+    ]
+    for invalid in ("1", 0, -1, True, 2.5, 2**53):
+        with pytest.raises(ValueError, match="positive"):
+            views_mod.build_tasks_spec({"my_hands": [{"id": invalid, "title": "Bad ID"}]})
+
+
+def test_tasks_launch_defaults_and_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REX_CANVAS_STATE_DIR", str(tmp_path))
+    monkeypatch.delenv("REX_BLOCK", raising=False)
+    calls = []
+
+    def fake_rex(cmd: list[str], **kwargs: Any) -> dict[str, Any]:
+        calls.append(cmd)
+        if cmd[1] == "ls":
+            return {"sessions": []}
+        if cmd[1] == "split":
+            return {"block_id": "block:1", "window_id": "window:1"}
+        assert "session.float_block" in cmd
+        return {"layer_id": "layer:1"}
+
+    monkeypatch.setattr(canvas_mod, "_run_json", fake_rex)
+    assert (
+        canvas_mod.main(
+            [
+                "tasks",
+                "--input",
+                str(TASKS_FIXTURE),
+                "--cli",
+                sys.executable,
+                "--session",
+                "session:s1",
+                "--float",
+                "--db",
+                str(tmp_path / "db"),
+            ]
+        )
+        == 0
+    )
+    split = calls[1]
+    assert split[1:9] == ["split", "-s", "session:s1", "--split=right", "--ratio", "42", "--label", "tasks"]
+    assert f"--tasks-cli={sys.executable}" in split and f"--tasks-db={tmp_path}/db" in split
+    raw = (tmp_path / "tasks.json").read_text()
+    assert sys.executable not in raw and "--tasks-live" not in split

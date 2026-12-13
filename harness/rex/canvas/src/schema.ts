@@ -932,6 +932,10 @@ function validateNodeList(raw: unknown, path: string, ctx: ValidationCtx, depth:
   return nodes;
 }
 
+export function isTaskId(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
 export function validateSpec(raw: unknown): SchemaValidationResult {
   const ctx: ValidationCtx = { errors: [], nodeCount: 0, limitReported: false };
   if (!isPlainObject(raw)) {
@@ -1095,6 +1099,42 @@ export function validateSpec(raw: unknown): SchemaValidationResult {
     if (!hasTabs && body.length === 0) {
       pushError(ctx, "spec.body: must contain at least one node when tabs is omitted");
     }
+  }
+
+  if (viewName === "tasks") {
+    const layout = [
+      ["board", "my_hands", "approve_review", "blocked"],
+      ["projects", "projects"],
+      ["gate", "connectors", "promoted", "noise"],
+    ];
+    if (!["all", "work", "personal"].includes(String(initialForm.scope))) {
+      pushError(ctx, "spec.initial_form.scope: invalid Tasks scope");
+    }
+    if (typeof initialForm.wins_today !== "number" || !Number.isSafeInteger(initialForm.wins_today) || initialForm.wins_today < 0) {
+      pushError(ctx, "spec.initial_form.wins_today: expected a non-negative integer");
+    }
+    if (body || tabs?.length !== layout.length) pushError(ctx, "Tasks requires Board, Projects and Gate tabs");
+    const ids = new Set<number>();
+    layout.forEach(([id, ...tables], index) => {
+      const tab = tabs?.[index];
+      if (tab?.id !== id || tab.body.length !== tables.length) {
+        pushError(ctx, `spec.tabs[${index}]: expected Tasks tab '${id}'`);
+        return;
+      }
+      tab.body.forEach((table, i) => {
+        if (table.type !== "table" || table.id !== tables[i]) {
+          pushError(ctx, `Tasks: expected table '${tables[i]}'`);
+          return;
+        }
+        if (id !== "board") return;
+        for (const row of table.rows) {
+          if (!isTaskId(row.id) || ids.has(row.id)) {
+            pushError(ctx, "Tasks: expected unique positive integer task IDs");
+          } else ids.add(row.id);
+          if (typeof row.title !== "string" || !row.title.trim()) pushError(ctx, "Tasks: missing task title");
+        }
+      });
+    });
   }
 
   if (ctx.errors.length > 0) {

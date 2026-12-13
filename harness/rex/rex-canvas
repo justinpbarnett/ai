@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -381,6 +382,8 @@ def _open_spec_payload(
     watch: bool = True,
     no_bus: bool = False,
     comments_out: str | None = None,
+    session: str | None = None,
+    tasks_args: list[str] | None = None,
 ) -> tuple[int, dict[str, Any] | None, list[str]]:
     if ratio < 1 or ratio > 99:
         return 2, None, ["--ratio must be between 1 and 99."]
@@ -409,6 +412,11 @@ def _open_spec_payload(
     env_anchor = os.environ.get("REX_BLOCK", "").strip()
     anchor = safe_beside or (validate_cli_token(env_anchor, "REX_BLOCK") if env_anchor else None)
     target_session = _resolve_beside_session(anchor)
+    if session is not None:
+        session = validate_cli_token(session, "--session")
+        if target_session != session:
+            anchor = None
+        target_session = session
 
     existing = [b for b in _find_blocks_by_label(safe_label, session_id=target_session) if b.get("alive")]
     if existing:
@@ -428,7 +436,7 @@ def _open_spec_payload(
             [],
         )
 
-    if not anchor:
+    if not anchor and not session:
         chief_bid, chief_sid = _find_chief_block_id()
         if chief_bid:
             anchor = chief_bid
@@ -469,6 +477,8 @@ def _open_spec_payload(
         safe_name,
         "--watch" if watch else "--no-watch",
     ]
+    if tasks_args:
+        split_cmd.extend(tasks_args)
     if no_bus:
         split_cmd.append("--no-bus")
     if safe_comments_out is not None:
@@ -576,6 +586,8 @@ def _emit_generated_spec(spec: dict[str, Any], args: argparse.Namespace) -> int:
             watch=bool(getattr(args, "watch", True)),
             no_bus=bool(getattr(args, "no_bus", False)),
             comments_out=getattr(args, "comments_out", None),
+            session=getattr(args, "session", None),
+            tasks_args=getattr(args, "tasks_args", None),
         )
         if rc != 0:
             for err in errors:
@@ -631,6 +643,32 @@ def cmd_decide(args: argparse.Namespace) -> int:
 def cmd_audit(args: argparse.Namespace) -> int:
     raw = canvas_views.load_json_input_arg(args.input, sys.stdin.isatty(), sys.stdin.read)
     return _emit_generated_spec(canvas_views.build_audit_spec(raw), args)
+
+
+def cmd_tasks(args: argparse.Namespace) -> int:
+    args.open = not args.dry_run
+    args.tasks_args = []
+    if args.session:
+        args.session = validate_cli_token(args.session, "--session")
+    # The spec is untrusted. Only launcher arguments may choose an executable or database.
+    binary = canvas_views.resolve_tasks_cli(args.cli)
+    if binary:
+        args.tasks_args.append(f"--tasks-cli={Path(binary).absolute()}")
+    if args.db:
+        args.tasks_args.append(f"--tasks-db={Path(args.db).expanduser().absolute()}")
+    if args.input is None:
+        args.tasks_args.append("--tasks-live")
+    # A running file-backed view needs the other scopes for local lens changes.
+    scope = "all" if args.open and args.input is not None else args.scope
+    data = canvas_views.load_tasks_data(db=args.db, cli=args.cli, scope=scope, input_arg=args.input)
+    spec = canvas_views.build_tasks_spec(data, theme=args.theme)
+    spec["initial_form"]["scope"] = args.scope
+    if args.open:
+        # Reused panes keep their original argv. Do not apply a new board to an old database.
+        target = hashlib.sha256(json.dumps(args.tasks_args).encode()).hexdigest()
+        spec["initial_form"]["tasks_target"] = target
+        args.tasks_args.append(f"--tasks-target={target}")
+    return _emit_generated_spec(spec, args)
 
 
 def cmd_close(args: argparse.Namespace) -> int:
@@ -725,6 +763,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit.add_argument("--input", "-i", default="-", help="Input JSON path or '-' for stdin.")
     _add_output_flags(p_audit)
 
+    p_tasks = sub.add_parser("tasks", help="Open the Tasks board. Use Tab to change scope, p/g for Projects/Gate.")
+    p_tasks.add_argument("--db", help="Path to the Tasks SQLite database.")
+    p_tasks.add_argument("--cli", help="Path to tasks-cli.")
+    p_tasks.add_argument("--scope", choices=canvas_views.TASK_SCOPES, default="all")
+    p_tasks.add_argument("--input", "-i", help="Board snapshot JSON path or '-' for stdin.")
+    p_tasks.add_argument("--dry-run", action="store_true", help="Print validated canvas JSON without opening Rex.")
+    p_tasks.add_argument("--theme", choices=canvas_views.VALID_THEMES, default="slate")
+    p_tasks.add_argument("--name", default="tasks")
+    p_tasks.add_argument("--label", default="tasks")
+    p_tasks.add_argument("--ratio", type=int, default=DEFAULT_RATIO)
+    p_tasks.add_argument("--float", action="store_true")
+    p_tasks.add_argument("--session", help="Rex session ID.")
+    p_tasks.set_defaults(out=None, update=False, beside=None)
+
     return parser
 
 
@@ -748,6 +800,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_fleet(args)
         if args.cmd == "decide":
             return cmd_decide(args)
+        if args.cmd == "tasks":
+            return cmd_tasks(args)
         if args.cmd == "audit":
             return cmd_audit(args)
     except (RuntimeError, ValueError, OSError) as exc:

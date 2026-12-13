@@ -16,7 +16,7 @@ import {
   stripTerminalEscapes,
   writeAtomicUtf8File,
 } from "./sanitize.ts";
-import type { RexAction, Scalar, Tone } from "./schema.ts";
+import { isTaskId, type RexAction, type Scalar, type Tone } from "./schema.ts";
 import { validateOpenUrl } from "./url.ts";
 
 export { CalcError, evaluateCalc, fmtUsd, validateCalc, validateOpenUrl };
@@ -45,7 +45,7 @@ export interface SpawnResult {
   stderr: string;
 }
 
-export type SpawnFn = (argv: string[]) => Promise<SpawnResult>;
+export type SpawnFn = (argv: string[], input?: string) => Promise<SpawnResult>;
 
 export interface ActionCallbacks {
   setFormValues: (values: Record<string, Scalar>) => void;
@@ -139,12 +139,12 @@ export function resolveRexBin(): string {
   return "rex";
 }
 
-export async function defaultSpawn(argv: string[]): Promise<SpawnResult> {
+export async function defaultSpawn(argv: string[], input?: string, maxOutput = 65536): Promise<SpawnResult> {
   if (argv.length === 0) {
     throw new Error("Empty argv passed to defaultSpawn");
   }
   const proc = Bun.spawn(argv, {
-    stdin: "ignore",
+    stdin: input === undefined ? "ignore" : new TextEncoder().encode(input),
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -172,7 +172,7 @@ export async function defaultSpawn(argv: string[]): Promise<SpawnResult> {
     }
     return {
       exitCode,
-      stdout: clampString(stdout, 65536),
+      stdout: clampString(stdout, maxOutput),
       stderr: clampString(stderr, 16384),
     };
   } finally {
@@ -464,4 +464,58 @@ export async function executeAction(
       return sendRexBusCommand(busArgs, target, spawn);
     }
   }
+}
+
+// These paths come from the launcher, never from watched JSON or a table cell.
+export interface TasksRuntime {
+  target?: string;
+  cli?: string;
+  db?: string;
+  live?: boolean;
+}
+
+export type TaskAction = "complete" | "approve" | "handoff";
+
+export async function dispatchTask(
+  action: TaskAction,
+  id: unknown,
+  runtime: TasksRuntime,
+  spawn: SpawnFn = defaultSpawn,
+  noBus = false
+): Promise<ActionFeedback & { changed?: boolean }> {
+  if (!isTaskId(id) || !["complete", "approve", "handoff"].includes(action)) {
+    throw new Error("Invalid task ID or action");
+  }
+  // A launched pane uses exactly the CLI selected by the Python loader, including its absence.
+  const cli = runtime.cli ?? (runtime.target ? null :
+    Bun.which(process.env.TASKS_CLI || path.join(process.env.HOME || "", ".local/bin/tasks-cli")) ??
+    Bun.which("tasks-cli"));
+  if (!cli) {
+    if (noBus) return { ok: false, tone: "warning", message: "tasks-cli unavailable. Bus disabled." };
+    const args = buildRexBusArgs({
+      type: "rex_bus", to: "chief", state: "info", task_id: String(id),
+      summary: `Tasks: ${action} #${id}`, body: JSON.stringify({ action, task_id: id }),
+    }, { form: {}, selected: {} });
+    return sendRexBusCommand(args, "chief", spawn);
+  }
+  const argv = [cli, action, "--task-id", String(id)];
+  if (runtime.db) argv.push("--db", runtime.db);
+  const result = await spawn(argv);
+  if (result.exitCode !== 0) {
+    const detail = stripTerminalEscapes(result.stderr || result.stdout, { singleLine: true }).trim();
+    return { ok: false, tone: "danger", message: `${action} failed: ${detail || result.exitCode}` };
+  }
+  return { ok: true, changed: true, tone: "success", message: `#${id} ${action} succeeded` };
+}
+
+export async function copyTask(text: string, spawn: SpawnFn = defaultSpawn): Promise<ActionFeedback> {
+  const clean = stripTerminalEscapes(text).replace(/\u2014/g, "-");
+  try {
+    if ((await spawn(["pbcopy"], clean)).exitCode === 0) {
+      return { ok: true, tone: "success", message: "Copied to clipboard" };
+    }
+  } catch {
+    // pbcopy is optional outside macOS.
+  }
+  return { ok: false, tone: "warning", message: "Clipboard unavailable. Select the text to copy." };
 }

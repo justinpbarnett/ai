@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { createCliRenderer } from "@opentui/core";
 import { createRoot } from "@opentui/react";
-import type { PinnedCommentBatchPayload } from "./actions.ts";
+import type { PinnedCommentBatchPayload, TasksRuntime } from "./actions.ts";
 import { RexCanvasApp } from "./App.tsx";
 import { isSafeStateName, stripTerminalEscapes } from "./sanitize.ts";
 import { DEFAULT_THEME, getTheme } from "./theme.ts";
@@ -39,6 +39,7 @@ export function defaultSpecPath(name = "default"): string {
 export interface ParsedCliArgs {
   specPath: string;
   canvasId: string;
+  tasks: TasksRuntime;
   watch: boolean;
   noBus: boolean;
   commentsOutPath?: string;
@@ -52,6 +53,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
   let specPath = "";
   let name = "default";
   let canvasId = "";
+  const tasks: TasksRuntime = {};
   let watch = true;
   let noBus = false;
   let commentsOutRaw = process.env.REX_CANVAS_COMMENTS_OUT?.trim() || "";
@@ -63,6 +65,21 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
         "Usage: bun run src/index.tsx [--spec <FILE> | --name <NAME>] [--watch|--no-watch] [--no-bus] [--comments-out <FILE>] [--canvas-id <ID>]"
       );
       process.exit(0);
+    }
+    if (arg.startsWith("--tasks-target=")) {
+      tasks.target = arg.slice("--tasks-target=".length);
+      continue;
+    }
+    if (arg === "--tasks-live") {
+      tasks.live = true;
+      continue;
+    }
+    if (arg.startsWith("--tasks-cli=") || arg.startsWith("--tasks-db=")) {
+      const value = arg.slice(arg.indexOf("=") + 1);
+      if (!path.isAbsolute(value)) throw new Error("Tasks paths must be absolute");
+      if (arg.startsWith("--tasks-cli=")) tasks.cli = value;
+      else tasks.db = value;
+      continue;
     }
     if (arg === "--watch") {
       watch = true;
@@ -146,6 +163,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
 
   return {
     specPath: resolved,
+    tasks,
     canvasId: cleanCanvasId,
     watch,
     noBus,
@@ -204,6 +222,7 @@ async function main() {
   root.render(
     <RexCanvasApp
       specPath={cliArgs.specPath}
+      tasks={cliArgs.tasks}
       canvasId={cliArgs.canvasId}
       watch={cliArgs.watch}
       noBus={cliArgs.noBus}

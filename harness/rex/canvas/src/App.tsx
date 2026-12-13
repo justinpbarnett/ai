@@ -15,6 +15,7 @@ import {
   type PinnedComment,
   type PinnedCommentBatchPayload,
   type SpawnFn,
+  type TasksRuntime,
 } from "./actions.ts";
 import {
   MAX_SPEC_BYTES,
@@ -32,7 +33,8 @@ import {
   type TableColumnSpec,
   type Tone,
 } from "./schema.ts";
-import { getMarkdownSyntaxStyles, getTheme, toneStyle } from "./theme.ts";
+import { TasksView } from "./TasksView.tsx";
+import { getMarkdownSyntaxStyles, getTheme, TASKS_THEME, toneStyle } from "./theme.ts";
 
 const MAX_DIFF_RENDER_LINES = 1200;
 const SCROLL_STEP_LINES = 3;
@@ -52,6 +54,7 @@ export interface AppProps {
   initialSpec?: RexCanvasSpec;
   onQuit?: () => void;
   spawnFn?: SpawnFn;
+  tasks?: TasksRuntime;
   pollIntervalMs?: number;
   watch?: boolean;
   watchDebounceMs?: number;
@@ -746,6 +749,7 @@ export function RexCanvasApp({
   initialSpec,
   onQuit,
   spawnFn,
+  tasks,
   pollIntervalMs = 250,
   watch: watchEnabled = true,
   watchDebounceMs,
@@ -804,7 +808,8 @@ export function RexCanvasApp({
   const commentComposerRef = useRef<{ target: string; location: string } | null>(null);
   const commentDraftRef = useRef<string>("");
   const flushingCommentsRef = useRef<boolean>(false);
-  const theme = useMemo(() => getTheme(spec?.theme), [spec?.theme]);
+  const isTasks = spec?.view === "tasks";
+  const theme = isTasks && spec?.theme !== "pattern26" ? TASKS_THEME : getTheme(spec?.theme);
 
   useEffect(() => {
     if (renderer && typeof renderer.setBackgroundColor === "function") {
@@ -1279,6 +1284,11 @@ export function RexCanvasApp({
   useKeyboard((key: KeyEvent) => {
     if (key.eventType === "release") return;
 
+    if (isTasks) {
+      if (!key.ctrl && !key.meta && key.name === "q") quitApp();
+      if (!tasks?.live && key.name === "r") loadFromDisk(true);
+      return;
+    }
     if (commentComposerRef.current !== null) {
       if (key.name === "escape") {
         cancelCommentComposer();
@@ -2120,6 +2130,11 @@ export function RexCanvasApp({
       }
     }
   };
+
+  if (spec && isTasks) {
+    return <TasksView key={reloadCount} spec={spec} runtime={tasks} theme={theme}
+      spawn={spawnFn} noBus={noBus} error={specErrors?.[0]} toast={toast} notify={showToast} />;
+  }
 
   const title = cleanSingle(spec?.title ?? "rex-canvas");
   const subtitle = spec?.subtitle ? cleanSingle(spec.subtitle) : undefined;

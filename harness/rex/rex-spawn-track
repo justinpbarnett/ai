@@ -24,7 +24,9 @@ STATE_PRIORITY = {"blocked": 0, "error": 1, "done": 2, "working": 3, "idle": 4, 
 SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 STEER_INLINE_MAX = 180
 SUPPORTED_TIERS: tuple[str, ...] = ("local", "astra-fast", "astra", "opus", "neon")
-ASTRA_MODEL = "gpt-6.3-astra"
+PREFERRED_ASTRA_MODEL = "gpt-6.3-astra"
+DEFAULT_ASTRA_MODEL = "gpt-6.2-astra"
+ASTRA_MODEL_RE = re.compile(r"^gpt-(\d+(?:\.\d+)*)-astra$")
 OPUS_MODEL = "opus"
 NEON_MODEL = "gemini-4-neon"
 HANDOFF_MAX_BYTES = 16 * 1024
@@ -109,6 +111,47 @@ def _read_handoff_file(raw_path: str, *, force: bool = False) -> tuple[Path, str
     return (path, text, size, warning)
 
 
+def _astra_version_key(slug: str) -> tuple[int, ...] | None:
+    match = ASTRA_MODEL_RE.fullmatch(slug)
+    if not match:
+        return None
+    return tuple(int(part) for part in match.group(1).split("."))
+
+
+def resolve_astra_model(*, models_cache_path: Path | None = None) -> str:
+    """Resolve active Codex Astra model from REX_ASTRA_MODEL or ~/.codex/models_cache.json."""
+    env_model = os.environ.get("REX_ASTRA_MODEL", "").strip()
+    if env_model:
+        return env_model
+
+    cache_path = models_cache_path
+    if cache_path is None:
+        codex_home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
+        cache_path = codex_home / "models_cache.json"
+
+    if cache_path.is_file():
+        with contextlib.suppress(OSError, json.JSONDecodeError, ValueError, TypeError):
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+            raw_models = data.get("models") if isinstance(data, dict) else None
+            if isinstance(raw_models, list):
+                candidates: list[tuple[tuple[int, ...], str]] = []
+                for entry in raw_models:
+                    if not isinstance(entry, dict):
+                        continue
+                    if entry.get("supported_in_api") is False or entry.get("visibility") == "hide":
+                        continue
+                    slug = str(entry.get("slug") or entry.get("id") or "").strip()
+                    if slug == PREFERRED_ASTRA_MODEL:
+                        return PREFERRED_ASTRA_MODEL
+                    ver = _astra_version_key(slug)
+                    if ver is not None:
+                        candidates.append((ver, slug))
+                if candidates:
+                    return max(candidates, key=lambda item: item[0])[1]
+
+    return DEFAULT_ASTRA_MODEL
+
+
 def _build_codex_tier_command(
     cmd: list[str],
     *,
@@ -117,9 +160,11 @@ def _build_codex_tier_command(
     target_dir: str,
     spawn_cwd: str,
     auto_exec: bool,
+    model: str | None = None,
 ) -> list[str]:
     """Build native `codex` command for `astra-fast` (`medium`) or `astra` (`high`)."""
-    base_opts = ["-m", ASTRA_MODEL, "-c", f'model_reasoning_effort="{effort}"']
+    astra_model = model or resolve_astra_model()
+    base_opts = ["-m", astra_model, "-c", f'model_reasoning_effort="{effort}"']
     extra = list(cmd)
     cd_opts: list[str] = []
     if os.path.normpath(spawn_cwd) != os.path.normpath(target_dir) and not _has_flag(extra, frozenset({"-C", "--cd"})):
@@ -549,6 +594,7 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
     claimed_slot: str | None = None
     slot_owner: str | None = None
     slot_info: dict[str, Any] | None = None
+    astra_model: str | None = None
     if tier == "local":
         local_thinking = _validate_local_thinking(thinking_raw)
         local_provider, local_model = _resolve_local_target()
@@ -628,6 +674,7 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
                 ]
         elif tier in {"astra-fast", "astra"}:
             effort = "medium" if tier == "astra-fast" else "high"
+            astra_model = resolve_astra_model()
             resolved_cmd = _build_codex_tier_command(
                 raw_cmd,
                 effort=effort,
@@ -635,6 +682,7 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
                 target_dir=target_dir,
                 spawn_cwd=spawn_cwd,
                 auto_exec=bool(notify_chief or auto_close),
+                model=astra_model,
             )
         elif tier == "opus":
             resolved_cmd = _build_opus_tier_command(
@@ -750,9 +798,10 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
         elif force:
             result["slot_forced"] = True
     elif tier in {"astra-fast", "astra"}:
+        assert astra_model is not None
         result["tier"] = tier
         result["cli"] = "codex"
-        result["model"] = ASTRA_MODEL
+        result["model"] = astra_model
         result["reasoning_effort"] = "medium" if tier == "astra-fast" else "high"
     elif tier == "opus":
         result["tier"] = "opus"

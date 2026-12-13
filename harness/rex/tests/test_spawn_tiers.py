@@ -58,6 +58,17 @@ def _mock_rex_spawn(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     return calls
 
 
+def _write_codex_models_cache(codex_home: Path, models: list[str | dict[str, Any]]) -> Path:
+    codex_home.mkdir(parents=True, exist_ok=True)
+    entries = [
+        {"slug": item, "visibility": "list", "supported_in_api": True} if isinstance(item, str) else item
+        for item in models
+    ]
+    cache_path = codex_home / "models_cache.json"
+    cache_path.write_text(json.dumps({"models": entries}), encoding="utf-8")
+    return cache_path
+
+
 @pytest.mark.parametrize(
     ("tier", "expected_effort"),
     [
@@ -74,10 +85,14 @@ def test_tier_astra_presets_interactive_exec_worktree_and_notify(
 ) -> None:
     repo = tmp_path / "app-repo"
     trusted = tmp_path / "trusted-ws"
+    codex_home = tmp_path / "codex-home"
     trusted.mkdir()
     _init_git_repo(repo)
+    _write_codex_models_cache(codex_home, ["gpt-6.3-astra", "gpt-6.2-astra"])
     calls = _mock_rex_spawn(monkeypatch)
     monkeypatch.setenv("REX_TRUSTED_CWD", str(trusted))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.delenv("REX_ASTRA_MODEL", raising=False)
 
     # 1. Interactive spawn with --worktree lands directly in the worktree (ignores REX_TRUSTED_CWD)
     rc = spawn_mod.main(["--anchor", f"A-{expected_effort}", "--repo", str(repo), "--worktree", "--tier", tier])
@@ -153,9 +168,13 @@ def test_tier_astra_explicit_cwd_and_subcommands(
 ) -> None:
     repo = tmp_path / "repo"
     explicit_cwd = tmp_path / "explicit-cwd"
+    codex_home = tmp_path / "codex-home"
     explicit_cwd.mkdir()
     _init_git_repo(repo)
+    _write_codex_models_cache(codex_home, ["gpt-6.3-astra", "gpt-6.2-astra"])
     calls = _mock_rex_spawn(monkeypatch)
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.delenv("REX_ASTRA_MODEL", raising=False)
 
     # Explicit --cwd alongside --worktree passes -C <target_dir> to codex exec
     rc = spawn_mod.main(
@@ -420,3 +439,59 @@ def test_tier_flag_incompatibilities_and_zero_oauth_invariant(
         assert f"{expected_bin} " in wrapper
         assert "pi -ns -ne" not in wrapper
         assert "acp " not in wrapper
+
+
+def test_resolve_astra_model_from_env_and_models_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    codex_home = tmp_path / "codex-home"
+    repo = tmp_path / "astra-repo"
+    _init_git_repo(repo)
+    calls = _mock_rex_spawn(monkeypatch)
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.delenv("REX_ASTRA_MODEL", raising=False)
+
+    # 1. `gpt-6.3-astra` present in models_cache.json (even after older entries) -> resolves `gpt-6.3-astra`
+    _write_codex_models_cache(codex_home, ["gpt-6.2-astra", "gpt-6.3-astra", "gpt-6-astra"])
+    assert spawn_mod.resolve_astra_model() == "gpt-6.3-astra"
+    assert spawn_mod.main(["--anchor", "R-63", "--repo", str(repo), "--tier", "astra"]) == 0
+    out_63 = json.loads(capsys.readouterr().out)
+    assert out_63["model"] == "gpt-6.3-astra"
+    assert "-m gpt-6.3-astra" in calls[-1][-1]
+
+    # 2. Only `gpt-6.2-astra` + `gpt-6-astra` present -> falls back to newest available (`gpt-6.2-astra`)
+    _write_codex_models_cache(codex_home, ["gpt-6-astra", "gpt-6.2-astra", "gpt-6.2-sol"])
+    assert spawn_mod.resolve_astra_model() == "gpt-6.2-astra"
+    assert spawn_mod.main(["--anchor", "R-62", "--repo", str(repo), "--tier", "astra-fast"]) == 0
+    out_62 = json.loads(capsys.readouterr().out)
+    assert out_62["model"] == "gpt-6.2-astra"
+    assert "-m gpt-6.2-astra" in calls[-1][-1]
+
+    # 3. Numeric version sorting selects `gpt-6.10-astra` over `gpt-6.2-astra` when `6.3` is absent
+    _write_codex_models_cache(codex_home, ["gpt-6.2-astra", "gpt-6.10-astra"])
+    assert spawn_mod.resolve_astra_model() == "gpt-6.10-astra"
+
+    # 4. Hidden or unsupported `gpt-6.3-astra` is skipped in favor of visible supported `gpt-6.2-astra`
+    _write_codex_models_cache(
+        codex_home,
+        [
+            {"slug": "gpt-6.3-astra", "visibility": "hide", "supported_in_api": True},
+            {"slug": "gpt-6.2-astra", "visibility": "list", "supported_in_api": True},
+        ],
+    )
+    assert spawn_mod.resolve_astra_model() == "gpt-6.2-astra"
+
+    # 5. Missing, malformed, or astra-less models_cache.json falls back cleanly to `gpt-6.2-astra`
+    _write_codex_models_cache(codex_home, ["gpt-6.2-sol", "gpt-6.1-terra"])
+    assert spawn_mod.resolve_astra_model() == "gpt-6.2-astra"
+    (codex_home / "models_cache.json").write_text("{not-json", encoding="utf-8")
+    assert spawn_mod.resolve_astra_model() == "gpt-6.2-astra"
+    (codex_home / "models_cache.json").unlink()
+    assert spawn_mod.resolve_astra_model() == "gpt-6.2-astra"
+
+    # 6. `REX_ASTRA_MODEL` env takes precedence over models_cache.json (whitespace ignored)
+    _write_codex_models_cache(codex_home, ["gpt-6.3-astra"])
+    monkeypatch.setenv("REX_ASTRA_MODEL", "   ")
+    assert spawn_mod.resolve_astra_model() == "gpt-6.3-astra"
+    monkeypatch.setenv("REX_ASTRA_MODEL", "gpt-6.2-astra")
+    assert spawn_mod.resolve_astra_model() == "gpt-6.2-astra"

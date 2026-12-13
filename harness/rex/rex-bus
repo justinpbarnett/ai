@@ -61,6 +61,15 @@ CREATE TABLE IF NOT EXISTS control (
     reason TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS tracks (
+    block_id TEXT PRIMARY KEY,
+    anchor TEXT NOT NULL DEFAULT '',
+    window_label TEXT NOT NULL DEFAULT '',
+    tier TEXT NOT NULL DEFAULT '',
+    notify_chief INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tracks_anchor ON tracks (anchor);
 """
 
 
@@ -765,6 +774,132 @@ def is_doorbell_sent(msg_id: int, *, db_path: Path | None = None) -> bool:
             (int(msg_id),),
         ).fetchone()
         return row is not None
+
+
+def set_track_meta(
+    block_id: str,
+    *,
+    anchor: str = "",
+    window_label: str = "",
+    tier: str = "",
+    notify_chief: bool = False,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Record or update spawned track metadata (including `notify_chief`) in `bus.db`."""
+    clean_bid = _norm_line(block_id)
+    if not clean_bid:
+        raise ValueError("block_id must not be empty.")
+    clean_anchor = _norm_line(anchor)
+    clean_window = _norm_line(window_label) or clean_anchor
+    clean_tier = _norm_line(tier)
+    now_iso = _utc_now()
+    path = Path(db_path) if db_path is not None else default_db_path()
+    if not notify_chief and not path.exists():
+        return {
+            "block_id": clean_bid,
+            "anchor": clean_anchor,
+            "window_label": clean_window,
+            "tier": clean_tier,
+            "notify_chief": False,
+            "updated_at": now_iso,
+        }
+    with contextlib.closing(_connect(path)) as conn, conn:
+        if not notify_chief:
+            exists = conn.execute("SELECT 1 FROM tracks WHERE block_id = ?", (clean_bid,)).fetchone()
+            if exists is None:
+                return {
+                    "block_id": clean_bid,
+                    "anchor": clean_anchor,
+                    "window_label": clean_window,
+                    "tier": clean_tier,
+                    "notify_chief": False,
+                    "updated_at": now_iso,
+                }
+        conn.execute(
+            """
+            INSERT INTO tracks (block_id, anchor, window_label, tier, notify_chief, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(block_id) DO UPDATE SET
+                anchor = excluded.anchor,
+                window_label = excluded.window_label,
+                tier = excluded.tier,
+                notify_chief = excluded.notify_chief,
+                updated_at = excluded.updated_at
+            """,
+            (clean_bid, clean_anchor, clean_window, clean_tier, 1 if notify_chief else 0, now_iso),
+        )
+    return {
+        "block_id": clean_bid,
+        "anchor": clean_anchor,
+        "window_label": clean_window,
+        "tier": clean_tier,
+        "notify_chief": bool(notify_chief),
+        "updated_at": now_iso,
+    }
+
+
+def get_track_meta(block_id: str, *, db_path: Path | None = None) -> dict[str, Any] | None:
+    """Return recorded track metadata for `block_id`, or `None` if untracked."""
+    clean_bid = _norm_line(block_id)
+    if not clean_bid:
+        return None
+    path = Path(db_path) if db_path is not None else default_db_path()
+    if not path.exists():
+        return None
+    with contextlib.closing(_connect(path)) as conn:
+        row = conn.execute("SELECT * FROM tracks WHERE block_id = ?", (clean_bid,)).fetchone()
+        if row is None:
+            return None
+        return {
+            "block_id": str(row["block_id"]),
+            "anchor": str(row["anchor"] or ""),
+            "window_label": str(row["window_label"] or ""),
+            "tier": str(row["tier"] or ""),
+            "notify_chief": bool(int(row["notify_chief"] or 0)),
+            "updated_at": str(row["updated_at"]),
+        }
+
+
+def is_track_notify_chief(block_id: str, *, db_path: Path | None = None) -> bool:
+    """Return True if `block_id` was spawned with `--notify-chief`."""
+    meta = get_track_meta(block_id, db_path=db_path)
+    return bool(meta and meta["notify_chief"])
+
+
+def find_recent_message(
+    *,
+    to_agent: str = "chief",
+    from_agent: str,
+    state: str,
+    summary: str,
+    max_age_seconds: float = 5.0,
+    db_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Find a recent matching message to avoid duplicate wrapper/bridge notifications."""
+    clean_to = _norm_line(to_agent)
+    clean_from = _norm_line(from_agent)
+    clean_summary = clamp_summary(summary, limit=SUMMARY_MAX)
+    if not clean_to or not clean_from or not clean_summary:
+        return None
+    path = Path(db_path) if db_path is not None else default_db_path()
+    if not path.exists():
+        return None
+    cutoff = _utc_now(offset_seconds=-max(0.0, float(max_age_seconds)))
+    with contextlib.closing(_connect(path)) as conn:
+        row = conn.execute(
+            """
+            SELECT * FROM messages
+            WHERE LOWER(to_agent) = LOWER(?)
+              AND LOWER(from_agent) = LOWER(?)
+              AND state = ?
+              AND summary = ?
+              AND ts >= ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (clean_to, clean_from, state, clean_summary, cutoff),
+        ).fetchone()
+        return _row_to_dict(row) if row is not None else None
 
 
 def handle_hook_stdin(

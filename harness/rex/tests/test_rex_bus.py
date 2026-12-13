@@ -1563,4 +1563,196 @@ def test_bridge_static_invariants_prevent_stale_closed_chief_alert_class() -> No
         assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
+def test_notify_chief_working_to_done_doorbell_and_silent_routine_tracks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db_path = tmp_path / "bus.db"
+    monkeypatch.setenv("REX_BUS_DB", str(db_path))
+
+    # 1. Spawning track-api WITH --notify-chief exports REX_NOTIFY_CHIEF=1 and records notify_chief=True in bus.db;
+    #    spawning track-ui WITHOUT --notify-chief stays routine (notify_chief=False).
+    spawn_calls: list[list[str]] = []
+
+    def fake_run_json(cmd: list[str], *, timeout: int = 12) -> Any:
+        spawn_calls.append(cmd)
+        if cmd[1:3] == ["ls", "--json"]:
+            return {"sessions": [{"session_id": "session:1", "label": "work"}]}
+        blk = "block:w1" if "track-api" in cmd else "block:w2"
+        return {"window_id": f"window:{blk}", "block_ids": [blk]}
+
+    monkeypatch.setattr(spawn_mod, "_run_json", fake_run_json)
+
+    assert spawn_mod.main(["--anchor", "track-api", "--repo", "/tmp", "--agent", "claude", "--notify-chief"]) == 0
+    out_notify = json.loads(capsys.readouterr().out)
+    assert out_notify["notify_chief"] is True
+    assert "REX_NOTIFY_CHIEF=1" in spawn_calls[-1]
+    assert "export REX_NOTIFY_CHIEF=1" in spawn_calls[-1][-1]
+    assert bus_mod.is_track_notify_chief("block:w1", db_path=db_path) is True
+
+    assert spawn_mod.main(["--anchor", "track-ui", "--repo", "/tmp", "--agent", "claude"]) == 0
+    out_routine = json.loads(capsys.readouterr().out)
+    assert "notify_chief" not in out_routine
+    assert "REX_NOTIFY_CHIEF=1" not in spawn_calls[-1]
+    assert bus_mod.is_track_notify_chief("block:w2", db_path=db_path) is False
+
+    # 2. Bridge Mode B: working -> done rings 1-line doorbell for track-api (notify_chief=True),
+    #    while track-ui (routine) stays 100% silent (silent inbox + bus.db only)!
+    now = [100.0]
+    client = _FakeRexClient({"block:chief": "idle", "block:w1": "working", "block:w2": "working"})
+    eng = bridge_mod.BridgeEngine(
+        chief_target="chief",
+        client=client,
+        inbox_path=tmp_path / "inbox.jsonl",
+        bus_db_path=db_path,
+        clock=lambda: now[0],
+    )
+    eng.refresh_topology(seed_states=True)
+
+    # Routine track finishes -> ZERO Chief deliveries
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "done", app="claude-code", msg="Ready for review"))
+    now[0] += 2.0
+    eng.maybe_flush()
+    assert client.deliveries == []
+
+    # Interactive --notify-chief track finishes Turn 1 -> delivers 1-line doorbell (even while focused)
+    client.active_wids = {"window:w1"}
+    client.focused_bids = {"block:w1"}
+    eng._refresh_focus()
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", app="claude-code", msg="Ready for review"))
+    now[0] += 0.1
+    eng.maybe_flush()  # 1st prompt settle poll
+    assert client.deliveries == []
+    now[0] += 1.6
+    eng.maybe_flush()
+    assert len(client.deliveries) == 1
+    assert client.deliveries[0][2] == "[rex-bus #2 track-api:done] Ready for review (run: rex-bus read 2)"
+    assert "\n" not in client.deliveries[0][2]
+
+    # Rapid bounce (<15s) is debounced; Turn 2 (>15s later) with identical Stop hook msg STILL notifies!
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working", app="claude-code"))
+    now[0] += 5.0
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", app="claude-code", msg="Ready for review"))
+    now[0] += 2.0
+    eng.maybe_flush()
+    assert len(client.deliveries) == 1  # debounced within 15s
+
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working", app="claude-code"))
+    now[0] += 20.0
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", app="claude-code", msg="Ready for review"))
+    now[0] += 0.1
+    eng.maybe_flush()
+    now[0] += 1.6
+    eng.maybe_flush()
+    assert len(client.deliveries) == 2
+    assert client.deliveries[1][2] == "[rex-bus #3 track-api:done] Ready for review (run: rex-bus read 3)"
+
+    # 3. Paused track/chief suppresses doorbell while still recording inbox
+    bus_mod.set_pause("track-api", paused=True, reason="test", db_path=db_path)
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working", app="claude-code"))
+    now[0] += 20.0
+    eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", app="claude-code", msg="Turn 3"))
+    now[0] += 2.0
+    eng.maybe_flush()
+    assert len(client.deliveries) == 2
+    bus_mod.set_pause("track-api", paused=False, db_path=db_path)
+
+
+def test_notify_chief_wrapper_exit_dedups_against_bridge_done_in_both_orders(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Order A: rex-chief-bridge handles `working -> done` FIRST, then wrapper `rex-ping-chief --dedup-recent` runs
+    db_a = tmp_path / "bus_a.db"
+    bus_mod.set_track_meta("block:w1", anchor="track-api", notify_chief=True, db_path=db_a)
+    now = [100.0]
+    client_a = _FakeRexClient({"block:chief": "idle", "block:w1": "working"})
+    eng_a = bridge_mod.BridgeEngine(
+        chief_target="chief",
+        client=client_a,
+        inbox_path=tmp_path / "inbox_a.jsonl",
+        bus_db_path=db_a,
+        clock=lambda: now[0],
+    )
+    eng_a.refresh_topology(seed_states=True)
+    eng_a.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", app="codex", msg="Completed (exit 0)"))
+
+    sent_a: list[list[str]] = []
+    monkeypatch.setattr(ping_mod, "_resolve_chief", lambda _t: ("session:1", "block:chief"))
+    monkeypatch.setattr(ping_mod, "_chief_state", lambda _s, _b: "idle")
+    monkeypatch.setattr(ping_mod, "_capture_prompt_lines", lambda _s, _b, lines=15: list(_EMPTY_AGY_PROMPT))
+    monkeypatch.setattr(ping_mod, "_rex_run", lambda args, timeout=10: sent_a.append(args))
+    monkeypatch.setattr(ping_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setenv("REX_NOTIFY_CHIEF", "1")
+    monkeypatch.setenv("REX_BLOCK", "block:w1")
+
+    res_a = ping_mod.send_or_queue_ping(
+        "Completed (exit 0)",
+        sender="track-api",
+        state="done",
+        dedup_recent=True,
+        bridge_active=True,
+        bus_db_path=db_a,
+        osc_tty="/nonexistent/tty",
+    )
+    assert res_a["status"] == "deduped"
+    assert res_a["bus_id"] == 1
+    assert sent_a == []
+
+    now[0] += 0.1
+    eng_a.maybe_flush()
+    now[0] += 1.6
+    eng_a.maybe_flush()
+    assert len(client_a.deliveries) == 1
+    assert bus_mod.get_stats(db_path=db_a)["total"] == 1
+
+    # Order B: wrapper `rex-ping-chief --dedup-recent` runs FIRST, then rex-chief-bridge sees `working -> done`
+    db_b = tmp_path / "bus_b.db"
+    bus_mod.set_track_meta("block:w1", anchor="track-api", notify_chief=True, db_path=db_b)
+    sent_b: list[list[str]] = []
+    monkeypatch.setattr(ping_mod, "_rex_run", lambda args, timeout=10: sent_b.append(args))
+    res_b = ping_mod.send_or_queue_ping(
+        "Completed (exit 0)",
+        sender="track-api",
+        state="done",
+        dedup_recent=True,
+        bridge_active=True,
+        bus_db_path=db_b,
+        osc_tty="/nonexistent/tty",
+    )
+    assert res_b["status"] == "delivered"
+    assert res_b["bus_id"] == 1
+    assert len(sent_b) == 2
+
+    client_b = _FakeRexClient({"block:chief": "idle", "block:w1": "working"})
+    eng_b = bridge_mod.BridgeEngine(
+        chief_target="chief",
+        client=client_b,
+        inbox_path=tmp_path / "inbox_b.jsonl",
+        bus_db_path=db_b,
+        clock=lambda: now[0],
+    )
+    eng_b.refresh_topology(seed_states=True)
+    eng_b.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", app="codex", msg="Completed (exit 0)"))
+    now[0] += 2.0
+    eng_b.maybe_flush()
+    assert client_b.deliveries == []
+    assert bus_mod.get_stats(db_path=db_b)["total"] == 1
+
+
+def test_notify_chief_static_invariants() -> None:
+    """AST guard ensuring --notify-chief wiring cannot silently drop working -> done doorbells."""
+    bridge_tree = ast.parse(BRIDGE_SCRIPT.read_text(encoding="utf-8"), filename=str(BRIDGE_SCRIPT))
+    bridge_cls = next(n for n in bridge_tree.body if isinstance(n, ast.ClassDef) and n.name == "BridgeEngine")
+    proc_trans = next(n for n in bridge_cls.body if isinstance(n, ast.FunctionDef) and n.name == "_process_transition")
+    called_in_trans = {
+        n.func.attr
+        for n in ast.walk(proc_trans)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+    }
+    assert {"_is_notify_chief", "_record_silent_inbox", "_enqueue_or_deliver_text"}.issubset(called_in_trans)
+
+    spawn_src = SPAWN_SCRIPT.read_text(encoding="utf-8")
+    assert "REX_NOTIFY_CHIEF=1" in spawn_src
+    assert "set_track_meta" in spawn_src
+
+
 

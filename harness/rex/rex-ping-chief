@@ -207,6 +207,18 @@ def _emit_osc_ping(
     return osc_msg
 
 
+def _bridge_is_running() -> bool:
+    pid_file = _state_dir() / "chief-bridge.pid"
+    if not pid_file.exists():
+        return False
+    with contextlib.suppress(OSError, ValueError):
+        raw = pid_file.read_text(encoding="utf-8").strip()
+        if raw.isdigit():
+            os.kill(int(raw), 0)
+            return True
+    return False
+
+
 def send_or_queue_ping(
     summary: str,
     *,
@@ -219,6 +231,8 @@ def send_or_queue_ping(
     task_id: str = "",
     reply_to: int | None = None,
     force: bool = False,
+    dedup_recent: bool = False,
+    bridge_active: bool | None = None,
     queue_path: Path | None = None,
     bus_db_path: Path | None = None,
     osc_tty: str = "/dev/tty",
@@ -240,6 +254,35 @@ def send_or_queue_ping(
     if caller_block and caller_block == bid:
         raise ValueError(f"Refusing self-ping from Chief block {bid}.")
     db_path = _resolve_db_path(bus_db_path, queue_path)
+
+    if dedup_recent:
+        existing = bus.find_recent_message(
+            to_agent="chief",
+            from_agent=label,
+            state=state,
+            summary=short_summary,
+            max_age_seconds=5.0,
+            db_path=db_path,
+        )
+        if existing is not None:
+            active_bridge = (
+                bridge_active
+                if bridge_active is not None
+                else (db_path == bus.default_db_path() and not os.environ.get("REX_BUS_DB") and _bridge_is_running())
+            )
+            notify_enabled = os.environ.get("REX_NOTIFY_CHIEF") == "1" or (
+                bool(caller_block) and bus.is_track_notify_chief(caller_block, db_path=db_path)
+            )
+            if bus.is_doorbell_sent(existing["id"], db_path=db_path) or (active_bridge and notify_enabled):
+                doorbell = bus.format_doorbell(existing["id"], label, state, short_summary)
+                return {
+                    "status": "deduped",
+                    "bus_id": existing["id"],
+                    "chief_block_id": bid,
+                    "chief_state": _chief_state(sid, bid),
+                    "text": doorbell,
+                    "db_path": str(db_path),
+                }
 
     envelope = bus.send_message(
         to_agent="chief",
@@ -340,6 +383,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--task-id", default="", help="Task/track ID (defaults to sender).")
     parser.add_argument("--reply-to", type=int, default=None, help="Optional parent rex-bus message ID.")
     parser.add_argument("--force", action="store_true", help="Send immediately even if Chief is working.")
+    parser.add_argument("--dedup-recent", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--osc-stdout", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--json", action="store_true", help="Print JSON result.")
     args = parser.parse_args(argv)
@@ -356,6 +400,7 @@ def main(argv: list[str] | None = None) -> int:
         task_id=args.task_id,
         reply_to=args.reply_to,
         force=args.force,
+        dedup_recent=args.dedup_recent,
         osc_stdout=args.osc_stdout,
     )
     if args.json:

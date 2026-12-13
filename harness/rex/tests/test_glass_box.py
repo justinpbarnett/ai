@@ -258,7 +258,7 @@ def test_status_sorting_and_peek_formatting(monkeypatch: pytest.MonkeyPatch) -> 
     assert peek["tail"] == "line1\nline2"
 
 
-def test_spawn_track_auto_close_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_spawn_track_auto_close_flag(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     calls: list[list[str]] = []
 
     def fake_run_json(cmd: list[str], *, timeout: int = 12) -> Any:
@@ -267,6 +267,7 @@ def test_spawn_track_auto_close_flag(monkeypatch: pytest.MonkeyPatch) -> None:
             return {"sessions": [{"session_id": "session:s1", "label": "work"}]}
         return {"window_id": "window:w2", "block_ids": ["block:b2"], "revision": 1}
 
+    monkeypatch.setenv("REX_BUS_DB", str(tmp_path / "bus.db"))
     monkeypatch.setattr(spawn_mod, "_run_json", fake_run_json)
     spawn_mod.spawn_track(
         type("Args", (), {
@@ -432,13 +433,14 @@ def test_steer_turn_boundary_guard_and_attribution(monkeypatch: pytest.MonkeyPat
         spawn_mod.steer_target("track-idle", "   ", host=None)
 
 
-def test_default_agent_agyy_and_override(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_default_agent_agyy_and_override(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     calls: list[list[str]] = []
 
     def fake_run_json(cmd: list[str], *, timeout: int = 12) -> Any:
         calls.append(cmd)
         return {"window_id": "window:w9", "block_ids": ["block:b9"], "revision": 1}
 
+    monkeypatch.setenv("REX_BUS_DB", str(tmp_path / "bus.db"))
     monkeypatch.setattr(spawn_mod, "_run_json", fake_run_json)
     monkeypatch.delenv("REX_DEFAULT_AGENT", raising=False)
 
@@ -486,6 +488,7 @@ def test_spawn_track_trusted_cwd_and_interactive_directive(monkeypatch: pytest.M
     subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
 
     calls: list[list[str]] = []
+    monkeypatch.setenv("REX_BUS_DB", str(tmp_path / "bus.db"))
     monkeypatch.setattr(spawn_mod, "_run_json", lambda cmd, timeout=12: calls.append(cmd) or {"window_id": "window:w7", "block_ids": ["block:b7"]})
     monkeypatch.setenv("REX_TRUSTED_CWD", str(trusted))
     monkeypatch.delenv("REX_DEFAULT_AGENT", raising=False)
@@ -820,7 +823,8 @@ def test_mode_b_ping_chief_and_busy_spool(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert spool.read_text(encoding="utf-8") == ""
     assert bus_mod.get_stats(db_path=tmp_path / "bus.db")["total"] == 2
 
-    # Verify rex-spawn-track --notify-chief wires rex-ping-chief in wrapper
+    # Verify rex-spawn-track --notify-chief wires REX_NOTIFY_CHIEF=1 + rex-ping-chief in wrapper
+    monkeypatch.setenv("REX_BUS_DB", str(tmp_path / "bus.db"))
     calls: list[list[str]] = []
     monkeypatch.setattr(spawn_mod, "_run_json", lambda cmd, timeout=12: calls.append(cmd) or {"window_id": "w1", "block_ids": ["b1"]})
     spawn_mod.spawn_track(
@@ -831,6 +835,8 @@ def test_mode_b_ping_chief_and_busy_spool(monkeypatch: pytest.MonkeyPatch, tmp_p
         })(),
         ["pytest", "-q"],
     )
+    assert "REX_NOTIFY_CHIEF=1" in calls[-1]
+    assert "export REX_NOTIFY_CHIEF=1" in calls[-1][-1]
     assert "rex-ping-chief --from PROJ-9" in calls[-1][-1]
 
 

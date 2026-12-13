@@ -364,6 +364,7 @@ class BridgeEngine:
         dry_run: bool = False,
         logger: logging.Logger | None = None,
         clock: Any = time.monotonic,
+        notify_chief_blocks: set[str] | None = None,
     ) -> None:
         self.chief_target = chief_target.strip() or "chief"
         self.client = client
@@ -399,6 +400,8 @@ class BridgeEngine:
         self._pending_bus_ids: set[int] = set()
         self._pending_escalation_sources: dict[str, str] = {}
         self.delivered_bus_ids: set[int] = set()
+        self._bridge_created_bus_ids: set[int] = set()
+        self.notify_chief_blocks: set[str] = set(notify_chief_blocks or ())
         self._prompt_stable: dict[str, tuple[str, float]] = {}
         self._chief_defer_since: float | None = None
         self._defer_notified_keys: set[str] = set()
@@ -682,9 +685,18 @@ class BridgeEngine:
         elif old == "working" and new_state in {"done", "idle"} and self.pending_alerts:
             self.flush_due_at = self.clock() + SETTLE_SECONDS
 
-    def _is_duplicate(self, bid: str, new_state: str, msg: str, now: float, *, record: bool) -> bool:
+    def _is_duplicate(
+        self,
+        bid: str,
+        new_state: str,
+        msg: str,
+        now: float,
+        *,
+        record: bool,
+        use_content_dedup: bool = True,
+    ) -> bool:
         norm = _norm_msg(msg)
-        if norm:
+        if use_content_dedup and norm:
             prev_c = self.last_delivered.get((bid, new_state))
             if prev_c is not None and prev_c[0] == norm and (now - prev_c[1]) < CONTENT_DEDUP_SECONDS:
                 return True
@@ -705,7 +717,16 @@ class BridgeEngine:
         if norm:
             self.last_delivered[(bid, new_state)] = (norm, now)
 
-    def _record_silent_inbox(self, event: WakeupEvent) -> None:
+    def _is_notify_chief(self, block_id: str) -> bool:
+        if block_id in self.notify_chief_blocks:
+            return True
+        with contextlib.suppress(Exception):
+            return bool(_bus().is_track_notify_chief(block_id, db_path=self.bus_db_path))
+        return False
+
+    def _record_silent_inbox(
+        self, event: WakeupEvent, *, existing_msg: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
         self.inbox_path.parent.mkdir(parents=True, exist_ok=True)
         entry = {
             "ts": event.ts or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -721,6 +742,8 @@ class BridgeEngine:
         with self.inbox_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry) + "\n")
         self.inbox_logged_count += 1
+        if existing_msg is not None:
+            return existing_msg
         with contextlib.suppress(Exception):
             from_label = event.window_label or event.block_id
             summary = _short_msg(event.msg or f"{event.app or 'track'} done", 140)
@@ -730,7 +753,7 @@ class BridgeEngine:
             ]
             if event.msg:
                 body_lines.extend(["", event.msg])
-            _bus().send_message(
+            env = _bus().send_message(
                 to_agent="chief",
                 summary=summary,
                 state="done",
@@ -739,6 +762,9 @@ class BridgeEngine:
                 body="\n".join(body_lines),
                 db_path=self.bus_db_path,
             )
+            self._bridge_created_bus_ids.add(int(env["id"]))
+            return env
+        return None
 
     def _is_paused(self, scope: str | None = None) -> bool:
         with contextlib.suppress(Exception):
@@ -950,8 +976,34 @@ class BridgeEngine:
         now = self.clock()
 
         if (old_state, new_state) == ("working", "done"):
-            if not self._is_duplicate(bid, new_state, msg, now, record=True):
-                self._record_silent_inbox(event)
+            is_notify = self._is_notify_chief(bid)
+            if not self._is_duplicate(bid, new_state, msg, now, record=True, use_content_dedup=not is_notify):
+                from_label = event.window_label or event.block_id
+                summary = _short_msg(event.msg or f"{event.app or 'track'} done", 120)
+                existing_env: dict[str, Any] | None = None
+                if is_notify:
+                    with contextlib.suppress(Exception):
+                        cand = _bus().find_recent_message(
+                            to_agent="chief",
+                            from_agent=from_label,
+                            state="done",
+                            summary=summary,
+                            max_age_seconds=5.0,
+                            db_path=self.bus_db_path,
+                        )
+                        if cand is not None and int(cand["id"]) not in self._bridge_created_bus_ids:
+                            existing_env = cand
+                env = self._record_silent_inbox(event, existing_msg=existing_env)
+                if is_notify and existing_env is None and env is not None:
+                    if not (self._is_paused(from_label) or self._is_paused("chief")):
+                        doorbell = format_doorbell_message(env["id"], from_label, "done", summary)
+                        self._enqueue_or_deliver_text(doorbell, bus_id=env["id"], source_block_id=bid)
+                    else:
+                        self.log.info(
+                            "Paused scope skipped notify-chief done doorbell for %s (bus#%d logged)",
+                            from_label,
+                            env["id"],
+                        )
             self._maybe_deliver_queued_steer(event)
             return
 

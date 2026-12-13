@@ -116,6 +116,43 @@ def test_chief_tiered_dispatch_rules_and_wakeup_tier() -> None:
     assert "guard.py" in inline_section
 
 
+def test_chief_cross_family_routing_is_lean_and_dash_free() -> None:
+    import sys
+
+    _, body = _parse_frontmatter(CHIEF_MD)
+    assert "### Cross-Family Routing" in body
+    section = body.split("### Cross-Family Routing", 1)[1].split("### Mode B Wakeup Protocol", 1)[0]
+    non_empty = [line for line in section.strip().splitlines() if line.strip()]
+    assert 3 <= len(non_empty) <= 4, f"Expected 3-4 lean cross-family bullets, got {len(non_empty)}"
+
+    for token in (
+        "--tier neon",
+        "--tier astra-fast",
+        "--tier astra",
+        "--tier opus",
+        "--tier local",
+        "gpt-6.3-astra",
+        "180K",
+        "272K",
+        "<=16K",
+        "--handoff-file",
+        "1 diff-only audit pass",
+        "<=2",
+    ):
+        assert token in section, f"Missing cross-family token {token!r} in chief/agent.md"
+
+    lib_dir = str(REPO_ROOT / "harness" / "lib")
+    sys.path.insert(0, lib_dir)
+    try:
+        import outbound_prose
+
+        hits = outbound_prose.scan_ai_typography(section)
+        assert hits == [], f"Unexpected AI typography / prose dash in Cross-Family Routing: {hits}"
+    finally:
+        if lib_dir in sys.path:
+            sys.path.remove(lib_dir)
+
+
 def test_research_agent_matches_worker_schema_and_is_strictly_readonly() -> None:
     worker_fm, _ = _parse_frontmatter(WORKER_MD)
     research_fm, research_body = _parse_frontmatter(RESEARCH_MD)

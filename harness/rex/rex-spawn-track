@@ -23,13 +23,31 @@ from typing import Any
 STATE_PRIORITY = {"blocked": 0, "error": 1, "done": 2, "working": 3, "idle": 4, "": 5}
 SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 STEER_INLINE_MAX = 180
-SUPPORTED_TIERS: tuple[str, ...] = ("local",)
+SUPPORTED_TIERS: tuple[str, ...] = ("local", "astra-fast", "astra", "opus", "neon")
+ASTRA_MODEL = "gpt-6.3-astra"
+OPUS_MODEL = "opus"
+NEON_MODEL = "gemini-4-neon"
+HANDOFF_MAX_BYTES = 16 * 1024
 LOCAL_THINKING_LEVELS: tuple[str, ...] = ("low", "high", "xhigh")
 LOCAL_THINKING_SET: frozenset[str] = frozenset(LOCAL_THINKING_LEVELS)
 DEFAULT_LOCAL_THINKING = "low"
 DEFAULT_LOCAL_MODEL = "qwen4-35b-a3b"
 DEFAULT_LOCAL_SLOT_COUNT = 4
 DEFAULT_LOCAL_SLOT_TTL = 1800
+CODEX_SANDBOX_FLAGS: frozenset[str] = frozenset(
+    {
+        "-s",
+        "--sandbox",
+        "--approve-for-me",
+        "--dangerously-bypass-approvals-and-sandbox",
+    }
+)
+CODEX_PASSTHROUGH_SUBCOMMANDS: frozenset[str] = frozenset(
+    {"review", "resume", "fork", "apply", "cloud", "sandbox", "login", "logout", "mcp", "plugin", "doctor", "features"}
+)
+CODEX_EXEC_ONLY_FLAGS: frozenset[str] = frozenset(
+    {"--json", "--output-schema", "--output-last-message", "-o", "--ephemeral", "--skip-git-repo-check"}
+)
 AGENT_ALIASES: dict[str, list[str]] = {
     "agyy": ["agy", "--dangerously-skip-permissions"],
 }
@@ -53,6 +71,136 @@ def _bus() -> ModuleType:
     loader.exec_module(mod)
     _BUS_MOD = mod
     return mod
+
+
+def _has_flag(tokens: list[str], flags: frozenset[str]) -> bool:
+    return any(
+        tok in flags or any(tok.startswith(f"{flag}=") for flag in flags if flag.startswith("--"))
+        for tok in tokens
+    )
+
+
+def _guard_handoff_size(text: str, *, label: str, force: bool = False) -> str | None:
+    """Enforce the <=16 KB (16384-byte) clean-room brief ceiling unless --force is passed."""
+    size = len(text.encode("utf-8"))
+    if size <= HANDOFF_MAX_BYTES:
+        return None
+    msg = (
+        f"{label} is {size} bytes (exceeds {HANDOFF_MAX_BYTES}-byte / 16 KB handoff ceiling; "
+        "trim the brief or pass --force)."
+    )
+    if not force:
+        raise ValueError(msg)
+    warning = f"Warning: {msg}"
+    print(warning, file=sys.stderr)
+    return warning
+
+
+def _read_handoff_file(raw_path: str, *, force: bool = False) -> tuple[Path, str, int, str | None]:
+    """Read, validate, and size-guard a clean-room handoff brief file."""
+    path = Path(raw_path).expanduser()
+    if not path.is_file():
+        raise ValueError(f"Handoff file not found: {path}")
+    text = path.read_text(encoding="utf-8")
+    if not text.strip():
+        raise ValueError(f"Handoff file is empty: {path}")
+    size = len(text.encode("utf-8"))
+    warning = _guard_handoff_size(text, label=f"Handoff file {path}", force=force)
+    return (path, text, size, warning)
+
+
+def _build_codex_tier_command(
+    cmd: list[str],
+    *,
+    effort: str,
+    handoff_text: str | None,
+    target_dir: str,
+    spawn_cwd: str,
+    auto_exec: bool,
+) -> list[str]:
+    """Build native `codex` command for `astra-fast` (`medium`) or `astra` (`high`)."""
+    base_opts = ["-m", ASTRA_MODEL, "-c", f'model_reasoning_effort="{effort}"']
+    extra = list(cmd)
+    cd_opts: list[str] = []
+    if os.path.normpath(spawn_cwd) != os.path.normpath(target_dir) and not _has_flag(extra, frozenset({"-C", "--cd"})):
+        cd_opts = ["-C", target_dir]
+
+    if handoff_text is not None:
+        if extra and extra[0] == "exec":
+            extra = extra[1:]
+        sandbox_opts = [] if _has_flag(extra, CODEX_SANDBOX_FLAGS) else ["-s", "workspace-write"]
+        return ["codex", "exec", *base_opts, *cd_opts, *sandbox_opts, *extra, handoff_text]
+
+    if not extra:
+        return ["codex", *base_opts, *cd_opts, "-s", "workspace-write"]
+
+    if extra[0] == "exec":
+        rest = extra[1:]
+        sandbox_opts = [] if _has_flag(rest, CODEX_SANDBOX_FLAGS) else ["-s", "workspace-write"]
+        return ["codex", "exec", *base_opts, *cd_opts, *sandbox_opts, *rest]
+
+    if extra[0] in CODEX_PASSTHROUGH_SUBCOMMANDS:
+        return ["codex", *base_opts, *extra]
+
+    sandbox_opts = [] if _has_flag(extra, CODEX_SANDBOX_FLAGS) else ["-s", "workspace-write"]
+    if auto_exec or _has_flag(extra, CODEX_EXEC_ONLY_FLAGS):
+        return ["codex", "exec", *base_opts, *cd_opts, *sandbox_opts, *extra]
+
+    return ["codex", *base_opts, *cd_opts, *sandbox_opts, *extra]
+
+
+def _build_opus_tier_command(
+    cmd: list[str],
+    *,
+    handoff_text: str | None,
+    target_dir: str,
+    spawn_cwd: str,
+    auto_print: bool,
+) -> list[str]:
+    """Build native `claude --model opus` command (interactive or print mode)."""
+    extra = list(cmd)
+    add_dir_opts: list[str] = []
+    if os.path.normpath(spawn_cwd) != os.path.normpath(target_dir) and not _has_flag(extra, frozenset({"--add-dir"})):
+        add_dir_opts = ["--add-dir", target_dir]
+    model_opts = [] if _has_flag(extra, frozenset({"--model"})) else ["--model", OPUS_MODEL]
+    has_print = _has_flag(extra, frozenset({"-p", "--print"}))
+
+    if handoff_text is not None:
+        print_opts = [] if has_print else ["-p"]
+        return ["claude", *print_opts, *model_opts, *add_dir_opts, *extra, handoff_text]
+
+    if extra and auto_print and not has_print:
+        return ["claude", "-p", *model_opts, *add_dir_opts, *extra]
+
+    return ["claude", *model_opts, *add_dir_opts, *extra]
+
+
+def _build_neon_tier_command(
+    cmd: list[str],
+    *,
+    handoff_text: str | None,
+    auto_print: bool,
+) -> list[str]:
+    """Build native `agy --dangerously-skip-permissions` (agyy) command for Gemini 4 Neon."""
+    extra = list(cmd)
+    if extra and extra[0] in {"agy", "agyy"}:
+        extra = extra[1:]
+    base = list(AGENT_ALIASES["agyy"])
+    has_mode = _has_flag(extra, frozenset({"-p", "--print", "--prompt", "-i", "--prompt-interactive"}))
+
+    if handoff_text is not None:
+        if has_mode:
+            return [*base, *extra, handoff_text]
+        return [*base, "-p", *extra, handoff_text]
+
+    if not extra:
+        return base
+
+    if has_mode or extra[0].startswith("-"):
+        return [*base, *extra]
+
+    mode_flag = "-p" if auto_print else "-i"
+    return [*base, mode_flag, *extra]
 
 
 def _resolve_command(cmd: list[str], *, agent: str | None) -> list[str]:
@@ -262,7 +410,7 @@ def _ping_snippet(anchor: str, msg: str, *, state: str = "done", shell_msg_expr:
 def _rewrite_interactive_prompt(
     cmd: list[str], *, target_dir: str, spawn_cwd: str, branch: str
 ) -> list[str]:
-    """Prepend target-directory directive to agy/agyy -i/--prompt-interactive when cwd differs."""
+    """Prepend target-directory directive to agy/agyy prompt args when cwd differs."""
     if not cmd or Path(cmd[0]).name not in {"agy", "agyy"} or os.path.normpath(spawn_cwd) == os.path.normpath(target_dir):
         return cmd
     branch_part = f" (branch {branch})" if branch else ""
@@ -274,11 +422,22 @@ def _rewrite_interactive_prompt(
     for i, tok in enumerate(out):
         if tok in {"-i", "--prompt-interactive"} and i + 1 < len(out):
             out[i + 1] = f"{directive}\n\n{out[i + 1]}"
-            break
+            return out
         if tok.startswith("--prompt-interactive="):
             val = tok.split("=", 1)[1]
             out[i] = f"--prompt-interactive={directive}\n\n{val}"
-            break
+            return out
+        if tok.startswith(("--print=", "--prompt=")):
+            key, val = tok.split("=", 1)
+            out[i] = f"{key}={directive}\n\n{val}"
+            return out
+    if _has_flag(out, frozenset({"-p", "--print", "--prompt"})):
+        for idx in range(1, len(out)):
+            if out[idx] in {"-p", "--print", "--prompt"} and idx + 1 < len(out) and not out[idx + 1].startswith("-"):
+                out[idx + 1] = f"{directive}\n\n{out[idx + 1]}"
+                return out
+        if len(out) > 1 and not out[-1].startswith("-"):
+            out[-1] = f"{directive}\n\n{out[-1]}"
     return out
 
 
@@ -316,6 +475,8 @@ def build_wrapped_shell(
     if local_slot:
         parts.append(f"export REX_LOCAL_SLOT={shlex.quote(local_slot)}")
     if cmd:
+        if Path(cmd[0]).name == "claude":
+            parts.append("unset CLAUDECODE ANTHROPIC_API_KEY")
         preview = " ".join(cmd)[:80]
         parts.append(_osc_snippet("working", app, anchor, preview))
         parts.append(f"{shlex.join(cmd)}; rc=$?")
@@ -357,14 +518,30 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
     slug = _slug(anchor)
     tier = getattr(args, "tier", None)
     thinking_raw = getattr(args, "thinking", None)
+    handoff_raw = getattr(args, "handoff_file", None)
     force = bool(getattr(args, "force", False))
     slot_ttl = int(getattr(args, "slot_ttl", DEFAULT_LOCAL_SLOT_TTL) or DEFAULT_LOCAL_SLOT_TTL)
     bus_db_path = getattr(args, "bus_db_path", None)
+    auto_close = bool(getattr(args, "auto_close", False))
+    notify_chief = bool(getattr(args, "notify_chief", False))
 
     if tier is not None and tier not in SUPPORTED_TIERS:
         raise ValueError(f"Unsupported --tier {tier!r} (expected one of: {', '.join(SUPPORTED_TIERS)}).")
-    if tier is None and thinking_raw is not None:
+    if tier != "local" and thinking_raw is not None:
         raise ValueError("--thinking requires --tier local.")
+    if tier is not None and getattr(args, "agent", None):
+        raise ValueError(f"--tier {tier} cannot be combined with --agent.")
+
+    handoff_path: Path | None = None
+    handoff_text: str | None = None
+    handoff_bytes: int | None = None
+    handoff_warning: str | None = None
+    if handoff_raw:
+        handoff_path, handoff_text, handoff_bytes, handoff_warning = _read_handoff_file(
+            handoff_raw, force=force
+        )
+    elif tier is not None and cmd:
+        handoff_warning = _guard_handoff_size(" ".join(cmd), label=f"--tier {tier} brief", force=force)
 
     local_provider: str | None = None
     local_model: str | None = None
@@ -373,23 +550,8 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
     slot_owner: str | None = None
     slot_info: dict[str, Any] | None = None
     if tier == "local":
-        if getattr(args, "agent", None):
-            raise ValueError("--tier local cannot be combined with --agent.")
         local_thinking = _validate_local_thinking(thinking_raw)
         local_provider, local_model = _resolve_local_target()
-        cmd = [
-            "pi",
-            "-ns",
-            "-ne",
-            "--no-mcp",
-            "--provider",
-            local_provider,
-            "--model",
-            local_model,
-            "--thinking",
-            local_thinking,
-            *cmd,
-        ]
         note = f"model={local_model} thinking={local_thinking} repo={repo_arg}"
         claimed_slot, slot_owner, slot_info = _claim_local_slot(
             local_provider,
@@ -399,15 +561,13 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
             note=note,
             bus_db_path=bus_db_path,
         )
-    else:
-        cmd = _resolve_command(cmd, agent=getattr(args, "agent", None))
 
     app_override = getattr(args, "app", None)
-    app = re.sub(r"[^A-Za-z0-9_.+-]+", "-", app_override or (Path(cmd[0]).name if cmd else "shell")).strip("-.")[:32] or "track"
     worktree: str | None = None
     remote_wt: tuple[str, str, str] | None = None
     branch = str(getattr(args, "branch", None) or "")
     target_dir = repo_arg
+    raw_cmd = list(cmd)
 
     try:
         if use_worktree:
@@ -425,14 +585,95 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
 
         explicit_cwd = getattr(args, "cwd", None)
         env_trusted = os.environ.get("REX_TRUSTED_CWD", "").strip()
+        uses_trusted_cwd = tier in {None, "neon"}
         if explicit_cwd:
             spawn_cwd = explicit_cwd if host else str(Path(explicit_cwd).expanduser())
-        elif tier != "local" and not host and env_trusted and Path(env_trusted).expanduser().is_dir():
+        elif uses_trusted_cwd and not host and env_trusted and Path(env_trusted).expanduser().is_dir():
             spawn_cwd = str(Path(env_trusted).expanduser())
         else:
             spawn_cwd = target_dir
 
-        cmd = _rewrite_interactive_prompt(cmd, target_dir=target_dir, spawn_cwd=spawn_cwd, branch=branch)
+        if tier == "local":
+            assert local_provider is not None and local_model is not None and local_thinking is not None
+            if handoff_text is not None:
+                print_opts = [] if _has_flag(raw_cmd, frozenset({"-p", "--print"})) else ["-p"]
+                resolved_cmd = [
+                    "pi",
+                    "-ns",
+                    "-ne",
+                    "--no-mcp",
+                    "--provider",
+                    local_provider,
+                    "--model",
+                    local_model,
+                    "--thinking",
+                    local_thinking,
+                    *print_opts,
+                    *raw_cmd,
+                    handoff_text,
+                ]
+            else:
+                resolved_cmd = [
+                    "pi",
+                    "-ns",
+                    "-ne",
+                    "--no-mcp",
+                    "--provider",
+                    local_provider,
+                    "--model",
+                    local_model,
+                    "--thinking",
+                    local_thinking,
+                    *raw_cmd,
+                ]
+        elif tier in {"astra-fast", "astra"}:
+            effort = "medium" if tier == "astra-fast" else "high"
+            resolved_cmd = _build_codex_tier_command(
+                raw_cmd,
+                effort=effort,
+                handoff_text=handoff_text,
+                target_dir=target_dir,
+                spawn_cwd=spawn_cwd,
+                auto_exec=bool(notify_chief or auto_close),
+            )
+        elif tier == "opus":
+            resolved_cmd = _build_opus_tier_command(
+                raw_cmd,
+                handoff_text=handoff_text,
+                target_dir=target_dir,
+                spawn_cwd=spawn_cwd,
+                auto_print=bool(notify_chief or auto_close),
+            )
+        elif tier == "neon":
+            resolved_cmd = _build_neon_tier_command(
+                raw_cmd,
+                handoff_text=handoff_text,
+                auto_print=bool(notify_chief or auto_close),
+            )
+        else:
+            resolved_cmd = _resolve_command(raw_cmd, agent=getattr(args, "agent", None))
+            if handoff_text is not None and resolved_cmd:
+                cli_name = Path(resolved_cmd[0]).name
+                if cli_name in {"agy", "agyy", "claude"} and not _has_flag(
+                    resolved_cmd[1:], frozenset({"-p", "--print", "--prompt", "-i", "--prompt-interactive"})
+                ):
+                    resolved_cmd = [*resolved_cmd, "-p", handoff_text]
+                elif cli_name == "codex" and (len(resolved_cmd) == 1 or resolved_cmd[1] != "exec"):
+                    resolved_cmd = [resolved_cmd[0], "exec", *resolved_cmd[1:], handoff_text]
+                else:
+                    resolved_cmd = [*resolved_cmd, handoff_text]
+
+        resolved_cmd = _rewrite_interactive_prompt(
+            resolved_cmd, target_dir=target_dir, spawn_cwd=spawn_cwd, branch=branch
+        )
+        app = (
+            re.sub(
+                r"[^A-Za-z0-9_.+-]+",
+                "-",
+                app_override or (Path(resolved_cmd[0]).name if resolved_cmd else "shell"),
+            ).strip("-.")[:32]
+            or "track"
+        )
 
         session_id = _resolve_session(host, getattr(args, "session", None), anchor)
         rex_args = _rex_cmd(host, "window", "new", anchor)
@@ -445,6 +686,8 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
             rex_args += ["--env", f"REX_TRACK_DIR={target_dir}"]
             if branch:
                 rex_args += ["--env", f"REX_TRACK_BRANCH={branch}"]
+        if tier is not None:
+            rex_args += ["--env", f"REX_TRACK_TIER={tier}"]
 
         if tier == "local":
             assert local_provider is not None and local_model is not None and local_thinking is not None
@@ -459,14 +702,12 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
 
         if not getattr(args, "focus", False):
             rex_args += ["--focus=false"]
-        auto_close = bool(getattr(args, "auto_close", False))
-        notify_chief = bool(getattr(args, "notify_chief", False))
-        if cmd and not getattr(args, "no_keep_open", False) and not auto_close:
+        if resolved_cmd and not getattr(args, "no_keep_open", False) and not auto_close:
             rex_args += ["--keep-open"]
         rex_args += ["--json"]
-        if cmd or remote_wt:
+        if resolved_cmd or remote_wt:
             wrapper = build_wrapped_shell(
-                cmd,
+                resolved_cmd,
                 anchor=anchor,
                 app=app,
                 remote_worktree=remote_wt,
@@ -508,6 +749,25 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
             result["slot_expires_at"] = slot_info["expires_at"]
         elif force:
             result["slot_forced"] = True
+    elif tier in {"astra-fast", "astra"}:
+        result["tier"] = tier
+        result["cli"] = "codex"
+        result["model"] = ASTRA_MODEL
+        result["reasoning_effort"] = "medium" if tier == "astra-fast" else "high"
+    elif tier == "opus":
+        result["tier"] = "opus"
+        result["cli"] = "claude"
+        result["model"] = OPUS_MODEL
+    elif tier == "neon":
+        result["tier"] = "neon"
+        result["cli"] = "agy"
+        result["model"] = NEON_MODEL
+
+    if handoff_path is not None:
+        result["handoff_file"] = str(handoff_path)
+        result["handoff_bytes"] = handoff_bytes
+    if handoff_warning:
+        result["handoff_warning"] = handoff_warning
     return result
 
 
@@ -636,6 +896,7 @@ def steer_target(
     clean_msg = message.strip()
     if not clean_msg:
         raise ValueError("Steer message must not be empty.")
+    handoff_warning = _guard_handoff_size(clean_msg, label="Steer brief", force=force)
     clean_sender = re.sub(r"[^A-Za-z0-9_.-]+", "-", sender.strip()).strip("-") or "chief"
     sid, slabel, wid, wlabel, bid = _resolve_target(target, host=host)
     ps = _run_json(_rex_cmd(host, "block", "call", "-s", sid, "-b", bid, "program_status"))
@@ -657,7 +918,7 @@ def steer_target(
                 db_path=bus_db_path,
             )
             bus_id = int(env["id"])
-            return {
+            out_queued: dict[str, Any] = {
                 "steered": False,
                 "queued": True,
                 "reason": "queued_for_done",
@@ -673,6 +934,9 @@ def steer_target(
                 "via_bus": True,
                 "text": f"[{clean_sender}-steer rex-bus #{bus_id}] Run: rex-bus read {bus_id} --mark-read",
             }
+            if handoff_warning:
+                out_queued["handoff_warning"] = handoff_warning
+            return out_queued
         return {
             "steered": False,
             "reason": "target_working",
@@ -725,6 +989,8 @@ def steer_target(
     }
     if bus_id is not None:
         result["bus_id"] = bus_id
+    if handoff_warning:
+        result["handoff_warning"] = handoff_warning
     return result
 
 
@@ -829,8 +1095,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--worktree", action="store_true", help="Create an isolated git worktree named after --anchor.")
     parser.add_argument("--host", help="Remote Rex host label or ssh:// target.")
     parser.add_argument("--agent", help="Agent command when no command follows -- (or prefix; default $REX_DEFAULT_AGENT / agyy; 'shell' for plain shell).")
-    parser.add_argument("--tier", choices=SUPPORTED_TIERS, help="Execution tier ('local' launches clean-room pi with a 4-slot rex-bus lease).")
+    parser.add_argument("--tier", choices=SUPPORTED_TIERS, help="Execution tier (astra-fast, astra, opus, neon, or local clean-room pi with 4-slot lease).")
     parser.add_argument("--thinking", metavar="{low,high,xhigh}", default=None, help="Thinking level for --tier local (default: low; 'medium' is unsupported).")
+    parser.add_argument("--handoff-file", metavar="PATH", help="Clean-room brief file for --tier (enforces <=16 KB / 16384-byte ceiling unless --force).")
     parser.add_argument("--slot-ttl", type=int, default=DEFAULT_LOCAL_SLOT_TTL, help=f"Lease TTL in seconds for --tier local slots (default: {DEFAULT_LOCAL_SLOT_TTL}).")
     parser.add_argument("--app", help="App identifier for OSC 7501.")
     parser.add_argument("--session", help="Target Rex session ID or label.")
@@ -842,7 +1109,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lines", type=int, default=35, help="Tail lines for --peek.")
     parser.add_argument("--steer", nargs=2, metavar=("TARGET", "MESSAGE"), help="Send turn-boundary-safe steering message.")
     parser.add_argument("--from", dest="from_label", default="chief", help="Attribution label prefix for --steer.")
-    parser.add_argument("--force", action="store_true", help="Override working turn-boundary guard on --steer, or bypass 4-slot limit on --tier local.")
+    parser.add_argument("--force", action="store_true", help="Override working turn-boundary guard on --steer, 4-slot limit on --tier local, or 16 KB handoff ceiling.")
     parser.add_argument("--via-bus", action="store_true", help="Offload --steer prompt through rex-bus mailbox.")
     parser.add_argument("--enqueue", action="store_true", help="If target is working, queue in rex-bus (--policy enqueue) for auto-delivery on done.")
     parser.add_argument("--no-enter", action="store_true", help="Do not press enter after --steer text.")
@@ -856,16 +1123,20 @@ def main(argv: list[str] | None = None) -> int:
     hosts: list[str | None] = [args.host] if args.host else [None, *dict.fromkeys(extra)]
 
     if args.steer:
-        res = steer_target(
-            args.steer[0],
-            args.steer[1],
-            host=args.host,
-            sender=args.from_label,
-            force=args.force,
-            enter=not args.no_enter,
-            via_bus=args.via_bus,
-            enqueue=args.enqueue,
-        )
+        try:
+            res = steer_target(
+                args.steer[0],
+                args.steer[1],
+                host=args.host,
+                sender=args.from_label,
+                force=args.force,
+                enter=not args.no_enter,
+                via_bus=args.via_bus,
+                enqueue=args.enqueue,
+            )
+        except (ValueError, RuntimeError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
         if args.json:
             print(json.dumps(res, indent=2))
         elif res["steered"]:
@@ -918,9 +1189,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.thinking is not None and args.tier != "local":
         parser.error("--thinking requires --tier local.")
+    if args.tier is not None and args.agent:
+        parser.error(f"--tier {args.tier} cannot be combined with --agent.")
     if args.tier == "local":
-        if args.agent:
-            parser.error("--tier local cannot be combined with --agent.")
         try:
             _validate_local_thinking(args.thinking)
         except ValueError as exc:

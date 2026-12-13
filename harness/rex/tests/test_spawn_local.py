@@ -305,7 +305,10 @@ def test_tier_local_help_and_live_pi_config_resolution(
         spawn_mod.main(["--help"])
     assert exc_help.value.code == 0
     help_text = capsys.readouterr().out
-    assert "--tier {local}" in help_text
+    assert "--tier {" in help_text
+    for tier_name in ("local", "astra-fast", "astra", "opus", "neon"):
+        assert tier_name in help_text
+    assert "--handoff-file" in help_text
     assert "--thinking {low,high,xhigh}" in help_text
     assert "--slot-ttl" in help_text
 

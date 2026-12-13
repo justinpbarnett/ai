@@ -2,8 +2,8 @@
 # Docs: https://developers.openai.com/codex/config-reference
 # Symlinked from ~/dev/ai via install.sh
 
-model = "gpt-6.2-astra"
-model_reasoning_effort = "xhigh"
+model = "gpt-6.3-astra"
+model_reasoning_effort = "high"
 
 [tui]
 collapse_turn_details = true

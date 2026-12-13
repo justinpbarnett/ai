@@ -57,7 +57,7 @@ Keep a compact `flight-board.md` in your artifact directory with three tables: *
 
 Choose invisible `worker` subagents for quick `<2 min` jobs, audits, and parallel sweeps. Choose **Glass-Box Rex Panes** (dispatched via `worker`, since `guard.py` blocks inline `run_command`) for long-lived, interactive, or `--host` remote tracks the user may jump into live:
 
-- Spawn isolated track (defaults to `$REX_DEFAULT_AGENT` / `agyy` if `-- <CMD>` omitted; `--tier local` launches clean-room `pi` with 4-slot lease; starts in `--cwd` / `$REX_TRUSTED_CWD` to skip per-worktree trust prompts while exporting `$REX_TRACK_NAME` / `$REX_TRACK_DIR`): `rex-spawn-track --anchor <TICKET-OR-TAG> --repo <PATH> [--cwd <TRUSTED_DIR>] [--worktree] [--host <REMOTE>] [--agent <AGENT>] [--tier local --thinking <low|high|xhigh>] [--notify-chief] [-- <CMD...>]`
+- Spawn isolated track (defaults to `$REX_DEFAULT_AGENT` / `agyy` if `-- <CMD>` omitted; `--tier` selects `local`, `astra-fast`, `astra`, `opus`, or `neon`; `--handoff-file` passes a `<=16K` brief; starts in `--cwd` / `$REX_TRUSTED_CWD` for `agy`/`neon` while other tiers land in `target_dir` with `$REX_TRACK_NAME` / `$REX_TRACK_DIR` exported): `rex-spawn-track --anchor <TICKET-OR-TAG> --repo <PATH> [--cwd <TRUSTED_DIR>] [--worktree] [--host <REMOTE>] [--agent <AGENT>] [--tier <local|astra-fast|astra|opus|neon> [--thinking <low|high|xhigh>]] [--handoff-file <PATH>] [--notify-chief] [-- <CMD...>]`
 - Check fleet (`blocked` & `error` first) / unread mailbox: `rex-spawn-track --status` / `rex-bus inbox --for chief --unread --mark-read`
 - Peek pane (output + OSC 7501 + process): `rex-spawn-track --peek <BLOCK_OR_WINDOW>`
 - Steer pane safely (refuses `working` unless `--enqueue` or `--force`; `--enqueue` queues in `rex-bus` for automatic 1-line doorbell on `done`; multiline/`>180`-char/`--via-bus` steers offload via `rex-bus`): `rex-spawn-track --steer <BLOCK_OR_WINDOW> "<TEXT>" [--enqueue]`
@@ -74,6 +74,12 @@ Choose invisible `worker` subagents for quick `<2 min` jobs, audits, and paralle
   | `audit` | Severity-sorted security/fuzz findings | `rex-canvas audit -i findings.json --open` |
 
 Record active Rex `anchor` / `block_id` in `flight-board.md` so you can peek or steer on request.
+
+### Cross-Family Routing
+
+- **Roles (`--tier`):** Neon (`chief` or `--tier neon`) plans, specs, cuts bloat, and audits diffs; `--tier astra-fast` (`medium`) and `--tier astra` (`high`, `gpt-6.3-astra`) run fast scoped builds, clean-room, CUDA/Metal, and 3D work; `--tier opus` handles static screenshot/UI and taste QA; `--tier local` (`$0`) runs fuzzing and sweeps.
+- **Brief & Context Ceiling:** Keep Astra inputs under `180K` tokens (below the `272K` pricing cliff) via `<=16K` clean-room `--handoff-file` briefs (zero Chief reasoning trace) and isolated `--worktree` sandboxes with read-only deterministic oracles.
+- **Anti-Ping-Pong & Fallbacks:** Cap cross-family review at 1 diff-only audit pass and `<=2` repair turns; route screen-recording bugs (`mp4`/audio) to `astra`, static screenshot bugs to `opus`, and C/C++ safety refusals to `neon` or `local`.
 
 ### Mode B Wakeup Protocol (`[rex-bus #<ID> ...]`)
 

@@ -45,6 +45,12 @@ rex-spawn-track --anchor PROJ-125 --repo ~/dev/my-app --auto-close -- pytest -q
 # Enforces 4-slot rex-bus lease (<provider>-slot-{1..4}); thinking supports low|high|xhigh (default low)
 rex-spawn-track --anchor PROJ-126 --repo ~/dev/my-app --worktree --tier local --thinking high -- "Fix failing unit tests"
 
+# Frontier & cross-family native-CLI execution tiers (<=16 KB --handoff-file ceiling enforced unless --force)
+rex-spawn-track --anchor PROJ-127 --repo ~/dev/my-app --worktree --tier astra-fast --handoff-file /tmp/brief.md --notify-chief
+rex-spawn-track --anchor PROJ-128 --repo ~/dev/my-app --worktree --tier astra -- exec "Build CUDA kernel"
+rex-spawn-track --anchor PROJ-129 --repo ~/dev/my-app --tier opus --handoff-file /tmp/ui-qa.md --notify-chief
+rex-spawn-track --anchor PROJ-130 --repo ~/dev/my-app --worktree --tier neon -- -i "Audit git diff for bloat"
+
 # Remote Rex host (`rex hosts` label or ssh://user@host)
 rex-spawn-track --anchor PROJ-456 --repo ~/code/api --worktree --host devbox -- pytest -q
 ```

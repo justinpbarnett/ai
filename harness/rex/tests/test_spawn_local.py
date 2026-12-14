@@ -173,7 +173,9 @@ def test_tier_local_command_generation_and_worktree_compatibility(
         assert res["provider"] == "env-local"
         assert res["slot"] == f"env-local-slot-{slot_num}"
         assert res["cwd"] == str(explicit_cwd)
-        assert "--keep-open" not in calls[-1]
+        assert res["auto_close"] is True
+        assert "--keep-open" in calls[-1]
+        assert "REX_AUTO_CLOSE=1" in calls[-1]
         assert f"--thinking {level}" in calls[-1][-1]
 
 

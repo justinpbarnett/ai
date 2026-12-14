@@ -323,6 +323,9 @@ class RexClient:
         time.sleep(SEND_ENTER_DELAY)
         _rex_run(["send-key", "-s", session_id, "-b", block_id, "enter"])
 
+    def close_block(self, session_id: str, block_id: str) -> None:
+        _rex_run(["block", "close", "-s", session_id, block_id])
+
     def notify_deferred(self, title: str, message: str) -> None:
         if sys.platform != "darwin" or not shutil.which("osascript"):
             return
@@ -365,6 +368,7 @@ class BridgeEngine:
         logger: logging.Logger | None = None,
         clock: Any = time.monotonic,
         notify_chief_blocks: set[str] | None = None,
+        auto_close_blocks: set[str] | None = None,
     ) -> None:
         self.chief_target = chief_target.strip() or "chief"
         self.client = client
@@ -402,6 +406,8 @@ class BridgeEngine:
         self.delivered_bus_ids: set[int] = set()
         self._bridge_created_bus_ids: set[int] = set()
         self.notify_chief_blocks: set[str] = set(notify_chief_blocks or ())
+        self.auto_close_blocks: set[str] = set(auto_close_blocks or ())
+        self._completion_logged_blocks: set[str] = set()
         self._prompt_stable: dict[str, tuple[str, float]] = {}
         self._chief_defer_since: float | None = None
         self._defer_notified_keys: set[str] = set()
@@ -410,6 +416,7 @@ class BridgeEngine:
         self.flush_due_at: float | None = None
         self.delivered_count = 0
         self.inbox_logged_count = 0
+        self.auto_closed_count = 0
         self.reconnect_count = 0
         if self.chief_target.lower().startswith("block:"):
             self.known_chief_block_ids.add(self.chief_target)
@@ -420,6 +427,7 @@ class BridgeEngine:
         self._prompt_stable.pop(bid, None)
         self.pending_worker_steers.pop(bid, None)
         self._worker_retry_at.pop(bid, None)
+        self._completion_logged_blocks.discard(bid)
 
     def _mark_block_closed(self, bid: str) -> None:
         if not bid:
@@ -672,8 +680,15 @@ class BridgeEngine:
             if isinstance(code, int) and 0 < code < 128 and old != "error":
                 msg = str(bp.get("error") or f"exit {code}")
                 self._process_transition(sid, bid, meta, "error", app="process", msg=msg, ts="", kind="", from_child_exit=True)
-            elif code == 0 and old == "working":
-                self._process_transition(sid, bid, meta, "done", app="process", msg="Exited 0", ts="", kind="", from_child_exit=True)
+            elif code == 0:
+                if old == "working" or (
+                    old != "error" and self._is_auto_close(bid) and bid not in self._completion_logged_blocks
+                ):
+                    self._process_transition(
+                        sid, bid, meta, "done", app="process", msg="Exited 0", ts="", kind="", from_child_exit=True
+                    )
+                if old != "error" and self._is_auto_close(bid):
+                    self._auto_close_exited_block(sid, bid, meta)
 
     def _update_chief_state(self, new_state: str) -> None:
         old = self.chief_state
@@ -724,6 +739,76 @@ class BridgeEngine:
             return bool(_bus().is_track_notify_chief(block_id, db_path=self.bus_db_path))
         return False
 
+    def _is_auto_close(self, block_id: str) -> bool:
+        if block_id in self.auto_close_blocks:
+            return True
+        with contextlib.suppress(Exception):
+            return bool(_bus().is_track_auto_close(block_id, db_path=self.bus_db_path))
+        return False
+
+    def _capture_cleaned_tail(self, session_id: str, block_id: str, lines: int = 20) -> list[str]:
+        capture_checked = getattr(self.client, "capture_tail_checked", None)
+        if callable(capture_checked):
+            try:
+                raw = capture_checked(session_id, block_id, lines)
+            except Exception:
+                return []
+            if not raw:
+                return []
+            return [ln.rstrip() for ln in raw if ln.strip()][-lines:]
+        capture_tail = getattr(self.client, "capture_tail", None)
+        if callable(capture_tail):
+            try:
+                raw = capture_tail(session_id, block_id, lines)
+            except Exception:
+                return []
+            return [ln.rstrip() for ln in raw if ln.strip()][-lines:]
+        return []
+
+    def _auto_close_exited_block(self, sid: str, bid: str, meta: BlockMeta) -> bool:
+        if not bid or bid in self.closed_block_ids or self._is_chief(bid, meta):
+            return False
+        if not self._is_auto_close(bid):
+            return False
+        get_process = getattr(self.client, "get_process", None)
+        if callable(get_process):
+            try:
+                proc_info = get_process(sid, bid)
+            except Exception as exc:
+                self.log.debug("Skipped auto-close for %s; process probe failed: %s", bid, exc)
+                return False
+            if isinstance(proc_info, dict):
+                fg = proc_info.get("foreground")
+                child = proc_info.get("child")
+                if (isinstance(fg, dict) and (fg.get("name") or fg.get("pid"))) or (
+                    isinstance(child, dict) and (child.get("name") or child.get("pid"))
+                ):
+                    self.log.debug("Skipped auto-close for %s: live process still attached", bid)
+                    return False
+                le = proc_info.get("last_exit")
+                ec = le.get("exit_code") if isinstance(le, dict) else le
+                if isinstance(ec, int) and ec != 0:
+                    self.log.debug("Skipped auto-close for %s: non-zero exit %s", bid, ec)
+                    return False
+        if self.dry_run:
+            self.log.info("[DRY-RUN] auto-close exited block %s (%s/%s)", bid, meta.session_label or sid, meta.window_label)
+            return False
+        close_fn = getattr(self.client, "close_block", None)
+        if not callable(close_fn):
+            return False
+        try:
+            close_fn(sid, bid)
+            self._mark_block_closed(bid)
+            self.auto_closed_count += 1
+            self.log.info("Auto-closed exited block %s (%s/%s)", bid, meta.session_label or sid, meta.window_label)
+            return True
+        except Exception as exc:
+            if "not_found" in str(exc).lower():
+                self._mark_block_closed(bid)
+                return False
+            self.log.warning("Failed auto-close for %s: %s", bid, exc)
+            return False
+
     def _record_silent_inbox(
         self, event: WakeupEvent, *, existing_msg: dict[str, Any] | None = None
     ) -> dict[str, Any] | None:
@@ -742,7 +827,14 @@ class BridgeEngine:
         with self.inbox_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry) + "\n")
         self.inbox_logged_count += 1
+        tail_lines = self._capture_cleaned_tail(event.session_id, event.block_id, 20)
         if existing_msg is not None:
+            self._completion_logged_blocks.add(event.block_id)
+            if tail_lines and "Captured pane tail:" not in str(existing_msg.get("body") or ""):
+                with contextlib.suppress(Exception):
+                    updated = _bus().enrich_message_tail(int(existing_msg["id"]), tail_lines, db_path=self.bus_db_path)
+                    if updated is not None:
+                        return updated
             return existing_msg
         with contextlib.suppress(Exception):
             from_label = event.window_label or event.block_id
@@ -753,6 +845,8 @@ class BridgeEngine:
             ]
             if event.msg:
                 body_lines.extend(["", event.msg])
+            if tail_lines:
+                body_lines.extend(["", "Captured pane tail:", "```", *tail_lines[-20:], "```"])
             env = _bus().send_message(
                 to_agent="chief",
                 summary=summary,
@@ -763,6 +857,7 @@ class BridgeEngine:
                 db_path=self.bus_db_path,
             )
             self._bridge_created_bus_ids.add(int(env["id"]))
+            self._completion_logged_blocks.add(event.block_id)
             return env
         return None
 
@@ -975,7 +1070,13 @@ class BridgeEngine:
 
         now = self.clock()
 
-        if (old_state, new_state) == ("working", "done"):
+        if (old_state, new_state) == ("working", "done") or (
+            from_child_exit
+            and new_state == "done"
+            and old_state != "error"
+            and bid not in self._completion_logged_blocks
+            and self._is_auto_close(bid)
+        ):
             is_notify = self._is_notify_chief(bid)
             if not self._is_duplicate(bid, new_state, msg, now, record=True, use_content_dedup=not is_notify):
                 from_label = event.window_label or event.block_id
@@ -1438,6 +1539,7 @@ def _write_status(status_path: Path, engine: BridgeEngine, *, running: bool) -> 
         "inbox_unread": _unread_inbox_count(engine.inbox_path),
         "bus_unread": bus_unread,
         "inbox_logged": engine.inbox_logged_count,
+        "auto_closed": engine.auto_closed_count,
         "events_delivered": engine.delivered_count,
         "reconnects": engine.reconnect_count,
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

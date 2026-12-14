@@ -39,7 +39,8 @@ rex-spawn-track --anchor PROJ-123 --repo ~/dev/my-app --worktree
 
 # Explicit command / agent override (use --agent shell for a plain interactive shell)
 rex-spawn-track --anchor PROJ-124 --repo ~/dev/my-app --agent claude
-rex-spawn-track --anchor PROJ-125 --repo ~/dev/my-app --auto-close -- pytest -q
+rex-spawn-track --anchor PROJ-125 --repo ~/dev/my-app -- pytest -q                  # auto_close=1 by default on one-shot workers
+rex-spawn-track --anchor PROJ-125b --repo ~/dev/my-app --keep-open -- pytest -q      # force keep-open on one-shot worker
 
 # Clean-room local B/C worker (pi -ns -ne --no-mcp --provider <resolved> --model qwen4-35b-a3b)
 # Enforces 4-slot rex-bus lease (<provider>-slot-{1..4}); thinking supports low|high|xhigh (default low)
@@ -72,6 +73,10 @@ rex-spawn-track --steer PROJ-123 "Use staging DB and re-run tests"
 # Preview and close finished `done` non-chief windows (never touches chief, active agents, working, blocked, or error)
 rex-spawn-track --cleanup --dry-run
 rex-spawn-track --cleanup
+
+# Sweep and close any dead/"Shell exited" tabs regardless of exit code (never touches live processes or chief)
+rex-spawn-track --prune --dry-run
+rex-spawn-track --prune
 ```
 
 ### 3. Emit OSC 7501 manually or from scripts

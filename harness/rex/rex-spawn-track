@@ -50,6 +50,8 @@ CODEX_PASSTHROUGH_SUBCOMMANDS: frozenset[str] = frozenset(
 CODEX_EXEC_ONLY_FLAGS: frozenset[str] = frozenset(
     {"--json", "--output-schema", "--output-last-message", "-o", "--ephemeral", "--skip-git-repo-check"}
 )
+CODEX_ONESHOT_SUBCOMMANDS: frozenset[str] = frozenset({"exec", "e", "review", "apply"})
+INTERACTIVE_SHELL_CLIS: frozenset[str] = frozenset({"sh", "bash", "zsh", "fish", "nu", "dash", "ksh"})
 AGENT_ALIASES: dict[str, list[str]] = {
     "agyy": ["agy", "--dangerously-skip-permissions"],
 }
@@ -347,6 +349,70 @@ def _resolve_command(cmd: list[str], *, agent: str | None) -> list[str]:
     return cmd
 
 
+def _is_shell_oneshot(rest: list[str]) -> bool:
+    """Return True if a shell invocation runs `-c`/script rather than an interactive prompt."""
+    if _has_flag(rest, frozenset({"-c", "--command"})):
+        return True
+    if _has_flag(rest, frozenset({"-i", "--interactive"})):
+        return False
+    idx = 0
+    while idx < len(rest):
+        tok = rest[idx]
+        if tok == "--":
+            return idx + 1 < len(rest)
+        if tok in {"-o", "+o", "--rcfile", "--init-file"}:
+            idx += 2
+            continue
+        if tok.startswith(("-", "+")):
+            idx += 1
+            continue
+        return True
+    return False
+
+
+def is_oneshot_command(resolved_cmd: list[str], *, handoff_text: str | None = None) -> bool:
+    """Return True for non-interactive one-shot worker commands, False for interactive agents/shells."""
+    if not resolved_cmd:
+        return False
+    cli = Path(resolved_cmd[0]).name.lower()
+    rest = resolved_cmd[1:]
+    if cli in {"agy", "agyy", "antigravity"}:
+        if _has_flag(rest, frozenset({"-i", "--prompt-interactive"})):
+            return False
+        return _has_flag(rest, frozenset({"-p", "--print", "--prompt"}))
+    if cli == "claude":
+        return _has_flag(rest, frozenset({"-p", "--print"}))
+    if cli == "codex":
+        return (bool(rest) and rest[0] in CODEX_ONESHOT_SUBCOMMANDS) or _has_flag(rest, CODEX_EXEC_ONLY_FLAGS)
+    if cli == "pi":
+        return _has_flag(rest, frozenset({"-p", "--print"}))
+    if cli in INTERACTIVE_SHELL_CLIS:
+        return _is_shell_oneshot(rest)
+    if handoff_text is not None:
+        return True
+    return True
+
+
+def _resolve_auto_close(
+    args: argparse.Namespace,
+    *,
+    resolved_cmd: list[str],
+    handoff_text: str | None,
+) -> bool:
+    """Resolve effective `auto_close` from explicit CLI flags or one-shot vs interactive defaults."""
+    explicit_auto = getattr(args, "auto_close", None)
+    explicit_keep = bool(getattr(args, "keep_open", False))
+    if explicit_auto is True and explicit_keep:
+        raise ValueError("--auto-close and --keep-open cannot be combined.")
+    if explicit_keep or explicit_auto is False:
+        return False
+    if explicit_auto is True:
+        return True
+    if getattr(args, "no_keep_open", False):
+        return True
+    return is_oneshot_command(resolved_cmd, handoff_text=handoff_text)
+
+
 def _validate_local_thinking(raw: str | None) -> str:
     """Validate --thinking for --tier local, rejecting unsupported 'medium'."""
     if raw is None or not str(raw).strip():
@@ -588,6 +654,7 @@ def build_wrapped_shell(
     spawn_cwd: str | None = None,
     branch: str = "",
     auto_close: bool = False,
+    hold_on_error: bool | None = None,
     notify_chief: bool = False,
     local_slot: str | None = None,
     local_slot_owner: str | None = None,
@@ -609,6 +676,8 @@ def build_wrapped_shell(
     if branch:
         parts.append(f"export REX_TRACK_BRANCH={shlex.quote(branch)}")
     parts.append(f"export REX_TRACK_NAME={shlex.quote(anchor)}")
+    if auto_close:
+        parts.append("export REX_AUTO_CLOSE=1")
     if notify_chief:
         parts.append("export REX_NOTIFY_CHIEF=1")
     if local_slot:
@@ -632,7 +701,8 @@ def build_wrapped_shell(
                 anchor, "Completed (exit 0)", state="done", dedup_recent=not bool(remote_worktree)
             )
             err_cmd += "; " + _ping_snippet(anchor, "Failed", state="error", shell_msg_expr='"Failed (exit $rc)"')
-        hold = ' && printf "\\n[glassbox] Failed (exit %s) — press Enter to close\\n" "$rc" && { read -r _ </dev/tty 2>/dev/null || sleep 86400; }' if auto_close else ""
+        should_hold = bool(auto_close) if hold_on_error is None else bool(hold_on_error)
+        hold = ' && printf "\\n[glassbox] Failed (exit %s) — press Enter to close\\n" "$rc" && { read -r _ </dev/tty 2>/dev/null || sleep 86400; }' if should_hold else ""
         parts.append(f'if [ "$rc" -eq 0 ]; then {done_cmd}; else {err_cmd}{hold}; fi')
         parts.append('exit "$rc"')
     return "; ".join(parts)
@@ -663,8 +733,13 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
     force = bool(getattr(args, "force", False))
     slot_ttl = int(getattr(args, "slot_ttl", DEFAULT_LOCAL_SLOT_TTL) or DEFAULT_LOCAL_SLOT_TTL)
     bus_db_path = getattr(args, "bus_db_path", None)
-    auto_close = bool(getattr(args, "auto_close", False))
+    explicit_auto = getattr(args, "auto_close", None)
+    explicit_keep = bool(getattr(args, "keep_open", False))
+    if explicit_auto is True and explicit_keep:
+        raise ValueError("--auto-close and --keep-open cannot be combined.")
+    no_keep_open = bool(getattr(args, "no_keep_open", False))
     notify_chief = bool(getattr(args, "notify_chief", False))
+    force_oneshot_mode = bool(notify_chief or (explicit_auto is True))
 
     if tier is not None and tier not in SUPPORTED_TIERS:
         raise ValueError(f"Unsupported --tier {tier!r} (expected one of: {', '.join(SUPPORTED_TIERS)}).")
@@ -777,7 +852,7 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
                 handoff_text=handoff_text,
                 target_dir=target_dir,
                 spawn_cwd=spawn_cwd,
-                auto_exec=bool(notify_chief or auto_close),
+                auto_exec=force_oneshot_mode,
                 model=astra_model,
                 allow_git_probe=not bool(host),
             )
@@ -787,13 +862,13 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
                 handoff_text=handoff_text,
                 target_dir=target_dir,
                 spawn_cwd=spawn_cwd,
-                auto_print=bool(notify_chief or auto_close),
+                auto_print=force_oneshot_mode,
             )
         elif tier == "neon":
             resolved_cmd = _build_neon_tier_command(
                 raw_cmd,
                 handoff_text=handoff_text,
-                auto_print=bool(notify_chief or auto_close),
+                auto_print=force_oneshot_mode,
             )
         else:
             resolved_cmd = _resolve_command(raw_cmd, agent=getattr(args, "agent", None))
@@ -811,6 +886,7 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
         resolved_cmd = _rewrite_interactive_prompt(
             resolved_cmd, target_dir=target_dir, spawn_cwd=spawn_cwd, branch=branch
         )
+        auto_close = _resolve_auto_close(args, resolved_cmd=resolved_cmd, handoff_text=handoff_text)
         app = (
             re.sub(
                 r"[^A-Za-z0-9_.+-]+",
@@ -827,6 +903,8 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
         if not host or not use_worktree or explicit_cwd:
             rex_args += ["-c", spawn_cwd]
         rex_args += ["--env", f"REX_TRACK_NAME={anchor}"]
+        if not host and auto_close:
+            rex_args += ["--env", "REX_AUTO_CLOSE=1"]
         if notify_chief:
             rex_args += ["--env", "REX_NOTIFY_CHIEF=1"]
         if not remote_wt:
@@ -849,7 +927,8 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
 
         if not getattr(args, "focus", False):
             rex_args += ["--focus=false"]
-        if resolved_cmd and not getattr(args, "no_keep_open", False) and not auto_close:
+        keep_rex_open = bool(resolved_cmd and not no_keep_open and (not host or explicit_auto is not True))
+        if keep_rex_open:
             rex_args += ["--keep-open"]
         rex_args += ["--json"]
         if resolved_cmd or remote_wt:
@@ -862,6 +941,7 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
                 spawn_cwd=spawn_cwd,
                 branch=branch,
                 auto_close=auto_close,
+                hold_on_error=bool(host and explicit_auto is True and not no_keep_open),
                 notify_chief=notify_chief,
                 local_slot=claimed_slot,
                 local_slot_owner=slot_owner,
@@ -885,6 +965,7 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
                 window_label=anchor,
                 tier=tier or "",
                 notify_chief=notify_chief,
+                auto_close=auto_close,
                 db_path=bus_db_path,
             )
     result: dict[str, Any] = {
@@ -896,6 +977,8 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
         "block_id": primary_block_id,
         "host": host or "local",
     }
+    if not host or explicit_auto is True:
+        result["auto_close"] = auto_close
     if notify_chief:
         result["notify_chief"] = True
     if tier == "local":
@@ -1155,6 +1238,36 @@ def steer_target(
     return result
 
 
+def _base_window_skip_reason(
+    win: dict[str, Any],
+    *,
+    sess_label: str,
+    active_wid: str,
+    chief_name: str,
+    caller_block: str,
+) -> tuple[str | None, list[dict[str, Any]]]:
+    wid = str(win.get("window_id") or "")
+    wlabel = str(win.get("label") or "").strip().lower()
+    slabel = sess_label.strip().lower()
+    if wlabel == chief_name or chief_name in wlabel or (slabel == chief_name and wid == active_wid):
+        return ("chief", [])
+    blocks = [b for layer in (win.get("layers") or []) for b in (layer.get("blocks") or [])]
+    if not blocks:
+        return ("no_blocks", [])
+    if any(str(b.get("block_id") or "") == caller_block for b in blocks if caller_block):
+        return ("caller_window", blocks)
+    if any(b.get("creator_name") != "com.superlogical.terminal" for b in blocks):
+        return ("non_terminal", blocks)
+    return (None, blocks)
+
+
+def _extract_exit_code(last_exit: Any) -> int | None:
+    if isinstance(last_exit, dict):
+        code = last_exit.get("exit_code")
+        return code if isinstance(code, int) else None
+    return last_exit if isinstance(last_exit, int) else None
+
+
 def _cleanup_skip_reason(
     win: dict[str, Any],
     *,
@@ -1164,19 +1277,16 @@ def _cleanup_skip_reason(
     chief_name: str,
     caller_block: str,
     host: str | None,
-) -> str | None:
-    wid = str(win.get("window_id") or "")
-    wlabel = str(win.get("label") or "").strip().lower()
-    slabel = sess_label.strip().lower()
-    if wlabel == chief_name or chief_name in wlabel or (slabel == chief_name and wid == active_wid):
-        return "chief"
-    blocks = [b for layer in (win.get("layers") or []) for b in (layer.get("blocks") or [])]
-    if not blocks:
-        return "no_blocks"
-    if any(str(b.get("block_id") or "") == caller_block for b in blocks if caller_block):
-        return "caller_window"
-    if any(b.get("creator_name") != "com.superlogical.terminal" for b in blocks):
-        return "non_terminal"
+) -> tuple[str | None, dict[str, Any]]:
+    base_reason, blocks = _base_window_skip_reason(
+        win,
+        sess_label=sess_label,
+        active_wid=active_wid,
+        chief_name=chief_name,
+        caller_block=caller_block,
+    )
+    if base_reason:
+        return (base_reason, {})
 
     for blk in blocks:
         bid = str(blk["block_id"])
@@ -1184,28 +1294,68 @@ def _cleanup_skip_reason(
         proc = _run_json(_rex_cmd(host, "block", "call", "-s", session_id, "-b", bid, "process"))
         records = ps.get("records") or []
         if not records:
-            return "no_status"
+            return ("no_status", {})
         states = {str(r.get("state") or "") for r in records}
         for bad in ("blocked", "error", "working"):
             if bad in states:
-                return bad
+                return (bad, {})
         if states != {"done"}:
-            return "not_done"
-        last_exit = proc.get("last_exit")
-        exit_code = last_exit.get("exit_code") if isinstance(last_exit, dict) else last_exit
+            return ("not_done", {})
+        exit_code = _extract_exit_code(proc.get("last_exit"))
         if isinstance(exit_code, int) and exit_code != 0:
-            return "nonzero_exit"
+            return ("nonzero_exit", {})
         if (proc.get("foreground") or {}).get("name"):
-            return "live_process"
-    return None
+            return ("live_process", {})
+    return (None, {})
 
 
-def cleanup_done(hosts: list[str | None], *, dry_run: bool = False) -> dict[str, Any]:
-    """Close only finished, non-chief Rex windows whose blocks report OSC 7501 done."""
+def _prune_skip_reason(
+    win: dict[str, Any],
+    *,
+    session_id: str,
+    sess_label: str,
+    active_wid: str,
+    chief_name: str,
+    caller_block: str,
+    host: str | None,
+) -> tuple[str | None, dict[str, Any]]:
+    base_reason, blocks = _base_window_skip_reason(
+        win,
+        sess_label=sess_label,
+        active_wid=active_wid,
+        chief_name=chief_name,
+        caller_block=caller_block,
+    )
+    if base_reason:
+        return (base_reason, {})
+
+    exit_code: int | None = None
+    for blk in blocks:
+        bid = str(blk["block_id"])
+        proc = _run_json(_rex_cmd(host, "block", "call", "-s", session_id, "-b", bid, "process"))
+        fg = proc.get("foreground")
+        child = proc.get("child")
+        if (isinstance(fg, dict) and (fg.get("name") or fg.get("pid"))) or (
+            isinstance(child, dict) and (child.get("name") or child.get("pid"))
+        ):
+            return ("live_process", {})
+        last_exit = proc.get("last_exit")
+        if last_exit is None:
+            return ("still_running", {})
+        exit_code = _extract_exit_code(last_exit)
+    return (None, {"exit_code": exit_code})
+
+
+def _sweep_windows(
+    hosts: list[str | None],
+    *,
+    check_fn: Any,
+    dry_run: bool = False,
+) -> dict[str, Any]:
     chief_name = (os.environ.get("REX_CHIEF_WINDOW") or "chief").strip().lower() or "chief"
     caller_block = os.environ.get("REX_BLOCK", "")
-    closed: list[dict[str, str]] = []
-    skipped: list[dict[str, str]] = []
+    closed: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
 
     for host in hosts:
         hlabel = host or "local"
@@ -1222,7 +1372,7 @@ def cleanup_done(hosts: list[str | None], *, dry_run: bool = False) -> dict[str,
             for win in view.get("windows") or []:
                 wid = str(win.get("window_id") or "")
                 wlabel = str(win.get("label") or "")
-                reason = _cleanup_skip_reason(
+                reason, extra = check_fn(
                     win,
                     session_id=sid,
                     sess_label=slabel,
@@ -1231,7 +1381,7 @@ def cleanup_done(hosts: list[str | None], *, dry_run: bool = False) -> dict[str,
                     caller_block=caller_block,
                     host=host,
                 )
-                entry = {"host": hlabel, "session": slabel, "window": wlabel, "window_id": wid}
+                entry: dict[str, Any] = {"host": hlabel, "session": slabel, "window": wlabel, "window_id": wid, **extra}
                 if reason:
                     skipped.append({**entry, "reason": reason})
                     continue
@@ -1239,6 +1389,16 @@ def cleanup_done(hosts: list[str | None], *, dry_run: bool = False) -> dict[str,
                     _run_text(_rex_cmd(host, "window", "close", "-s", sid, wid))
                 closed.append(entry)
     return {"dry_run": dry_run, "closed": closed, "skipped": skipped}
+
+
+def cleanup_done(hosts: list[str | None], *, dry_run: bool = False) -> dict[str, Any]:
+    """Close only finished, non-chief Rex windows whose blocks report OSC 7501 done."""
+    return _sweep_windows(hosts, check_fn=_cleanup_skip_reason, dry_run=dry_run)
+
+
+def prune_dead(hosts: list[str | None], *, dry_run: bool = False) -> dict[str, Any]:
+    """Sweep and close any dead/'Shell exited' non-chief Rex windows whose processes exited."""
+    return _sweep_windows(hosts, check_fn=_prune_skip_reason, dry_run=dry_run)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1263,8 +1423,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--app", help="App identifier for OSC 7501.")
     parser.add_argument("--session", help="Target Rex session ID or label.")
     parser.add_argument("--focus", action="store_true", help="Focus the newly opened window.")
-    parser.add_argument("--no-keep-open", action="store_true", help="Close window when command exits.")
-    parser.add_argument("--auto-close", action="store_true", help="Close window automatically on exit 0; keep open on non-zero error.")
+    close_grp = parser.add_mutually_exclusive_group()
+    close_grp.add_argument(
+        "--auto-close",
+        dest="auto_close",
+        action="store_true",
+        default=None,
+        help="Auto-close window on exit 0 after logging output (default for one-shot workers); keep open on non-zero error.",
+    )
+    close_grp.add_argument(
+        "--keep-open",
+        dest="auto_close",
+        action="store_false",
+        help="Keep window open after command exits (default for interactive agent/shell tabs).",
+    )
+    parser.add_argument("--no-keep-open", action="store_true", help="Close window immediately at Rex level when command exits.")
     parser.add_argument("--notify-chief", action="store_true", help="Explicitly ping Chief via rex-ping-chief when command exits.")
     parser.add_argument("--peek", metavar="BLOCK_OR_WINDOW", help="Summarize live pane output, status, and process.")
     parser.add_argument("--lines", type=int, default=35, help="Tail lines for --peek.")
@@ -1276,8 +1449,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-enter", action="store_true", help="Do not press enter after --steer text.")
     parser.add_argument("--status", action="store_true", help="List live Rex panes across local + $REX_REMOTE_HOSTS.")
     parser.add_argument("--cleanup", action="store_true", help="Close finished done non-chief windows safely.")
-    parser.add_argument("--dry-run", action="store_true", help="Preview --cleanup actions without closing windows.")
-    parser.add_argument("--json", action="store_true", help="Emit JSON for --status, --peek, --steer, or --cleanup.")
+    parser.add_argument("--prune", action="store_true", help="Sweep and close any dead/'Shell exited' non-chief windows safely.")
+    parser.add_argument("--dry-run", action="store_true", help="Preview --cleanup / --prune actions without closing windows.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON for --status, --peek, --steer, --cleanup, or --prune.")
     args = parser.parse_args(raw_argv)
 
     extra = [h for h in re.split(r"[\s,]+", os.environ.get("REX_REMOTE_HOSTS", "")) if h]
@@ -1308,17 +1482,22 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Refused: {res['window']} ({res['block_id']}) is actively {res['state']}; {res['hint']}", file=sys.stderr)
         return 0 if (res["steered"] or res.get("queued")) else 1
 
-    if args.cleanup:
-        result = cleanup_done(hosts, dry_run=args.dry_run)
+    if args.cleanup or args.prune:
+        result = prune_dead(hosts, dry_run=args.dry_run) if args.prune else cleanup_done(hosts, dry_run=args.dry_run)
         if args.json:
             print(json.dumps(result, indent=2))
         else:
-            verb = "WOULD CLOSE" if args.dry_run else "CLOSED"
+            if args.prune:
+                verb = "WOULD PRUNE" if args.dry_run else "PRUNED"
+            else:
+                verb = "WOULD CLOSE" if args.dry_run else "CLOSED"
             for item in result["closed"]:
-                print(f"[{verb}] {item['host']} {item['session']}/{item['window']} ({item['window_id']})")
+                exit_part = f" exit={item['exit_code']}" if item.get("exit_code") is not None else ""
+                print(f"[{verb}] {item['host']} {item['session']}/{item['window']} ({item['window_id']}){exit_part}")
             for item in result["skipped"]:
                 print(f"[SKIP:{item['reason']}] {item['host']} {item['session']}/{item['window']} ({item['window_id']})")
-            print(f"Summary: {len(result['closed'])} {'would close' if args.dry_run else 'closed'}, {len(result['skipped'])} skipped")
+            action_lbl = "would prune" if (args.prune and args.dry_run) else ("pruned" if args.prune else ("would close" if args.dry_run else "closed"))
+            print(f"Summary: {len(result['closed'])} {action_lbl}, {len(result['skipped'])} skipped")
         return 0
 
     if args.status:

@@ -260,16 +260,17 @@ def test_status_sorting_and_peek_formatting(monkeypatch: pytest.MonkeyPatch) -> 
 
 def test_spawn_track_auto_close_flag(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     calls: list[list[str]] = []
+    db_path = tmp_path / "bus.db"
 
     def fake_run_json(cmd: list[str], *, timeout: int = 12) -> Any:
         calls.append(cmd)
-        if cmd[1:3] == ["ls", "--json"]:
+        if "ls" in cmd and "--json" in cmd:
             return {"sessions": [{"session_id": "session:s1", "label": "work"}]}
         return {"window_id": "window:w2", "block_ids": ["block:b2"], "revision": 1}
 
-    monkeypatch.setenv("REX_BUS_DB", str(tmp_path / "bus.db"))
+    monkeypatch.setenv("REX_BUS_DB", str(db_path))
     monkeypatch.setattr(spawn_mod, "_run_json", fake_run_json)
-    spawn_mod.spawn_track(
+    res_local = spawn_mod.spawn_track(
         type("Args", (), {
             "anchor": "PROJ-100",
             "repo": "/tmp",
@@ -284,11 +285,36 @@ def test_spawn_track_auto_close_flag(monkeypatch: pytest.MonkeyPatch, tmp_path: 
         })(),
         ["pytest", "-q"],
     )
+    assert res_local["auto_close"] is True
+    assert bus_mod.is_track_auto_close("block:b2", db_path=db_path) is True
     spawn_cmd = calls[-1]
-    assert "--keep-open" not in spawn_cmd
+    assert "--keep-open" in spawn_cmd
+    assert "REX_AUTO_CLOSE=1" in spawn_cmd
     wrapper = spawn_cmd[-1]
-    assert "Failed (exit" in wrapper
-    assert "read -r _" in wrapper
+    assert "export REX_AUTO_CLOSE=1" in wrapper
+    assert "sleep 86400" not in wrapper
+
+    # Remote --host with explicit --auto-close omits --keep-open and holds on failure
+    res_remote = spawn_mod.spawn_track(
+        type("Args", (), {
+            "anchor": "PROJ-101",
+            "repo": "/tmp",
+            "branch": None,
+            "worktree": False,
+            "host": "devbox",
+            "app": None,
+            "session": "session:s1",
+            "focus": False,
+            "no_keep_open": False,
+            "auto_close": True,
+        })(),
+        ["pytest", "-q"],
+    )
+    assert res_remote["auto_close"] is True
+    remote_cmd = calls[-1]
+    assert "--keep-open" not in remote_cmd
+    assert "Failed (exit" in remote_cmd[-1]
+    assert "read -r _" in remote_cmd[-1]
 
 
 def test_cleanup_done_strict_safety_guards(monkeypatch: pytest.MonkeyPatch) -> None:

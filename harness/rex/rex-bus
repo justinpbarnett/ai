@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS tracks (
     window_label TEXT NOT NULL DEFAULT '',
     tier TEXT NOT NULL DEFAULT '',
     notify_chief INTEGER NOT NULL DEFAULT 0,
+    auto_close INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tracks_anchor ON tracks (anchor);
@@ -188,6 +189,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_messages_queue ON messages (to_agent, delivery_policy, delivered_at, read_at, id)"
     )
+    track_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(tracks)").fetchall()}
+    if "auto_close" not in track_cols:
+        conn.execute("ALTER TABLE tracks ADD COLUMN auto_close INTEGER NOT NULL DEFAULT 0")
 
 
 def _connect(db_path: Path | None = None, *, autocommit: bool = False) -> sqlite3.Connection:
@@ -783,9 +787,10 @@ def set_track_meta(
     window_label: str = "",
     tier: str = "",
     notify_chief: bool = False,
+    auto_close: bool = False,
     db_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Record or update spawned track metadata (including `notify_chief`) in `bus.db`."""
+    """Record or update spawned track metadata (`notify_chief`, `auto_close`) in `bus.db`."""
     clean_bid = _norm_line(block_id)
     if not clean_bid:
         raise ValueError("block_id must not be empty.")
@@ -794,39 +799,39 @@ def set_track_meta(
     clean_tier = _norm_line(tier)
     now_iso = _utc_now()
     path = Path(db_path) if db_path is not None else default_db_path()
-    if not notify_chief and not path.exists():
+    should_persist = bool(notify_chief or auto_close)
+    if not should_persist and not path.exists():
         return {
             "block_id": clean_bid,
             "anchor": clean_anchor,
             "window_label": clean_window,
             "tier": clean_tier,
             "notify_chief": False,
+            "auto_close": False,
             "updated_at": now_iso,
         }
     with contextlib.closing(_connect(path)) as conn, conn:
-        if not notify_chief:
-            exists = conn.execute("SELECT 1 FROM tracks WHERE block_id = ?", (clean_bid,)).fetchone()
-            if exists is None:
-                return {
-                    "block_id": clean_bid,
-                    "anchor": clean_anchor,
-                    "window_label": clean_window,
-                    "tier": clean_tier,
-                    "notify_chief": False,
-                    "updated_at": now_iso,
-                }
         conn.execute(
             """
-            INSERT INTO tracks (block_id, anchor, window_label, tier, notify_chief, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO tracks (block_id, anchor, window_label, tier, notify_chief, auto_close, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(block_id) DO UPDATE SET
                 anchor = excluded.anchor,
                 window_label = excluded.window_label,
                 tier = excluded.tier,
                 notify_chief = excluded.notify_chief,
+                auto_close = excluded.auto_close,
                 updated_at = excluded.updated_at
             """,
-            (clean_bid, clean_anchor, clean_window, clean_tier, 1 if notify_chief else 0, now_iso),
+            (
+                clean_bid,
+                clean_anchor,
+                clean_window,
+                clean_tier,
+                1 if notify_chief else 0,
+                1 if auto_close else 0,
+                now_iso,
+            ),
         )
     return {
         "block_id": clean_bid,
@@ -834,6 +839,7 @@ def set_track_meta(
         "window_label": clean_window,
         "tier": clean_tier,
         "notify_chief": bool(notify_chief),
+        "auto_close": bool(auto_close),
         "updated_at": now_iso,
     }
 
@@ -850,12 +856,14 @@ def get_track_meta(block_id: str, *, db_path: Path | None = None) -> dict[str, A
         row = conn.execute("SELECT * FROM tracks WHERE block_id = ?", (clean_bid,)).fetchone()
         if row is None:
             return None
+        keys = set(row.keys())
         return {
             "block_id": str(row["block_id"]),
             "anchor": str(row["anchor"] or ""),
             "window_label": str(row["window_label"] or ""),
             "tier": str(row["tier"] or ""),
             "notify_chief": bool(int(row["notify_chief"] or 0)),
+            "auto_close": bool(int(row["auto_close"] or 0)) if "auto_close" in keys else False,
             "updated_at": str(row["updated_at"]),
         }
 
@@ -864,6 +872,46 @@ def is_track_notify_chief(block_id: str, *, db_path: Path | None = None) -> bool
     """Return True if `block_id` was spawned with `--notify-chief`."""
     meta = get_track_meta(block_id, db_path=db_path)
     return bool(meta and meta["notify_chief"])
+
+
+def is_track_auto_close(block_id: str, *, db_path: Path | None = None) -> bool:
+    """Return True if `block_id` is configured to auto-close on exit 0."""
+    meta = get_track_meta(block_id, db_path=db_path)
+    return bool(meta and meta["auto_close"])
+
+
+def enrich_message_tail(
+    msg_id: int,
+    tail_lines: list[str],
+    *,
+    db_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Append captured terminal tail to an existing message body if absent and update its mirror."""
+    cleaned_tail = [str(ln).rstrip() for ln in tail_lines if str(ln).strip()][-20:]
+    if not cleaned_tail:
+        return read_message(msg_id, db_path=db_path)
+    path = Path(db_path) if db_path is not None else default_db_path()
+    if not path.exists():
+        return None
+    tail_block = "Captured pane tail:\n```\n" + "\n".join(cleaned_tail) + "\n```"
+    with contextlib.closing(_connect(path)) as conn:
+        row = conn.execute("SELECT * FROM messages WHERE id = ?", (int(msg_id),)).fetchone()
+        if row is None:
+            return None
+        old_body = str(row["body"] or "").strip()
+        if "Captured pane tail:" in old_body:
+            out = _row_to_dict(row)
+            out["mirror_path"] = str(message_mirror_path(int(out["id"]), db_path=db_path))
+            return out
+        new_body = f"{old_body}\n\n{tail_block}" if old_body else tail_block
+        with conn:
+            conn.execute("UPDATE messages SET body = ? WHERE id = ?", (new_body, int(msg_id)))
+        updated = conn.execute("SELECT * FROM messages WHERE id = ?", (int(msg_id),)).fetchone()
+        assert updated is not None
+        out = _row_to_dict(updated)
+        mirror = write_message_mirror(out, db_path=db_path)
+        out["mirror_path"] = str(mirror)
+        return out
 
 
 def find_recent_message(

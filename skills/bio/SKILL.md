@@ -15,24 +15,24 @@ just -f /Users/justin.barnett/dev/workshop/justfile health-intervals-sync --days
 just -f /Users/justin.barnett/dev/workshop/justfile health-coach --json
 ```
 
-Read `references.equipment_path` (`home-gym-equipment.md`) and `references.plan_path` (`2027-strongman-vo2-plan.md`) when needed. Use `weight_trend`, `recent_7d`, `7d_nutrition_avg`, `benchmarks` (`recorded`, `pending`, `next_recommended_slot`), and `recent_strength_logs` (`patterns_trained_last_72h`). Treat `phase`, `hr_zones`, `equipment`, and `shoulder_guardrails` as hard limits (never unowned gear or sub-floor sandbags).
+Read `references.equipment_path` and `references.plan_path` when needed. Use `cns_status`, `polarized_audit`, `biohack_stack`, `winning_standards`, `weight_trend`, `recent_7d`, `7d_nutrition_avg`, `benchmarks`, and `patterns_trained_last_72h`. Treat `phase`, `hr_zones`, `equipment`, and `shoulder_guardrails` as hard limits.
 
 ## 2. Optimize Today's Prescription
 
-Combine `gate`, `triggered_rules`, `guidance`, `recent_7d`, and `patterns_trained_last_72h` with DOMS and time budget:
+Combine `gate`, `cns_status`, `polarized_audit`, `guidance`, and `patterns_trained_last_72h` with DOMS and time budget:
 
-- **Pending benchmark:** If `benchmarks.pending` is non-empty and `benchmarks.next_recommended_slot` fits readiness, prescribe 1 fresh non-interfering test first and scale loads from `benchmarks.recorded` + `bw_ratio`.
-- **DOMS `>= 4/10` or 72h overlap:** Pivot to fresh patterns (upper/Chest Expander/HALO/core or Z1-2) instead of stacking sore muscles.
-- **HRV `>= 80 ms` / RED / swap:** Push peak sandbag or `4x4` VO2max when GREEN + fresh; enforce recovery + pause deficit when RED; compress via Acedeck EMOM on time-crunch.
-- **Weight & fuel loop:** Adjust kcal/carbs from `weight_trend.nutrition_adjustment_signal` and `7d_nutrition_avg.consecutive_amber_or_red_days`.
+- **High/Low CNS & `80/20`:** Allow High-CNS ONLY when `cns_status.high_cns_allowed_today` (`GREEN`, `>=48h` spacing, `<2/7d`); else pivot to `LOW`/`RECOVERY` (upper/Expander/HALO/Z1-2). Fix `polarized_audit.gray_zone_drift` (`Z3 <=15%`, `Z4+Z5 <=25%`).
+- **Benchmarks & Standards:** If `benchmarks.next_recommended_slot` fits readiness + CNS gate, run 1 test first; scale sets via `bw_ratio` and track `winning_standards` (`Novice LW <=220` vs `Open <198`).
+- **DOMS `>=4/10`, RED, or swap:** Never stack sore 72h patterns; push `HRV >=80 ms` when GREEN + High-cleared; force recovery + pause deficit when RED; use Acedeck EMOM on time-crunch.
+- **Fuel & `biohack_stack`:** Require `30-50g` pre-lift carbs on High-CNS days (never fasted hard lifts); tune kcal from `weight_trend` (`too_fast_loss_alert`, `188` soft floor) + Amber/Red streak; enforce `heat_sessions_14d`, `bloodwork_due`, Tier-1 ergogenics, and zero post-lift CWI.
 
 Output 4 tight blocks:
-1. **Readiness & 7d Trend:** Gate, HRV/RHR/Sleep, `weight_trend` (`weekly_delta_lbs` + signal), `7d_nutrition_avg`, and `patterns_trained_last_72h`.
-2. **Today's Exact Workout:** Warmup, optional 1 pending benchmark, owned-gear sets scaled via `bw_ratio`, HR/timer target, and 1 fallback swap.
-3. **Today's Fuel & Hydration:** `kcal`, `P/C/F`, `Na`, `water`, and pre/post timing.
-4. **1-Line Check-In:** Nudge morning weigh-in if `weight_trend.checked_in_today` is `false`; else ask soreness or session/benchmark log.
+1. **Readiness, CNS & Zones:** Gate, HRV/RHR/Sleep, `cns_status`, `polarized_audit`, `weight_trend`, `7d_nutrition_avg`, and `patterns_trained_last_72h`.
+2. **Today's Exact Workout:** Warmup, optional benchmark, owned-gear sets (`bw_ratio` / `winning_standards`), HR/timer target, and 1 fallback swap.
+3. **Fuel, Hydration & Biohacks:** `kcal`, `P/C/F` (`175-195g` P), `Na`, `water`, fed pre-lift carbs, and `biohack_stack`.
+4. **1-Line Check-In:** Nudge weigh-in if `checked_in_today` is `false`; else ask soreness or workout/lab/heat log.
 
 ## 3. Quick-Log & Guardrails
 
-- Quick-log (`just -f /Users/justin.barnett/dev/workshop/justfile`): `health-log <m> <v>`, `health-benchmark <mv> <type> <val> [load] [notes]`, `health-workout <pat> <ex> <load> <sets> <reps> [rir] [notes]`, or upsert `apple_health_nutrition`. Echo saved row.
+- Quick-log (`just -f /Users/justin.barnett/dev/workshop/justfile`): `health-log <m> <v>`, `health-benchmark <mv> <type> <val> [load]`, `health-workout <pat> <ex> <load> <sets> <reps> [--cns HIGH|LOW|RECOVERY]`, `health-lab <m> <v> <unit>`, `health-heat <mod> <min> [C]`, or upsert `apple_health_nutrition`. Echo saved row.
 - Never print secrets from `~/.config/intervals/env`. Use ASCII hyphens only (`-`, `--`), never Unicode em or en dashes.

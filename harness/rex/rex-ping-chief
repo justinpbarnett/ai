@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 import importlib.machinery
 import importlib.util
 import json
@@ -249,12 +250,16 @@ def send_or_queue_ping(
         full_body = raw_summary
     label = " ".join((sender or _default_from_label()).split()) or "track"
     target = (chief_target or os.environ.get("REX_CHIEF_WINDOW") or "chief").strip() or "chief"
-    sid, bid = _resolve_chief(target)
+    try:
+        sid, bid = _resolve_chief(target)
+    except (RuntimeError, OSError, subprocess.TimeoutExpired):
+        sid, bid = "", ""
     caller_block = os.environ.get("REX_BLOCK", "").strip()
     if caller_block and caller_block == bid:
         raise ValueError(f"Refusing self-ping from Chief block {bid}.")
     db_path = _resolve_db_path(bus_db_path, queue_path)
 
+    run_id = os.environ.get("REX_RUN_ID", "") if dedup_recent and state == "done" else ""
     if dedup_recent:
         existing = bus.find_recent_message(
             to_agent="chief",
@@ -264,7 +269,7 @@ def send_or_queue_ping(
             max_age_seconds=5.0,
             db_path=db_path,
         )
-        if existing is not None:
+        if existing is not None and (not run_id or existing["run_id"] == run_id):
             active_bridge = (
                 bridge_active
                 if bridge_active is not None
@@ -279,7 +284,7 @@ def send_or_queue_ping(
                     "status": "deduped",
                     "bus_id": existing["id"],
                     "chief_block_id": bid,
-                    "chief_state": _chief_state(sid, bid),
+                    "chief_state": _chief_state(sid, bid) if bid else "unknown",
                     "text": doorbell,
                     "db_path": str(db_path),
                 }
@@ -294,14 +299,19 @@ def send_or_queue_ping(
         artifacts=artifacts,
         needs_decision=needs_decision,
         reply_to=reply_to,
+        run_id=run_id,
+        idempotency_key=f"completion:{run_id}" if run_id else None,
         db_path=db_path,
     )
     bus_id = int(envelope["id"])
     doorbell = bus.format_doorbell(bus_id, label, state, short_summary)
 
-    chief_st = _chief_state(sid, bid)
-    defer_reason = ""
-    if not force:
+    try:
+        chief_st = _chief_state(sid, bid) if bid else "unknown"
+    except (RuntimeError, OSError, subprocess.TimeoutExpired):
+        chief_st = "unknown"
+    defer_reason = "chief_unavailable" if not bid or chief_st == "unknown" else ""
+    if not force and not defer_reason:
         if chief_st in {"working", "blocked"}:
             defer_reason = f"state_{chief_st}"
         elif bus.is_paused("chief", db_path=db_path)[0] or bus.is_paused(label, db_path=db_path)[0]:
@@ -311,12 +321,27 @@ def send_or_queue_ping(
             if not safe:
                 defer_reason = prompt_reason
 
+    if not defer_reason:
+        with bus.delivery_lock("chief", db_path=db_path):
+            if bus.is_doorbell_sent(bus_id, db_path=db_path):
+                return {"status": "deduped", "bus_id": bus_id, "chief_block_id": bid,
+                        "chief_state": chief_st, "text": doorbell, "db_path": str(db_path)}
+            try:
+                _rex_run(["send", "-s", sid, "-b", bid, doorbell])
+                time.sleep(SEND_ENTER_DELAY)
+                _rex_run(["send-key", "-s", sid, "-b", bid, "enter"])
+            except (RuntimeError, OSError, subprocess.SubprocessError):
+                defer_reason = "send_failed"
+            else:
+                bus.mark_doorbell_sent(bus_id, db_path=db_path)
+
     if defer_reason:
         spool = queue_path or (_state_dir() / "ping_queue.jsonl")
         spool.parent.mkdir(parents=True, exist_ok=True)
         entry = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "bus_id": bus_id,
+            "idempotency_key": envelope["idempotency_key"] or f"doorbell:{bus_id}",
             "label": label,
             "state": state,
             "summary": short_summary,
@@ -324,6 +349,7 @@ def send_or_queue_ping(
             "block_id": os.environ.get("REX_BLOCK", ""),
         }
         with spool.open("a", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
             fh.write(json.dumps(entry) + "\n")
         osc_msg = _emit_osc_ping(
             bus_id=bus_id,
@@ -345,11 +371,6 @@ def send_or_queue_ping(
             "db_path": str(db_path),
         }
 
-    # Claim doorbell before emitting OSC 7501 so rex-chief-bridge will not double-deliver.
-    bus.mark_doorbell_sent(bus_id, db_path=db_path)
-    _rex_run(["send", "-s", sid, "-b", bid, doorbell])
-    time.sleep(SEND_ENTER_DELAY)
-    _rex_run(["send-key", "-s", sid, "-b", bid, "enter"])
     osc_msg = _emit_osc_ping(
         bus_id=bus_id,
         label=label,

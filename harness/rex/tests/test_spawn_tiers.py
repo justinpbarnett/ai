@@ -16,6 +16,8 @@ from typing import Any
 
 import pytest
 
+from rex_fixtures import snapshot_index
+
 REX_DIR = Path(__file__).resolve().parents[1]
 SPAWN_SCRIPT = REX_DIR / "rex-spawn-track"
 
@@ -43,7 +45,7 @@ def _init_git_repo(repo: Path) -> None:
     subprocess.run(["git", "-C", str(repo), "config", "user.name", "Tester"], check=True)
     (repo / "README.md").write_text("demo\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
-    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+    snapshot_index(repo)
 
 
 def _mock_rex_spawn(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
@@ -115,6 +117,7 @@ def test_tier_astra_presets_interactive_exec_worktree_and_notify(
     assert f"REX_TRACK_TIER={tier}" in spawn_cmd
     assert "REX_NOTIFY_CHIEF=1" not in spawn_cmd
     wrapper = spawn_cmd[-1]
+    assert "unset OPENAI_API_KEY CODEX_API_KEY" in wrapper
     expected_interactive = shlex.join(
         [
             "codex",

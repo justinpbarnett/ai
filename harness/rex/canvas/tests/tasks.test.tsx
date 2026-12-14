@@ -72,7 +72,7 @@ test("Board, inspection, scope, secondary tabs and keyboard actions", async () =
     const hands = await frame("k");
     expect(hands).toContain("EXTRACTED MESSAGE");
     expect(hands).toContain("Register for classes");
-    expect(hands).toContain("PROJECT: PLE Checkpoint 1");
+    expect(hands).toContain("PROJECT: Alpha Checkpoint 1");
     await frame("a");
     expect(calls.length).toBe(1);
     await frame("h");

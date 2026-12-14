@@ -176,6 +176,10 @@ def test_rex_bus_wal_mode_and_concurrent_writes(tmp_path: Path) -> None:
         "read_at",
         "delivery_policy",
         "delivered_at",
+        "idempotency_key",
+        "artifact_hashes_json",
+        "run_id",
+        "status",
     }
 
     def _writer(idx: int) -> int:
@@ -579,7 +583,7 @@ def test_spawn_track_exports_track_name_and_steer_bus_offload(
         return {"window_id": "window:w1", "block_ids": ["block:b1"]}
 
     monkeypatch.setattr(spawn_mod, "_run_json", fake_run_json)
-    monkeypatch.setattr(spawn_mod, "_run_text", lambda cmd, timeout=12: sent_cmds.append(cmd) or "")
+    monkeypatch.setattr(spawn_mod, "_run_text", lambda cmd, timeout=12: "❯ " if "capture" in cmd else sent_cmds.append(cmd) or "")
 
     # 1. spawn_track exports REX_TRACK_NAME in both --env and wrapped shell
     spawn_mod.spawn_track(
@@ -601,7 +605,7 @@ def test_spawn_track_exports_track_name_and_steer_bus_offload(
     out_short = json.loads(capsys.readouterr().out)
     assert out_short["via_bus"] is False
     assert out_short["text"] == "[chief-steer] Re-run unit tests"
-    assert not db_path.exists()
+    assert bus_mod.get_stats(db_path=db_path)["total"] == 0
 
     # 3. Multiline steer -> offloads to bus.db and injects ONLY 1-line doorbell pointer
     sent_cmds.clear()
@@ -763,7 +767,7 @@ def test_enqueue_auto_deliver_on_done_and_spawn_track_enqueue(
         return {}
 
     monkeypatch.setattr(spawn_mod, "_run_json", fake_run_json)
-    monkeypatch.setattr(spawn_mod, "_run_text", lambda cmd, timeout=12: sent_cmds.append(cmd) or "")
+    monkeypatch.setattr(spawn_mod, "_run_text", lambda cmd, timeout=12: "❯ " if "capture" in cmd else sent_cmds.append(cmd) or "")
 
     rc = spawn_mod.main(["--steer", "track-api", "Run staging smoke tests next", "--enqueue", "--json"])
     assert rc == 0
@@ -1555,6 +1559,7 @@ def test_bridge_static_invariants_prevent_stale_closed_chief_alert_class() -> No
 
     # 6. All scripts & tests parse cleanly and pass ruff if available
     scripts = [p for p in REX_DIR.iterdir() if p.is_file() and p.name.startswith("rex-")]
+    scripts.extend(REX_DIR.glob("*.py"))
     test_files = sorted((REX_DIR / "tests").glob("test_*.py"))
     for path in [*scripts, *test_files]:
         ast.parse(path.read_text(encoding="utf-8"), filename=str(path))

@@ -16,6 +16,8 @@ from typing import Any
 
 import pytest
 
+from rex_fixtures import snapshot_index
+
 REX_DIR = Path(__file__).resolve().parents[1]
 OSC_SCRIPT = REX_DIR / "rex-osc-status"
 BUS_SCRIPT = REX_DIR / "rex-bus"
@@ -138,7 +140,7 @@ def test_spawn_track_worktree_lifecycle(tmp_path: Path) -> None:
     subprocess.run(["git", "-C", str(repo), "config", "user.name", "Tester"], check=True)
     (repo / "README.md").write_text("hi\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
-    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+    snapshot_index(repo)
 
     wt1 = spawn_mod._ensure_local_worktree(str(repo), "PROJ-123/fix auth", None)
     wt_path = Path(wt1)
@@ -175,6 +177,7 @@ def test_spawn_track_command_building(monkeypatch: pytest.MonkeyPatch, tmp_path:
         })(),
         ["pytest", "-q", "--tb=short"],
     )
+    assert len(res.pop("run_id")) == 32
     assert res == {
         "anchor": "PROJ-99",
         "worktree": "~/code/app.worktrees/PROJ-99",
@@ -420,6 +423,8 @@ def test_steer_turn_boundary_guard_and_attribution(monkeypatch: pytest.MonkeyPat
         return {}
 
     def fake_run_text(cmd: list[str], *, timeout: int = 12) -> str:
+        if "capture" in cmd:
+            return "❯ "
         sent_cmds.append(cmd)
         return ""
 
@@ -511,7 +516,7 @@ def test_spawn_track_trusted_cwd_and_interactive_directive(monkeypatch: pytest.M
     subprocess.run(["git", "-C", str(repo), "config", "user.name", "Tester"], check=True)
     (repo / "README.md").write_text("hi\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
-    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+    snapshot_index(repo)
 
     calls: list[list[str]] = []
     monkeypatch.setenv("REX_BUS_DB", str(tmp_path / "bus.db"))

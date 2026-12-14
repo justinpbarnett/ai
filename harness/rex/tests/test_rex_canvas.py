@@ -16,6 +16,8 @@ from typing import Any
 
 import pytest
 
+from rex_fixtures import snapshot_index
+
 REX_DIR = Path(__file__).resolve().parents[1]
 CANVAS_SCRIPT = REX_DIR / "rex-canvas"
 VIEWS_SCRIPT = REX_DIR / "rex_canvas_views.py"
@@ -317,13 +319,13 @@ def test_pr_primitive_from_local_git_repo_and_contrib_workdir(
     app_py = repo / "app.py"
     app_py.write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
     subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    snapshot_index(repo, "init")
 
     subprocess.run(["git", "checkout", "-b", "feat/hello"], cwd=repo, check=True, capture_output=True)
     app_py.write_text("def greet(name='world'):\n    return f'hi {name}'\n", encoding="utf-8")
     (repo / "test_app.py").write_text("def test_greet():\n    assert True\n", encoding="utf-8")
     subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "feat: add name arg"], cwd=repo, check=True, capture_output=True)
+    snapshot_index(repo, "feat: add name arg")
 
     assert canvas_mod.main(["pr", "--dir", str(repo)]) == 0
     local_spec = _assert_spec_validates_cleanly(capsys.readouterr().out)
@@ -735,7 +737,7 @@ def test_fuzz_untrusted_pr_escapes_templates_and_non_utf8(
     subprocess.run(["git", "config", "user.name", "Dev"], cwd=repo, check=True, capture_output=True)
     (repo / "latin.txt").write_bytes(b"hello\n")
     subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    snapshot_index(repo, "init")
     (repo / "latin.txt").write_bytes(b"hello \xff\xfe\xfd world\n")
     data = views_mod.load_pr_from_local_git(repo)
     assert len(data["files"]) == 1
@@ -891,7 +893,9 @@ def test_tasks_board_spec_and_ascii_contract() -> None:
     board, projects, gate = spec["tabs"]
     assert [t["title"] for t in board["body"]] == ["MY HANDS (4/5) [■■■■_]", "APPROVE (4)", "BLOCKED (1)"]
     assert board["body"][0]["rows"][1]["urgent"] is True
-    assert board["body"][0]["rows"][3]["project"] == "PLE Checkpoint 1"
+    project_id = data["my_hands"][3]["project_id"]
+    expected_project = next(p["name"] for p in data["projects"] if p["id"] == project_id)
+    assert board["body"][0]["rows"][3]["project"] == expected_project
     inspect = board["body"][1]["rows"][0]
     assert inspect["source"] == review["source_url"] and inspect["claimed_by"] == "worker-pro"
     assert inspect["receipt"] == "[PASS] go test -race ./internal/command/deploy\n[PASS] ste-lint 0 offenders"

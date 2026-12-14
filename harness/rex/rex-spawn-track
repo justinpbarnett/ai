@@ -55,26 +55,22 @@ INTERACTIVE_SHELL_CLIS: frozenset[str] = frozenset({"sh", "bash", "zsh", "fish",
 AGENT_ALIASES: dict[str, list[str]] = {
     "agyy": ["agy", "--dangerously-skip-permissions"],
 }
-_BUS_MOD: ModuleType | None = None
+
+
+def _sibling(script: str) -> ModuleType:
+    name = script.replace("-", "_")
+    if name not in sys.modules:
+        loader = importlib.machinery.SourceFileLoader(name, str(Path(__file__).resolve().with_name(script)))
+        spec = importlib.util.spec_from_loader(name, loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        loader.exec_module(mod)
+    return sys.modules[name]
 
 
 def _bus() -> ModuleType:
-    global _BUS_MOD
-    if _BUS_MOD is not None:
-        return _BUS_MOD
-    existing = sys.modules.get("rex_bus")
-    if existing is not None:
-        _BUS_MOD = existing
-        return existing
-    script_path = Path(__file__).resolve().parent / "rex-bus"
-    loader = importlib.machinery.SourceFileLoader("rex_bus", str(script_path))
-    spec = importlib.util.spec_from_loader("rex_bus", loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["rex_bus"] = mod
-    loader.exec_module(mod)
-    _BUS_MOD = mod
-    return mod
+    return _sibling("rex-bus")
 
 
 def _has_flag(tokens: list[str], flags: frozenset[str]) -> bool:
@@ -506,6 +502,7 @@ def _claim_local_slot(
         ok, info = bus.claim_resource(
             slot,
             owner=claim_owner,
+            renew=False,
             ttl=ttl,
             note=note,
             db_path=bus_db_path,
@@ -658,9 +655,22 @@ def build_wrapped_shell(
     notify_chief: bool = False,
     local_slot: str | None = None,
     local_slot_owner: str | None = None,
+    lease_epoch: int | None = None,
+    run_id: str | None = None,
 ) -> str:
     """Build POSIX wrapper script that emits working/done/error OSC 7501 around CMD."""
-    parts: list[str] = []
+    run_id = run_id or uuid.uuid4().hex
+    parts = [f"export REX_RUN_ID={shlex.quote(run_id)}"]
+    if local_slot:
+        parts.append(f"export REX_LOCAL_SLOT={shlex.quote(local_slot)}")
+        fence = ""
+        if lease_epoch is not None:
+            parts.append(f"export REX_LEASE_EPOCH={int(lease_epoch)}")
+            fence = f" --lease-epoch {int(lease_epoch)}"
+        release = (f"rex-bus release {shlex.quote(local_slot)} --owner {shlex.quote(local_slot_owner or anchor)}"
+                   f"{fence} >/dev/null 2>&1 || true")
+        parts.extend([f"trap {shlex.quote(release)} EXIT", "trap 'exit 129' HUP",
+                      "trap 'exit 130' INT", "trap 'exit 143' TERM"])
     if remote_worktree:
         repo, wt, wt_branch = remote_worktree
         q_repo, q_wt, q_br = _remote_shell_path(repo), _remote_shell_path(wt), shlex.quote(wt_branch)
@@ -680,20 +690,17 @@ def build_wrapped_shell(
         parts.append("export REX_AUTO_CLOSE=1")
     if notify_chief:
         parts.append("export REX_NOTIFY_CHIEF=1")
-    if local_slot:
-        parts.append(f"export REX_LOCAL_SLOT={shlex.quote(local_slot)}")
     if cmd:
+        parts.append("printf '[REX_RUN_START %s]\\n' \"$REX_RUN_ID\"")
         if Path(cmd[0]).name == "claude":
             parts.append("unset CLAUDECODE ANTHROPIC_API_KEY")
+        elif Path(cmd[0]).name == "codex":
+            parts.append("unset OPENAI_API_KEY CODEX_API_KEY")
         preview = " ".join(cmd)[:80]
         parts.append(_osc_snippet("working", app, anchor, preview))
         parts.append(f"{shlex.join(cmd)}; rc=$?")
         if local_slot:
-            owner_arg = shlex.quote(local_slot_owner or anchor)
-            parts.append(
-                f"if command -v rex-bus >/dev/null 2>&1; then "
-                f"rex-bus release {shlex.quote(local_slot)} --owner {owner_arg} >/dev/null 2>&1 || true; fi"
-            )
+            parts.extend([release, "trap - EXIT"])
         done_cmd = _osc_snippet("done", app, anchor, "Completed (exit 0)")
         err_cmd = _osc_snippet("error", app, anchor, "Command failed", shell_msg_expr='"Failed (exit $rc)"')
         if notify_chief:
@@ -723,6 +730,7 @@ def _resolve_session(host: str | None, explicit_session: str | None, anchor: str
 def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
     """Create optional worktree, open named Rex window, and return structured metadata."""
     anchor = args.anchor
+    run_id = uuid.uuid4().hex
     host = getattr(args, "host", None)
     repo_arg = getattr(args, "repo", None) or os.environ.get("REX_DEFAULT_WORKDIR", ".")
     use_worktree = bool(getattr(args, "worktree", False))
@@ -802,7 +810,10 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
 
         explicit_cwd = getattr(args, "cwd", None)
         env_trusted = os.environ.get("REX_TRUSTED_CWD", "").strip()
-        uses_trusted_cwd = tier in {None, "neon"}
+        base_cmd = _resolve_command(raw_cmd, agent=getattr(args, "agent", None)) if tier is None else []
+        if tier == "neon":
+            base_cmd = _build_neon_tier_command(raw_cmd, handoff_text=handoff_text, auto_print=force_oneshot_mode)
+        uses_trusted_cwd = bool(base_cmd and Path(base_cmd[0]).name in {"agy", "agyy"})
         if explicit_cwd:
             spawn_cwd = explicit_cwd if host else str(Path(explicit_cwd).expanduser())
         elif uses_trusted_cwd and not host and env_trusted and Path(env_trusted).expanduser().is_dir():
@@ -865,13 +876,9 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
                 auto_print=force_oneshot_mode,
             )
         elif tier == "neon":
-            resolved_cmd = _build_neon_tier_command(
-                raw_cmd,
-                handoff_text=handoff_text,
-                auto_print=force_oneshot_mode,
-            )
+            resolved_cmd = base_cmd
         else:
-            resolved_cmd = _resolve_command(raw_cmd, agent=getattr(args, "agent", None))
+            resolved_cmd = base_cmd
             if handoff_text is not None and resolved_cmd:
                 cli_name = Path(resolved_cmd[0]).name
                 if cli_name in {"agy", "agyy", "claude"} and not _has_flag(
@@ -902,7 +909,7 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
             rex_args += ["-s", session_id]
         if not host or not use_worktree or explicit_cwd:
             rex_args += ["-c", spawn_cwd]
-        rex_args += ["--env", f"REX_TRACK_NAME={anchor}"]
+        rex_args += ["--env", f"REX_TRACK_NAME={anchor}", "--env", f"REX_RUN_ID={run_id}"]
         if not host and auto_close:
             rex_args += ["--env", "REX_AUTO_CLOSE=1"]
         if notify_chief:
@@ -921,7 +928,7 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
             rex_args += ["--env", f"REX_LOCAL_THINKING={local_thinking}"]
             if claimed_slot:
                 rex_args += ["--env", f"REX_LOCAL_SLOT={claimed_slot}"]
-            env_bus_db = os.environ.get("REX_BUS_DB", "").strip()
+            env_bus_db = str(bus_db_path or "") or os.environ.get("REX_BUS_DB", "").strip()
             if env_bus_db:
                 rex_args += ["--env", f"REX_BUS_DB={env_bus_db}"]
 
@@ -945,6 +952,8 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
                 notify_chief=notify_chief,
                 local_slot=claimed_slot,
                 local_slot_owner=slot_owner,
+                lease_epoch=slot_info["lease_epoch"] if slot_info else None,
+                run_id=run_id,
             )
             rex_args += ["--", "/bin/sh", "-c", wrapper]
 
@@ -952,15 +961,19 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
     except Exception:
         if claimed_slot:
             with contextlib.suppress(Exception):
-                _bus().release_resource(claimed_slot, owner=slot_owner, db_path=bus_db_path)
+                _bus().release_resource(claimed_slot, owner=slot_owner, db_path=bus_db_path,
+                                        lease_epoch=slot_info["lease_epoch"])
         raise
 
     block_ids = created.get("block_ids") or []
     primary_block_id = str(block_ids[0]) if block_ids else None
     if not host and primary_block_id:
         with contextlib.suppress(Exception):
+            if slot_info:
+                _bus().bind_claim(claimed_slot, slot_owner, slot_info["lease_epoch"], primary_block_id, db_path=bus_db_path)
             _bus().set_track_meta(
                 primary_block_id,
+                run_id=run_id,
                 anchor=anchor,
                 window_label=anchor,
                 tier=tier or "",
@@ -970,6 +983,7 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
             )
     result: dict[str, Any] = {
         "anchor": anchor,
+        "run_id": run_id,
         "worktree": worktree,
         "cwd": spawn_cwd,
         "target_dir": target_dir,
@@ -988,6 +1002,7 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
         result["thinking"] = local_thinking
         result["slot"] = claimed_slot
         if slot_info is not None:
+            result["lease_epoch"] = slot_info["lease_epoch"]
             result["slot_owner"] = slot_owner
             result["slot_expires_at"] = slot_info["expires_at"]
         elif force:
@@ -1036,6 +1051,11 @@ def _collect_host_panes(host: str | None) -> list[dict[str, Any]]:
                     if blk.get("creator_name") == "com.superlogical.terminal":
                         entries.append((sid, str(sess.get("label") or ""), wid, wlabel, str(blk["block_id"]), str(blk.get("label") or "")))
 
+    bus = _bus()
+    tracks = {} if host or not bus.default_db_path().exists() else {
+        t["block_id"]: t for t in bus.list_tracks()
+    }
+
     def _inspect(item: tuple[str, str, str, str, str, str]) -> dict[str, Any]:
         sid, slabel, wid, wlabel, bid, blabel = item
         ps = _run_json(_rex_cmd(host, "block", "call", "-s", sid, "-b", bid, "program_status"))
@@ -1047,6 +1067,9 @@ def _collect_host_panes(host: str | None) -> list[dict[str, Any]]:
         if not state and isinstance(exit_code, int) and exit_code != 0:
             state = "error"
         fg = (proc.get("foreground") or {}).get("name") or ""
+        track = tracks.get(bid, {})
+        if track.get("track_state") in {"stopped", "aborted"}:
+            state = track["track_state"]
         return {
             "host": label,
             "session_id": sid,
@@ -1062,6 +1085,16 @@ def _collect_host_panes(host: str | None) -> list[dict[str, Any]]:
             "msg": rec.get("msg") or (f"exit {exit_code}" if isinstance(exit_code, int) and exit_code != 0 else ""),
             "updated_at": rec.get("updated_at") or "",
             "last_exit": last_exit,
+            "exit_code_lost": exit_code is None,
+            "unresponsive": track.get("unresponsive", False),
+            "stale_seconds": track.get("stale_seconds", 0),
+            "agent_runtime_ms": track.get("agent_runtime_ms", 0),
+            "human_wait_ms": track.get("human_wait_ms", 0),
+            "turn_epoch": track.get("turn_epoch", 0),
+            "stop_origin": track.get("stop_origin", ""),
+            "stop_reason": track.get("stop_reason", ""),
+            "paused_reason": track.get("paused_reason", ""),
+            "run_id": track.get("run_id", ""),
             "foreground": fg,
         }
 
@@ -1110,8 +1143,10 @@ def peek_target(target: str, *, host: str | None, lines: int) -> dict[str, Any]:
     cap = _run_text(_rex_cmd(host, "capture", "-s", sid, "-b", bid, "--trim", "--unwrap"))
     ps = _run_json(_rex_cmd(host, "block", "call", "-s", sid, "-b", bid, "program_status"))
     proc = _run_json(_rex_cmd(host, "block", "call", "-s", sid, "-b", bid, "process"))
-    tail = "\n".join(cap.splitlines()[-lines:]) if cap else ""
+    counts, shown = _bus().capture_summary(cap.splitlines(), lines)
+    tail = "\n".join(shown)
     return {
+        **counts,
         "host": host or "local",
         "session_id": sid,
         "session": slabel,
@@ -1122,6 +1157,29 @@ def peek_target(target: str, *, host: str | None, lines: int) -> dict[str, Any]:
         "process": {"foreground": (proc.get("foreground") or {}).get("name"), "last_exit": proc.get("last_exit")},
         "tail": tail,
     }
+
+
+def stop_target(
+    target: str, *, host: str | None = None, turn_epoch: int | None = None, bus_db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Reject an unverifiable turn before sending a single interrupt to the resolved block."""
+    sid, _, _, label, bid = _resolve_target(target, host=host)
+    if host and turn_epoch is not None:
+        return {"stopped": False, "reason": "remote_epoch_unavailable", "block_id": bid}
+
+    def interrupt():
+        _run_text(_rex_cmd(host, "send-key", "-s", sid, "-b", bid, "escape"), timeout=3)
+
+    if host:
+        interrupt()
+        return {"stopped": True, "block_id": bid}
+    bus = _bus()
+    with bus.delivery_lock(label or bid, db_path=bus_db_path):
+        result = bus.transition_track(
+            bid, label or bid, "stopped", origin="user_stop", reason="user_stop",
+            expected_epoch=turn_epoch, interrupt=interrupt, db_path=bus_db_path,
+        )
+    return {"block_id": bid, **result}
 
 
 def steer_target(
@@ -1147,9 +1205,40 @@ def steer_target(
     records = ps.get("records") or []
     states = {str(r.get("state") or "") for r in records}
     state = str(_pick_record(records).get("state") or "idle")
-    if "working" in states and "blocked" not in states and not force:
-        if enqueue:
-            bus = _bus()
+    bus = _bus()
+    recipient = wlabel or target
+    busy = bool(states & {"working", "running"}) and "blocked" not in states and not force
+    with bus.delivery_lock(recipient, db_path=bus_db_path):
+        queued = bus.peek_next_queued_for_agent(recipient, db_path=bus_db_path)
+        reason = "older_queued" if queued else ""
+        if bus.is_paused(recipient, db_path=bus_db_path)[0]:
+            reason = "paused"
+        if busy and enqueue:
+            reason = "queued_for_done"
+        if not reason and not busy and state in {"idle", "done"}:
+            try:
+                raw = _run_text(_rex_cmd(host, "capture", "-s", sid, "-b", bid, "--trim", "--unwrap"))
+                safe, why, _ = _sibling("rex-chief-bridge").analyze_prompt_lines(raw.splitlines())
+                if not safe:
+                    reason = why
+            except (RuntimeError, OSError, subprocess.TimeoutExpired):
+                reason = "capture_failed"
+        if busy and not reason:
+            return {
+                "steered": False,
+                "reason": "target_working",
+                "host": host or "local",
+                "session_id": sid,
+                "session": slabel,
+                "window_id": wid,
+                "window": wlabel,
+                "block_id": bid,
+                "state": "working",
+                "hint": "Target is actively generating; pass --enqueue to auto-deliver on done or --force to interrupt.",
+            }
+        use_bus = bool(reason or via_bus or ("\n" in clean_msg) or ("\r" in clean_msg) or (len(clean_msg) > STEER_INLINE_MAX))
+        bus_id: int | None = None
+        if use_bus:
             first_line = next((ln.strip() for ln in clean_msg.splitlines() if ln.strip()), clean_msg)
             env = bus.send_message(
                 to_agent=wlabel or target,
@@ -1158,84 +1247,40 @@ def steer_target(
                 from_agent=clean_sender,
                 task_id=wlabel or "",
                 body=clean_msg,
-                delivery_policy="enqueue",
+                delivery_policy="enqueue" if reason or enqueue else "steer",
                 db_path=bus_db_path,
             )
             bus_id = int(env["id"])
-            out_queued: dict[str, Any] = {
-                "steered": False,
-                "queued": True,
-                "reason": "queued_for_done",
-                "bus_id": bus_id,
-                "delivery_policy": "enqueue",
-                "host": host or "local",
-                "session_id": sid,
-                "session": slabel,
-                "window_id": wid,
-                "window": wlabel,
-                "block_id": bid,
-                "state": "working",
-                "via_bus": True,
-                "text": f"[{clean_sender}-steer rex-bus #{bus_id}] Run: rex-bus read {bus_id} --mark-read",
-            }
-            if handoff_warning:
-                out_queued["handoff_warning"] = handoff_warning
-            return out_queued
-        return {
-            "steered": False,
-            "reason": "target_working",
+            formatted = f"[{clean_sender}-steer rex-bus #{bus_id}] Run: rex-bus read {bus_id} --mark-read"
+        else:
+            formatted = f"[{clean_sender}-steer] {clean_msg}"
+        if not reason:
+            _run_text(_rex_cmd(host, "send", "-s", sid, "-b", bid, formatted))
+            if enter:
+                _run_text(_rex_cmd(host, "send-key", "-s", sid, "-b", bid, "enter"))
+            if bus_id is not None:
+                bus.mark_delivered(bus_id, db_path=bus_db_path)
+        result: dict[str, Any] = {
+            "steered": not reason,
             "host": host or "local",
             "session_id": sid,
             "session": slabel,
             "window_id": wid,
             "window": wlabel,
             "block_id": bid,
-            "state": "working",
-            "hint": "Target is actively generating; pass --enqueue to auto-deliver on done or --force to interrupt.",
+            "state": state,
+            "forced": bool(force and "working" in states and "blocked" not in states),
+            "enter": enter,
+            "via_bus": use_bus,
+            "text": formatted,
         }
-    use_bus = bool(via_bus or ("\n" in clean_msg) or ("\r" in clean_msg) or (len(clean_msg) > STEER_INLINE_MAX))
-    bus_id: int | None = None
-    if use_bus:
-        bus = _bus()
-        first_line = next((ln.strip() for ln in clean_msg.splitlines() if ln.strip()), clean_msg)
-        env = bus.send_message(
-            to_agent=wlabel or target,
-            summary=bus.clamp_summary(first_line, limit=120),
-            state="steer",
-            from_agent=clean_sender,
-            task_id=wlabel or "",
-            body=clean_msg,
-            delivery_policy="enqueue" if enqueue else "steer",
-            db_path=bus_db_path,
-        )
-        bus_id = int(env["id"])
-        formatted = f"[{clean_sender}-steer rex-bus #{bus_id}] Run: rex-bus read {bus_id} --mark-read"
-    else:
-        formatted = f"[{clean_sender}-steer] {clean_msg}"
-    _run_text(_rex_cmd(host, "send", "-s", sid, "-b", bid, formatted))
-    if enter:
-        _run_text(_rex_cmd(host, "send-key", "-s", sid, "-b", bid, "enter"))
-    if bus_id is not None:
-        _bus().mark_delivered(bus_id, db_path=bus_db_path)
-    result: dict[str, Any] = {
-        "steered": True,
-        "host": host or "local",
-        "session_id": sid,
-        "session": slabel,
-        "window_id": wid,
-        "window": wlabel,
-        "block_id": bid,
-        "state": state,
-        "forced": bool(force and "working" in states and "blocked" not in states),
-        "enter": enter,
-        "via_bus": use_bus,
-        "text": formatted,
-    }
-    if bus_id is not None:
-        result["bus_id"] = bus_id
-    if handoff_warning:
-        result["handoff_warning"] = handoff_warning
-    return result
+        if reason:
+            result.update(queued=True, reason=reason, delivery_policy="enqueue")
+        if bus_id is not None:
+            result["bus_id"] = bus_id
+        if handoff_warning:
+            result["handoff_warning"] = handoff_warning
+        return result
 
 
 def _base_window_skip_reason(
@@ -1441,6 +1486,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--notify-chief", action="store_true", help="Explicitly ping Chief via rex-ping-chief when command exits.")
     parser.add_argument("--peek", metavar="BLOCK_OR_WINDOW", help="Summarize live pane output, status, and process.")
     parser.add_argument("--lines", type=int, default=35, help="Tail lines for --peek.")
+    parser.add_argument("--stop", metavar="TARGET", help="Interrupt the active turn and hold queued steers.")
+    parser.add_argument("--turn-epoch", type=int, help="Only interrupt this turn.")
     parser.add_argument("--steer", nargs=2, metavar=("TARGET", "MESSAGE"), help="Send turn-boundary-safe steering message.")
     parser.add_argument("--from", dest="from_label", default="chief", help="Attribution label prefix for --steer.")
     parser.add_argument("--force", action="store_true", help="Override working turn-boundary guard on --steer, 4-slot limit on --tier local, or 16 KB handoff ceiling.")
@@ -1456,6 +1503,17 @@ def main(argv: list[str] | None = None) -> int:
 
     extra = [h for h in re.split(r"[\s,]+", os.environ.get("REX_REMOTE_HOSTS", "")) if h]
     hosts: list[str | None] = [args.host] if args.host else [None, *dict.fromkeys(extra)]
+
+    if args.turn_epoch is not None and not args.stop:
+        parser.error("--turn-epoch requires --stop")
+    if args.stop:
+        try:
+            res = stop_target(args.stop, host=args.host, turn_epoch=args.turn_epoch)
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(json.dumps(res) if args.json else res.get("reason", "stopped"))
+        return 0 if res["stopped"] else 1
 
     if args.steer:
         try:
@@ -1508,6 +1566,11 @@ def main(argv: list[str] | None = None) -> int:
             for p in panes:
                 tag = p["state"].upper() + (f"/{p['kind']}" if p.get("kind") else "")
                 msg = f" - {p['msg']}" if p.get("msg") else ""
+                msg += (f" stale_seconds={p.get('stale_seconds', 0):.1f} unresponsive={p.get('unresponsive', False)}"
+                        f" agent_runtime_ms={p.get('agent_runtime_ms', 0)} human_wait_ms={p.get('human_wait_ms', 0)}"
+                        f" turn_epoch={p.get('turn_epoch', 0)} exit_code_lost={p.get('exit_code_lost', False)}")
+                if p.get("paused_reason"):
+                    msg += f" paused={p['paused_reason']} reason={p.get('stop_reason') or '-'}"
                 print(f"[{tag}] {p['host']} {p['session']}/{p['window']} {p['block_id']} ({p.get('app') or '-'}){msg}")
         return 0
 

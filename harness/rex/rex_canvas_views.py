@@ -736,11 +736,13 @@ def load_pr_from_contrib(workdir: Path) -> dict[str, Any]:
                 for ci in ci_list[:20]:
                     if isinstance(ci, dict):
                         ok = bool(ci.get("ok"))
+                        code = ci.get("exit_code")
+                        failure = "UNKNOWN (exit code lost)" if code is None else f"EXIT {_clean_single(code, 12)}"
                         checks.append(
                             {
                                 "name": _clip(str(ci.get("cmd") or "ci"), 34),
                                 "verdict": "pass" if ok else "fail",
-                                "label": "PASS" if ok else f"EXIT {_clean_single(ci.get('exit_code', 1), 12)}",
+                                "label": "PASS" if ok else failure,
                             }
                         )
             if "ste_lint" in rc_checks and isinstance(rc_checks["ste_lint"], dict):
@@ -2093,7 +2095,7 @@ def load_json_input_arg(input_arg: str | None, stdin_isatty: bool, stdin_read: A
         raise ValueError(f"Invalid JSON input: {exc}") from exc
 
 
-TASKS_DB = Path("/Users/justin.barnett/dev/workshop/data/db/todo.db")
+TASKS_DB = Path.home() / "dev/workshop/data/db/todo.db"
 TASK_SCOPES = ("all", "work", "personal")
 TASK_LANES = ("my_hands", "approve_review", "blocked", "queued", "agents_active")
 

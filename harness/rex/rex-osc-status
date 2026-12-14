@@ -78,6 +78,7 @@ def build_osc7501(
     app: str | None = None,
     title: str | None = None,
     msg: str | None = None,
+    stop_origin: str = "",
 ) -> str:
     """Build a spec-compliant OSC 7501 escape sequence."""
     if state not in VALID_STATES:
@@ -102,6 +103,9 @@ def build_osc7501(
             enc_title = _b64(title, 192)
             if enc_title:
                 pairs.append(f"title={enc_title}")
+        # OSC 7501 only supports a fixed set of states and kinds.
+        if stop_origin in {"user_stop", "provider_abort"}:
+            msg = f"[{stop_origin}] {msg or ''}".strip()
         if msg:
             enc_msg = _b64(msg, 2048)
             if enc_msg:
@@ -133,6 +137,14 @@ def parse_hook_payload(payload: dict[str, Any]) -> dict[str, Any]:
             if tool and event in {"PreToolUse", "PermissionRequest", "PostToolUseFailure"}:
                 default_msg = f"{default_msg}: {tool}"
 
+    stop_origin = ""
+    reason = str(payload.get("stop_reason") or payload.get("reason") or "").lower()
+    if event == "StopFailure":
+        stop_origin, state = "provider_abort", "error"
+    elif event == "Stop" and (payload.get("user_initiated") or reason in {
+        "user_stop", "user_interrupt", "interrupted", "cancelled", "canceled", "user_cancelled"
+    }):
+        stop_origin, state = "user_stop", "idle"
     raw_msg = payload.get("msg") or payload.get("message") or payload.get("error") or payload.get("reason") or default_msg
     raw_title = payload.get("title") or (Path(cwd).name if cwd else "")
     default_app = "claude-code" if any(k in payload for k in ("hook_event_name", "transcript_path", "session_id")) else "agent"
@@ -140,6 +152,7 @@ def parse_hook_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "state": state,
+        "stop_origin": stop_origin,
         "kind": kind,
         "progress": payload.get("progress"),
         "record_id": payload.get("id"),
@@ -197,6 +210,7 @@ def main(argv: list[str] | None = None) -> int:
 
     seq = build_osc7501(
         state=state,
+        stop_origin=params.get("stop_origin", ""),
         kind=args.kind or params.get("kind"),
         progress=args.progress if args.progress is not None else params.get("progress"),
         record_id=args.record_id or params.get("record_id"),

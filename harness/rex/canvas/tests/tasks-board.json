@@ -6,7 +6,7 @@
     {"id": 1, "title": "Pay Canton GA Utility ($86.92)", "scope": "personal", "source_type": "HEY", "source_channel": "Imbox", "source_excerpt": "Payment due today", "due_label": "TODAY", "urgent": true},
     {"id": 2, "title": "Reply Kyle on Rock #70 deploy", "scope": "work", "source_type": "SLACK", "due_label": "TODAY"},
     {"id": 3, "title": "Text Kylie: Hyrox dinner", "scope": "personal", "source_type": "SMS", "due_label": "5PM"},
-    {"id": 4, "title": "GT OMSCS Phase I Registration", "scope": "personal", "source_type": "HEY", "description": "Register for classes", "due_label": "DEC 18", "project_id": "ple-cp1"}
+    {"id": 4, "title": "GT OMSCS Phase I Registration", "scope": "personal", "source_type": "HEY", "description": "Register for classes", "due_label": "DEC 18", "project_id": "alpha-cp1"}
   ],
   "approve_review": [
     {
@@ -24,8 +24,8 @@
     {"id": 9, "title": "Forge iOS: Install Xcode.app", "scope": "personal", "source_type": "REX", "blocked_host": "LOCAL", "blocked_reason": "/Applications/Xcode.app missing"}
   ],
   "projects": [
-    {"id": "ple-cp1", "name": "PLE Checkpoint 1", "scope": "personal", "status": "active", "due_label": "DEC 19", "progress_pct": 62, "hands_count": 1, "agents_count": 1},
-    {"id": "rock", "name": "Passion Rock & OS", "scope": "work", "status": "active"}
+    {"id": "alpha-cp1", "name": "Alpha Checkpoint 1", "scope": "personal", "status": "active", "due_label": "DEC 19", "progress_pct": 62, "hands_count": 1, "agents_count": 1},
+    {"id": "platform", "name": "Core Platform & OS", "scope": "work", "status": "active"}
   ],
   "gate_summary": {"promoted_today": 1, "noise_count": 43},
   "gate": {

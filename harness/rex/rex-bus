@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
+import hashlib
 import json
 import os
 import re
@@ -13,10 +15,12 @@ import sqlite3
 import subprocess
 import sys
 import time
+import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-VALID_STATES: tuple[str, ...] = ("working", "done", "blocked", "error", "info", "steer")
+VALID_STATES: tuple[str, ...] = ("working", "done", "blocked", "error", "info", "steer", "stopped", "aborted")
 VALID_STATE_SET: frozenset[str] = frozenset(VALID_STATES)
 VALID_POLICIES: tuple[str, ...] = ("steer", "enqueue")
 VALID_POLICY_SET: frozenset[str] = frozenset(VALID_POLICIES)
@@ -39,7 +43,11 @@ CREATE TABLE IF NOT EXISTS messages (
     reply_to INTEGER,
     read_at TEXT,
     delivery_policy TEXT NOT NULL DEFAULT 'steer',
-    delivered_at TEXT
+    delivered_at TEXT,
+    idempotency_key TEXT,
+    artifact_hashes_json TEXT NOT NULL DEFAULT '{}',
+    run_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_messages_to_read ON messages (to_agent, read_at, id);
 CREATE INDEX IF NOT EXISTS idx_messages_reply ON messages (reply_to);
@@ -53,13 +61,30 @@ CREATE TABLE IF NOT EXISTS claims (
     owner TEXT NOT NULL,
     acquired_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
-    note TEXT NOT NULL DEFAULT ''
+    note TEXT NOT NULL DEFAULT '',
+    lease_epoch INTEGER NOT NULL DEFAULT 1,
+    block_id TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS claim_epochs (
+    resource TEXT PRIMARY KEY,
+    lease_epoch INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS run_completions (
+    run_id TEXT PRIMARY KEY,
+    agent TEXT,
+    message_id INTEGER,
+    state TEXT,
+    logged_at TEXT
 );
 CREATE TABLE IF NOT EXISTS control (
     scope TEXT PRIMARY KEY,
     paused INTEGER NOT NULL,
     reason TEXT NOT NULL DEFAULT '',
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    paused_at TEXT,
+    paused_after_id INTEGER NOT NULL DEFAULT 0,
+    resumed_at TEXT,
+    skip_through_id INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS tracks (
     block_id TEXT PRIMARY KEY,
@@ -68,7 +93,21 @@ CREATE TABLE IF NOT EXISTS tracks (
     tier TEXT NOT NULL DEFAULT '',
     notify_chief INTEGER NOT NULL DEFAULT 0,
     auto_close INTEGER NOT NULL DEFAULT 0,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    run_id TEXT NOT NULL DEFAULT '',
+    turn_epoch INTEGER NOT NULL DEFAULT 0,
+    stopped_epoch INTEGER NOT NULL DEFAULT 0,
+    stop_origin TEXT NOT NULL DEFAULT '',
+    paused_reason TEXT NOT NULL DEFAULT '',
+    working_ms INTEGER NOT NULL DEFAULT 0,
+    blocked_ms INTEGER NOT NULL DEFAULT 0,
+    state_entered_at REAL NOT NULL DEFAULT 0.0,
+    last_heartbeat_at REAL NOT NULL DEFAULT 0.0,
+    tail_hash TEXT NOT NULL DEFAULT '',
+    track_state TEXT NOT NULL DEFAULT '',
+    stop_reason TEXT NOT NULL DEFAULT '',
+    unresponsive INTEGER NOT NULL DEFAULT 0,
+    stale_working_timeout REAL NOT NULL DEFAULT 600
 );
 CREATE INDEX IF NOT EXISTS idx_tracks_anchor ON tracks (anchor);
 """
@@ -181,17 +220,67 @@ def detect_agent_name(*, cwd_hint: str | None = None) -> str:
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
-    cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
-    if "delivery_policy" not in cols:
-        conn.execute("ALTER TABLE messages ADD COLUMN delivery_policy TEXT NOT NULL DEFAULT 'steer'")
-    if "delivered_at" not in cols:
-        conn.execute("ALTER TABLE messages ADD COLUMN delivered_at TEXT")
+    additions = {
+        "messages": (
+            "delivery_policy TEXT NOT NULL DEFAULT 'steer'",
+            "delivered_at TEXT",
+            "idempotency_key TEXT",
+            "artifact_hashes_json TEXT NOT NULL DEFAULT '{}'",
+            "run_id TEXT NOT NULL DEFAULT ''",
+            "status TEXT NOT NULL DEFAULT ''",
+        ),
+        "claims": (
+            "lease_epoch INTEGER NOT NULL DEFAULT 1",
+            "block_id TEXT NOT NULL DEFAULT ''",
+        ),
+        "control": (
+            "paused_at TEXT",
+            "paused_after_id INTEGER NOT NULL DEFAULT 0",
+            "resumed_at TEXT",
+            "skip_through_id INTEGER NOT NULL DEFAULT 0",
+        ),
+        "tracks": (
+            "auto_close INTEGER NOT NULL DEFAULT 0",
+            "run_id TEXT NOT NULL DEFAULT ''",
+            "turn_epoch INTEGER NOT NULL DEFAULT 0",
+            "stopped_epoch INTEGER NOT NULL DEFAULT 0",
+            "stop_origin TEXT NOT NULL DEFAULT ''",
+            "paused_reason TEXT NOT NULL DEFAULT ''",
+            "working_ms INTEGER NOT NULL DEFAULT 0",
+            "blocked_ms INTEGER NOT NULL DEFAULT 0",
+            "state_entered_at REAL NOT NULL DEFAULT 0.0",
+            "last_heartbeat_at REAL NOT NULL DEFAULT 0.0",
+            "tail_hash TEXT NOT NULL DEFAULT ''",
+            "track_state TEXT NOT NULL DEFAULT ''",
+            "stop_reason TEXT NOT NULL DEFAULT ''",
+            "unresponsive INTEGER NOT NULL DEFAULT 0",
+            "stale_working_timeout REAL NOT NULL DEFAULT 600",
+        ),
+    }
+    for table, fields in additions.items():
+        cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if any(field.split()[0] not in cols for field in fields):
+            # Recheck after serializing migrations. Routine readers stay lock-free under WAL.
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+            for field in fields:
+                if field.split()[0] not in cols:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {field}")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_messages_queue ON messages (to_agent, delivery_policy, delivered_at, read_at, id)"
     )
-    track_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(tracks)").fetchall()}
-    if "auto_close" not in track_cols:
-        conn.execute("ALTER TABLE tracks ADD COLUMN auto_close INTEGER NOT NULL DEFAULT 0")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_idempotency_key ON messages(idempotency_key) "
+        "WHERE idempotency_key IS NOT NULL AND idempotency_key != ''"
+    )
+    # Even a legacy DELETE must preserve the high-water mark for the next owner.
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS remember_claim_epoch BEFORE DELETE ON claims BEGIN
+            INSERT INTO claim_epochs(resource, lease_epoch) VALUES(OLD.resource, OLD.lease_epoch)
+            ON CONFLICT(resource) DO UPDATE SET lease_epoch = MAX(lease_epoch, excluded.lease_epoch);
+        END
+    """)
 
 
 def _connect(db_path: Path | None = None, *, autocommit: bool = False) -> sqlite3.Connection:
@@ -208,7 +297,8 @@ def _connect(db_path: Path | None = None, *, autocommit: bool = False) -> sqlite
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(SCHEMA_SQL)
-            _migrate(conn)
+            with conn:
+                _migrate(conn)
             break
         except sqlite3.OperationalError as exc:
             if "locked" in str(exc).lower() and attempt < 4:
@@ -247,6 +337,11 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "body": str(row["body"] or ""),
         "artifacts": parsed_artifacts,
         "artifacts_json": raw_artifacts,
+        "artifact_hashes_json": row["artifact_hashes_json"],
+        "artifact_hashes": json.loads(row["artifact_hashes_json"]),
+        "idempotency_key": row["idempotency_key"],
+        "run_id": row["run_id"],
+        "status": row["status"],
         "needs_decision": str(row["needs_decision"] or ""),
         "reply_to": int(row["reply_to"]) if row["reply_to"] is not None else None,
         "read_at": str(row["read_at"]) if row["read_at"] is not None else None,
@@ -286,10 +381,40 @@ def write_message_mirror(msg: dict[str, Any], *, db_path: Path | None = None) ->
     if body:
         lines.append(body)
         lines.append("")
-    tmp_path = dest.with_suffix(f".md.tmp.{os.getpid()}")
+    tmp_path = dest.with_suffix(f".md.tmp.{uuid.uuid4().hex}")
     tmp_path.write_text("\n".join(lines), encoding="utf-8")
     os.replace(tmp_path, dest)
     return dest
+
+
+def _digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_artifacts(msg_id: int, *, db_path: Path | None = None) -> dict[str, Any]:
+    msg = read_message(msg_id, db_path=db_path)
+    if not msg:
+        return {"valid": False, "reason": "not_found"}
+    failures = []
+    for name, expected in msg["artifact_hashes"].items():
+        try:
+            if Path(name).is_file() and _digest(Path(name)) == expected:
+                continue
+        except OSError:
+            pass
+        failures.append(name)
+    return {"valid": not failures, "checked": len(msg["artifact_hashes"]), "failed": failures}
+
+
+def record_completion_once(run_id: str, **kwargs: Any) -> dict[str, Any]:
+    if not run_id.strip():
+        raise ValueError("Missing run ID")
+    kwargs.setdefault("state", "done")
+    return send_message(run_id=run_id, **kwargs)
 
 
 def send_message(
@@ -304,6 +429,11 @@ def send_message(
     needs_decision: str = "",
     reply_to: int | None = None,
     delivery_policy: str = "steer",
+    idempotency_key: str | None = None,
+    run_id: str = "",
+    resource: str | None = None,
+    lease_epoch: int | None = None,
+    owner: str | None = None,
     db_path: Path | None = None,
 ) -> dict[str, Any]:
     """Insert a structured A2A-shaped envelope into the SQLite WAL bus."""
@@ -325,17 +455,45 @@ def send_message(
     clean_decision = str(needs_decision or "").strip()
     clean_artifacts = [str(ref).strip() for ref in (artifacts or []) if str(ref).strip()]
     artifacts_json = json.dumps(clean_artifacts)
+    hashes = {}
+    for ref in clean_artifacts:
+        try:
+            path = Path(ref).expanduser()
+            local = path.is_file()
+        except (OSError, RuntimeError):
+            continue
+        if local:
+            hashes[str(path.absolute())] = _digest(path)
+    run_id = run_id or ""
+    completion = run_id and state in {"done", "error", "stopped", "aborted"}
+    if (resource is None) != (lease_epoch is None) or (owner and resource is None):
+        raise ValueError("--resource and --lease-epoch must be supplied together")
     ts = _utc_now()
 
     with contextlib.closing(_connect(db_path)) as conn:
         with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if resource is not None and not _lease_valid(conn, resource, owner or clean_from, lease_epoch):
+                raise ValueError("stale_lease_epoch")
+            existing = None
+            if completion:
+                existing = conn.execute(
+                    "SELECT m.* FROM messages m JOIN run_completions c ON m.id=c.message_id WHERE c.run_id=?",
+                    (run_id,),
+                ).fetchone()
+            if existing is None and idempotency_key:
+                existing = conn.execute("SELECT * FROM messages WHERE idempotency_key=?", (idempotency_key,)).fetchone()
+            if existing is not None:
+                out = _row_to_dict(existing)
+                out["mirror_path"] = str(message_mirror_path(out["id"], db_path=db_path))
+                return out
             cur = conn.execute(
                 """
                 INSERT INTO messages (
                     ts, from_agent, to_agent, task_id, state, summary,
                     body, artifacts_json, needs_decision, reply_to, read_at,
-                    delivery_policy, delivered_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)
+                    delivery_policy, delivered_at, idempotency_key, artifact_hashes_json, run_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?)
                 """,
                 (
                     ts,
@@ -349,9 +507,17 @@ def send_message(
                     clean_decision,
                     int(reply_to) if reply_to is not None else None,
                     delivery_policy,
+                    idempotency_key or None,
+                    json.dumps(hashes),
+                    run_id,
                 ),
             )
             msg_id = int(cur.lastrowid or 0)
+            if completion:
+                conn.execute(
+                    "INSERT INTO run_completions(run_id, agent, message_id, state, logged_at) VALUES(?,?,?,?,?)",
+                    (run_id, clean_from, msg_id, state, ts),
+                )
         row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
         assert row is not None
         out = _row_to_dict(row)
@@ -517,6 +683,8 @@ def _claim_to_dict(row: sqlite3.Row, *, now_iso: str, acquired: bool | None = No
         "expires_at": str(row["expires_at"]),
         "note": str(row["note"] or ""),
         "active": str(row["expires_at"]) > now_iso,
+        "lease_epoch": row["lease_epoch"],
+        "block_id": row["block_id"],
     }
     if acquired is not None:
         out["acquired"] = acquired
@@ -529,6 +697,8 @@ def claim_resource(
     owner: str | None = None,
     ttl: int = 300,
     note: str = "",
+    block_id: str = "",
+    renew: bool = True,
     db_path: Path | None = None,
     now_ts: float | None = None,
 ) -> tuple[bool, dict[str, Any]]:
@@ -539,28 +709,36 @@ def claim_resource(
     clean_owner = _norm_line(owner) if owner else detect_agent_name()
     clean_owner = clean_owner or "agent"
     ttl_sec = max(1, int(ttl))
-    now_iso = _utc_now(now_ts=now_ts)
-    exp_iso = _utc_now(offset_seconds=ttl_sec, now_ts=now_ts)
     clean_note = str(note or "").strip()
 
     with contextlib.closing(_connect(db_path, autocommit=True)) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
             row = conn.execute("SELECT * FROM claims WHERE resource = ?", (clean_res,)).fetchone()
-            if row is not None and str(row["expires_at"]) > now_iso and str(row["owner"]).lower() != clean_owner.lower():
+            now = time.time() if now_ts is None else now_ts
+            now_iso = _utc_now(now_ts=now)
+            exp_iso = _utc_now(ttl_sec, now_ts=now)
+            active = row is not None and row["expires_at"] > now_iso
+            if active and (not renew or row["owner"].lower() != clean_owner.lower()):
                 conn.execute("ROLLBACK")
                 return (False, _claim_to_dict(row, now_iso=now_iso, acquired=False))
+            if active:
+                epoch = row["lease_epoch"]
+                block_id = block_id or row["block_id"]
+            else:
+                previous = conn.execute("SELECT lease_epoch FROM claim_epochs WHERE resource=?", (clean_res,)).fetchone()
+                epoch = 1 + max(row["lease_epoch"] if row else 0, previous[0] if previous else 0)
             conn.execute(
                 """
-                INSERT INTO claims (resource, owner, acquired_at, expires_at, note)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO claims (resource, owner, acquired_at, expires_at, note, lease_epoch, block_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(resource) DO UPDATE SET
                     owner = excluded.owner,
                     acquired_at = excluded.acquired_at,
                     expires_at = excluded.expires_at,
-                    note = excluded.note
+                    note = excluded.note, lease_epoch = excluded.lease_epoch, block_id = excluded.block_id
                 """,
-                (clean_res, clean_owner, now_iso, exp_iso, clean_note),
+                (clean_res, clean_owner, now_iso, exp_iso, clean_note, epoch, block_id),
             )
             saved = conn.execute("SELECT * FROM claims WHERE resource = ?", (clean_res,)).fetchone()
             conn.execute("COMMIT")
@@ -572,11 +750,32 @@ def claim_resource(
             raise
 
 
+def _lease_valid(conn: sqlite3.Connection, resource: str, owner: str, epoch: int | None,
+                 now_ts: float | None = None) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM claims WHERE resource=? AND owner=? COLLATE NOCASE AND lease_epoch=? AND expires_at>?",
+        (_norm_line(resource), _norm_line(owner), epoch, _utc_now(now_ts=now_ts)),
+    ).fetchone() is not None
+
+
+def verify_claim(resource: str, *, owner: str, lease_epoch: int, db_path=None, now_ts=None) -> bool:
+    with contextlib.closing(_connect(db_path)) as conn:
+        return _lease_valid(conn, resource, owner, lease_epoch, now_ts)
+
+
+def bind_claim(resource: str, owner: str, lease_epoch: int, block_id: str, *, db_path: Path | None = None) -> None:
+    with contextlib.closing(_connect(db_path)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if _lease_valid(conn, resource, owner, lease_epoch):
+            conn.execute("UPDATE claims SET block_id=? WHERE resource=?", (block_id, resource))
+
+
 def release_resource(
     resource: str,
     *,
     owner: str | None = None,
     force: bool = False,
+    lease_epoch: int | None = None,
     db_path: Path | None = None,
     now_ts: float | None = None,
 ) -> tuple[bool, dict[str, Any]]:
@@ -591,6 +790,9 @@ def release_resource(
         conn.execute("BEGIN IMMEDIATE")
         try:
             row = conn.execute("SELECT * FROM claims WHERE resource = ?", (clean_res,)).fetchone()
+            if lease_epoch is not None and not _lease_valid(conn, clean_res, clean_owner, lease_epoch, now_ts):
+                conn.execute("ROLLBACK")
+                return False, {"resource": clean_res, "released": False, "reason": "stale_lease_epoch"}
             if row is None:
                 conn.execute("ROLLBACK")
                 return (True, {"resource": clean_res, "released": False, "reason": "not_found"})
@@ -624,32 +826,62 @@ def list_claims(
 
 
 def set_pause(
-    scope: str = "all",
-    *,
-    paused: bool,
-    reason: str = "",
+    scope: str = "all", *, paused: bool, reason: str = "", skip_missed: bool = False,
     db_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Pause or resume auto-deliveries & doorbells globally (`all`) or for one tab/agent."""
-    clean_scope = _norm_line(scope).lower() or "all"
-    clean_reason = str(reason or "").strip() if paused else ""
-    now_iso = _utc_now()
+    scope = _norm_line(scope).lower() or "all"
+    reason = reason.strip() if paused else ""
+    skipped = 0
     with contextlib.closing(_connect(db_path)) as conn, conn:
-        conn.execute(
-            """
-            INSERT INTO control (scope, paused, reason, updated_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(scope) DO UPDATE SET
-                paused = excluded.paused,
-                reason = excluded.reason,
-                updated_at = excluded.updated_at
-            """,
-            (clean_scope, 1 if paused else 0, clean_reason, now_iso),
-        )
-    return {"scope": clean_scope, "paused": bool(paused), "reason": clean_reason, "updated_at": now_iso}
+        conn.execute("BEGIN IMMEDIATE")
+        now = _utc_now()
+        last_id = conn.execute("SELECT COALESCE(MAX(id),0) FROM messages").fetchone()[0]
+        prev = conn.execute("SELECT * FROM control WHERE scope=?", (scope,)).fetchone()
+        was_paused = bool(prev and prev["paused"])
+        # IDs disambiguate messages arriving in the same second as pause/resume.
+        start = prev["paused_after_id"] if was_paused else last_id
+        paused_at = (prev["paused_at"] if was_paused else now) if paused else None
+        cutoff = prev["skip_through_id"] if prev else 0
+        if not paused:
+            if was_paused or skip_missed:
+                cutoff = last_id
+                skipped = conn.execute("""
+                    UPDATE messages SET status='skipped', delivered_at=?, read_at=?
+                    WHERE id>? AND (?='all' OR LOWER(to_agent)=?)
+                    AND read_at IS NULL AND delivered_at IS NULL
+                    AND (state='steer' OR delivery_policy='enqueue')
+                """, (now, now, 0 if skip_missed else start, scope, scope)).rowcount
+            conn.execute("""
+                UPDATE tracks SET paused_reason='' WHERE ?='all' OR LOWER(window_label)=? OR LOWER(block_id)=?
+            """, (scope, scope, scope))
+        conn.execute("""
+            INSERT INTO control(scope, paused, reason, updated_at, paused_at, paused_after_id, resumed_at, skip_through_id)
+            VALUES(?,?,?,?,?,?,?,?)
+            ON CONFLICT(scope) DO UPDATE SET paused=excluded.paused, reason=excluded.reason,
+                updated_at=excluded.updated_at, paused_at=excluded.paused_at, paused_after_id=excluded.paused_after_id,
+                resumed_at=excluded.resumed_at, skip_through_id=excluded.skip_through_id
+        """, (scope, paused, reason, now, paused_at, start, None if paused else now, cutoff))
+    return {"scope": scope, "paused": paused, "reason": reason, "updated_at": now,
+            "paused_at": paused_at, "skipped": skipped}
 
 
-def is_paused(scope: str | None = None, *, db_path: Path | None = None) -> tuple[bool, str]:
+def alert_suppressed(msg_id: int, *, db_path=None) -> bool:
+    with contextlib.closing(_connect(db_path)) as conn:
+        return conn.execute("""
+            SELECT 1 FROM control c LEFT JOIN messages m ON m.id=?
+            WHERE c.scope IN ('all','chief',LOWER(m.from_agent))
+            AND (c.paused=1 OR c.skip_through_id>=?)
+        """, (msg_id, msg_id)).fetchone() is not None
+
+
+def _track_paused(conn: sqlite3.Connection, scope: str) -> sqlite3.Row | None:
+    return conn.execute("""
+        SELECT paused_reason FROM tracks WHERE paused_reason!=''
+        AND (LOWER(window_label)=LOWER(?) OR LOWER(block_id)=LOWER(?))
+    """, (scope, scope)).fetchone()
+
+
+def is_paused(scope: str | None = None, *, include_stops=True, db_path: Path | None = None) -> tuple[bool, str]:
     """Return `(True, reason)` if global `all` or specific `scope` is currently paused."""
     scopes = ["all"]
     clean = _norm_line(scope).lower() if scope else ""
@@ -663,16 +895,31 @@ def is_paused(scope: str | None = None, *, db_path: Path | None = None) -> tuple
             scopes,
         ).fetchone()
         if row is None:
-            return (False, "")
+            held = _track_paused(conn, clean) if clean and include_stops else None
+            return (True, held[0]) if held else (False, "")
         return (True, str(row["reason"] or f"paused:{row['scope']}"))
 
 
 def get_control_status(*, db_path: Path | None = None) -> dict[str, Any]:
     """Return global pause state and all active paused scopes."""
     with contextlib.closing(_connect(db_path)) as conn:
-        rows = conn.execute("SELECT scope, reason, updated_at FROM control WHERE paused = 1 ORDER BY scope ASC").fetchall()
-    scopes = [{"scope": str(r["scope"]), "reason": str(r["reason"] or ""), "updated_at": str(r["updated_at"])} for r in rows]
+        rows = conn.execute("SELECT scope, reason, updated_at, paused_at FROM control WHERE paused = 1 ORDER BY scope ASC").fetchall()
+        scopes = [dict(r) for r in rows]
+        scopes.extend(dict(r) for r in conn.execute("""
+            SELECT window_label AS scope, paused_reason AS reason, updated_at FROM tracks WHERE paused_reason!=''
+        """))
     return {"global_paused": any(s["scope"] == "all" for s in scopes), "paused_scopes": scopes}
+
+
+@contextlib.contextmanager
+def delivery_lock(recipient: str, *, db_path=None):
+    """Serialize PTY injections without holding a database write transaction."""
+    path = Path(db_path or default_db_path())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha256(recipient.lower().encode()).hexdigest()[:24]
+    with path.with_name(f".{path.name}.{key}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 def mark_delivered(msg_id: int, *, db_path: Path | None = None) -> bool:
@@ -691,6 +938,14 @@ def clear_delivered(msg_id: int, *, db_path: Path | None = None) -> None:
         conn.execute("UPDATE messages SET delivered_at = NULL WHERE id = ?", (int(msg_id),))
 
 
+def queued_agents(*, db_path: Path | None = None) -> set[str]:
+    with contextlib.closing(_connect(db_path)) as conn:
+        return {row[0] for row in conn.execute("""
+            SELECT DISTINCT LOWER(to_agent) FROM messages WHERE read_at IS NULL AND delivered_at IS NULL
+            AND (state='steer' OR delivery_policy='enqueue')
+        """)}
+
+
 def peek_next_queued_for_agent(agent: str, *, db_path: Path | None = None) -> dict[str, Any] | None:
     """Return the oldest unread, undelivered steer/enqueue message for `agent` without marking delivered."""
     clean_agent = _norm_line(agent)
@@ -701,7 +956,7 @@ def peek_next_queued_for_agent(agent: str, *, db_path: Path | None = None) -> di
             "SELECT 1 FROM control WHERE paused = 1 AND LOWER(scope) IN ('all', LOWER(?)) LIMIT 1",
             (clean_agent,),
         ).fetchone()
-        if paused_row is not None:
+        if paused_row is not None or _track_paused(conn, clean_agent):
             return None
         row = conn.execute(
             """
@@ -730,7 +985,7 @@ def claim_next_queued_for_agent(agent: str, *, db_path: Path | None = None) -> d
                 "SELECT 1 FROM control WHERE paused = 1 AND LOWER(scope) IN ('all', LOWER(?)) LIMIT 1",
                 (clean_agent,),
             ).fetchone()
-            if paused_row is not None:
+            if paused_row is not None or _track_paused(conn, clean_agent):
                 conn.execute("ROLLBACK")
                 return None
             row = conn.execute(
@@ -788,6 +1043,7 @@ def set_track_meta(
     tier: str = "",
     notify_chief: bool = False,
     auto_close: bool = False,
+    run_id: str = "",
     db_path: Path | None = None,
 ) -> dict[str, Any]:
     """Record or update spawned track metadata (`notify_chief`, `auto_close`) in `bus.db`."""
@@ -799,9 +1055,10 @@ def set_track_meta(
     clean_tier = _norm_line(tier)
     now_iso = _utc_now()
     path = Path(db_path) if db_path is not None else default_db_path()
-    should_persist = bool(notify_chief or auto_close)
+    should_persist = bool(notify_chief or auto_close or run_id)
     if not should_persist and not path.exists():
         return {
+            "run_id": run_id,
             "block_id": clean_bid,
             "anchor": clean_anchor,
             "window_label": clean_window,
@@ -813,14 +1070,15 @@ def set_track_meta(
     with contextlib.closing(_connect(path)) as conn, conn:
         conn.execute(
             """
-            INSERT INTO tracks (block_id, anchor, window_label, tier, notify_chief, auto_close, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO tracks (block_id, anchor, window_label, tier, notify_chief, auto_close, updated_at, run_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(block_id) DO UPDATE SET
                 anchor = excluded.anchor,
                 window_label = excluded.window_label,
                 tier = excluded.tier,
                 notify_chief = excluded.notify_chief,
                 auto_close = excluded.auto_close,
+                run_id = COALESCE(NULLIF(excluded.run_id,''), tracks.run_id),
                 updated_at = excluded.updated_at
             """,
             (
@@ -830,10 +1088,11 @@ def set_track_meta(
                 clean_tier,
                 1 if notify_chief else 0,
                 1 if auto_close else 0,
-                now_iso,
+                now_iso, run_id,
             ),
         )
     return {
+        "run_id": run_id,
         "block_id": clean_bid,
         "anchor": clean_anchor,
         "window_label": clean_window,
@@ -856,16 +1115,124 @@ def get_track_meta(block_id: str, *, db_path: Path | None = None) -> dict[str, A
         row = conn.execute("SELECT * FROM tracks WHERE block_id = ?", (clean_bid,)).fetchone()
         if row is None:
             return None
-        keys = set(row.keys())
-        return {
-            "block_id": str(row["block_id"]),
-            "anchor": str(row["anchor"] or ""),
-            "window_label": str(row["window_label"] or ""),
-            "tier": str(row["tier"] or ""),
-            "notify_chief": bool(int(row["notify_chief"] or 0)),
-            "auto_close": bool(int(row["auto_close"] or 0)) if "auto_close" in keys else False,
-            "updated_at": str(row["updated_at"]),
-        }
+        return _track_dict(row)
+
+
+def _track_dict(row: sqlite3.Row, now: float | None = None) -> dict[str, Any]:
+    track = dict(row)
+    now = time.time() if now is None else now
+    state = track["track_state"]
+    for key in ("auto_close", "notify_chief", "unresponsive"):
+        track[key] = bool(track[key])
+    if state in {"working", "blocked"} and track["state_entered_at"]:
+        track[state + "_ms"] += max(0, round((now - track["state_entered_at"]) * 1000))
+    track["agent_runtime_ms"] = track["working_ms"]
+    track["human_wait_ms"] = track["blocked_ms"]
+    stale = max(0, now - track["last_heartbeat_at"]) if state == "working" else 0
+    track["stale_seconds"] = stale
+    timeout = track["stale_working_timeout"]
+    track["unresponsive"] = track["unresponsive"] or (timeout > 0 and stale >= timeout)
+    return track
+
+
+def list_tracks(*, db_path: Path | None = None) -> list[dict[str, Any]]:
+    with contextlib.closing(_connect(db_path)) as conn:
+        return [_track_dict(row) for row in conn.execute("SELECT * FROM tracks ORDER BY block_id")]
+
+
+def transition_track(
+    block_id: str, label: str, state: str, *, origin: str = "", reason: str = "",
+    now: float | None = None, timeout: float = 600, expected_epoch: int | None = None,
+    interrupt: Callable[[], None] | None = None, db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Serialize turn changes and stop checks. Duplicate working events are heartbeats."""
+    with contextlib.closing(_connect(db_path)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        now = time.time() if now is None else now
+        row = conn.execute("SELECT * FROM tracks WHERE block_id=?", (block_id,)).fetchone()
+        if expected_epoch is not None and (not row or row["turn_epoch"] != expected_epoch):
+            return {"stopped": False, "reason": "stale_turn_epoch"}
+        if interrupt:
+            if row and row["track_state"] not in {"", "working", "blocked"}:
+                return {"stopped": False, "reason": "not_working"}
+            interrupt()
+        if not row:
+            conn.execute("INSERT INTO tracks(block_id,window_label,updated_at) VALUES(?,?,?)",
+                         (block_id, label, _utc_now()))
+            row = conn.execute("SELECT * FROM tracks WHERE block_id=?", (block_id,)).fetchone()
+        old = row["track_state"]
+        changed = state != old
+        epoch = row["turn_epoch"] + int(changed and state == "working")
+        stopped = state in {"error", "stopped", "aborted"}
+        elapsed = max(0, round((now - row["state_entered_at"]) * 1000)) if changed else 0
+        conn.execute("""
+            UPDATE tracks SET window_label=?, track_state=?, turn_epoch=?, state_entered_at=?,
+                working_ms=working_ms+?, blocked_ms=blocked_ms+?, stopped_epoch=?, stop_origin=?,
+                stop_reason=?, paused_reason=?, last_heartbeat_at=?, unresponsive=0,
+                stale_working_timeout=?, updated_at=? WHERE block_id=?
+        """, (label, state, epoch, now if changed else row["state_entered_at"],
+              elapsed if old == "working" else 0, elapsed if old == "blocked" else 0,
+              epoch if stopped else row["stopped_epoch"],
+              origin if stopped else ("" if state == "working" else row["stop_origin"]),
+              reason if stopped else ("" if state == "working" else row["stop_reason"]),
+              "stopped" if stopped else row["paused_reason"],
+              now if state == "working" else row["last_heartbeat_at"], timeout, _utc_now(), block_id))
+        return {"stopped": stopped, "turn_epoch": epoch, "run_id": row["run_id"]}
+
+
+def close_track(block_id: str, *, db_path: Path | None = None) -> None:
+    if not block_id:
+        return
+    with contextlib.closing(_connect(db_path)) as conn, conn:
+        conn.execute("DELETE FROM claims WHERE block_id=?", (block_id,))
+        row = conn.execute("SELECT * FROM tracks WHERE block_id=?", (block_id,)).fetchone()
+        if row:
+            track = _track_dict(row)
+            conn.execute("""
+                UPDATE tracks SET track_state='closed', working_ms=?, blocked_ms=?, unresponsive=0 WHERE block_id=?
+            """, (track["working_ms"], track["blocked_ms"], block_id))
+
+
+def check_heartbeat(block_id: str, tail_hash: str, now: float, timeout: float,
+                    *, db_path: Path | None = None) -> float | None:
+    """Return a stall duration once per interval without output or OSC progress."""
+    with contextlib.closing(_connect(db_path)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM tracks WHERE block_id=? AND track_state='working'", (block_id,)).fetchone()
+        if not row:
+            return None
+        heartbeat = row["last_heartbeat_at"]
+        if tail_hash and tail_hash != row["tail_hash"]:
+            heartbeat = now
+        stalled = timeout > 0 and now - heartbeat >= timeout
+        conn.execute("""
+            UPDATE tracks SET last_heartbeat_at=?, tail_hash=?, unresponsive=? WHERE block_id=?
+        """, (heartbeat, tail_hash or row["tail_hash"], stalled, block_id))
+        return now - heartbeat if stalled and not row["unresponsive"] else None
+
+
+def reset_heartbeats(now: float, *, db_path: Path | None = None) -> None:
+    with contextlib.closing(_connect(db_path)) as conn, conn:
+        conn.execute("UPDATE tracks SET last_heartbeat_at=?, unresponsive=0 WHERE track_state='working'", (now,))
+
+
+def capture_summary(lines: list[str], limit: int) -> tuple[dict[str, int | bool], list[str]]:
+    """Clip to the current run and carry counts through repeated tail formatting."""
+    for i in range(len(lines) - 1, -1, -1):
+        if re.fullmatch(r"\[REX_RUN_START [\w.-]+\]", lines[i].strip()):
+            lines = lines[i + 1:]
+            break
+    total = len(lines)
+    if lines:
+        marker = re.fullmatch(r"\[TRUNCATED: showing last (\d+) of (\d+) lines\]", lines[0])
+        if marker and int(marker[1]) == total - 1:
+            total = int(marker[2])
+            lines = lines[1:]
+    shown = lines[-limit:] if limit > 0 else lines
+    counts = {"truncated": len(shown) < total, "total_lines": total, "shown_lines": len(shown)}
+    if counts["truncated"]:
+        shown = [f"[TRUNCATED: showing last {len(shown)} of {total} lines]", *shown]
+    return counts, shown
 
 
 def is_track_notify_chief(block_id: str, *, db_path: Path | None = None) -> bool:
@@ -887,13 +1254,13 @@ def enrich_message_tail(
     db_path: Path | None = None,
 ) -> dict[str, Any] | None:
     """Append captured terminal tail to an existing message body if absent and update its mirror."""
-    cleaned_tail = [str(ln).rstrip() for ln in tail_lines if str(ln).strip()][-20:]
+    counts, cleaned_tail = capture_summary([str(ln).rstrip() for ln in tail_lines if str(ln).strip()], 20)
     if not cleaned_tail:
         return read_message(msg_id, db_path=db_path)
     path = Path(db_path) if db_path is not None else default_db_path()
     if not path.exists():
         return None
-    tail_block = "Captured pane tail:\n```\n" + "\n".join(cleaned_tail) + "\n```"
+    tail_block = json.dumps(counts) + "\nCaptured pane tail:\n```\n" + "\n".join(cleaned_tail) + "\n```"
     with contextlib.closing(_connect(path)) as conn:
         row = conn.execute("SELECT * FROM messages WHERE id = ?", (int(msg_id),)).fetchone()
         if row is None:
@@ -1044,6 +1411,11 @@ def main(argv: list[str] | None = None) -> int:
     p_send.add_argument("--reply-to", type=int, default=None, help="Parent message ID for threading.")
     p_send.add_argument("--from", dest="from_agent", default=None, help="Sender label (auto-detected if omitted).")
     p_send.add_argument("--policy", choices=VALID_POLICIES, default="steer", help="Delivery policy: steer (default) or enqueue (auto-deliver on done).")
+    p_send.add_argument("--resource")
+    p_send.add_argument("--lease-epoch", type=int)
+    p_send.add_argument("--owner", help="Lease owner (defaults to sender).")
+    p_send.add_argument("--idempotency-key")
+    p_send.add_argument("--run-id", default="")
     p_send.add_argument("--json", action="store_true", help="Emit JSON envelope.")
 
     p_read = sub.add_parser("read", help="Read a full message envelope by ID.")
@@ -1072,14 +1444,26 @@ def main(argv: list[str] | None = None) -> int:
     p_claim.add_argument("resource", help="Resource identifier (branch, file, ticket, host).")
     p_claim.add_argument("--owner", default=None, help="Owner label (auto-detected if omitted).")
     p_claim.add_argument("--ttl", type=int, default=300, help="Lease TTL in seconds (default 300).")
+    p_claim.add_argument("--block-id", default=os.environ.get("REX_BLOCK", ""))
     p_claim.add_argument("--note", default="", help="Optional lease note.")
     p_claim.add_argument("--json", action="store_true", help="Emit JSON result.")
 
     p_rel = sub.add_parser("release", help="Release a resource lease.")
-    p_rel.add_argument("resource", help="Resource identifier.")
+    p_rel.add_argument("resource", nargs="?", help="Resource identifier.")
+    p_rel.add_argument("--resource", dest="named_resource")
+    p_rel.add_argument("--lease-epoch", type=int)
     p_rel.add_argument("--owner", default=None, help="Owner label (auto-detected if omitted).")
     p_rel.add_argument("--force", action="store_true", help="Force release even if held by another agent.")
     p_rel.add_argument("--json", action="store_true", help="Emit JSON result.")
+
+    verify = sub.add_parser("verify-claim")
+    verify.add_argument("resource")
+    verify.add_argument("--lease-epoch", required=True, type=int)
+    verify.add_argument("--owner", required=True)
+    verify.add_argument("--json", action="store_true")
+    artifacts = sub.add_parser("verify-artifacts")
+    artifacts.add_argument("id", type=int)
+    artifacts.add_argument("--json", action="store_true")
 
     p_claims = sub.add_parser("claims", help="List active (or --all) resource leases.")
     p_claims.add_argument("--all", dest="include_expired", action="store_true", help="Include expired leases.")
@@ -1092,6 +1476,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p_resume = sub.add_parser("resume", help="Resume bridge auto-deliveries & doorbells.")
     p_resume.add_argument("scope", nargs="?", default="all", help="Scope: 'all' (default) or tab/agent name.")
+    p_resume.add_argument("--skip-missed", action="store_true",
+                          help="Skip all queued work, including steers held before pause or by stop.")
     p_resume.add_argument("--json", action="store_true", help="Emit JSON result.")
 
     p_status = sub.add_parser("status", help="Show pause/control state, active claims, and unread totals.")
@@ -1099,24 +1485,39 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
+    if args.cmd in {"verify-claim", "verify-artifacts"}:
+        if args.cmd == "verify-claim":
+            valid = verify_claim(args.resource, owner=args.owner, lease_epoch=args.lease_epoch)
+            result = {"valid": valid, "reason": "" if valid else "stale_lease_epoch"}
+        else:
+            result = verify_artifacts(args.id)
+        print(json.dumps(result))
+        return 0 if result["valid"] else 1
+
     if args.cmd == "send":
         body = args.body
         if args.body_file is not None:
             body = args.body_file.read_text(encoding="utf-8")
         elif args.stdin:
             body = sys.stdin.read()
-        msg = send_message(
-            to_agent=args.to_agent,
-            summary=args.summary,
-            state=args.state,
-            from_agent=args.from_agent,
-            task_id=args.task_id,
-            body=body,
-            artifacts=args.artifact,
-            needs_decision=args.needs_decision,
-            reply_to=args.reply_to,
-            delivery_policy=args.policy,
-        )
+        try:
+            msg = send_message(
+                to_agent=args.to_agent,
+                summary=args.summary,
+                state=args.state,
+                from_agent=args.from_agent,
+                task_id=args.task_id,
+                body=body,
+                artifacts=args.artifact,
+                needs_decision=args.needs_decision,
+                reply_to=args.reply_to,
+                delivery_policy=args.policy,
+                resource=args.resource, lease_epoch=args.lease_epoch, owner=args.owner,
+                run_id=args.run_id, idempotency_key=args.idempotency_key,
+            )
+        except (ValueError, OSError) as exc:
+            print(json.dumps({"reason": str(exc)}) if args.json else str(exc), file=sys.stdout if args.json else sys.stderr)
+            return 1
         if args.json:
             print(json.dumps(msg, indent=2))
         else:
@@ -1173,21 +1574,28 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "claim":
-        ok, info = claim_resource(args.resource, owner=args.owner, ttl=args.ttl, note=args.note)
+        ok, info = claim_resource(args.resource, owner=args.owner, ttl=args.ttl, note=args.note, block_id=args.block_id)
         if args.json:
             print(json.dumps(info, indent=2))
         elif ok:
-            print(f"claimed {info['resource']} owner={info['owner']} expires={info['expires_at']}")
+            print(f"claimed {info['resource']} owner={info['owner']} expires={info['expires_at']} epoch={info['lease_epoch']}")
         else:
             print(f"held: {info['resource']} owned by {info['owner']} until {info['expires_at']}", file=sys.stderr)
         return 0 if ok else 1
 
     if args.cmd == "release":
-        ok, info = release_resource(args.resource, owner=args.owner, force=args.force)
+        if not (args.resource or args.named_resource) or (
+            args.resource and args.named_resource and args.resource != args.named_resource
+        ):
+            parser.error("Specify one resource to release.")
+        ok, info = release_resource(args.resource or args.named_resource, owner=args.owner,
+                                    force=args.force, lease_epoch=args.lease_epoch)
         if args.json:
             print(json.dumps(info, indent=2))
         elif ok:
             print(f"released {info['resource']}" if info.get("released") else f"not held: {info['resource']}")
+        elif info["reason"] == "stale_lease_epoch":
+            print(info["reason"], file=sys.stderr)
         else:
             print(f"refused: {info['resource']} owned by {info['owner']} (pass --force)", file=sys.stderr)
         return 0 if ok else 1
@@ -1215,7 +1623,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "resume":
-        res = set_pause(args.scope, paused=False)
+        res = set_pause(args.scope, paused=False, skip_missed=args.skip_missed)
         if args.json:
             print(json.dumps(res, indent=2))
         else:
@@ -1226,6 +1634,7 @@ def main(argv: list[str] | None = None) -> int:
         stats = get_stats()
         payload = {
             "db_path": stats["db_path"],
+            "tracks": list_tracks(),
             "control": stats["control"],
             "active_claims": stats["active_claims"],
             "total": stats["total"],
@@ -1239,6 +1648,8 @@ def main(argv: list[str] | None = None) -> int:
                 "PAUSED(" + ",".join(s["scope"] for s in ctrl["paused_scopes"]) + ")" if ctrl["paused_scopes"] else "active"
             )
             print(f"rex-bus status={state_lbl} claims={stats['active_claims']} unread={stats['unread']}/{stats['total']}")
+            for track in payload["tracks"]:
+                print(f"{track['block_id']} agent_runtime_ms={track['agent_runtime_ms']} human_wait_ms={track['human_wait_ms']}")
         return 0
 
     stats = get_stats()

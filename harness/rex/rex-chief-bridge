@@ -7,6 +7,7 @@ import argparse
 import contextlib
 import dataclasses
 import fcntl
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -102,6 +103,8 @@ def analyze_prompt_lines(lines: list[str] | None) -> tuple[bool, str, str]:
             return (False, "prompt_has_text", "")
         if any(ln.strip() for ln in inner[first_p + 1 :]):
             return (False, "prompt_multiline_draft", "")
+        if any(ln.strip() and not (_RULE_RE.match(ln) or _FOOTER_RE.match(ln)) for ln in window[bot_i + 1:]):
+            return (False, "unexpected_prompt_footer", "")
         fp = "\n".join(ln.rstrip() for ln in window[top_i : bot_i + 1])
         return (True, "empty_prompt", fp)
 
@@ -137,7 +140,7 @@ def _rex_bin() -> str:
 
 def compute_backoff(attempt: int, *, base: float = 1.0, cap: float = 30.0) -> float:
     """Compute capped exponential reconnect delay."""
-    return min(cap, base * (2 ** max(0, attempt)))
+    return min(cap, base * (2 ** min(max(0, attempt), 30)))
 
 
 def _rex_json(args: list[str], *, timeout: int = 10) -> Any:
@@ -174,6 +177,7 @@ class WakeupEvent:
     msg: str
     ts: str
     kind: str = ""
+    run_id: str = ""
 
 
 @dataclasses.dataclass
@@ -204,11 +208,13 @@ def format_alert_body(event: WakeupEvent, tail_lines: list[str]) -> str:
     if event.msg:
         lines.append(f"Message: {event.msg}")
     cleaned_tail = [ln.rstrip() for ln in tail_lines if ln.strip()]
+    counts, cleaned_tail = _bus().capture_summary(cleaned_tail, 20)
+    lines.append(json.dumps(counts))
     if cleaned_tail:
         lines.append("")
         lines.append("Captured pane tail:")
         lines.append("```")
-        lines.extend(cleaned_tail[-20:])
+        lines.extend(cleaned_tail)
         lines.append("```")
     return "\n".join(lines)
 
@@ -307,7 +313,7 @@ class RexClient:
         if raw is None:
             return None
         non_empty = [ln.strip() for ln in raw if ln.strip()]
-        return non_empty[-lines:]
+        return _bus().capture_summary(non_empty, lines)[1]
 
     def capture_tail(self, session_id: str, block_id: str, lines: int = 8) -> list[str]:
         return self.capture_tail_checked(session_id, block_id, lines=lines) or []
@@ -367,6 +373,7 @@ class BridgeEngine:
         dry_run: bool = False,
         logger: logging.Logger | None = None,
         clock: Any = time.monotonic,
+        stale_working_timeout: float = 600,
         notify_chief_blocks: set[str] | None = None,
         auto_close_blocks: set[str] | None = None,
     ) -> None:
@@ -386,6 +393,9 @@ class BridgeEngine:
         self.dry_run = dry_run
         self.log = logger or logging.getLogger("rex-chief-bridge")
         self.clock = clock
+        self.stale_working_timeout = max(0.0, stale_working_timeout)
+        self._wall_offset = time.time() - clock()
+        self._next_probe = self._next_queue_scan = 0.0
         self.topology: dict[str, BlockMeta] = {}
         self.active_window_ids: set[str] = set()
         self.focused_block_ids: set[str] = set()
@@ -435,6 +445,8 @@ class BridgeEngine:
         if len(self.closed_block_ids) >= 4096:
             self.closed_block_ids.pop(next(iter(self.closed_block_ids)), None)
         self.closed_block_ids[bid] = None
+        if not self.dry_run:
+            _bus().close_track(bid, db_path=self.bus_db_path)
         self._clear_block_runtime_state(bid)
         if bid == self.chief_block_id:
             self.chief_block_id = None
@@ -526,7 +538,11 @@ class BridgeEngine:
                         st, raw_msg = get_record(meta.session_id, bid)
                     else:
                         st, raw_msg = self.client.get_program_state(meta.session_id, bid), ""
+                    if st == "running":
+                        st = "working"
                     self.last_state[bid] = st
+                    if st in {"working", "blocked", "idle", "done"}:
+                        self._transition(bid, meta, st)
                     norm = _norm_msg(raw_msg)
                     if norm and st in {"done", "blocked", "error"}:
                         self.last_delivered[(bid, st)] = (norm, now)
@@ -677,10 +693,29 @@ class BridgeEngine:
                 return
             code = bp.get("exit_code")
             old = self.last_state.get(bid, "unset")
-            if isinstance(code, int) and 0 < code < 128 and old != "error":
-                msg = str(bp.get("error") or f"exit {code}")
-                self._process_transition(sid, bid, meta, "error", app="process", msg=msg, ts="", kind="", from_child_exit=True)
-            elif code == 0:
+            track = _bus().get_track_meta(bid, db_path=self.bus_db_path) or {}
+            if bp.get("turn_epoch") is not None and bp["turn_epoch"] != track.get("turn_epoch"):
+                return
+            if code in (130, 143) or bp.get("user_initiated") or track.get("track_state") == "stopped":
+                state, reason = "stopped", "user_stop"
+            elif code is None:
+                state, reason = "error", "exit_code_lost"
+            elif isinstance(code, int) and (code >= 128 or code < 0):
+                number = code - 128 if code >= 128 else -code
+                try:
+                    name = signal.Signals(number).name
+                except ValueError:
+                    name = str(number)
+                state, reason = "aborted", f"signal {name}"
+            elif code != 0:
+                state, reason = "error", f"exit {code}"
+            else:
+                state, reason = "done", ""
+            if state != "done":
+                msg = str(bp.get("error") or reason)
+                self._process_transition(sid, bid, meta, state, app="process", msg=msg, ts="",
+                                         kind=reason, from_child_exit=True)
+            elif old not in {"stopped", "aborted"}:
                 if old == "working" or (
                     old != "error" and self._is_auto_close(bid) and bid not in self._completion_logged_blocks
                 ):
@@ -746,7 +781,7 @@ class BridgeEngine:
             return bool(_bus().is_track_auto_close(block_id, db_path=self.bus_db_path))
         return False
 
-    def _capture_cleaned_tail(self, session_id: str, block_id: str, lines: int = 20) -> list[str]:
+    def _capture_cleaned_tail(self, session_id: str, block_id: str, lines: int = 0) -> list[str]:
         capture_checked = getattr(self.client, "capture_tail_checked", None)
         if callable(capture_checked):
             try:
@@ -755,14 +790,14 @@ class BridgeEngine:
                 return []
             if not raw:
                 return []
-            return [ln.rstrip() for ln in raw if ln.strip()][-lines:]
+            return [ln.rstrip() for ln in raw if ln.strip()]
         capture_tail = getattr(self.client, "capture_tail", None)
         if callable(capture_tail):
             try:
                 raw = capture_tail(session_id, block_id, lines)
             except Exception:
                 return []
-            return [ln.rstrip() for ln in raw if ln.strip()][-lines:]
+            return [ln.rstrip() for ln in raw if ln.strip()]
         return []
 
     def _auto_close_exited_block(self, sid: str, bid: str, meta: BlockMeta) -> bool:
@@ -824,46 +859,43 @@ class BridgeEngine:
             "msg": _norm_msg(event.msg),
             "read": False,
         }
-        with self.inbox_path.open("a", encoding="utf-8") as fh:
+        bus = _bus()
+        track = bus.get_track_meta(event.block_id, db_path=self.bus_db_path) or {}
+        tail = self._capture_cleaned_tail(event.session_id, event.block_id)
+        run_id = event.run_id or track.get("run_id", "") or (existing_msg or {}).get("run_id")
+        if not run_id:
+            run_id = f"{event.block_id}:turn:{track.get('turn_epoch', 0)}"
+        entry["run_id"] = run_id
+        label = event.window_label or event.block_id
+        with self.inbox_path.open("a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            fh.seek(0)
+            for raw in fh:
+                with contextlib.suppress(json.JSONDecodeError):
+                    prior = json.loads(raw)
+                    if isinstance(prior, dict) and prior.get("run_id") == run_id:
+                        self._completion_logged_blocks.add(event.block_id)
+                        return None
+            env = existing_msg
+            if env is None:
+                env = bus.record_completion_once(
+                    run_id, to_agent="chief", from_agent=label, task_id=label,
+                    summary=_short_msg(event.msg or f"{event.app or 'track'} done", 140),
+                    body=format_alert_body(event, tail), idempotency_key=f"completion:{run_id}",
+                    db_path=self.bus_db_path,
+                )
+                self._bridge_created_bus_ids.add(env["id"])
+            if tail and "Captured pane tail:" not in env["body"]:
+                env = bus.enrich_message_tail(env["id"], tail, db_path=self.bus_db_path) or env
+            entry["bus_id"] = env["id"]
             fh.write(json.dumps(entry) + "\n")
         self.inbox_logged_count += 1
-        tail_lines = self._capture_cleaned_tail(event.session_id, event.block_id, 20)
-        if existing_msg is not None:
-            self._completion_logged_blocks.add(event.block_id)
-            if tail_lines and "Captured pane tail:" not in str(existing_msg.get("body") or ""):
-                with contextlib.suppress(Exception):
-                    updated = _bus().enrich_message_tail(int(existing_msg["id"]), tail_lines, db_path=self.bus_db_path)
-                    if updated is not None:
-                        return updated
-            return existing_msg
-        with contextlib.suppress(Exception):
-            from_label = event.window_label or event.block_id
-            summary = _short_msg(event.msg or f"{event.app or 'track'} done", 140)
-            body_lines = [
-                f"Target: {event.session_label or event.session_id}/{from_label} ({event.block_id})",
-                f"Transition: {event.old_state} -> {event.new_state}" + (f" ({event.app})" if event.app else ""),
-            ]
-            if event.msg:
-                body_lines.extend(["", event.msg])
-            if tail_lines:
-                body_lines.extend(["", "Captured pane tail:", "```", *tail_lines[-20:], "```"])
-            env = _bus().send_message(
-                to_agent="chief",
-                summary=summary,
-                state="done",
-                from_agent=from_label,
-                task_id=from_label,
-                body="\n".join(body_lines),
-                db_path=self.bus_db_path,
-            )
-            self._bridge_created_bus_ids.add(int(env["id"]))
-            self._completion_logged_blocks.add(event.block_id)
-            return env
-        return None
+        self._completion_logged_blocks.add(event.block_id)
+        return env
 
     def _is_paused(self, scope: str | None = None) -> bool:
         with contextlib.suppress(Exception):
-            return bool(_bus().is_paused(scope, db_path=self.bus_db_path)[0])
+            return bool(_bus().is_paused(scope, include_stops=False, db_path=self.bus_db_path)[0])
         return False
 
     def pane_prompt_is_safe_to_inject(self, session_id: str, block_id: str) -> tuple[bool, str]:
@@ -928,35 +960,32 @@ class BridgeEngine:
             self.log.debug("Deferred queued steer for %s (%s): %s", target, block_id, reason)
             return False
 
-        msg = bus.claim_next_queued_for_agent(target, db_path=self.bus_db_path)
-        if msg is None:
-            self.pending_worker_steers.pop(block_id, None)
-            self._worker_retry_at.pop(block_id, None)
-            return False
-        clean_sender = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(msg["from_agent"]).strip()).strip("-") or "chief"
-        doorbell = f"[{clean_sender}-steer rex-bus #{msg['id']}] Run: rex-bus read {msg['id']} --mark-read"
-        if self.dry_run:
-            self.log.info("[DRY-RUN] queued steer -> %s: %s", block_id, doorbell)
-            print(f"[DRY-RUN -> {block_id}] {doorbell}", flush=True)
-            self.delivered_count += 1
+        with bus.delivery_lock(target, db_path=self.bus_db_path):
+            msg = bus.peek_next_queued_for_agent(target, db_path=self.bus_db_path)
+            if not msg or msg["id"] != pending["id"]:
+                self._prompt_stable.pop(block_id, None)
+                return False
+            sender = re.sub(r"[^A-Za-z0-9_.-]+", "-", msg["from_agent"]).strip("-") or "chief"
+            doorbell = f"[{sender}-steer rex-bus #{msg['id']}] Run: rex-bus read {msg['id']} --mark-read"
             self._prompt_stable.pop(block_id, None)
-            self.pending_worker_steers.pop(block_id, None)
-            self._worker_retry_at.pop(block_id, None)
-            return True
-        try:
-            self.client.deliver(session_id, block_id, doorbell)
+            if self.dry_run:
+                print(f"[DRY-RUN -> {block_id}] {doorbell}", flush=True)
+            else:
+                try:
+                    self.client.deliver(session_id, block_id, doorbell)
+                    bus.mark_delivered(msg["id"], db_path=self.bus_db_path)
+                except Exception as exc:
+                    self._worker_retry_at[block_id] = self.clock() + max(0.25, self.prompt_settle_seconds)
+                    self.log.error("Failed queued steer delivery to %s: %s", block_id, exc)
+                    return False
             self.delivered_count += 1
-            self._prompt_stable.pop(block_id, None)
+        # A new prompt must settle before the next FIFO item can be injected.
+        if not self.dry_run and bus.peek_next_queued_for_agent(target, db_path=self.bus_db_path):
+            self._worker_retry_at[block_id] = self.clock() + 0.25
+        else:
             self.pending_worker_steers.pop(block_id, None)
             self._worker_retry_at.pop(block_id, None)
-            self.log.info("Auto-delivered queued steer #%d to %s (%s)", msg["id"], target, block_id)
-            return True
-        except Exception as exc:
-            with contextlib.suppress(Exception):
-                bus.clear_delivered(msg["id"], db_path=self.bus_db_path)
-            self._worker_retry_at[block_id] = self.clock() + max(0.25, self.prompt_settle_seconds)
-            self.log.error("Failed queued steer delivery to %s: %s", block_id, exc)
-            return False
+        return True
 
     def _maybe_deliver_queued_steer(self, event: WakeupEvent) -> None:
         target = (event.window_label or "").strip()
@@ -1006,7 +1035,7 @@ class BridgeEngine:
         state = event.new_state if event.new_state in bus.VALID_STATE_SET else "info"
         summary = _short_msg(clean_body_msg or f"ping from {from_label}", 120)
         capture_tail = getattr(self.client, "capture_tail", None)
-        tail = capture_tail(event.session_id, event.block_id, 20) if callable(capture_tail) else []
+        tail = capture_tail(event.session_id, event.block_id, 0) if callable(capture_tail) else []
         body = format_alert_body(dataclasses.replace(event, msg=clean_body_msg or event.msg), tail)
         env = bus.send_message(
             to_agent="chief",
@@ -1021,6 +1050,12 @@ class BridgeEngine:
             return
         doorbell = format_doorbell_message(env["id"], from_label, state, summary)
         self._enqueue_or_deliver_text(doorbell, bus_id=env["id"])
+
+    def _transition(self, bid, meta, state, origin="", reason=""):
+        return _bus().transition_track(
+            bid, meta.window_label or bid, state, origin=origin, reason=reason,
+            now=self.clock() + self._wall_offset, timeout=self.stale_working_timeout, db_path=self.bus_db_path,
+        )
 
     def _process_transition(
         self,
@@ -1058,8 +1093,37 @@ class BridgeEngine:
         if meta is None:
             return
 
+        origin = ""
+        if new_state == "running":
+            new_state = "working"
+        if msg.startswith("[user_stop]") or new_state == "stopped":
+            new_state, origin = "stopped", "user_stop"
+        elif msg.startswith("[provider_abort]"):
+            new_state, origin = "aborted", "provider_abort"
+        elif new_state == "aborted":
+            origin = "signal" if kind.startswith("signal") else "provider_abort"
+        track = _bus().get_track_meta(bid, db_path=self.bus_db_path) or {}
+        if track.get("track_state") == "stopped" and new_state in {"done", "error", "idle", "aborted"}:
+            if not track["paused_reason"]:
+                self.last_state[bid] = "idle"
+                return
+            new_state, origin = "stopped", "user_stop"
+        if new_state == "error" and re.fullmatch(r"Failed \(exit (130|143)\)", msg):
+            new_state, origin = "stopped", "user_stop"
+        event.new_state = new_state
+        info = self._transition(bid, meta, new_state, origin, kind or origin or (msg if new_state == "error" else ""))
+        event.run_id = info["run_id"]
+        if event.run_id and info["turn_epoch"] > 1 and not self._is_auto_close(bid):
+            event.run_id += f":turn:{info['turn_epoch']}"
         self.last_state[bid] = new_state
 
+        if new_state in {"stopped", "error", "aborted"}:
+            self._prompt_stable.pop(bid, None)
+            self.pending_worker_steers.pop(bid, None)
+            self._worker_retry_at.pop(bid, None)
+            if new_state == "stopped":
+                self.escalations.pop(bid, None)
+                return
         if new_state == "working":
             self.pending_worker_steers.pop(bid, None)
             self._worker_retry_at.pop(bid, None)
@@ -1092,7 +1156,8 @@ class BridgeEngine:
                             max_age_seconds=5.0,
                             db_path=self.bus_db_path,
                         )
-                        if cand is not None and int(cand["id"]) not in self._bridge_created_bus_ids:
+                        if (cand is not None and int(cand["id"]) not in self._bridge_created_bus_ids
+                                and (not event.run_id or cand["run_id"] == event.run_id)):
                             existing_env = cand
                 env = self._record_silent_inbox(event, existing_msg=existing_env)
                 if is_notify and existing_env is None and env is not None:
@@ -1112,7 +1177,9 @@ class BridgeEngine:
             self._maybe_deliver_queued_steer(event)
             return
 
-        if (old_state, new_state) not in ESCALATE_STATES:
+        if (old_state, new_state) not in ESCALATE_STATES and new_state != "aborted" and not (
+            from_child_exit and new_state == "error" and old_state != "error"
+        ):
             return
         if self._is_focused(bid, meta):
             self.escalations.pop(bid, None)
@@ -1140,10 +1207,22 @@ class BridgeEngine:
             with self.ping_queue_path.open("r+", encoding="utf-8") as fh:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
                 lines = fh.read().splitlines()
-                if lines:
+                # Keep durable entries until confirmed delivery, even across bridge restarts.
+                retained = []
+                for raw in lines:
+                    try:
+                        item = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    mid = item.get("bus_id") if isinstance(item, dict) else None
+                    if (isinstance(mid, int) and mid not in self.delivered_bus_ids
+                            and not _bus().is_doorbell_sent(mid, db_path=self.bus_db_path)
+                            and not _bus().alert_suppressed(mid, db_path=self.bus_db_path)):
+                        retained.append(raw)
+                if retained != lines:
                     fh.seek(0)
                     fh.truncate()
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    fh.writelines(raw + "\n" for raw in retained)
         except OSError:
             return
         bus = _bus()
@@ -1228,6 +1307,8 @@ class BridgeEngine:
         one_line = _norm_msg(text)
         if not one_line or any(_norm_msg(existing) == one_line for existing in self.pending_alerts):
             return
+        if bus_id is not None and _bus().alert_suppressed(bus_id, db_path=self.bus_db_path):
+            return
         self.pending_alerts.append(one_line)
         if bus_id is not None:
             self._pending_bus_ids.add(bus_id)
@@ -1266,6 +1347,15 @@ class BridgeEngine:
         self._prune_stale_pending_alerts()
         if not self.pending_alerts:
             return
+        for text in list(self.pending_alerts):
+            mid = _bus().extract_bus_id(text)
+            if mid is not None and _bus().alert_suppressed(mid, db_path=self.bus_db_path):
+                self.pending_alerts.remove(text)
+                self._pending_bus_ids.discard(mid)
+                self._pending_escalation_sources.pop(text, None)
+        if not self.pending_alerts:
+            self.flush_due_at = None
+            return
         cur_now = self.clock() if now is None else now
         if self.flush_due_at is not None and cur_now < self.flush_due_at:
             return
@@ -1284,6 +1374,7 @@ class BridgeEngine:
             self.pending_alerts.clear()
             self._pending_bus_ids.clear()
             self._pending_escalation_sources.clear()
+            self._drain_ping_spool()
             self._prompt_stable.pop(self.chief_block_id, None)
             self._chief_defer_since = None
             self.flush_due_at = None
@@ -1329,7 +1420,7 @@ class BridgeEngine:
         try:
             if callable(get_record):
                 live_state, live_msg = get_record(meta.session_id, bid)
-                if live_msg:
+                if live_msg and not esc.from_child_exit:
                     esc.event.msg = live_msg
             elif callable(get_state):
                 live_state = get_state(meta.session_id, bid)
@@ -1339,7 +1430,7 @@ class BridgeEngine:
             self.log.debug("Suppressed alert for unreachable/closing block %s: %s", bid, exc)
             return None
 
-        if live_state in {"working", "done", "idle"} or (live_state == "unset" and not esc.from_child_exit):
+        if not esc.from_child_exit and live_state in {"working", "done", "idle", "unset"}:
             return None
 
         get_process = getattr(self.client, "get_process", None)
@@ -1361,7 +1452,7 @@ class BridgeEngine:
         capture_checked = getattr(self.client, "capture_tail_checked", None)
         if callable(capture_checked):
             try:
-                tail_opt = capture_checked(meta.session_id, bid, 20)
+                tail_opt = capture_checked(meta.session_id, bid, 0)
             except Exception as exc:
                 self.log.debug("Suppressed alert; tail capture errored for %s: %s", bid, exc)
                 return None
@@ -1382,7 +1473,7 @@ class BridgeEngine:
             capture_tail = getattr(self.client, "capture_tail", None)
             if callable(capture_tail):
                 try:
-                    tail = capture_tail(meta.session_id, bid, 20)
+                    tail = capture_tail(meta.session_id, bid, 0)
                 except Exception as exc:
                     self.log.debug("Suppressed alert; tail capture errored for %s: %s", bid, exc)
                     return None
@@ -1399,8 +1490,60 @@ class BridgeEngine:
         esc.event.window_label = meta.window_label
         return (meta, tail)
 
+    def detect_host_wake(self, wall_delta: float, mono_delta: float) -> bool:
+        if wall_delta - mono_delta <= 15.0:
+            return False
+        now = time.time()
+        self._wall_offset = now - self.clock()
+        _bus().reset_heartbeats(now, db_path=self.bus_db_path)
+        self._prompt_stable.clear()
+        _bus().send_message(to_agent="chief", from_agent="rex-bridge", summary="host_wake",
+                            body=f"Host resumed after {wall_delta - mono_delta:.1f}s", db_path=self.bus_db_path)
+        self.refresh_topology(seed_states=True)
+        return True
+
+    def _probe_workers(self, now: float) -> None:
+        timeout = self.stale_working_timeout
+        if not timeout or now < self._next_probe:
+            return
+        self._next_probe = now + min(30.0, max(0.25, timeout / 3))
+        bus = _bus()
+        for bid, meta in self.topology.items():
+            if (self.last_state.get(bid) != "working" or self._is_chief(bid, meta)
+                    or bid in self.closed_block_ids):
+                continue
+            tail = self._capture_cleaned_tail(meta.session_id, bid)
+            digest = hashlib.sha256("\n".join(tail[-20:]).encode()).hexdigest() if tail else ""
+            stalled = bus.check_heartbeat(bid, digest, now + self._wall_offset, timeout, db_path=self.bus_db_path)
+            if stalled is None:
+                continue
+            label = meta.window_label or bid
+            summary = f"unresponsive: no heartbeat or output for {stalled:.0f}s"
+            env = bus.send_message(to_agent="chief", from_agent=label, state="error", summary=summary,
+                                   task_id=bid, db_path=self.bus_db_path)
+            self._queue_alert_text(format_doorbell_message(env["id"], label, "error", summary),
+                                   bus_id=env["id"], source_block_id=bid, is_escalation=True)
+
+    def _scan_queues(self, now: float) -> None:
+        # Idle-pane enqueues, restarts, and resume need not generate an OSC transition.
+        if now < self._next_queue_scan or self.dry_run:
+            return
+        self._next_queue_scan = now + 1.0
+        targets = _bus().queued_agents(db_path=self.bus_db_path)
+        for bid, meta in self.topology.items():
+            if (meta.window_label.lower() not in targets or bid in self.pending_worker_steers
+                    or bid in self.closed_block_ids or self._is_chief(bid, meta)):
+                continue
+            if self.last_state.get(bid) in {"working", "blocked"}:
+                track = _bus().get_track_meta(bid, db_path=self.bus_db_path)
+                if not track or track["track_state"] != "stopped":
+                    continue
+            self.pending_worker_steers[bid] = (meta.session_id, meta.window_label)
+
     def maybe_flush(self) -> None:
         now = self.clock()
+        self._probe_workers(now)
+        self._scan_queues(now)
         self._drain_ping_spool()
 
         for bid in list(self.pending_worker_steers):
@@ -1467,6 +1610,12 @@ class BridgeEngine:
         if self._is_paused("chief"):
             self.log.info("Paused bridge skipped Chief delivery of %d alert(s)", len(texts))
             return False
+        with _bus().delivery_lock("chief", db_path=self.bus_db_path):
+            sent = {mid for mid in bus_ids or () if _bus().is_doorbell_sent(mid, db_path=self.bus_db_path)}
+            remaining = [text for text in texts if _bus().extract_bus_id(text) not in sent]
+            return not remaining or self._deliver_locked(remaining, set(bus_ids or ()) - sent)
+
+    def _deliver_locked(self, texts, bus_ids):
         unique = _dedup_texts([_norm_msg(t) for t in texts])
         if not unique or not self.chief_block_id or not self.chief_session_id:
             return False
@@ -1509,14 +1658,7 @@ def _setup_logger(log_path: Path) -> logging.Logger:
 def _unread_inbox_count(inbox_path: Path) -> int:
     if not inbox_path.exists():
         return 0
-    count = 0
-    for line in inbox_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        if not line.strip():
-            continue
-        with contextlib.suppress(json.JSONDecodeError):
-            if not json.loads(line).get("read", False):
-                count += 1
-    return count
+    return len(read_inbox(inbox_path, unread_only=True))
 
 
 def _write_status(status_path: Path, engine: BridgeEngine, *, running: bool) -> None:
@@ -1560,6 +1702,7 @@ def run_bridge(
     *,
     escalate_delay: float,
     defer_notify_after: float = DEFAULT_DEFER_NOTIFY_AFTER,
+    stale_working_timeout: float = 600,
     dry_run: bool,
 ) -> int:
     sdir = _state_dir()
@@ -1578,6 +1721,7 @@ def run_bridge(
         ping_queue_path=ping_file,
         escalate_delay=escalate_delay,
         defer_notify_after=defer_notify_after,
+        stale_working_timeout=stale_working_timeout,
         dry_run=dry_run,
         logger=logger,
     )
@@ -1620,6 +1764,7 @@ def run_bridge(
                 threading.Thread(target=_reader, daemon=True).start()
                 attempt = 0
                 last_stat = time.monotonic()
+                last_wall, last_mono = time.time(), last_stat
 
                 while not stop_flag.is_set():
                     prev = (engine.delivered_count, engine.inbox_logged_count, len(engine.escalations), len(engine.pending_alerts))
@@ -1631,8 +1776,11 @@ def run_bridge(
                             break
                         engine.handle_ndjson_line(val)
                     except queue.Empty:
-                        if engine.pending_alerts and engine.flush_due_at is None and engine._refresh_chief_live() != "working":
+                        if engine.pending_alerts and engine.flush_due_at is None and engine._refresh_chief_live() not in {"working", "blocked"}:
                             engine.flush_due_at = engine.clock() + SETTLE_SECONDS
+                    wall, mono = time.time(), time.monotonic()
+                    engine.detect_host_wake(wall - last_wall, mono - last_mono)
+                    last_wall, last_mono = wall, mono
                     engine.maybe_flush()
                     cur = (engine.delivered_count, engine.inbox_logged_count, len(engine.escalations), len(engine.pending_alerts))
                     if cur != prev or (time.monotonic() - last_stat) >= 2.0:
@@ -1664,26 +1812,20 @@ def read_inbox(inbox_path: Path, *, unread_only: bool = False, mark_read: bool =
     if not inbox_path.exists():
         return []
     entries: list[dict[str, Any]] = []
-    for raw in inbox_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        if not raw.strip():
-            continue
-        with contextlib.suppress(json.JSONDecodeError):
-            obj = json.loads(raw)
-            if isinstance(obj, dict):
-                obj.setdefault("read", False)
-                entries.append(obj)
-
-    selected = [dict(e) for e in entries if (not unread_only or not e.get("read", False))]
-    if mark_read and entries:
-        updated = False
-        for entry in entries:
-            if not entry.get("read", False):
-                entry["read"] = True
-                updated = True
-        if updated:
-            tmp = inbox_path.with_suffix(".tmp")
-            tmp.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
-            tmp.replace(inbox_path)
+    with inbox_path.open("r+" if mark_read else "r", encoding="utf-8", errors="ignore") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        for raw in fh:
+            with contextlib.suppress(json.JSONDecodeError):
+                obj = json.loads(raw)
+                if isinstance(obj, dict):
+                    obj.setdefault("read", False)
+                    entries.append(obj)
+        selected = [dict(e) for e in entries if not unread_only or not e["read"]]
+        if mark_read and any(not entry["read"] for entry in entries):
+            # Keep the locked inode so blocked appenders cannot write to an unlinked file.
+            fh.seek(0)
+            fh.writelines(json.dumps(dict(entry, read=True)) + "\n" for entry in entries)
+            fh.truncate()
     return selected
 
 
@@ -1710,6 +1852,7 @@ def cmd_start(
     *,
     escalate_delay: float,
     defer_notify_after: float = DEFAULT_DEFER_NOTIFY_AFTER,
+    stale_working_timeout: float = 600,
     dry_run: bool,
 ) -> int:
     sdir = _state_dir()
@@ -1730,6 +1873,7 @@ def cmd_start(
         str(escalate_delay),
         "--defer-notify-after",
         str(defer_notify_after),
+        "--stale-working-timeout", str(stale_working_timeout),
     ]
     if dry_run:
         args.append("--dry-run")
@@ -1831,6 +1975,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--chief", default=default_chief)
         p.add_argument("--escalate-delay", type=float, default=DEFAULT_ESCALATE_DELAY)
         p.add_argument("--defer-notify-after", type=float, default=DEFAULT_DEFER_NOTIFY_AFTER)
+        p.add_argument("--stale-working-timeout", type=float, default=600, help="Seconds without progress (0 disables).")
         p.add_argument("--dry-run", action="store_true")
 
     sub.add_parser("stop")
@@ -1853,6 +1998,7 @@ def main(argv: list[str] | None = None) -> int:
             args.chief,
             escalate_delay=args.escalate_delay,
             defer_notify_after=args.defer_notify_after,
+            stale_working_timeout=args.stale_working_timeout,
             dry_run=args.dry_run,
         )
     if args.cmd == "start":
@@ -1860,6 +2006,7 @@ def main(argv: list[str] | None = None) -> int:
             args.chief,
             escalate_delay=args.escalate_delay,
             defer_notify_after=args.defer_notify_after,
+            stale_working_timeout=args.stale_working_timeout,
             dry_run=args.dry_run,
         )
     if args.cmd == "stop":

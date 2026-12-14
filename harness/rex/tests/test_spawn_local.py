@@ -14,6 +14,8 @@ from typing import Any
 
 import pytest
 
+from rex_fixtures import snapshot_index
+
 REX_DIR = Path(__file__).resolve().parents[1]
 SPAWN_SCRIPT = REX_DIR / "rex-spawn-track"
 BUS_SCRIPT = REX_DIR / "rex-bus"
@@ -43,7 +45,7 @@ def _init_git_repo(repo: Path) -> None:
     subprocess.run(["git", "-C", str(repo), "config", "user.name", "Tester"], check=True)
     (repo / "README.md").write_text("demo\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
-    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+    snapshot_index(repo)
 
 
 def _write_pi_config(agent_dir: Path, provider: str, model: str = "qwen4-35b-a3b") -> None:
@@ -116,6 +118,8 @@ def test_tier_local_command_generation_and_worktree_compatibility(
     assert out["thinking"] == "low"
     assert out["slot"] == "local-gpu-slot-1"
     assert out["slot_owner"] == "B-101"
+    assert out["lease_epoch"] == 1
+    assert bus_mod.list_claims(db_path=db_path)[0]["block_id"] == out["block_id"]
     assert out["worktree"] == expected_wt
     # Local pi worker lands directly in the worktree even if REX_TRUSTED_CWD is set
     assert out["cwd"] == expected_wt

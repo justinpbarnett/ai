@@ -51,3 +51,11 @@ Evaluated across 45 real technical/AI root X posts spanning `106` to `2.13M` vie
 | **After (Calibrated Wind Tunnel)** | **`+0.588` (`p=0.0003`)** | **`+0.831` (`p<0.0001`)** | **`+0.708`** | **`0.75` (`0.57` Train)** |
 
 Individual simulated heads on Held-Out Validation (`N=18`): `p_share_copy_link` (`rho=+0.851`), `stop_rate` (`rho=+0.849`), `p_like` (`rho=+0.829`), `p_repost` (`rho=+0.825`), `p_reply` (`rho=+0.822`), `p_bookmark` (`rho=+0.781`), `p_negative` (`rho=-0.657`).
+
+## 5. Follower-Conversion & Proof-Artifact Lens (`conversion_efficiency` & `proof_density`)
+
+Raw impressions alone conflate high-intent builder conversion with hollow drive-by reach (empirical X creator benchmark from `@April_Wangtong`: `300K` impressions yielding `10` followers = `0.033/1K`, vs. `83K` impressions yielding `562` followers = `6.77/1K`, a `203.1x` conversion-efficiency gap).
+
+- **Deterministic Proof-Artifact Scoring (`extract_proof_signals`):** Scores verifiable concrete receipts without API calls across four orthogonal dimensions (`proof_density` in `[0, 1]`): specific quantitative measurements/ratios/costs/deltas (`specific_numbers`), repositories/code/CLI commands/tables (`code_or_repo`), attached visual media/playable demos/videos/screenshots (`demo_or_media`), and benchmark/ablation/holdout/parity rigor (`benchmark_rigor`). Long commentary without concrete receipts is diluted, while unbacked hot-takes, prediction hype, and explicit CTA bait raise `impression_bait_risk`.
+- **Conversion Signal & Efficiency (`compute_conversion_efficiency`):** Pairs `proof_density` and `impression_bait_risk` with high-intent conversion proxies (`bookmark_to_impression`, `p_follow`, `p_share_copy_link`, gated by `stop_rate` and penalized for shallow like/debate buzz and negative friction) into `conversion_signal` and `conversion_efficiency` (`[0, 1]`), plus `estimated_follows_per_1k`.
+- **Empirical Calibration Cohort Diagnostics (`summarize_conversion_diagnostics`):** When calibrating against historical CSV/JSONL exports (`views`, `bookmarks`, `likes`, optional `followers`), reports `bookmark_to_impression`, `bookmark_to_like`, `follows_per_1k_impressions`, and median-split `high_proof_vs_low_proof` conversion lift without perturbing `libwindsim.so` C99/NEON ranker parity.

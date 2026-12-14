@@ -2146,3 +2146,203 @@ def test_wind_tunnel_cli_help_and_distribution_flags_smoke() -> None:
     assert "diagnose" in help_diag and "calibrate" in help_diag
     cal_ns = calibrate._parse_args(["--posts", "p.csv", "--sim-results", "s.json", "--profile-out", "out.json", "--existing-profile", "prev.json"])
     assert cal_ns.existing_profile == "prev.json"
+
+
+def test_proof_artifact_density_vs_empty_hot_take_impression_bait() -> None:
+    """Verify concrete verifiable proof artifacts score far higher than empty hot-take impression bait."""
+    proof_post = (
+        "Ripped Chromium out of our 4K renderer for a 156 KB C99 + Metal binary piped to ffmpeg. "
+        "Measured 330x faster 1920x1080 renders across 12 benchmark scenes with 0 regressions: "
+        "https://github.com/example/clean-metal-renderer"
+    )
+    hot_take_bait = (
+        "Unpopular opinion: AI agents will replace every junior engineer in 6 months. "
+        "Everyone is sleeping on this shift. Agree? Bookmark this and reply with your thoughts!"
+    )
+    organic_peer = "yeah I ripped out the mid-loop critic yesterday and honestly nothing broke"
+    analytical_quote = 'Do not use empty bait like "hot take" or "bookmark this" when writing tech notes.'
+
+    sig_proof = calibrate.extract_post_signals(proof_post, has_media=True)
+    sig_bait = calibrate.extract_post_signals(hot_take_bait, has_media=False)
+    sig_peer = calibrate.extract_post_signals(organic_peer, has_media=False)
+    sig_quote = calibrate.extract_post_signals(analytical_quote, has_media=False)
+
+    assert sig_proof["proof_density"] >= 0.70
+    assert sig_proof["impression_bait_risk"] == pytest.approx(0.0)
+    assert set(sig_proof["proof_signals"]["artifact_tags"]) >= {
+        "specific_numbers",
+        "code_or_repo",
+        "demo_or_media",
+        "benchmark_rigor",
+    }
+
+    assert sig_bait["proof_density"] == pytest.approx(0.0)
+    assert sig_bait["impression_bait_risk"] >= 0.80
+    assert sig_peer["impression_bait_risk"] == pytest.approx(0.0)
+    assert sig_quote["impression_bait_risk"] == pytest.approx(0.0)
+
+    conv_proof = calibrate.compute_conversion_efficiency({}, post_signals=sig_proof)
+    conv_bait = calibrate.compute_conversion_efficiency({}, post_signals=sig_bait)
+    assert conv_proof["conversion_efficiency"] > conv_bait["conversion_efficiency"] + 0.50
+    assert conv_proof["conversion_signal"] > conv_bait["conversion_signal"] + 0.50
+    assert conv_proof["conversion_tier"] == "high_conversion_artifact"
+    assert conv_bait["conversion_tier"] == "low_conversion_impression_bait"
+    assert conv_proof["estimated_follows_per_1k"] > conv_bait["estimated_follows_per_1k"] * 5.0
+
+
+def test_conversion_efficiency_surfaces_in_evaluate_diagnose_ab_and_receipt(tmp_path: Path) -> None:
+    """Ensure proof-rich artifacts beat hot-take impression bait on conversion efficiency even under neutral reactions."""
+    proof_txt = (
+        "Built a WebGL2 SDF extraction game (319 KB raw, 74.8 KB gzip, 29/29 tests passing) "
+        "with deterministic ?record=1 playtest API and 2-min demo MP4 attached: "
+        "https://github.com/example/sdf-cavern"
+    )
+    bait_txt = (
+        "Hot take: nobody is talking about how fast coding models are making old skills obsolete "
+        "in 12 months. Agree? Bookmark this!"
+    )
+    proof_file = tmp_path / "proof.txt"
+    bait_file = tmp_path / "bait.txt"
+    proof_file.write_text(proof_txt, encoding="utf-8")
+    bait_file.write_text(bait_txt, encoding="utf-8")
+
+    # Even with identical surface reactions, deterministic proof artifacts + bait detection separate conversion efficiency.
+    async def mock_identical(**_: Any) -> tuple[dict[str, Any], float]:
+        return {
+            "three_sec_decision": "stop_reading",
+            "reaction_tag": "constructive_reply",
+            "p_bookmark": 0.25,
+            "p_like": 0.55,
+            "p_repost": 0.12,
+            "p_reply": 0.18,
+            "p_quote_debate": 0.30,
+            "p_quote_dunk": 0.02,
+            "p_share_copy_link": 0.10,
+            "p_follow": 0.06,
+            "p_negative": 0.03,
+            "p_ai_smell": 0.08,
+            "dwell_secs": 18.0,
+            "trigger_line": "line 1",
+            "internal_monologue": "ok",
+            "dunk_or_reply_text": "",
+        }, 0.0001
+
+    diag_proof = asyncio.run(
+        wind_tunnel.run_diagnose_cmd(
+            wind_tunnel.build_parser().parse_args(["diagnose", str(proof_file), "--panel-size", "12", "--has-media"]),
+            call_fn=mock_identical,
+        )
+    )
+    diag_bait = asyncio.run(
+        wind_tunnel.run_diagnose_cmd(
+            wind_tunnel.build_parser().parse_args(["diagnose", str(bait_file), "--panel-size", "12"]),
+            call_fn=mock_identical,
+        )
+    )
+    assert diag_proof["metrics"]["proof_density"] > 0.75
+    assert diag_bait["metrics"]["proof_density"] == pytest.approx(0.0)
+    assert diag_proof["metrics"]["conversion_efficiency"] > diag_bait["metrics"]["conversion_efficiency"] + 0.30
+    assert diag_proof["metrics"]["conversion_signal"] > diag_bait["metrics"]["conversion_signal"] + 0.30
+    assert diag_proof["proof_receipt"]["conversion_efficiency"] == pytest.approx(
+        diag_proof["metrics"]["conversion_efficiency"], abs=1e-4
+    )
+    assert "Conversion Lens:" in wind_tunnel.format_diagnose_markdown(diag_proof, 0.01)
+
+    ab_res = asyncio.run(
+        wind_tunnel.run_ab_cmd(
+            wind_tunnel.build_parser().parse_args(["ab", str(bait_file), str(proof_file), "--panel-size", "12"]),
+            call_fn=mock_identical,
+        )
+    )
+    arm_by_file = {a["file"]: a for a in ab_res["arms"]}
+    assert arm_by_file[str(proof_file)]["metrics"]["conversion_efficiency"] > (
+        arm_by_file[str(bait_file)]["metrics"]["conversion_efficiency"] + 0.25
+    )
+
+
+def test_calibration_conversion_diagnostics_and_native_parity(tmp_path: Path) -> None:
+    """Ground calibration conversion_diagnostics in empirical follower-per-impression divergence."""
+    csv_path = tmp_path / "april_regime.csv"
+    rows = []
+    sim_by_post: dict[str, list[dict[str, Any]]] = {}
+    for i in range(10):
+        is_proof = i % 2 == 1
+        pid = f"p{i}"
+        if is_proof:
+            # 83K impressions -> 562 followers regime + high bookmark-to-impression
+            views = 83_000 + i * 1_000
+            followers = 562 + i * 5
+            bookmarks = 2_400 + i * 40
+            likes = 1_100 + i * 20
+            text = (
+                f"Benchmark #{i}: measured 10/12 tasks at 156 KB binary and 330x faster render "
+                f"with controlled baseline table: https://github.com/example/bench-{i}"
+            )
+        else:
+            # 300K impressions -> 10 followers impression-bait regime
+            views = 300_000 + i * 5_000
+            followers = 10
+            bookmarks = 90 + i * 5
+            likes = 4_800 + i * 100
+            text = (
+                f"Hot take #{i}: everyone is sleeping on how AI will replace junior engineers in 6 months. "
+                "Agree? Bookmark this and reply with your thoughts!"
+            )
+        rows.append({
+            "post_id": pid,
+            "text": text,
+            "impressions": views,
+            "bookmarks": bookmarks,
+            "likes": likes,
+            "replies": 40,
+            "reposts": 30,
+            "new_followers": followers,
+            "has_media": "true" if is_proof else "false",
+        })
+        sim_by_post[pid] = [
+            {
+                "post_id": pid,
+                "archetype": "silent_domain_practitioner",
+                "ok": True,
+                "reaction": {
+                    "three_sec_decision": "stop_reading",
+                    "p_bookmark": 0.72 if is_proof else 0.03,
+                    "p_like": 0.50 if is_proof else 0.65,
+                    "p_repost": 0.28 if is_proof else 0.12,
+                    "p_reply": 0.12,
+                    "p_quote_debate": 0.10 if is_proof else 0.42,
+                    "p_quote_dunk": 0.01 if is_proof else 0.10,
+                    "p_share_copy_link": 0.35 if is_proof else 0.02,
+                    "p_follow": 0.22 if is_proof else 0.003,
+                    "p_negative": 0.01 if is_proof else 0.12,
+                    "p_ai_smell": 0.04 if is_proof else 0.35,
+                    "dwell_secs": 42.0 if is_proof else 6.0,
+                },
+            }
+        ]
+
+    with csv_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+
+    loaded = calibrate.load_posts_file(csv_path)
+    assert len(loaded) == 10
+    assert loaded[0]["followers"] == 10
+    assert loaded[1]["followers"] == 567
+
+    prof_py = calibrate.fit_calibration_profile(loaded, sim_by_post, backend="python")
+    prof_auto = calibrate.fit_calibration_profile(loaded, sim_by_post, backend="auto")
+    assert prof_py == prof_auto
+
+    cd = prof_py["conversion_diagnostics"]
+    assert cd["has_follower_data"] is True
+    assert cd["benchmark_reference"]["low_conversion_follows_per_1k"] == pytest.approx(0.0333, abs=1e-4)
+    assert cd["benchmark_reference"]["high_conversion_follows_per_1k"] == pytest.approx(6.7711, abs=1e-4)
+    cohort = cd["high_proof_vs_low_proof"]
+    assert cohort["high_proof_bm_to_impression"] > cohort["low_proof_bm_to_impression"] * 10.0
+    assert cohort["high_proof_follows_per_1k"] > cohort["low_proof_follows_per_1k"] * 100.0
+    assert cohort["follower_conversion_lift_x"] > 100.0
+    assert prof_py["after_holdout"]["rho_proof_vs_bm_rate"] > 0.5
+    assert prof_py["after_holdout"]["rho_conv_vs_follows_per_1k"] > 0.5
+

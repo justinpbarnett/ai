@@ -48,6 +48,7 @@ from calibrate import (  # noqa: E402
     DEFAULT_ARCHETYPE_WEIGHTS,
     aggregate_post_reactions,
     compute_archetype_engagement_signal,
+    compute_conversion_efficiency,
     compute_distribution_gate_metrics,
     compute_heuristic_p_shown,
     compute_x_algo_score,
@@ -695,7 +696,7 @@ def simulator_system_prompt() -> str:
         "   - `p_quote_debate`: Quote-tweet to debate, add commentary, or amplify a surprising/polarizing point.\n"
         "   - `p_quote_dunk`: Hostile ridicule / calling BS on fake hype, engagement bait, or sloppy claims.\n"
         "   - `p_share_copy_link`: Copy-link share to friend DM or team chat (`ShareViaCopyLinkWeight = 20.0`).\n"
-        "   - `p_follow`: Clicking Follow after reading.\n"
+        "   - `p_follow`: Clicking Follow after reading (requires verifiable proof artifacts—benchmarks, repos, playable demos/videos, screenshots, specific numbers—whereas empty hot-takes or impression-bait get near-zero `p_follow` <= 0.01).\n"
         "   - `p_negative`: 'Not interested' / mute / block (spam, promo fluff, insider beef, AI slop, engagement bait).\n"
         "   - `p_ai_smell`: Probability (0.0-1.0) this post reads like an AI-generated / DevRel template rather than a real human typing on X.\n"
         "   - `dwell_secs`: Realistic seconds spent reading (0.5-3.0s if scrolled past; 5-25s short post; 30-150s deep read).\n"
@@ -1196,7 +1197,7 @@ async def evaluate_draft(
     draft_mode: str | None = None,
 ) -> dict[str, Any]:
     """Run model-family-sharded 1-call prefix warmup + concurrent stratified persona evaluation on one draft."""
-    signals = extract_post_signals(text, has_media=has_media, is_article=is_article)
+    signals = extract_post_signals(text, has_media=has_media, is_article=is_article, quoted_text=quoted_text)
     sys_prompt = simulator_system_prompt()
     caller = call_fn or default_openrouter_call
     model_specs = list(models) if models else [parse_model_spec(model)]
@@ -1417,9 +1418,11 @@ async def evaluate_draft(
     metrics_out: dict[str, Any] = {**agg, **scores}
     if gate_metrics is not None:
         metrics_out.update(gate_metrics)
+    conv_diag = compute_conversion_efficiency(metrics_out, post_signals=signals)
 
     out_dict: dict[str, Any] = {
         "metrics": metrics_out,
+        "conversion_diagnostics": conv_diag,
         "models": [s.model for s in model_specs],
         "inter_model_disagreement": disagreement,
         "parse_telemetry": parse_telemetry,
@@ -2121,6 +2124,8 @@ async def generate_rewrites(
         f"p_ai_smell={eval_summary['metrics'].get('p_ai_smell', 0.0):.3f}, "
         f"p_dunk={eval_summary['metrics']['p_quote_dunk']:.3f}, "
         f"p_negative={eval_summary['metrics']['p_negative']:.3f}, "
+        f"conversion_efficiency={eval_summary['metrics'].get('conversion_efficiency', 0.0):.3f}, "
+        f"proof_density={eval_summary['metrics'].get('proof_density', 0.0):.3f}, "
         f"distribution_index={eval_summary['metrics']['distribution_index']:.1f}, "
         f"raw_score={eval_summary['metrics']['raw_score']:.3f}\n\n"
         f"TOP SCROLL-PAST TRIGGERS:\n{triggers or '(none)'}\n\n"
@@ -2382,11 +2387,13 @@ def format_diagnose_markdown(res: dict[str, Any], spent_usd: float) -> str:
         if pt.get("http_completed", 0) > 0
         else ""
     )
+    proof_tags = ", ".join(((res.get("signals") or {}).get("proof_signals") or {}).get("artifact_tags") or []) or "none"
     lines.extend([
         f"- **Distribution Index:** `{m['distribution_index']:.1f} / 100` | **Raw Algo Score:** `{m['raw_score']:.3f}` (OON `{m['oon_score']:.3f}` · spend `${spent_usd:.4f}`{parse_str})",
         f"- **3s Hook Stop Rate:** `{m['stop_rate']*100:.1f}%` · **Mean Dwell:** `{m['dwell_secs']:.1f}s`",
         f"- **Positive Signals:** Bookmark `{m['p_bookmark']*100:.1f}%` · Like `{m['p_like']*100:.1f}%` · Repost `{m['p_repost']*100:.1f}%` · Reply `{m['p_reply']*100:.1f}%` · Copy-Link Share `{m['p_share_copy_link']*100:.1f}%` · Debate Quote `{m['p_quote_debate']*100:.1f}%`",
         f"- **Negative Friction:** Quote-Dunk `{m['p_quote_dunk']*100:.1f}%` · Mute/Not-Interested `{m['p_negative']*100:.1f}%` · AI Smell `{m.get('p_ai_smell', 0.0)*100:.1f}%` · Bait Flags `{sum(res['signals']['bait'].values())}`",
+        f"- **Conversion Lens:** Efficiency `{m.get('conversion_efficiency', 0.0)*100:.1f}%` · Signal `{m.get('conversion_signal', 0.0):.3f}` · Proof Density `{m.get('proof_density', 0.0)*100:.1f}%` (`{proof_tags}`) · BM/Impr `{m.get('bookmark_to_impression', m['p_bookmark'])*100:.2f}%` · Bait Risk `{m.get('impression_bait_risk', 0.0)*100:.1f}%`",
     ])
     dg = res.get("distribution_gate")
     if isinstance(dg, dict):
@@ -2782,7 +2789,8 @@ def format_hillclimb_markdown(payload: dict[str, Any], cur_eval: dict[str, Any])
             f"- **Holdout Panel (`N={int(hm['n_valid'])}`):** Raw `{hm['raw_score']:.3f}` (`gap {gap:+.3f}` vs opt panel) · "
             f"Dist `{hm['distribution_index']:.1f}` · Stop `{hm['stop_rate']*100:.1f}%` · BM `{hm['p_bookmark']*100:.1f}%` · "
             f"Copy `{hm['p_share_copy_link']*100:.1f}%` · Dunk `{hm['p_quote_dunk']*100:.1f}%` · Neg `{hm['p_negative']*100:.1f}%` · "
-            f"AI Smell `{hm.get('p_ai_smell', 0.0)*100:.1f}%`",
+            f"AI Smell `{hm.get('p_ai_smell', 0.0)*100:.1f}%` · Conv `{hm.get('conversion_efficiency', 0.0)*100:.1f}%` · "
+            f"Proof `{hm.get('proof_density', 0.0)*100:.1f}%`",
             f"- **Holdout Targets Passed:** `{payload.get('holdout_targets_passed')}`",
         ])
         sh = payload.get("sealed_holdout")
@@ -2830,6 +2838,8 @@ def build_proof_receipt(
         "draft_sha256": draft_sha,
         "raw_score": round(float(metrics.get("raw_score", 0.0)), 4),
         "ai_smell": round(float(metrics.get("p_ai_smell", 0.0)), 4),
+        "conversion_efficiency": round(float(metrics.get("conversion_efficiency", 0.0)), 4),
+        "proof_density": round(float(metrics.get("proof_density", 0.0)), 4),
         "goodhart_count": len(goodhart_flags or []),
         "spend_usd": round(float(spend_usd), 6),
         "cache_hit_pct": round(float(cache_hit_pct), 2),
@@ -2944,6 +2954,7 @@ async def run_ab_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None)
             "truncated": truncated,
             "orig_chars": orig_chars,
             "metrics": res["metrics"],
+            "conversion_diagnostics": res.get("conversion_diagnostics"),
             "inter_model_disagreement": res["inter_model_disagreement"],
             "top_scroll_triggers": res["top_scroll_triggers"][:6],
             "per_archetype": res["per_archetype"],
@@ -3022,8 +3033,8 @@ async def run_ab_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None)
         "",
         f"Ceilings: `p_quote_dunk <= {max_dunk:.2%}`, `p_negative <= {max_neg:.2%}` · Spend: `${guard.spent_usd:.4f}` · Cache Hit: `{cache_pct:.1f}%`{parse_str}",
         "",
-        "| Rank | Arm | File | Dist Index | Raw Score | Z-Norm | Stop % | Bookmark % | Dunk % | Neg % | Ceiling |",
-        "| :---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+        "| Rank | Arm | File | Dist Index | Raw Score | Z-Norm | Stop % | Bookmark % | Conv % | Proof % | Dunk % | Neg % | Ceiling |",
+        "| :---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
     ]
     for rnk, a in enumerate(ranked, start=1):
         m = a["metrics"]
@@ -3031,8 +3042,9 @@ async def run_ab_cmd(args: argparse.Namespace, *, call_fn: CallFn | None = None)
         z_str = f"{a.get('z_composite', 0.0):+.2f}" if norm_info["normalized"] else "-"
         lines.append(
             f"| {rnk} | {a['arm']} | `{Path(a['file']).name}` | **{m['distribution_index']:.1f}** | {m['raw_score']:.3f} | "
-            f"{z_str} | {m['stop_rate']*100:.1f}% | {m['p_bookmark']*100:.1f}% | {m['p_quote_dunk']*100:.1f}% | "
-            f"{m['p_negative']*100:.1f}% | {ceil_lbl} |"
+            f"{z_str} | {m['stop_rate']*100:.1f}% | {m['p_bookmark']*100:.1f}% | "
+            f"{m.get('conversion_efficiency', 0.0)*100:.1f}% | {m.get('proof_density', 0.0)*100:.1f}% | "
+            f"{m['p_quote_dunk']*100:.1f}% | {m['p_negative']*100:.1f}% | {ceil_lbl} |"
         )
     if pairwise_finals:
         lines.extend([

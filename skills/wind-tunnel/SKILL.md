@@ -14,6 +14,7 @@ Empirically calibrated X post simulator modeling 3-second scroll attention, mult
 - Keep personal CSVs and `--profile-out` in workspace `tmp/`, outside `<skill-dir>`. Every run emits a SHA-256 `proof_receipt` in `--out-json`.
 - Chain deterministic gates with repeatable `--gate-cmd` (`lint_x.py --mode quote|post|thread|article`) + `--strict-lint`, and pass `--quoted-file <quoted.txt>` on quotes.
 - Optional `--distribution-gate off|jev|heuristic` + `--propagation-ticks 0..2` models X For-You exposure filtering and quote/reply spillover (`effective_reach`, `for_you_drop_rate`, `echo_chamber_risk`, `bridged_reach_lift`).
+- Every evaluation also computes deterministic follower-conversion & proof-artifact diagnostics (`proof_density`, `bookmark_to_impression`, `conversion_signal`, `conversion_efficiency`, `impression_bait_risk`) separating verifiable artifact posts (benchmarks, playable demos/videos, repos, screenshots, specific numbers) from low-converting impression bait; `calibrate` summarizes dataset cohort lift and `follows_per_1k_impressions`.
 - Add `--monte-carlo N` to a gated run for reach, drop, echo risk and lift percentiles. Use `calibrate --bootstrap N` for 95% weight and Spearman intervals.
 - `--backend auto|c|python` defaults to auto. Build the optional native library with `make -C <skill-dir>/scripts/csrc`. Missing libraries fall back to Python.
 

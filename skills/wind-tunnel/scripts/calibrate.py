@@ -130,6 +130,11 @@ DEFAULT_MACRO_MULTIPLIERS: dict[str, float] = {
     "amplifier_critic": 1.0,
 }
 
+# Grounded in empirical X conversion divergence (300K impressions -> 10 followers vs 83K -> 562 followers).
+LOW_CONVERSION_FOLLOWS_PER_1K = round(10.0 / 300.0, 4)
+HIGH_CONVERSION_FOLLOWS_PER_1K = round(562.0 / 83.0, 4)
+CONVERSION_BENCHMARK_RATIO_X = round((562.0 / 83.0) / (10.0 / 300.0), 1)
+
 # Engagement-bait regexes mirroring xai-org/x-algorithm PROMOTES_REPLIES / SHARES / CLICKS labels.
 _CODE_SPAN_RE = re.compile(r"```[\s\S]*?```|`[^`\n]+`")
 _ANALYTICAL_QUOTES_RES = (
@@ -161,6 +166,94 @@ _BAIT_CLICKS_RE = re.compile(
     re.IGNORECASE,
 )
 _URL_RE = re.compile(r"https?://(?!(?:x\.com|twitter\.com|t\.co)/)\S+", re.IGNORECASE)
+_STRIP_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_PROOF_METRIC_UNIT_RE = re.compile(
+    r"\b\d+(?:[.,]\d+)?\s*(?:ms|us|ns|secs?|mins?|hrs?|fps|hz|khz|mhz|ghz|"
+    r"tok/s|tokens?/s|gb/s|mb/s|kib|mib|gib|kb|mb|gb|tb|bytes?|px|loc|watts?|spp|vcpus?)\b"
+    r"|\b\d+\.\d+s\b"
+    r"|\b\d+(?:[.,]\d+)?-(?:min|sec|hr|hour|bit|layer|param)\b",
+    re.IGNORECASE,
+)
+_PROOF_PCT_RE = re.compile(
+    r"(?<![A-Za-z0-9])[+-]?\d+(?:[.,]\d+)?%(?!\s+(?:true|agree|facts|real|sure|false|worth|honest)\b)",
+    re.IGNORECASE,
+)
+_PROOF_RATIO_RE = re.compile(r"(?<![\d/])\b\d{1,5}/\d{1,5}\b(?![\d/])|\bN\s*=\s*\d+\b")
+_PROOF_DOLLAR_RE = re.compile(r"\$\d+(?:[.,]\d+)?[kKmMbB]?\b")
+_PROOF_SPEEDUP_RE = re.compile(
+    r"\b\d+(?:\.\d+)?x\s+(?:faster|slower|speedup|smaller|cheaper|higher|lower|reduction|lift|baseline|"
+    r"more\s+(?:tokens|calls|tasks)|less\s+(?:ram|memory|time))\b",
+    re.IGNORECASE,
+)
+_PROOF_NUMERIC_TECH_RE = re.compile(
+    r"\b(?:\d{3,4}x\d{3,4}|1080p|1440p|2160p|4k|rtx\s*\d{4}|gtx\s*\d{4}|"
+    r"m[1-5]\s*(?:max|pro|ultra)?|h100|h200|b200|a100|4090|3090|c99|c\+\+|webgl2?|"
+    r"arxiv:\d{4}\.\d+|sha-?256|ebu\s*r128)\b",
+    re.IGNORECASE,
+)
+_PROOF_REPO_URL_RE = re.compile(
+    r"https?://(?:github\.com|gitlab\.com|codeberg\.org|huggingface\.co|arxiv\.org|gist\.github\.com)/\S+"
+    r"|\barxiv:\d{4}\.\d+\b",
+    re.IGNORECASE,
+)
+_PROOF_CLI_FILE_RE = re.compile(
+    r"(?:^|\s)--[a-z][a-z0-9-]{2,}\b"
+    r"|\b[\w-]+\.(?:py|c|h|m|go|rs|ts|tsx|js|mjs|sh|sql|json|jsonl|tsv|csv|md|html|glb|mp4|png|webp|so)\b"
+    r"|\b(?:pytest|ruff|cargo|uv\s+run|go\s+test|make\s+-C|npm\s+(?:test|run)|ffmpeg|ffprobe|clang|git\s+(?:diff|log|status|commit))\b",
+    re.IGNORECASE,
+)
+_PROOF_TABLE_CITE_RE = re.compile(r"(?m)^\|.*\|\s*\n\|[\s:|-]+\||\[\^\d+\]")
+_PROOF_REPO_WORD_RE = re.compile(
+    r"\b(?:repo|repository|open[- ]source(?:d)?|source\s+code|binary|commit\s+[0-9a-f]{7,})\b",
+    re.IGNORECASE,
+)
+_PROOF_MD_IMG_RE = re.compile(r"!\[[^\]]*\]\([^)]+\)")
+_PROOF_DEMO_MEDIA_RE = re.compile(
+    r"\b(?:mp4|webm|mov|gif|png|webp|glb|screenshots?|screen\s*recording|turntable|playtest|playable|"
+    r"demo\s+(?:video|reel|clip|app)|live\s+demo|walkthrough|diff\s+image|flamegraph|pareto|chart|figure|"
+    r"sound\s+sheet|storyboard)\b",
+    re.IGNORECASE,
+)
+_PROOF_RIGOR_RE = re.compile(
+    r"\b(?:benchmark(?:s|ed)?|ablation(?:s)?|baseline(?:s)?|holdout|held-out|control(?:led)?|"
+    r"spearman|psnr|ssim|parity|determinis(?:tic|m)|sanitizer|asan|ubsan|postmortem|"
+    r"repro(?:ducible)?|swe-bench|eval(?:s)?)\b",
+    re.IGNORECASE,
+)
+_HOT_TAKE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "hot_take_framing",
+        re.compile(
+            r"\b(?:unpopular\s+opinion|hot\s+take|controversial\s+take|nobody\s+(?:is\s+)?talking\s+about|"
+            r"everyone\s+is\s+sleeping\s+on|wake\s+up|let\s+that\s+sink\s+in|mark\s+my\s+words|read\s+that\s+again)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "vague_prediction_hype",
+        re.compile(
+            r"\b(?:in\s+\d+\s+(?:months?|years?),?\s+(?:every|all|most|no\s+one)|"
+            r"will\s+replace\s+(?:every|all)|is\s+dead\b|everything\s+(?:is|will\s+be)\s+(?:obsolete|replaced)|"
+            r"game[- ]?changer|revolutionary)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "hollow_announcement",
+        re.compile(
+            r"\b(?:big\s+things\s+coming|stay\s+tuned|thrilled\s+to\s+announce|excited\s+to\s+share|"
+            r"can['\u2019]?t\s+wait\s+to\s+show)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "engagement_prompt",
+        re.compile(
+            r"\b(?:agree\?|do\s+you\s+agree|change\s+my\s+mind|thoughts\?|who\s+else\b|am\s+i\s+wrong)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
 
 
 def _strip_code_and_analytical_quotes(text: str) -> str:
@@ -181,23 +274,145 @@ def detect_engagement_bait(text: str) -> dict[str, bool]:
     }
 
 
+def extract_proof_signals(
+    text: str,
+    *,
+    has_media: bool = False,
+    is_article: bool = False,
+    quoted_text: str = "",
+    bait: dict[str, bool] | None = None,
+) -> dict[str, Any]:
+    """Score deterministic verifiable proof artifacts vs. generic impression-bait commentary."""
+    _ = is_article, quoted_text
+    clean = text.strip()
+    if not clean:
+        return {
+            "numeric_receipts": 0,
+            "has_code_or_repo": False,
+            "has_demo_or_media": bool(has_media),
+            "has_benchmark_rigor": False,
+            "artifact_tags": ["demo_or_media"] if has_media else [],
+            "proof_density": round(0.18 if has_media else 0.0, 4),
+            "impression_bait_hits": [],
+            "impression_bait_risk": 0.0,
+        }
+
+    prose_no_urls = _STRIP_URL_RE.sub(" ", clean)
+    receipt_tokens: set[str] = set()
+    for pat in (
+        _PROOF_METRIC_UNIT_RE,
+        _PROOF_PCT_RE,
+        _PROOF_RATIO_RE,
+        _PROOF_DOLLAR_RE,
+        _PROOF_SPEEDUP_RE,
+        _PROOF_NUMERIC_TECH_RE,
+    ):
+        for m in pat.finditer(prose_no_urls):
+            tok = re.sub(r"\s+", " ", m.group(0).strip().lower())
+            if tok:
+                receipt_tokens.add(tok)
+    numeric_receipts = len(receipt_tokens)
+    num_pts = (0.0, 0.14, 0.24, 0.32, 0.36)[min(4, numeric_receipts)]
+
+    code_cats = 0
+    if _PROOF_REPO_URL_RE.search(clean):
+        code_cats += 1
+    if _CODE_SPAN_RE.search(clean):
+        code_cats += 1
+    if _PROOF_CLI_FILE_RE.search(prose_no_urls):
+        code_cats += 1
+    if _PROOF_TABLE_CITE_RE.search(clean):
+        code_cats += 1
+    if code_cats == 0 and _PROOF_REPO_WORD_RE.search(prose_no_urls) and (numeric_receipts >= 1 or has_media):
+        code_cats += 1
+    has_code_or_repo = code_cats > 0
+    code_pts = min(0.26, 0.14 * code_cats)
+
+    demo_hits = _PROOF_DEMO_MEDIA_RE.findall(prose_no_urls)
+    has_md_img = bool(_PROOF_MD_IMG_RE.search(clean))
+    has_demo_or_media = bool(has_media) or has_md_img or bool(demo_hits)
+    has_attached_visual = bool(has_media) or has_md_img
+    media_pts = (0.18 if has_attached_visual else 0.0) + (
+        0.08 if (demo_hits and has_attached_visual) else (0.14 if demo_hits else 0.0)
+    )
+    media_pts = min(0.24, media_pts)
+
+    rigor_hits = {m.group(0).lower() for m in _PROOF_RIGOR_RE.finditer(prose_no_urls)}
+    has_concrete_anchor = numeric_receipts >= 1 or has_code_or_repo or has_demo_or_media
+    has_benchmark_rigor = bool(rigor_hits) and has_concrete_anchor
+    rigor_pts = min(0.16, 0.08 * len(rigor_hits)) if has_concrete_anchor else min(0.06, 0.04 * len(rigor_hits))
+
+    raw_proof = min(1.0, num_pts + code_pts + media_pts + rigor_pts)
+    n_words = len(re.findall(r"\S+", prose_no_urls))
+    if n_words > 120 and numeric_receipts <= 1 and not has_code_or_repo and not has_demo_or_media:
+        raw_proof *= 0.70
+    proof_density = round(min(1.0, max(0.0, raw_proof)), 4)
+
+    artifact_tags: list[str] = []
+    if numeric_receipts > 0:
+        artifact_tags.append("specific_numbers")
+    if has_code_or_repo:
+        artifact_tags.append("code_or_repo")
+    if has_demo_or_media:
+        artifact_tags.append("demo_or_media")
+    if has_benchmark_rigor:
+        artifact_tags.append("benchmark_rigor")
+
+    bait_dict = bait if bait is not None else detect_engagement_bait(clean)
+    cta_text = _strip_code_and_analytical_quotes(prose_no_urls)
+    bait_hits: list[str] = [k for k, v in bait_dict.items() if v]
+    hot_take_hits: list[str] = [lbl for lbl, pat in _HOT_TAKE_PATTERNS if pat.search(cta_text)]
+    bait_hits.extend(hot_take_hits)
+
+    cta_pts = min(0.70, 0.35 * sum(1 for v in bait_dict.values() if v))
+    hot_scale = 0.5 if proof_density >= 0.35 else 1.0
+    hot_pts = min(0.60, 0.25 * len(hot_take_hits)) * hot_scale
+    unbacked_bonus = 0.15 if (proof_density == 0.0 and hot_take_hits) else 0.0
+    if unbacked_bonus:
+        bait_hits.append("unbacked_hot_take")
+    impression_bait_risk = round(min(1.0, max(0.0, cta_pts + hot_pts + unbacked_bonus)), 4)
+
+    return {
+        "numeric_receipts": numeric_receipts,
+        "has_code_or_repo": has_code_or_repo,
+        "has_demo_or_media": has_demo_or_media,
+        "has_benchmark_rigor": has_benchmark_rigor,
+        "artifact_tags": artifact_tags,
+        "proof_density": proof_density,
+        "impression_bait_hits": bait_hits,
+        "impression_bait_risk": impression_bait_risk,
+    }
+
+
 def extract_post_signals(
     text: str,
     *,
     has_media: bool = False,
     is_article: bool = False,
     has_external_url: bool | None = None,
+    quoted_text: str = "",
 ) -> dict[str, Any]:
-    """Extract deterministic structural features from a post without external calls."""
+    """Extract deterministic structural and proof-artifact features from a post without external calls."""
     clean = text.strip()
     ext_url = bool(_URL_RE.search(clean)) if has_external_url is None else bool(has_external_url)
     bait = detect_engagement_bait(clean)
+    article_flag = bool(is_article) or (clean.startswith("# ") and len(clean) >= 1800)
+    proof_signals = extract_proof_signals(
+        clean,
+        has_media=bool(has_media),
+        is_article=article_flag,
+        quoted_text=quoted_text,
+        bait=bait,
+    )
     return {
         "has_media": bool(has_media),
-        "is_article": bool(is_article) or (clean.startswith("# ") and len(clean) >= 1800),
+        "is_article": article_flag,
         "has_external_url": ext_url,
         "bait": bait,
         "any_bait": any(bait.values()),
+        "proof_density": proof_signals["proof_density"],
+        "impression_bait_risk": proof_signals["impression_bait_risk"],
+        "proof_signals": proof_signals,
     }
 
 
@@ -805,6 +1020,15 @@ def aggregate_post_reactions(
 ) -> dict[str, float]:
     """Aggregate per-persona simulator reactions into weighted X Heavy-Ranker features."""
     valid = [r for r in reactions if r.get("ok", True) and isinstance(r.get("reaction") or r, dict)]
+    proof_density = float(post_signals.get("proof_density", 0.0))
+    bait_risk = float(
+        post_signals.get(
+            "impression_bait_risk",
+            (post_signals.get("proof_signals") or {}).get(
+                "impression_bait_risk", 1.0 if post_signals.get("any_bait") else 0.0
+            ),
+        )
+    )
     if not valid:
         return {
             "n_valid": 0.0,
@@ -826,6 +1050,9 @@ def aggregate_post_reactions(
             "is_article": 1.0 if post_signals.get("is_article") else 0.0,
             "has_external_url": 1.0 if post_signals.get("has_external_url") else 0.0,
             "any_bait": 1.0 if post_signals.get("any_bait") else 0.0,
+            "proof_density": proof_density,
+            "impression_bait_risk": bait_risk,
+            "bookmark_to_impression": 0.0,
         }
 
     base_w = archetype_weights or DEFAULT_ARCHETYPE_WEIGHTS
@@ -868,10 +1095,11 @@ def aggregate_post_reactions(
     bm_vals = [float(r.get("p_bookmark", 0.0)) for r in parsed_list]
     bm_sd = statistics.stdev(bm_vals) if len(bm_vals) >= 2 else 0.0
 
+    p_bm = wavg("p_bookmark", 0.0)
     out: dict[str, float] = {
         "n_valid": float(len(parsed_list)),
         "stop_rate": stop_rate,
-        "p_bookmark": wavg("p_bookmark", 0.0),
+        "p_bookmark": p_bm,
         "p_like": wavg("p_like", 0.0),
         "p_repost": wavg("p_repost", 0.0) * share_mult,
         "p_reply": wavg("p_reply", 0.0) * reply_mult,
@@ -888,6 +1116,9 @@ def aggregate_post_reactions(
         "is_article": 1.0 if post_signals.get("is_article") else 0.0,
         "has_external_url": 1.0 if post_signals.get("has_external_url") else 0.0,
         "any_bait": 1.0 if post_signals.get("any_bait") else 0.0,
+        "proof_density": proof_density,
+        "impression_bait_risk": bait_risk,
+        "bookmark_to_impression": round(p_bm, 4),
     }
 
     if scoped_rules and draft_mode and draft_mode != "auto":
@@ -927,6 +1158,134 @@ def aggregate_post_reactions(
                     scoped_delta += seg_share * float(dv) * seg_feats.get(fk, 0.0)
             out["scoped_engage_delta"] = round(scoped_delta, 4)
     return out
+
+
+def compute_conversion_efficiency(
+    features: dict[str, Any],
+    *,
+    post_signals: dict[str, Any] | None = None,
+    real_metrics: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Score follower/bookmark conversion efficiency vs. hollow impression-bait reach."""
+    sig = post_signals or {}
+    psig = sig.get("proof_signals") or {}
+    proof_density = min(1.0, max(0.0, float(features.get("proof_density", sig.get("proof_density", 0.0)))))
+    bait_risk = min(
+        1.0,
+        max(
+            0.0,
+            float(
+                features.get(
+                    "impression_bait_risk",
+                    psig.get(
+                        "impression_bait_risk",
+                        1.0 if (features.get("any_bait") or sig.get("any_bait")) else 0.0,
+                    ),
+                )
+            ),
+        ),
+    )
+
+    stop_rate = min(1.0, max(0.0, float(features.get("stop_rate", 0.0))))
+    p_bm = min(1.0, max(0.0, float(features.get("p_bookmark", 0.0))))
+    p_follow = min(1.0, max(0.0, float(features.get("p_follow", 0.0))))
+    p_copy = min(1.0, max(0.0, float(features.get("p_share_copy_link", 0.0))))
+    p_like = min(1.0, max(0.0, float(features.get("p_like", 0.0))))
+    p_debate = min(1.0, max(0.0, float(features.get("p_quote_debate", 0.0))))
+    p_dunk = min(1.0, max(0.0, float(features.get("p_quote_dunk", 0.0))))
+    p_neg = min(1.0, max(0.0, float(features.get("p_negative", 0.0))))
+    p_ai = min(1.0, max(0.0, float(features.get("p_ai_smell", 0.0))))
+    n_valid = float(features.get("n_valid", 0.0))
+
+    has_behavior = n_valid > 0 or any(
+        float(features.get(k, 0.0)) > 0.0
+        for k in ("stop_rate", "p_bookmark", "p_follow", "p_share_copy_link", "p_like")
+    )
+    has_proof_feat = ("proof_density" in features) or (post_signals is not None)
+    artifact_conv = max(0.0, min(1.0, proof_density - 0.55 * bait_risk))
+
+    if has_behavior:
+        follow_norm = min(1.0, p_follow / 0.25)
+        bm_norm = min(1.0, p_bm / 0.65)
+        copy_norm = min(1.0, p_copy / 0.35)
+        raw_intent = 0.40 * follow_norm + 0.38 * bm_norm + 0.22 * copy_norm
+        attn_gate = 0.25 + 0.75 * stop_rate
+        friction = 0.50 * p_dunk + 0.65 * p_neg + 0.25 * p_ai
+        shallow_buzz = max(0.0, 0.65 * p_like + 0.35 * p_debate - 1.2 * (p_bm + p_follow))
+        shallow_penalty = min(0.22, 0.35 * shallow_buzz)
+        behavioral_conv = max(0.0, min(1.0, raw_intent * attn_gate - friction - shallow_penalty))
+    else:
+        behavioral_conv = 0.0
+
+    if real_metrics and int(real_metrics.get("views", 0) or 0) > 0:
+        views = max(1, int(real_metrics.get("views", 0) or 0))
+        bms = max(0, int(real_metrics.get("bookmarks", 0) or 0))
+        likes = max(0, int(real_metrics.get("likes", 0) or 0))
+        followers = max(0, int(real_metrics.get("followers", 0) or 0))
+        bm_to_impr = bms / views
+        bm_to_like = bms / max(1, likes) if (bms > 0 or likes > 0) else 0.0
+        follows_per_1k = (followers / views) * 1000.0
+        bm_rate_score = min(1.0, bm_to_impr / 0.02)
+        if followers > 0:
+            follow_rate_score = min(
+                1.0,
+                math.log1p(follows_per_1k) / math.log1p(HIGH_CONVERSION_FOLLOWS_PER_1K),
+            )
+            conv_signal = max(
+                0.0,
+                min(1.0, 0.55 * follow_rate_score + 0.30 * bm_rate_score + 0.15 * artifact_conv),
+            )
+        else:
+            conv_signal = max(
+                0.0,
+                min(1.0, 0.60 * bm_rate_score + 0.20 * min(1.0, bm_to_like) + 0.20 * artifact_conv),
+            )
+        conv_eff = max(0.0, min(1.0, conv_signal * (1.0 - 0.25 * bait_risk)))
+        est_follows_per_1k = (
+            follows_per_1k
+            if followers > 0
+            else (
+                LOW_CONVERSION_FOLLOWS_PER_1K
+                + (HIGH_CONVERSION_FOLLOWS_PER_1K - LOW_CONVERSION_FOLLOWS_PER_1K) * (conv_eff**1.5)
+            )
+        )
+    else:
+        bm_to_impr = float(features.get("bookmark_to_impression", p_bm))
+        bm_to_like = (p_bm / max(0.02, p_like)) if (p_bm > 0 or p_like > 0) else 0.0
+        if has_behavior and has_proof_feat:
+            conv_signal = max(0.0, min(1.0, 0.52 * behavioral_conv + 0.48 * artifact_conv - 0.12 * bait_risk))
+        elif has_behavior:
+            conv_signal = behavioral_conv
+        else:
+            conv_signal = artifact_conv
+        vanity_gap = (
+            max(0.0, 0.55 * p_like + 0.45 * p_debate - (p_bm + 1.5 * p_follow + 0.5 * proof_density))
+            if has_behavior
+            else 0.0
+        )
+        conv_eff = max(0.0, min(1.0, conv_signal * (1.0 - 0.35 * bait_risk) - 0.25 * vanity_gap))
+        est_follows_per_1k = (
+            LOW_CONVERSION_FOLLOWS_PER_1K
+            + (HIGH_CONVERSION_FOLLOWS_PER_1K - LOW_CONVERSION_FOLLOWS_PER_1K) * (conv_eff**1.5)
+        )
+
+    if conv_eff >= 0.55 and bait_risk < 0.30:
+        tier = "high_conversion_artifact"
+    elif conv_eff >= 0.25 and bait_risk < 0.50:
+        tier = "moderate_utility"
+    else:
+        tier = "low_conversion_impression_bait"
+
+    return {
+        "bookmark_to_impression": round(bm_to_impr, 5),
+        "bookmark_to_like": round(bm_to_like, 4),
+        "proof_density": round(proof_density, 4),
+        "impression_bait_risk": round(bait_risk, 4),
+        "conversion_signal": round(conv_signal, 4),
+        "conversion_efficiency": round(conv_eff, 4),
+        "estimated_follows_per_1k": round(est_follows_per_1k, 4),
+        "conversion_tier": tier,
+    }
 
 
 def compute_x_algo_score(
@@ -977,11 +1336,18 @@ def compute_x_algo_score(
     # (strictly monotone in raw_score so Spearman rank correlation is invariant).
     clamped = max(-30.0, min(45.0, raw_score))
     norm_score = 100.0 / (1.0 + math.exp(-0.16 * (clamped - 8.5)))
+    conv = compute_conversion_efficiency(features)
     result = {
         "raw_score": round(raw_score, 4),
         "oon_score": round(oon_score, 4),
         "distribution_index": round(norm_score, 2),
         "skip_gate": round(skip_gate, 4),
+        "proof_density": conv["proof_density"],
+        "impression_bait_risk": conv["impression_bait_risk"],
+        "bookmark_to_impression": conv["bookmark_to_impression"],
+        "conversion_signal": conv["conversion_signal"],
+        "conversion_efficiency": conv["conversion_efficiency"],
+        "estimated_follows_per_1k": conv["estimated_follows_per_1k"],
     }
     if effective_reach is not None:
         result["conditional_raw_score"] = round(conditional_raw, 4)
@@ -1035,7 +1401,12 @@ def load_posts_file(path: Path) -> list[dict[str, Any]]:
         bookmarks = _int(low_map.get("bookmarks") or low_map.get("saves"))
         replies = _int(low_map.get("replies"))
         reposts = _int(low_map.get("reposts") or low_map.get("retweets"))
-        followers = _int(low_map.get("followers"))
+        followers = _int(
+            low_map.get("followers")
+            or low_map.get("new_followers")
+            or low_map.get("new follows")
+            or low_map.get("follows")
+        )
         return {
             "id": pid,
             "text": text,
@@ -1101,6 +1472,120 @@ def stratified_train_holdout_split(posts: list[dict[str, Any]], train_ratio: flo
     return train, holdout
 
 
+def summarize_conversion_diagnostics(
+    posts: list[dict[str, Any]],
+    reactions_by_post: dict[str, list[dict[str, Any]]] | None = None,
+    macro_multipliers: dict[str, float] | None = None,
+) -> dict[str, Any]:
+    """Summarize empirical bookmark-to-impression, proof-density, and follower-conversion diagnostics."""
+    benchmark_ref = {
+        "low_conversion_follows_per_1k": LOW_CONVERSION_FOLLOWS_PER_1K,
+        "high_conversion_follows_per_1k": HIGH_CONVERSION_FOLLOWS_PER_1K,
+        "benchmark_ratio_x": CONVERSION_BENCHMARK_RATIO_X,
+    }
+    valid_posts = [p for p in posts if int(p.get("views", 0) or 0) > 0]
+    if not valid_posts:
+        return {
+            "n_posts": 0,
+            "has_follower_data": False,
+            "benchmark_reference": benchmark_ref,
+        }
+
+    records: list[dict[str, Any]] = []
+    tot_views = 0
+    tot_bms = 0
+    tot_likes = 0
+    tot_follows = 0
+    rx_map = reactions_by_post or {}
+    macro_m = macro_multipliers or DEFAULT_MACRO_MULTIPLIERS
+
+    for p in valid_posts:
+        sig = extract_post_signals(
+            str(p.get("text") or ""),
+            has_media=bool(p.get("has_media")),
+            is_article=bool(p.get("is_article")),
+            has_external_url=p.get("has_external_url"),
+        )
+        rows = rx_map.get(str(p.get("id") or ""))
+        if rows:
+            feat = aggregate_post_reactions(
+                rows,
+                post_signals=sig,
+                archetype_weights=DEFAULT_ARCHETYPE_WEIGHTS,
+                macro_multipliers=macro_m,
+            )
+        else:
+            feat = {
+                "proof_density": sig["proof_density"],
+                "impression_bait_risk": sig["impression_bait_risk"],
+                "any_bait": 1.0 if sig.get("any_bait") else 0.0,
+            }
+        conv = compute_conversion_efficiency(feat, post_signals=sig, real_metrics=p)
+        v = max(1, int(p.get("views", 0) or 0))
+        b = max(0, int(p.get("bookmarks", 0) or 0))
+        lk = max(0, int(p.get("likes", 0) or 0))
+        fl = max(0, int(p.get("followers", 0) or 0))
+        tot_views += v
+        tot_bms += b
+        tot_likes += lk
+        tot_follows += fl
+        records.append({
+            "views": v,
+            "bookmarks": b,
+            "likes": lk,
+            "followers": fl,
+            "proof_density": conv["proof_density"],
+            "impression_bait_risk": conv["impression_bait_risk"],
+            "bookmark_to_impression": b / v,
+            "follows_per_1k": (fl / v) * 1000.0,
+            "conversion_efficiency": conv["conversion_efficiency"],
+            "conversion_signal": conv["conversion_signal"],
+        })
+
+    has_follower_data = tot_follows > 0
+    out: dict[str, Any] = {
+        "n_posts": len(records),
+        "total_views": tot_views,
+        "total_bookmarks": tot_bms,
+        "total_likes": tot_likes,
+        "total_followers": tot_follows,
+        "has_follower_data": has_follower_data,
+        "bookmark_to_impression": round(tot_bms / max(1, tot_views), 5),
+        "bookmark_to_like": round(tot_bms / max(1, tot_likes), 4),
+        "mean_proof_density": round(statistics.mean(r["proof_density"] for r in records), 4),
+        "mean_conversion_efficiency": round(statistics.mean(r["conversion_efficiency"] for r in records), 4),
+        "benchmark_reference": benchmark_ref,
+    }
+    if has_follower_data:
+        out["follows_per_1k_impressions"] = round((tot_follows / max(1, tot_views)) * 1000.0, 4)
+
+    if len(records) >= 2:
+        ordered = sorted(records, key=lambda r: (r["proof_density"], -r["impression_bait_risk"]))
+        mid = len(ordered) // 2
+        low_c = ordered[:mid]
+        high_c = ordered[mid:]
+        lo_bm = sum(r["bookmarks"] for r in low_c) / max(1, sum(r["views"] for r in low_c))
+        hi_bm = sum(r["bookmarks"] for r in high_c) / max(1, sum(r["views"] for r in high_c))
+        out["high_proof_vs_low_proof"] = {
+            "high_proof_n": len(high_c),
+            "low_proof_n": len(low_c),
+            "high_proof_mean_density": round(statistics.mean(r["proof_density"] for r in high_c), 4),
+            "low_proof_mean_density": round(statistics.mean(r["proof_density"] for r in low_c), 4),
+            "high_proof_bm_to_impression": round(hi_bm, 5),
+            "low_proof_bm_to_impression": round(lo_bm, 5),
+            "bm_rate_lift_x": round(hi_bm / lo_bm, 2) if lo_bm > 1e-9 else None,
+        }
+        if has_follower_data:
+            lo_fl = (sum(r["followers"] for r in low_c) / max(1, sum(r["views"] for r in low_c))) * 1000.0
+            hi_fl = (sum(r["followers"] for r in high_c) / max(1, sum(r["views"] for r in high_c))) * 1000.0
+            out["high_proof_vs_low_proof"].update({
+                "high_proof_follows_per_1k": round(hi_fl, 4),
+                "low_proof_follows_per_1k": round(lo_fl, 4),
+                "follower_conversion_lift_x": round(hi_fl / lo_fl, 2) if lo_fl > 1e-9 else None,
+            })
+    return out
+
+
 def fit_calibration_profile(
     posts: list[dict[str, Any]],
     reactions_by_post: dict[str, list[dict[str, Any]]],
@@ -1127,6 +1612,7 @@ def fit_calibration_profile(
             "algo_weights": dict(DEFAULT_ALGO_WEIGHTS),
             "macro_multipliers": dict(DEFAULT_MACRO_MULTIPLIERS),
             "archetype_weights": dict(DEFAULT_ARCHETYPE_WEIGHTS),
+            "conversion_diagnostics": summarize_conversion_diagnostics(nonzero, reactions_by_post),
             "scoped_memory": merged_small,
             "memory_invalidation": inv_report,
         }
@@ -1164,10 +1650,16 @@ def fit_calibration_profile(
         lv = [math.log1p(p["views"]) for p in ds]
         lbm = [math.log1p(p["bookmarks"]) for p in ds]
         eng = [(p["likes"] + 4 * p["bookmarks"] + 4 * p["replies"] + 3 * p["reposts"]) / max(1, p["views"]) for p in ds]
+        bm_rates = [p["bookmarks"] / max(1, p["views"]) for p in ds]
+        proofs = [f.get("proof_density", 0.0) for f in feats]
+        convs = [
+            compute_conversion_efficiency(f, real_metrics=p)["conversion_efficiency"]
+            for f, p in zip(feats, ds, strict=True)
+        ]
         rho_lv = spearman_rank_corr(preds, lv)
         rho_bm = spearman_rank_corr(preds, lbm)
         rho_eng = spearman_rank_corr(preds, eng)
-        return {
+        split_out: dict[str, Any] = {
             "n": len(ds),
             "rho_log_views": round(rho_lv, 4),
             "p_log_views": round(spearman_p_value(rho_lv, len(ds)), 5),
@@ -1175,7 +1667,16 @@ def fit_calibration_profile(
             "rho_eng_rate": round(rho_eng, 4),
             "top25_views_recall": round(top_quartile_recall(preds, lv), 4),
             "mean_bm_sd": round(statistics.mean(f["bm_sd"] for f in feats), 4),
+            "mean_bookmark_to_impression": round(statistics.mean(bm_rates), 5),
+            "mean_proof_density": round(statistics.mean(proofs), 4),
+            "mean_conversion_efficiency": round(statistics.mean(convs), 4),
+            "rho_proof_vs_bm_rate": round(spearman_rank_corr(proofs, bm_rates), 4),
         }
+        if any(int(p.get("followers", 0) or 0) > 0 for p in ds):
+            follows_1k = [(int(p.get("followers", 0) or 0) / max(1, p["views"])) * 1000.0 for p in ds]
+            split_out["mean_follows_per_1k"] = round(statistics.mean(follows_1k), 4)
+            split_out["rho_conv_vs_follows_per_1k"] = round(spearman_rank_corr(convs, follows_1k), 4)
+        return split_out
 
     baseline_macro = dict(DEFAULT_MACRO_MULTIPLIERS)
     baseline_weights = dict(DEFAULT_ALGO_WEIGHTS)
@@ -1236,6 +1737,7 @@ def fit_calibration_profile(
         "after_train": eval_split(train, best_w, best_m),
         "before_holdout": before_holdout,
         "after_holdout": eval_split(holdout, best_w, best_m),
+        "conversion_diagnostics": summarize_conversion_diagnostics(nonzero, reactions_by_post, best_m),
         "algo_weights": {k: round(v, 4) for k, v in best_w.items()},
         "macro_multipliers": {k: round(v, 4) for k, v in best_m.items()},
         "archetype_weights": norm_arch_w,

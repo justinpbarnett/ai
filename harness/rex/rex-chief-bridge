@@ -529,6 +529,16 @@ class BridgeEngine:
 
         if seed_states:
             now = self.clock()
+            bus = _bus()
+            if not self.dry_run and self.topology and self.bus_db_path.exists():
+                for track in bus.list_tracks(db_path=self.bus_db_path):
+                    tbid = track["block_id"]
+                    if (
+                        track.get("track_state") in {"working", "blocked"}
+                        and tbid not in self.topology
+                        and not self._is_chief(tbid, None)
+                    ):
+                        self._mark_block_closed(tbid)
             get_record = getattr(self.client, "get_program_record", None)
             for bid, meta in self.topology.items():
                 if self._is_chief(bid, meta):
@@ -538,10 +548,14 @@ class BridgeEngine:
                         st, raw_msg = get_record(meta.session_id, bid)
                     else:
                         st, raw_msg = self.client.get_program_state(meta.session_id, bid), ""
-                    if st == "running":
-                        st = "working"
+                    st = self._normalize_live_state(st)
                     self.last_state[bid] = st
-                    if st in {"working", "blocked", "idle", "done"}:
+                    track = bus.get_track_meta(bid, db_path=self.bus_db_path) if self.bus_db_path.exists() else None
+                    if track and track.get("track_state") == "stopped" and st in {"done", "error", "idle", "aborted", "unset"}:
+                        self.last_state[bid] = "idle" if not track.get("paused_reason") else "stopped"
+                    elif st in {"working", "blocked", "idle", "done"} or (
+                        track and track.get("track_state") in {"working", "blocked"} and track.get("track_state") != st
+                    ):
                         self._transition(bid, meta, st)
                     norm = _norm_msg(raw_msg)
                     if norm and st in {"done", "blocked", "error"}:
@@ -654,7 +668,12 @@ class BridgeEngine:
 
         if bname == "program_status_changed":
             rec = bp.get("record") or {}
-            new_state = str(rec.get("state") or "idle")
+            raw_state = str(rec.get("state") or "idle")
+            if raw_state == "clear" or bp.get("reason") == "clear":
+                live = self._query_live_state(sid, bid)
+                new_state = live if live not in {None, "closed"} else "unset"
+            else:
+                new_state = self._normalize_live_state(raw_state)
             app = str(rec.get("effective_app") or rec.get("app") or "")
             msg = str(rec.get("msg") or "")
             record_id = str(bp.get("id") or "")
@@ -680,6 +699,20 @@ class BridgeEngine:
                 from_child_exit=False,
                 record_id=record_id,
             )
+        elif bname in {"program_status_removed", "owner_exited"}:
+            if is_chief:
+                self.known_chief_block_ids.add(bid)
+                if meta is not None:
+                    self.known_chief_window_ids.add(meta.window_id)
+                if bid == self.chief_block_id:
+                    self._refresh_chief_live()
+                return
+            if meta is None:
+                self.log.debug("Ignored %s for missing/untracked block %s", bname, bid)
+                return
+            live_state = self._query_live_state(meta.session_id, bid)
+            if live_state is not None:
+                self._reconcile_live_state(bid, meta, live_state)
         elif bname == "child_exited":
             if is_chief:
                 self.known_chief_block_ids.add(bid)
@@ -716,7 +749,7 @@ class BridgeEngine:
                 self._process_transition(sid, bid, meta, state, app="process", msg=msg, ts="",
                                          kind=reason, from_child_exit=True)
             elif old not in {"stopped", "aborted"}:
-                if old == "working" or (
+                if old in {"working", "blocked"} or track.get("track_state") == "working" or (
                     old != "error" and self._is_auto_close(bid) and bid not in self._completion_logged_blocks
                 ):
                     self._process_transition(
@@ -1096,6 +1129,8 @@ class BridgeEngine:
         origin = ""
         if new_state == "running":
             new_state = "working"
+        elif new_state == "clear":
+            new_state = "unset"
         if msg.startswith("[user_stop]") or new_state == "stopped":
             new_state, origin = "stopped", "user_stop"
         elif msg.startswith("[provider_abort]"):
@@ -1502,19 +1537,127 @@ class BridgeEngine:
         self.refresh_topology(seed_states=True)
         return True
 
+    @staticmethod
+    def _normalize_live_state(state: str) -> str:
+        norm = str(state or "").strip().lower()
+        if norm == "running":
+            return "working"
+        if norm == "clear" or not norm:
+            return "unset"
+        return norm
+
+    def _query_live_state(self, session_id: str, block_id: str) -> str | None:
+        get_state = getattr(self.client, "get_program_state", None)
+        get_record = getattr(self.client, "get_program_record", None)
+        try:
+            if callable(get_state):
+                raw = get_state(session_id, block_id)
+            elif callable(get_record):
+                raw = get_record(session_id, block_id)[0]
+            else:
+                return None
+        except Exception as exc:
+            err = str(exc).lower()
+            if "not found" in err or "not_found" in err:
+                return "closed"
+            self.log.debug("Suppressed live state query for unreachable block %s: %s", block_id, exc)
+            return None
+        return self._normalize_live_state(raw)
+
+    def _reconcile_live_state(self, bid: str, meta: BlockMeta, live_state: str) -> str:
+        state = self._normalize_live_state(live_state)
+        if state == "closed":
+            self._mark_block_closed(bid)
+            return state
+        if state == "working":
+            self.last_state[bid] = "working"
+            return state
+
+        bus = _bus()
+        track = bus.get_track_meta(bid, db_path=self.bus_db_path) or {}
+        if track.get("track_state") == "stopped" and state in {"done", "error", "idle", "aborted", "unset"}:
+            self.last_state[bid] = "idle" if not track.get("paused_reason") else "stopped"
+        else:
+            if track.get("track_state") != state or state in {"blocked", "idle", "done"}:
+                self._transition(bid, meta, state)
+            self.last_state[bid] = state
+
+        if state in {"done", "idle", "unset"}:
+            self.escalations.pop(bid, None)
+            self._prompt_stable.pop(bid, None)
+            target = (meta.window_label or "").strip()
+            if target and not self.dry_run and bus.peek_next_queued_for_agent(target, db_path=self.bus_db_path) is not None:
+                self.pending_worker_steers[bid] = (meta.session_id, target)
+        return state
+
+    def _capture_tail_for_probe(self, session_id: str, block_id: str, lines: int = 0) -> list[str] | None:
+        capture_checked = getattr(self.client, "capture_tail_checked", None)
+        if callable(capture_checked):
+            try:
+                raw = capture_checked(session_id, block_id, lines)
+            except Exception:
+                return None
+            if raw is None:
+                return None
+            return [ln.rstrip() for ln in raw if ln.strip()]
+        capture_tail = getattr(self.client, "capture_tail", None)
+        if callable(capture_tail):
+            try:
+                raw = capture_tail(session_id, block_id, lines)
+            except Exception:
+                return None
+            return [ln.rstrip() for ln in raw if ln.strip()]
+        return []
+
     def _probe_workers(self, now: float) -> None:
         timeout = self.stale_working_timeout
         if not timeout or now < self._next_probe:
             return
         self._next_probe = now + min(30.0, max(0.25, timeout / 3))
         bus = _bus()
-        for bid, meta in self.topology.items():
-            if (self.last_state.get(bid) != "working" or self._is_chief(bid, meta)
-                    or bid in self.closed_block_ids):
+        working_tracks: dict[str, dict[str, Any]] = {}
+        if self.bus_db_path.exists():
+            working_tracks = {
+                t["block_id"]: t
+                for t in bus.list_tracks(db_path=self.bus_db_path)
+                if t.get("track_state") == "working"
+            }
+
+        orphan_working = [
+            bid for bid in working_tracks
+            if bid not in self.topology and not self._is_chief(bid, None)
+        ]
+        if orphan_working and self.topology:
+            refreshed = False
+            try:
+                self.refresh_topology(seed_states=False)
+                refreshed = True
+            except Exception as exc:
+                self.log.debug("Skipped orphan working-track cleanup; topology refresh failed: %s", exc)
+            if refreshed:
+                for bid in orphan_working:
+                    if bid not in self.topology and not self._is_chief(bid, None):
+                        self._mark_block_closed(bid)
+
+        for bid, meta in list(self.topology.items()):
+            if self._is_chief(bid, meta) or bid in self.closed_block_ids:
                 continue
-            tail = self._capture_cleaned_tail(meta.session_id, bid)
+            if self.last_state.get(bid) != "working" and bid not in working_tracks:
+                continue
+            live_state = self._query_live_state(meta.session_id, bid)
+            if live_state is None:
+                continue
+            if live_state != "working":
+                self._reconcile_live_state(bid, meta, live_state)
+                continue
+            self.last_state[bid] = "working"
+            tail = self._capture_tail_for_probe(meta.session_id, bid)
+            if tail is None:
+                continue
             digest = hashlib.sha256("\n".join(tail[-20:]).encode()).hexdigest() if tail else ""
-            stalled = bus.check_heartbeat(bid, digest, now + self._wall_offset, timeout, db_path=self.bus_db_path)
+            stalled = bus.check_heartbeat(
+                bid, digest, now + self._wall_offset, timeout, live_state=live_state, db_path=self.bus_db_path
+            )
             if stalled is None:
                 continue
             label = meta.window_label or bid

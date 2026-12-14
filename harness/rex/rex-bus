@@ -1128,7 +1128,8 @@ def _track_dict(row: sqlite3.Row, now: float | None = None) -> dict[str, Any]:
         track[state + "_ms"] += max(0, round((now - track["state_entered_at"]) * 1000))
     track["agent_runtime_ms"] = track["working_ms"]
     track["human_wait_ms"] = track["blocked_ms"]
-    stale = max(0, now - track["last_heartbeat_at"]) if state == "working" else 0
+    hb = track["last_heartbeat_at"] or track["state_entered_at"]
+    stale = max(0, now - hb) if state == "working" and hb > 0 else 0
     track["stale_seconds"] = stale
     timeout = track["stale_working_timeout"]
     track["unresponsive"] = track["unresponsive"] or (timeout > 0 and stale >= timeout)
@@ -1164,7 +1165,7 @@ def transition_track(
         changed = state != old
         epoch = row["turn_epoch"] + int(changed and state == "working")
         stopped = state in {"error", "stopped", "aborted"}
-        elapsed = max(0, round((now - row["state_entered_at"]) * 1000)) if changed else 0
+        elapsed = max(0, round((now - row["state_entered_at"]) * 1000)) if changed and row["state_entered_at"] > 0 else 0
         conn.execute("""
             UPDATE tracks SET window_label=?, track_state=?, turn_epoch=?, state_entered_at=?,
                 working_ms=working_ms+?, blocked_ms=blocked_ms+?, stopped_epoch=?, stop_origin=?,
@@ -1194,14 +1195,29 @@ def close_track(block_id: str, *, db_path: Path | None = None) -> None:
 
 
 def check_heartbeat(block_id: str, tail_hash: str, now: float, timeout: float,
-                    *, db_path: Path | None = None) -> float | None:
+                    *, live_state: str | None = None, db_path: Path | None = None) -> float | None:
     """Return a stall duration once per interval without output or OSC progress."""
     with contextlib.closing(_connect(db_path)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM tracks WHERE block_id=? AND track_state='working'", (block_id,)).fetchone()
         if not row:
             return None
+        if live_state is not None:
+            norm = str(live_state or "").strip().lower()
+            if norm == "running":
+                norm = "working"
+            elif norm == "clear" or not norm:
+                norm = "unset"
+            if norm != "working":
+                elapsed = max(0, round((now - row["state_entered_at"]) * 1000)) if row["state_entered_at"] > 0 else 0
+                conn.execute("""
+                    UPDATE tracks SET track_state=?, state_entered_at=?, working_ms=working_ms+?,
+                        unresponsive=0, updated_at=? WHERE block_id=?
+                """, (norm, now, elapsed, _utc_now(now_ts=now), block_id))
+                return None
         heartbeat = row["last_heartbeat_at"]
+        if heartbeat <= 0:
+            heartbeat = row["state_entered_at"] or now
         if tail_hash and tail_hash != row["tail_hash"]:
             heartbeat = now
         stalled = timeout > 0 and now - heartbeat >= timeout

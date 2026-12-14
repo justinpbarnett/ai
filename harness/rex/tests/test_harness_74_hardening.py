@@ -375,6 +375,120 @@ def test_watchdog_progress_sleep_and_status(engine, monkeypatch):
     assert {"stale_seconds", "unresponsive", "agent_runtime_ms", "human_wait_ms"} <= lost.keys()
 
 
+@pytest.mark.parametrize("live_state", ["idle", "done", "exited", "unset"])
+def test_watchdog_reconciles_stale_working_without_error_alert(engine, live_state):
+    engine.client.tails[BID] = ["> "]
+    engine.tick()
+    assert engine.eng.last_state[BID] == "working"
+    assert bus.get_track_meta(BID)["track_state"] == "working"
+
+    # Simulate missed OSC/stream transition: live state moved on while caches stayed "working".
+    engine.client.states[BID] = live_state
+    engine.tick(12)
+    engine.tick(2)
+
+    track = bus.get_track_meta(BID)
+    assert engine.eng.last_state[BID] == live_state
+    assert track["track_state"] == live_state
+    assert not track["unresponsive"]
+    assert [m for m in bus.list_inbox(for_agent="chief") if m["state"] == "error"] == []
+    assert engine.client.deliveries == []
+    assert engine.eng.pending_alerts == []
+
+
+def test_watchdog_reconciles_bus_only_desync_missing_block_and_removed_event(engine, monkeypatch):
+    engine.client.tails[BID] = ["> "]
+    engine.tick()
+
+    # 1. Even if last_state was cleared/idle while bus.db track_state stayed "working", probe reconciles DB.
+    engine.eng.last_state[BID] = "idle"
+    engine.client.states[BID] = "idle"
+    engine.tick(12)
+    assert bus.get_track_meta(BID)["track_state"] == "idle"
+    assert not bus.get_track_meta(BID)["unresponsive"]
+    assert [m for m in bus.list_inbox(for_agent="chief") if m["state"] == "error"] == []
+
+    # 2. program_status_removed / owner_exited events immediately reconcile working -> idle.
+    engine.status("working")
+    assert bus.get_track_meta(BID)["track_state"] == "working"
+    engine.client.states[BID] = "idle"
+    removed_ev = json.loads(_status_ev(SID, BID, "idle"))
+    removed_ev["payload"]["event"]["payload"]["name"] = "program_status_removed"
+    engine.eng.handle_ndjson_line(json.dumps(removed_ev))
+    assert engine.eng.last_state[BID] == "idle"
+    assert bus.get_track_meta(BID)["track_state"] == "idle"
+
+    # 3. Direct bus.check_heartbeat defense-in-depth rejects stale alert when live_state != working.
+    engine.status("working")
+    assert bus.check_heartbeat(BID, "abc", engine.now[0] + 1000, 6, live_state="done") is None
+    assert bus.get_track_meta(BID)["track_state"] == "done"
+    assert not bus.get_track_meta(BID)["unresponsive"]
+
+    # 4. Missing/closed block during probe marks closed and emits 0 error alerts.
+    engine.status("working")
+    monkeypatch.setattr(
+        engine.client,
+        "get_program_state",
+        lambda _s, _b: (_ for _ in ()).throw(RuntimeError(f'block target "{BID}" not found')),
+    )
+    engine.tick(12)
+    assert BID not in engine.eng.last_state
+    assert bus.get_track_meta(BID)["track_state"] == "closed"
+    assert not bus.get_track_meta(BID)["unresponsive"]
+    assert [m for m in bus.list_inbox(for_agent="chief") if m["state"] == "error"] == []
+
+
+def test_watchdog_still_alerts_genuine_hung_working_worker(engine):
+    engine.client.tails[BID] = ["stuck build step"]
+    engine.tick()
+    engine.tick(10)
+    engine.tick(2)
+
+    track = bus.get_track_meta(BID)
+    errors = [m for m in bus.list_inbox(for_agent="chief") if m["state"] == "error"]
+    assert engine.eng.last_state[BID] == "working"
+    assert track["track_state"] == "working"
+    assert track["unresponsive"]
+    assert len(errors) == 1
+    assert errors[0]["summary"].startswith("unresponsive: no heartbeat or output for ")
+
+
+def test_watchdog_class_invariants():
+    """AST guard blocking unverified cached-state watchdog alerts across BridgeEngine and rex-bus."""
+    bridge_tree = ast.parse((REX_DIR / "rex-chief-bridge").read_text(), filename="rex-chief-bridge")
+    bridge_cls = next(n for n in bridge_tree.body if isinstance(n, ast.ClassDef) and n.name == "BridgeEngine")
+    methods = {n.name: n for n in bridge_cls.body if isinstance(n, ast.FunctionDef)}
+
+    def calls_in(fn):
+        return [
+            (n.func.attr if isinstance(n.func, ast.Attribute) else (n.func.id if isinstance(n.func, ast.Name) else ""), n.lineno)
+            for n in ast.walk(fn)
+            if isinstance(n, ast.Call)
+        ]
+
+    probe_calls = calls_in(methods["_probe_workers"])
+    live_lines = [ln for name, ln in probe_calls if name in {"_query_live_state", "get_program_state"}]
+    hb_lines = [ln for name, ln in probe_calls if name == "check_heartbeat"]
+    send_lines = [ln for name, ln in probe_calls if name == "send_message"]
+    reconcile_lines = [ln for name, ln in probe_calls if name == "_reconcile_live_state"]
+    assert live_lines and hb_lines and send_lines and reconcile_lines
+    assert min(live_lines) < min(hb_lines) < min(send_lines)
+
+    query_fn = methods["_query_live_state"]
+    assert "get_program_state" in ast.unparse(query_fn)
+    assert any(name in {"get_state", "get_program_state"} for name, _ in calls_in(query_fn))
+    for node in ast.walk(query_fn):
+        if isinstance(node, ast.With):
+            assert not any("suppress" in ast.unparse(item.context_expr) for item in node.items)
+
+    ndjson_src = ast.unparse(methods["handle_ndjson_line"])
+    assert "program_status_removed" in ndjson_src and "owner_exited" in ndjson_src
+
+    bus_tree = ast.parse((REX_DIR / "rex-bus").read_text(), filename="rex-bus")
+    hb_fn = next(n for n in bus_tree.body if isinstance(n, ast.FunctionDef) and n.name == "check_heartbeat")
+    assert "live_state" in [arg.arg for arg in hb_fn.args.kwonlyargs]
+
+
 def test_peek_and_alert_boundaries(monkeypatch):
     lines = ["prior output", "[REX_RUN_START abc]"] + [str(i) for i in range(25)]
     mock_target(monkeypatch, "\n".join(lines))

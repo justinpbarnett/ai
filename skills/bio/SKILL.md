@@ -15,24 +15,24 @@ just -f /Users/justin.barnett/dev/workshop/justfile health-intervals-sync --days
 just -f /Users/justin.barnett/dev/workshop/justfile health-coach --json
 ```
 
-Read `references.equipment_path` (`home-gym-equipment.md`) and `references.plan_path` (`2027-strongman-vo2-plan.md`) when deeper detail is needed. Treat `phase`, `hr_zones`, `equipment`, and `shoulder_guardrails` in `health-coach --json` as hard constraints (never invent unowned gear or sub-floor sandbags).
+Read `references.equipment_path` (`home-gym-equipment.md`) and `references.plan_path` (`2027-strongman-vo2-plan.md`) when needed. Use `weight_trend`, `recent_7d`, `7d_nutrition_avg`, `benchmarks` (`recorded`, `pending`, `next_recommended_slot`), and `recent_strength_logs` (`patterns_trained_last_72h`). Treat `phase`, `hr_zones`, `equipment`, and `shoulder_guardrails` as hard limits (never unowned gear or sub-floor sandbags).
 
 ## 2. Optimize Today's Prescription
 
-Combine `gate`, `triggered_rules`, and `guidance` with reported DOMS and time budget:
+Combine `gate`, `triggered_rules`, `guidance`, `recent_7d`, and `patterns_trained_last_72h` with DOMS and time budget:
 
-- **Lower DOMS `>= 4/10` + GREEN/AMBER:** Pivot to low-CNS upper/back/Chest Expander/HALO/core or Zone 1-2 recovery instead of grinding sore legs or wasting a day.
-- **HRV spike `>= 80 ms` + fresh:** Push peak sandbag or `4x4` VO2max stimulus within `shoulder_guardrails`.
-- **RED:** Enforce recovery-only output and pause any caloric deficit per `guidance`.
-- **Time-crunch or swap:** Compress into exact minutes (e.g. Acedeck EMOM) while preserving weekly progression and guardrails.
+- **Pending benchmark:** If `benchmarks.pending` is non-empty and `benchmarks.next_recommended_slot` fits readiness, prescribe 1 fresh non-interfering test first and scale loads from `benchmarks.recorded` + `bw_ratio`.
+- **DOMS `>= 4/10` or 72h overlap:** Pivot to fresh patterns (upper/Chest Expander/HALO/core or Z1-2) instead of stacking sore muscles.
+- **HRV `>= 80 ms` / RED / swap:** Push peak sandbag or `4x4` VO2max when GREEN + fresh; enforce recovery + pause deficit when RED; compress via Acedeck EMOM on time-crunch.
+- **Weight & fuel loop:** Adjust kcal/carbs from `weight_trend.nutrition_adjustment_signal` and `7d_nutrition_avg.consecutive_amber_or_red_days`.
 
 Output 4 tight blocks:
-1. **Readiness & Biomarkers:** Gate, HRV/RHR/Sleep/Weight, and yesterday's Protein/Sodium delta.
-2. **Today's Exact Workout:** Warmup, concrete owned-gear exercises, weights/sets/reps/rests, Acedeck timer or HR zone target, and 1 fallback swap.
+1. **Readiness & 7d Trend:** Gate, HRV/RHR/Sleep, `weight_trend` (`weekly_delta_lbs` + signal), `7d_nutrition_avg`, and `patterns_trained_last_72h`.
+2. **Today's Exact Workout:** Warmup, optional 1 pending benchmark, owned-gear sets scaled via `bw_ratio`, HR/timer target, and 1 fallback swap.
 3. **Today's Fuel & Hydration:** `kcal`, `P/C/F`, `Na`, `water`, and pre/post timing.
-4. **1-Line Check-In Prompt:** Ask 1 question on soreness, completion, or morning weight.
+4. **1-Line Check-In:** Nudge morning weigh-in if `weight_trend.checked_in_today` is `false`; else ask soreness or session/benchmark log.
 
 ## 3. Quick-Log & Guardrails
 
-- Log single numeric metrics (`weight`, `soreness`, `mood`, `energy`, `water`) via `just -f /Users/justin.barnett/dev/workshop/justfile health-log <metric> <value> [note]`. For multi-macro meals, upsert `apple_health_nutrition` (or `manual_entries`) in `/Users/justin.barnett/dev/workshop/data/health/health.db`. Echo the persisted SQLite row.
+- Quick-log (`just -f /Users/justin.barnett/dev/workshop/justfile`): `health-log <m> <v>`, `health-benchmark <mv> <type> <val> [load] [notes]`, `health-workout <pat> <ex> <load> <sets> <reps> [rir] [notes]`, or upsert `apple_health_nutrition`. Echo saved row.
 - Never print secrets from `~/.config/intervals/env`. Use ASCII hyphens only (`-`, `--`), never Unicode em or en dashes.

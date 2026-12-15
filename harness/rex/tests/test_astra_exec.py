@@ -96,7 +96,7 @@ def test_headless_scrubs_keys_and_captures_summary(tmp_path, flags, effort):
     args = child["argv"]
     assert args == [
         "exec", "-m", "gpt-6.3-astra", "-c", f'model_reasoning_effort="{effort}"',
-        "-C", str(tmp_path), "-s", "workspace-write", "--output-last-message", args[-2], "Fix bug",
+        "-C", str(tmp_path), "-s", "workspace-write", "--json", "--output-last-message", args[-2], "Fix bug",
     ]
     assert data["command"] == ["codex", *args]
     last = Path(args[-2])
@@ -182,6 +182,148 @@ def test_quota_notice_despite_zero_exit(notice):
 def test_successful_limit_related_edits_do_not_pause(summary):
     result = invoke("--prompt", "Fix", LAST=summary)
     assert result["status"] == "ok" and result["summary"] == summary
+
+
+def jsonl(*events):
+    return "\n".join(json.dumps(event, ensure_ascii=False) for event in events)
+
+
+def item_event(kind, event="item.completed", **fields):
+    return {"type": event, "item": {"type": kind, **fields}}
+
+
+class TestQuotaDetection:
+    notice = "Rate limit. Please try again in 5 minutes."
+    test_id = f"test_quota_pauses_once[{notice}]"
+
+    def test_quota_detection_structural_guard(self):
+        tree = ast.parse(CLI.read_text())
+        functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+        assert any(
+            isinstance(node, ast.Constant) and node.value == "--json"
+            for node in ast.walk(functions["_codex_command"])
+        )
+        execute = functions["_execute"]
+        calls = [node for node in ast.walk(execute) if isinstance(node, ast.Call)]
+        (quota,) = (call for call in calls if ast.unparse(call.func) == "_quota_paused")
+        assert len(quota.args) == 1
+        assert {"stdout", "stderr", "last"} <= {kw.arg for kw in quota.keywords}
+        for node in ast.walk(execute):
+            if isinstance(node, (ast.Call, ast.BinOp, ast.JoinedStr)) and node is not quota:
+                assert not {"stdout", "stderr"} <= {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+        excluded = next(
+            node.value for node in tree.body if isinstance(node, ast.Assign)
+            and ast.unparse(node.targets[0]) == "CODEX_EXCLUDED_ITEM_TYPES"
+        )
+        assert {
+            "command_execution", "mcp_tool_call", "dynamic_tool_call", "collab_tool_call",
+            "file_change", "web_search", "image_view", "image_generation", "reasoning",
+            "user_message", "function_call_output", "hook_prompt", "context_compaction",
+        } <= set(ast.literal_eval(excluded))
+
+    def test_success_ignores_tool_output_and_commentary(self):
+        fields = {
+            "aggregated_output": f"tests/test_astra_exec.py::{self.test_id} PASSED",
+            "stdout": "429 Too Many Requests",
+            "stderr": "Status: 429",
+            "output": '{"status":429,"code":"rate_limit"}',
+            "command": "You've hit your usage limit.",
+        }
+        stream = jsonl(
+            {"type": "thread.started"},
+            {"type": "turn.started"},
+            *(item_event("command_execution", event, id="cmd", **fields)
+              for event in ("item.started", "item.updated", "item.completed")),
+            item_event("command_execution", aggregated_output="output\u2028Status: 429\u2029more"),
+            *(item_event(kind, text=self.notice, **fields)
+              for kind in ("mcp_tool_call", "reasoning", "file_change", "future_tool")),
+            item_event("agent_message", phase="commentary", text=self.notice),
+            {"type": "turn.completed"},
+        )
+        result = invoke("--prompt", "Fix", OUT=stream)
+        assert result["exit_code"] == 0 and result["status"] == "ok"
+        assert result["quota_paused"] is False and result["summary"] == "fixed"
+
+    def test_failure_ignores_command_and_test_reference(self):
+        stream = jsonl(
+            item_event("command_execution", exit_code=1, aggregated_output=f"429 Too Many Requests\n{self.notice}"),
+            item_event("agent_message", text=f"Failed {self.test_id}"),
+        )
+        result = invoke("--prompt", "Fix", OUT=stream, EXIT="1", LAST="")
+        assert result["exit_code"] == 1 and result["status"] == "error"
+        assert result["quota_paused"] is False and result["summary"] == f"Failed {self.test_id}"
+
+    @pytest.mark.parametrize("source", ["agent", "LAST", "OUT", "ERR"])
+    def test_success_ignores_references(self, source):
+        text = (
+            f"Checked {self.test_id}\n"
+            "Reviewed `Status: 429` and the rate limit try again prompt.\n"
+            "Added retry in rate limit handling.\n"
+            "```text\n429 Too Many Requests\n```\n"
+            "tests/test_api.py::test_failure Status: 429 PASSED [ 50%]"
+        )
+        env = {"LAST": ""}
+        if source == "agent":
+            env["OUT"] = jsonl(item_event("agent_message", phase="final_answer", text=text))
+        else:
+            env[source] = text
+        result = invoke("--prompt", "Fix", **env)
+        assert result["exit_code"] == 0 and result["status"] == "ok"
+        assert result["quota_paused"] is False
+
+    @pytest.mark.parametrize("code", ["0", "1"])
+    @pytest.mark.parametrize(("event", "err", "summary"), [
+        pytest.param({"type": "error", "message": notice}, "", notice, id="error"),
+        pytest.param({"type": "turn.failed", "error": {"message": notice}}, "", notice, id="turn.failed"),
+        pytest.param(
+            {"type": "turn.failed", "error": {"type": "rate_limit_error", "message": "Request rejected"}},
+            "", "Request rejected", id="nested_type",
+        ),
+        pytest.param(item_event("error", message=notice), "", notice, id="item"),
+        pytest.param(item_event("agent_message", phase="final_answer", text=notice), "", notice, id="agent"),
+        pytest.param({"type": "turn.completed"}, notice, notice, id="stderr"),
+        pytest.param(
+            item_event("agent_message", text="Stopped"),
+            jsonl({"type": "error", "message": "Unexpected 429 response"}), "Stopped", id="stderr_event",
+        ),
+    ])
+    def test_real_quota_notice_with_tool_output(self, code, event, err, summary):
+        stream = jsonl(item_event("command_execution", aggregated_output="pytest passed"), event)
+        result = invoke("--prompt", "Fix", OUT=stream, ERR=err, LAST="", EXIT=code)
+        assert result["exit_code"] == 75 and result["status"] == "QUOTA_PAUSED"
+        assert result["quota_paused"] is True
+        assert result["summary"] == summary
+
+    @pytest.mark.parametrize(("code", "summary"), [("0", "Done"), ("1", "Request failed")])
+    def test_summary_prefers_error_only_on_failure(self, code, summary):
+        stream = jsonl(
+            item_event("agent_message", text="Done"),
+            {"type": "error", "status": 429, "message": "Request failed"},
+        )
+        result = invoke("--prompt", "Fix", OUT=stream, LAST="", EXIT=code)
+        assert result["exit_code"] == 75 and result["summary"] == summary
+
+    @pytest.mark.parametrize("code", ["0", "1"])
+    def test_message_updates_replace_partial_text(self, code):
+        stream = jsonl(
+            item_event("agent_message", "item.started", id="a", text=self.notice),
+            item_event("agent_message", "item.updated", id="a", text="Status: 429"),
+            item_event("agent_message", id="a", phase="final_answer", content=[{"type": "text", "text": "Done"}]),
+            item_event("agent_message", text="Later"),
+        )
+        result = invoke("--prompt", "Fix", OUT=stream, LAST="", EXIT=code)
+        assert result["summary"] == "Done" and result["exit_code"] == int(code)
+        assert result["quota_paused"] is False
+
+    @pytest.mark.parametrize(("code", "expected"), [("0", 0), ("1", 75)])
+    def test_only_success_ignores_earlier_messages(self, code, expected):
+        stream = jsonl(
+            item_event("agent_message", text="Unexpected 429"),
+            item_event("agent_message", phase="final_answer", text=self.notice),
+            item_event("agent_message", phase="final_answer", text="Done"),
+        )
+        result = invoke("--prompt", "Fix", OUT=stream, LAST="", EXIT=code)
+        assert result["exit_code"] == expected and result["summary"] == "Done"
 
 
 @pytest.mark.parametrize("mode", ["headless", "rex"])

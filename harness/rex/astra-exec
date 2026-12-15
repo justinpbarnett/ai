@@ -32,17 +32,31 @@ def _load_spawn():
 
 spawn = _load_spawn()
 HANDOFF_MAX_BYTES = spawn.HANDOFF_MAX_BYTES
+CODEX_EVENT_TYPES = {
+    "thread.started", "turn.started", "turn.completed", "turn.failed", "error",
+    "item.started", "item.updated", "item.completed",
+}
+CODEX_EXCLUDED_ITEM_TYPES = {
+    "command_execution", "mcp_tool_call", "dynamic_tool_call", "collab_tool_call",
+    "file_change", "web_search", "image_view", "image_generation", "reasoning",
+    "user_message", "function_call_output", "hook_prompt", "context_compaction",
+}
 LIMIT = re.compile(r"\b429\b|usage[ _]limit|rate[ _]limit|quota exceeded|too many requests", re.I)
 LIMIT_ERROR = re.compile(
     r'^\s*(?:error\b|failed\b|429\b|too many requests\b)'
+    r'|^\s*(?:rate|usage)[ _]limit\b(?:\s*[:.!]|$)'
     r'|\berror"?\s*:|\bquota exceeded\b'
     r'|\b(?:status(?:[ _]code)?|http(?:/[\d.]+)?)["\s:=]+429\b'
     r'|["\'](?:code|type)["\']\s*:\s*["\'](?:usage|rate)_limit'
     r'|\b(?:usage|rate)[ _]limit(?:ed|[ _](?:reached|exceeded|hit))\b'
     r'|\b(?:hit|reached|exceeded) (?:your |the |a )?(?:usage|rate) limit\b'
-    r'|\b(?:try again|retry (?:after|in))\b',
+    r'|\b(?:try again (?:in \d+|at \d+|later)|retry (?:after|in) \d+)\b',
     re.I,
 )
+PYTEST_RESULT = re.compile(
+    r"^\s*(?:\S+::\S+.*\s)?(?:PASSED|FAILED|SKIPPED|XFAIL|XPASS|ERROR)(?:\s+\[\s*\d+%\])?\s*$"
+)
+FENCED_CODE = re.compile(r"^[ \t]*(```|~~~).*?(?:^[ \t]*\1[ \t]*$|\Z)", re.M | re.S)
 
 
 def _scrub_env(source: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -128,21 +142,128 @@ def _codex_command(result, last_message, brief):
     add_dirs = spawn._codex_add_dir_opts([], target_dir=result.target_dir, allow_git_probe=True)
     return [
         "codex", "exec", "-m", result.model, "-c", f'model_reasoning_effort="{result.effort}"',
-        "-C", result.target_dir, *sandbox, *add_dirs, "--output-last-message", str(last_message),
+        "-C", result.target_dir, *sandbox, *add_dirs, "--json", "--output-last-message", str(last_message),
         *(["--"] if brief.startswith("-") else []), brief,
     ]
 
 
-def _quota_paused(code, output):
-    if code == QUOTA_PAUSED_EXIT_CODE:
-        return True
-    if code:
-        return bool(LIMIT.search(output))
-    # Successful summaries can discuss rate limit handling without reporting a limit.
-    for line in output.splitlines():
+@dataclass
+class ParsedStream:
+    is_jsonl: bool = False
+    codex_errors: list[str] = field(default_factory=list)
+    status_notices: list[str] = field(default_factory=list)
+    plain_lines: list[str] = field(default_factory=list)
+    agent_messages: dict[object, tuple[str | None, str]] = field(default_factory=dict)
+
+    def record_item(self, item):
+        kind = item.get("type")
+        if not isinstance(kind, str) or kind in CODEX_EXCLUDED_ITEM_TYPES:
+            return
+        if kind == "error":
+            self.codex_errors.extend(_error_parts(item))
+        elif kind == "agent_message":
+            key = item.get("id")
+            if not isinstance(key, (str, int)):
+                key = object()  # Anonymous messages each keep their own insertion position.
+            self.agent_messages[key] = (item.get("phase"), _agent_text(item))
+
+    def final_message(self):
+        for phase, text in reversed(self.agent_messages.values()):
+            if phase == "final_answer":
+                return phase, text
+        return next(reversed(self.agent_messages.values()), (None, ""))
+
+
+def _error_parts(error):
+    # Keep status codes searchable while preferring the human message for the summary.
+    if isinstance(error, dict):
+        if error.get("type") not in ("error", "turn.failed"):
+            yield from _error_parts(error.get("type"))
+        for key in ("status", "status_code", "code", "detail", "error", "message"):
+            yield from _error_parts(error.get(key))
+    elif isinstance(error, (str, int)) and str(error).strip():
+        yield str(error).strip()
+
+
+def _agent_text(item):
+    text = item.get("text")
+    if isinstance(text, str) and text:
+        return text
+    content = item.get("content")
+    if not isinstance(content, list):
+        return ""
+    return "\n".join(
+        block["text"] for block in content
+        if isinstance(block, dict) and isinstance(block.get("text"), str)
+    )
+
+
+def _parse_stream(text):
+    parsed = ParsedStream()
+    # Unicode line separators can occur inside JSON strings, including tool output.
+    for line in FENCED_CODE.sub("", text).split("\n"):
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line) if line.lstrip().startswith("{") else None
+        except json.JSONDecodeError:
+            obj = None
+        if not isinstance(obj, dict):
+            parsed.plain_lines.append(line)
+            continue
+
+        event = obj.get("type") if isinstance(obj.get("type"), str) else ""
+        item = obj.get("item")
+        if event in CODEX_EVENT_TYPES or isinstance(item, dict):
+            parsed.is_jsonl = True
+            if event in ("error", "turn.failed"):
+                parsed.codex_errors.extend(_error_parts(obj))
+            elif event in ("item.started", "item.updated", "item.completed") and isinstance(item, dict):
+                parsed.record_item(item)
+        elif (
+            obj.get("status") == 429 or obj.get("status_code") == 429
+            or "code" in obj or "error" in obj or event.endswith(("_error", "_limit", "_exceeded"))
+        ):
+            parsed.status_notices.append(line)
+        else:
+            parsed.plain_lines.append(line)
+    return parsed
+
+
+def _strip_non_error_refs(text):
+    text = FENCED_CODE.sub("", text)
+    text = re.sub(r"`+[^`\n]*`+", "", text)
+    return re.sub(r"\b[A-Za-z_]\w*\[[^\]\n]*\]", "", text)
+
+
+def _has_quota_notice_line(text):
+    for line in _strip_non_error_refs(text).splitlines():
+        if PYTEST_RESULT.fullmatch(line):
+            continue
         if LIMIT.search(line) and (LIMIT.fullmatch(line.strip()) or LIMIT_ERROR.search(line)):
             return True
     return False
+
+
+def _quota_paused(code, *, stdout="", stderr="", last=""):
+    if code == QUOTA_PAUSED_EXIT_CODE:
+        return True
+    parsed_out = _parse_stream(stdout) if isinstance(stdout, str) else stdout
+    parsed_err = _parse_stream(stderr) if isinstance(stderr, str) else stderr
+    for stream in (parsed_out, parsed_err):
+        if any(LIMIT.search(error) for error in stream.codex_errors):
+            return True
+        if any(LIMIT.search(notice) and (code or LIMIT_ERROR.search(notice)) for notice in stream.status_notices):
+            return True
+
+    texts = ["\n".join(parsed_err.plain_lines), "\n".join(parsed_out.plain_lines), last]
+    if code:
+        texts.extend(text for stream in (parsed_out, parsed_err) for _, text in stream.agent_messages.values())
+        return any(LIMIT.search(_strip_non_error_refs(text)) for text in texts)
+    phase, final = parsed_out.final_message()
+    if phase != "commentary":
+        texts.append(final)
+    return any(_has_quota_notice_line(text) for text in texts)
 
 
 def _execute(args, result, tmp):
@@ -180,8 +301,19 @@ def _execute(args, result, tmp):
         stdout = (exc.stdout or b"").decode(errors="replace")
         stderr = (exc.stderr or b"").decode(errors="replace") + f"\nCodex timed out after {args.timeout}s"
     last = last_message.read_text(encoding="utf-8").strip() if last_message.is_file() else ""
-    result.summary = last or stdout.strip() or stderr.strip()[-4096:]
-    if _quota_paused(code, "\n".join((stderr, stdout, last))):
+    parsed_out = _parse_stream(stdout)
+    if last:
+        result.summary = last
+    elif parsed_out.is_jsonl:
+        if parsed_out.codex_errors and (code or not parsed_out.agent_messages):
+            result.summary = parsed_out.codex_errors[-1]
+        elif parsed_out.agent_messages:
+            result.summary = parsed_out.final_message()[1]
+        else:
+            result.summary = stderr.strip()[-4096:] or stdout.strip()
+    else:
+        result.summary = stdout.strip() or stderr.strip()[-4096:]
+    if _quota_paused(code, stdout=parsed_out, stderr=stderr, last=last):
         result.status = "QUOTA_PAUSED"
         result.exit_code = QUOTA_PAUSED_EXIT_CODE
         result.quota_paused = True

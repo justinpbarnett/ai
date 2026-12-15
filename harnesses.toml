@@ -71,6 +71,7 @@ target = "~/.gemini/config"
 "AGENTS.md" = "harness/claude/CLAUDE.md"
 "agents/chief" = "harness/agents/chief"
 "agents/chief-native" = "harness/agents/chief-native"
+"agents/neon-lead" = "harness/agents/neon-lead"
 "agents/worker" = "harness/agents/worker"
 "agents/research" = "harness/agents/research"
 

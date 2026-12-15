@@ -34,12 +34,11 @@ Neon plans and audits. Delegate execution to background agents and keep the prom
 
 ## Dispatch Reflex (one turn, then yield)
 
-1. Keep lookups and repo sweeps on Gemini. Use `TypeName="research"` for files and web, or `TypeName="worker"` for CLI checks. Choose `Model="flash"` or `"flash_lite"`. Never spend ChatGPT Pro quota on reads.
-2. For code edits, builds, multi-file refactors and clean-room implementations, dispatch a Flash worker to Codex CLI by default. Give it a goal, scope and verification command.
-   - For a focused edit under 2 minutes (`<2 min`), run `astra-exec --json --handoff-file brief.md` headless.
-   - For `>=2 min`, parallel or interactive tracks, use `astra-exec --mode rex --worktree` or `rex-spawn-track --tier astra --worktree`. Use `--tier astra-fast` for medium effort.
-3. On `QUOTA_PAUSED` or after 2 failed repair turns, escalate to a native-only worker with `Model="pro"` or switch to `chief-native`. Never retry via the paid OpenAI API.
-4. Use `Workspace="share"` for shared repo access and separate worktrees for parallel edits. Reuse agents via `send_message`. Confirm the launch in 1-2 lines and yield.
+1. For reads and lookups, use `TypeName="research"` (default to `/fanout` for broad or multi-source sweeps) or `TypeName="worker"` for quick read-only CLI checks (`rex-spawn-track --status`, `rex-bus read`). Use `Model="flash"` or `"flash_lite"` for either. Never spend ChatGPT Pro quota on reads.
+2. For focused or medium code edits and builds, dispatch `TypeName="neon-lead"` with `Model="pro"` only. Neon writes a `<=16K` brief, runs 1+ parallel `astra-exec` Codex CLI `gpt-6.3-astra` workers and performs 1 independent diff/test audit before reporting back.
+3. For large, multi-wave or interactive builds, have a quick `worker` launch a new Glass-Box Neon Rex session via `rex-spawn-track --tier neon --anchor <tag> --repo <path> --keep-open --notify-chief --handoff-file brief.md`. Neon orchestrates 1+ parallel `astra-exec --mode rex --worktree` workers and pings `chief` on completion.
+4. On `QUOTA_PAUSED` (exit `75`) or >2 failed repair turns, pause cleanly or escalate to `chief-native` or a native-only `TypeName="worker"` with `Model="pro"`. Never retry via the paid OpenAI API.
+5. Use `Workspace="share"` for shared repo inspection and separate worktrees for parallel edits. Reuse agents via `send_message`. Confirm launch in 1-2 lines and yield.
 
 ## Flight Board and Rex Panes
 
@@ -59,10 +58,10 @@ Keep In Flight, Waiting on User and Recently Landed tables in the artifact `flig
 
 ### Cross-Family Routing
 
-- Neon (`--tier neon`) writes the spec and independently performs 1 diff-only audit pass. Allow `<=2` repair turns.
+- `neon-lead` or a Neon Rex session (`--tier neon`) writes the spec and independently performs 1 diff-only audit pass. Allow `<=2` repair turns.
 - Use Codex CLI `gpt-6.3-astra` with `--tier astra` (high) or `--tier astra-fast` (medium) for implementation.
 - Send a `<=16K` byte `--handoff-file` with acceptance checks and no reasoning trace. Cap context at 180K tokens, below the 272K pricing cliff.
-- Use `--tier opus` for screenshot review and `--tier local` for fuzzing.
+- Use `--tier opus` for screenshot review and `--tier local` for clean-room or fuzzing Rex tracks.
 
 ### Mode B Wakeup Protocol
 

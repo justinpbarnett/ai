@@ -26,7 +26,8 @@ def link_health(path, expected):
 
 
 def symlinks():
-    links = {CONFIG / "agents" / name: AGENTS / name for name in (*PROFILES.values(), "worker", "research")}
+    names = (*PROFILES.values(), "neon-lead", "worker", "research")
+    links = {CONFIG / "agents" / name: AGENTS / name for name in names}
     local_bin = Path.home() / ".local/bin"
     links[local_bin / "astra-exec"] = AGENTS.parent / "rex/astra-exec"
     for name in ("astra-mode", "agya"):

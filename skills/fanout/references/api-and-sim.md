@@ -17,7 +17,7 @@ from fanout_engine import (
 
 async def main() -> None:
     load_dotenv_candidates()
-    models = parse_model_panel("deepseek/deepseek-v4.1-flash-1017,qwen/qwen3.7-flash")
+    models = parse_model_panel("deepseek/deepseek-v4.1-flash-1214,qwen/qwen3.7-flash")
     engine = SwarmEngine(budget_usd=0.10, concurrency=32, trace_db="tmp/custom.db")
     try:
         res = await run_map(

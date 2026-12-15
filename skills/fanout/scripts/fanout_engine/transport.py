@@ -173,7 +173,7 @@ def resolve_openrouter_provider(
         if spec.family in _FP8_VERIFIED_FAMILIES:
             return {
                 "quantizations": ["fp8"],
-                "max_price": {"prompt": 0.14, "completion": 0.40},
+                "max_price": {"prompt": 0.15, "completion": 0.60},
                 "allow_fallbacks": True,
             }
         if spec.family in _OPEN_WEIGHT_FAMILIES:

@@ -107,15 +107,45 @@ def test_deepseek_default_and_openrouter_fallback() -> None:
     assert explicit_fb.fallback_note
 
 
+def test_openrouter_deepseek_flash_1214_routing_and_pricing(tmp_path: Path) -> None:
+    from fanout_engine.models import estimate_call_cost, get_pricing, resolve_default_model
+    from fanout_engine.transport import resolve_openrouter_provider
+
+    env = {"OPENROUTER_API_KEY": "or-test"}
+    slug = "deepseek/deepseek-v4.1-flash-1214"
+    default = resolve_default_model(env)
+    assert (default.provider, default.model) == ("openrouter", slug)
+    for name in ("diverse-3", "diverse-4", "cheap-fast"):
+        panel, _ = resolve_panel_preset(name, env=env, presets_path=tmp_path / "panels.json")
+        assert any(m.provider == "openrouter" and m.model == slug for m in panel)
+
+    used = parse_model_panel("anthropic/claude-haiku-5.5,google/gemini-2.5-flash-lite", env=env)
+    assert pick_cross_family_model(used, env=env).model == slug
+
+    spec = ModelSpec("openrouter", slug)
+    assert resolve_openrouter_provider(spec, preset="speed_fp8") == {
+        "quantizations": ["fp8"],
+        "max_price": {"prompt": 0.15, "completion": 0.60},
+        "allow_fallbacks": True,
+    }
+    assert get_pricing(spec) == (0.15, 0.60, 0.003)
+    assert get_pricing(ModelSpec("openrouter", f"{slug}:batch")) == (0.05, 0.20, 0.002)
+
+    historical = ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017")
+    assert get_pricing(historical) == (0.02, 0.20, 0.001)
+    cost = estimate_call_cost(historical, prompt_tokens=10_000, completion_tokens=500, cached_tokens=2_000)
+    assert cost == pytest.approx(0.000262)
+
+
 def test_allocate_weighted_models_grouped_not_round_robin() -> None:
     panel = [
-        ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017", weight=50),
+        ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1214", weight=50),
         ModelSpec("openrouter", "qwen/qwen3.7-flash", weight=25),
         ModelSpec("openrouter", "google/gemini-2.5-flash-lite", weight=25),
     ]
     alloc = allocate_weighted_models(panel, 12)
     assert len(alloc) == 12
-    assert [m.model for m in alloc[:6]] == ["deepseek/deepseek-v4.1-flash-1017"] * 6
+    assert [m.model for m in alloc[:6]] == ["deepseek/deepseek-v4.1-flash-1214"] * 6
     assert [m.model for m in alloc[6:9]] == ["qwen/qwen3.7-flash"] * 3
     assert [m.model for m in alloc[9:12]] == ["google/gemini-2.5-flash-lite"] * 3
 
@@ -210,7 +240,7 @@ def test_spend_guard_atomic_circuit_breaker() -> None:
 
 
 def test_provider_payload_adapters() -> None:
-    or_spec = ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017")
+    or_spec = ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1214")
     url, hdrs, payload = build_provider_request(
         spec=or_spec,
         api_key="k",
@@ -312,7 +342,7 @@ def test_sharded_warmup_and_sqlite_wal_resume(tmp_path: Path) -> None:
         )
 
     models = [
-        ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017"),
+        ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1214"),
         ModelSpec("openrouter", "qwen/qwen3.7-flash"),
     ]
     items = [{"id": f"f{i}.py", "content": f"code_{i}"} for i in range(4)]
@@ -379,7 +409,7 @@ def test_dry_run_makes_zero_calls() -> None:
     res = asyncio.run(
         run_map(
             eng,
-            models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017")],
+            models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1214")],
             prompt="Audit",
             system_prompt="R" * 4500,
             items=[{"id": "a", "content": "x"}, {"id": "b", "content": "y"}],
@@ -417,7 +447,7 @@ def test_best_of_n_evolve_and_sim_modes(tmp_path: Path) -> None:
         )
 
     models = [
-        ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017"),
+        ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1214"),
         ModelSpec("openrouter", "qwen/qwen3.7-flash"),
     ]
     judge = ModelSpec("openrouter", "google/gemini-2.5-flash-lite")
@@ -483,7 +513,7 @@ def test_disagreement_and_outlier_analyzer() -> None:
         {
             "item_id": "auth.py",
             "agent_id": "a1",
-            "model": "openrouter:deepseek/deepseek-v4.1-flash-1017",
+            "model": "openrouter:deepseek/deepseek-v4.1-flash-1214",
             "model_family": "deepseek",
             "parsed": {
                 "verdict": "fail",
@@ -523,7 +553,7 @@ def test_fuzzy_finding_clustering_merges_reworded_same_symbol_bugs() -> None:
         {
             "item_id": "calibrate.py",
             "agent_id": "a1",
-            "model": "openrouter:deepseek/deepseek-v4.1-flash-1017",
+            "model": "openrouter:deepseek/deepseek-v4.1-flash-1214",
             "model_family": "deepseek",
             "parsed": {
                 "findings": [
@@ -602,7 +632,7 @@ def test_length_truncation_auto_retry_and_accurate_parse_rate_audit(tmp_path: Pa
         res = asyncio.run(
             run_map(
                 eng,
-                models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017")],
+                models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1214")],
                 prompt="grade",
                 items=[{"id": "recovers", "content": "ok"}, {"id": "always_bad", "content": "always_bad"}],
                 max_tokens=200,
@@ -704,7 +734,7 @@ def test_openrouter_404_provider_filter_strip_and_multi_judge_bon(tmp_path: Path
         r_dj = asyncio.run(
             run_best_of_n(
                 e_dj,
-                models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017")],
+                models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1214")],
                 judge_model=ModelSpec("openrouter", "anthropic/claude-haiku-5.5"),
                 judge_models=[
                     ModelSpec("openrouter", "anthropic/claude-haiku-5.5"),
@@ -727,7 +757,7 @@ def test_panel_presets_overrides_and_cross_family_picker(tmp_path: Path) -> None
     user_presets.write_text(
         json.dumps(
             {
-                "custom-mix": {"models": "deepseek/deepseek-v4.1-flash-1017:60,qwen/qwen3.7-flash:40", "judge": "google/gemini-2.5-flash-lite"},
+                "custom-mix": {"models": "deepseek/deepseek-v4.1-flash-1214:60,qwen/qwen3.7-flash:40", "judge": "google/gemini-2.5-flash-lite"},
                 "cheap-fast": "qwen/qwen3.7-flash",
             }
         ),
@@ -774,7 +804,7 @@ def test_map_stage2_cross_family_disprover(tmp_path: Path) -> None:
             run_map(
                 eng,
                 models=[
-                    ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017"),
+                    ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1214"),
                     ModelSpec("openrouter", "qwen/qwen3.7-flash"),
                 ],
                 prompt="Audit",
@@ -836,7 +866,7 @@ def test_judge_normalization_and_order_swapped_pairwise_finals(tmp_path: Path) -
             run_best_of_n(
                 eng,
                 models=[
-                    ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017"),
+                    ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1214"),
                     ModelSpec("openrouter", "qwen/qwen3.7-flash"),
                 ],
                 judge_model=ModelSpec("openrouter", "anthropic/claude-haiku-5.5"),
@@ -922,7 +952,7 @@ def test_evolve_safe_eval_handoff_and_diff_mutation_mode(tmp_path: Path) -> None
         res = asyncio.run(
             run_evolve(
                 eng,
-                models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017")],
+                models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1214")],
                 prompt="Optimize VAL",
                 rounds=2,
                 pop_size=2,
@@ -998,7 +1028,7 @@ def test_research_mode_html_citation_quarantine_and_cross_family_audit(tmp_path:
             run_research(
                 eng,
                 models=[
-                    ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017"),
+                    ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1214"),
                     ModelSpec("openrouter", "qwen/qwen3.7-flash"),
                 ],
                 query="How fast is FP8 prefix caching?",
@@ -1122,7 +1152,7 @@ def test_single_dimension_scorers_and_observer_ratchet(tmp_path: Path) -> None:
 def test_best_of_n_baseline_check_and_two_brain_tax_warning(tmp_path: Path) -> None:
     """v4.2: Beat-one-agent baseline check measures raw_lift, swarm_lift_per_dollar, and two_brain_tax_warning."""
     models = [
-        ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017"),
+        ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1214"),
         ModelSpec("openrouter", "qwen/qwen3.7-flash"),
     ]
     judge = ModelSpec("openrouter", "google/gemini-2.5-flash-lite")
@@ -1196,7 +1226,7 @@ def test_best_of_n_baseline_check_and_two_brain_tax_warning(tmp_path: Path) -> N
 def test_evolve_isolated_islands_migration_and_plateau_flush_and_fork(tmp_path: Path) -> None:
     """v4.2: Isolated islands assign distinct families, migrate every M rounds, and flush-and-fork cross-family on plateau."""
     models = [
-        ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017"),
+        ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1214"),
         ModelSpec("openrouter", "qwen/qwen3.7-flash"),
         ModelSpec("openrouter", "google/gemini-2.5-flash-lite"),
     ]
@@ -1285,7 +1315,7 @@ def test_map_auto_injects_json_schema_into_system_prompt(tmp_path: Path) -> None
         res = asyncio.run(
             run_map(
                 eng,
-                models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017")],
+                models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1214")],
                 prompt="Audit file",
                 system_prompt="Be strict.",
                 items=[{"id": "x.py", "content": "x = 1"}],
@@ -1338,7 +1368,7 @@ def test_map_multi_wave_capped_blackboard_dedup_and_prefix_safety(tmp_path: Path
         res = asyncio.run(
             run_map(
                 eng,
-                models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017")],
+                models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1214")],
                 prompt="Audit file for bugs",
                 system_prompt="SYS_STATIC",
                 shared_context=shared_ctx,
@@ -1414,7 +1444,7 @@ def test_sim_wind_down_cue_preserves_shared_prefix_and_triggers_on_budget_or_fin
         res = asyncio.run(
             run_sim(
                 eng,
-                models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017")],
+                models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1214")],
                 resolver={"resolve_tick": resolve_tick, "build_agent_view": build_view},
                 agents=2,
                 ticks=3,
@@ -1507,7 +1537,7 @@ def test_trace_audit_v43_regressions_scalar_order_array_coerce_and_404_failfast(
         try:
             await run_map(
                 eng,
-                models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017")],
+                models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1214")],
                 prompt="Audit",
                 items=[{"id": "a.py", "content": "x = 1"}],
                 expect_json=True,
@@ -1550,7 +1580,7 @@ def test_fanout_argparse_help_all_subcommands_and_rules_disprover(tmp_path: Path
     assert sub_count >= 6
 
     models = [
-        ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017"),
+        ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1214"),
         ModelSpec("openrouter", "qwen/qwen3.7-flash"),
     ]
     disprover = ModelSpec("openrouter", "google/gemini-2.5-flash-lite")
@@ -2681,7 +2711,7 @@ def test_for_you_routing_mentions_prefix_cache_and_jev_mock(tmp_path: Path, monk
         res = asyncio.run(
             run_map(
                 eng,
-                models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017")],
+                models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1214")],
                 prompt="Audit file",
                 system_prompt=static_sys,
                 shared_context=static_ctx,
@@ -2805,7 +2835,7 @@ def test_sim_evolve_for_you_blackboard_and_cli_dry_run(tmp_path: Path, capsys: A
         r_sim = asyncio.run(
             run_sim(
                 e_sim,
-                models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017")],
+                models=[ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1214")],
                 resolver={"resolve_tick": resolve_tick, "build_agent_view": build_view},
                 agents=3,
                 ticks=2,
@@ -2844,7 +2874,7 @@ def test_sim_evolve_for_you_blackboard_and_cli_dry_run(tmp_path: Path, capsys: A
             run_evolve(
                 e_evo,
                 models=[
-                    ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1017"),
+                    ModelSpec("openrouter", "deepseek/deepseek-v4.1-flash-1214"),
                     ModelSpec("openrouter", "qwen/qwen3.7-flash"),
                 ],
                 prompt="Optimize score",

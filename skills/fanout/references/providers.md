@@ -14,7 +14,7 @@
 | TypeSafe Jev (OpenRouter System One) | `jev` or `jev:typesafe/jev-1.14` | `OPENROUTER_API_KEY` (`JEV_MODEL`, `JEV_BASE_URL` optional) | Uses OpenRouter `/api/v1/systemone` (`$0.042/M` input, `$0` output) |
 | Local (Ollama/vLLM/llama.cpp) | `local:<model>` or `local:http://localhost:8080/v1\|<model>` | `FANOUT_LOCAL_URL` (optional) | None (zero API cost) |
 
-When `--models` and `--panel` are omitted, `fanout` selects `deepseek:deepseek-chat` if `DEEPSEEK_API_KEY` is set, or `openrouter:deepseek/deepseek-v4.1-flash-1017` if `OPENROUTER_API_KEY` is set.
+When `--models` and `--panel` are omitted, `fanout` selects `deepseek:deepseek-chat` if `DEEPSEEK_API_KEY` is set, or `openrouter:deepseek/deepseek-v4.1-flash-1214` if `OPENROUTER_API_KEY` is set.
 
 ## Named Panel Presets (`--panel` & `--list-presets`)
 
@@ -24,9 +24,9 @@ Pass `--panel <name>` to any execution subcommand (`map`, `best-of-n`, `evolve`,
 |---|---|---|
 | `deepseek` | `deepseek:deepseek-chat` (or OpenRouter Flash fallback) | `google/gemini-2.5-flash-lite` |
 | `jev` | `jev:typesafe/jev-1.14` | `google/gemini-2.5-flash-lite` |
-| `diverse-3` | `deepseek/deepseek-v4.1-flash-1017,qwen/qwen3.7-flash,google/gemini-2.5-flash-lite` | `anthropic/claude-haiku-5.5` |
+| `diverse-3` | `deepseek/deepseek-v4.1-flash-1214,qwen/qwen3.7-flash,google/gemini-2.5-flash-lite` | `anthropic/claude-haiku-5.5` |
 | `diverse-4` | `diverse-3` + `mistralai/mistral-small-3.2-24b-instruct` | `anthropic/claude-haiku-5.5` |
-| `cheap-fast` | `deepseek/deepseek-v4.1-flash-1017:50,qwen/qwen3.7-flash:50` | `google/gemini-2.5-flash-lite` |
+| `cheap-fast` | `deepseek/deepseek-v4.1-flash-1214:50,qwen/qwen3.7-flash:50` | `google/gemini-2.5-flash-lite` |
 | `local-hybrid` | `local:qwen3-8b` | `google/gemini-2.5-flash-lite` |
 
 Override or add custom presets in `$HOME/.config/fanout/presets.json`:
@@ -34,7 +34,7 @@ Override or add custom presets in `$HOME/.config/fanout/presets.json`:
 ```json
 {
   "my-panel": {
-    "models": "deepseek/deepseek-v4.1-flash-1017:60,qwen/qwen3.7-flash:40",
+    "models": "deepseek/deepseek-v4.1-flash-1214:60,qwen/qwen3.7-flash:40",
     "judge": "anthropic/claude-haiku-5.5",
     "description": "Custom weighted panel"
   }
@@ -46,7 +46,7 @@ Override or add custom presets in `$HOME/.config/fanout/presets.json`:
 Specify comma-separated specs with optional numeric `:weight` suffix (OpenRouter variant tags like `:tee` or `:free` are preserved automatically):
 
 ```text
-deepseek/deepseek-v4.1-flash-1017:50,qwen/qwen3.7-flash:25,google/gemini-2.5-flash-lite:25
+deepseek/deepseek-v4.1-flash-1214:50,qwen/qwen3.7-flash:25,google/gemini-2.5-flash-lite:25
 ```
 
 - Equal split when weights are omitted.
@@ -55,7 +55,7 @@ deepseek/deepseek-v4.1-flash-1017:50,qwen/qwen3.7-flash:25,google/gemini-2.5-fla
 ## Prefix-Cache, Routing & Resilience Rules
 
 1. **1-call warmup per model shard:** For any shard with `> 1` pending call, item #0 executes alone first with a shard-scoped `session_id` + `prompt_cache_key`, pinning upstream routing and warming the KV cache before releasing the remaining wave.
-2. **Cross-tokenizer prefix floor (`>= 1,300` est tokens):** Most upstream providers activate sticky prompt caching only above `1,024` tokens, and tokenizers vary ±15%. `--dry-run` warns when `shared_prefix_tokens` falls in the `750–1,249` danger zone. For OpenRouter `anthropic/*` and `google/*`, `fanout` automatically emits multipart `cache_control: {"type": "ephemeral"}` on the shared system/context prefix when `>= 900` est tokens.
+2. **Cross-tokenizer prefix floor (`>= 1,300` est tokens):** Most upstream providers activate sticky prompt caching only above `1,024` tokens, and tokenizers vary ±15%. `--dry-run` warns when `shared_prefix_tokens` falls in the `750-1,249` danger zone. For OpenRouter `anthropic/*` and `google/*`, `fanout` automatically emits multipart `cache_control: {"type": "ephemeral"}` on the shared system/context prefix when `>= 900` est tokens.
 3. **OpenRouter routing presets (`--or-preset`):**
    - `speed_fp8`: Applies `quantizations: ["fp8"]` + `max_price` cap on FP8-verified DeepSeek shards (avoiding slow/pricey outlier upstreams) and `sort: "throughput"` on other open-weight shards.
    - `cheap`: Uses `sort: "price"` on open-weight shards.

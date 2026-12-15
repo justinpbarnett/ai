@@ -72,6 +72,8 @@ PRICING_PER_M: dict[str, tuple[float, float, float]] = {
     "deepseek-chat": (0.27, 1.10, 0.07),
     "deepseek-reasoner": (0.55, 2.19, 0.14),
     "deepseek/deepseek-v4.1-flash-1017": (0.020, 0.200, 0.001),
+    "deepseek/deepseek-v4.1-flash-1214": (0.150, 0.600, 0.003),
+    "deepseek/deepseek-v4.1-flash-1214:batch": (0.050, 0.200, 0.002),
     "deepseek/deepseek-v4.1-flash": (0.050, 0.480, 0.018),
     "deepseek/deepseek-v4-flash": (0.090, 0.180, 0.018),
     "deepseek/deepseek-v4-flash-0731": (0.0458, 0.270, 0.035),
@@ -122,7 +124,7 @@ PRICING_PER_M: dict[str, tuple[float, float, float]] = {
 
 DEFAULT_FALLBACK_PRICING = (0.15, 0.60, 0.03)
 DEFAULT_DIRECT_DEEPSEEK_MODEL = "deepseek-chat"
-DEFAULT_OPENROUTER_DEEPSEEK_MODEL = "deepseek/deepseek-v4.1-flash-1017"
+DEFAULT_OPENROUTER_DEEPSEEK_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 
 BUILTIN_PANEL_PRESETS: dict[str, dict[str, str]] = {
     "deepseek": {
@@ -136,19 +138,19 @@ BUILTIN_PANEL_PRESETS: dict[str, dict[str, str]] = {
         "description": "TypeSafe Jev 1.14 System One classifier via OpenRouter ($0.042/M input, $0 output) for bulk yes/no, choice, and score classification.",
     },
     "diverse-3": {
-        "models": "deepseek/deepseek-v4.1-flash-1017,qwen/qwen3.7-flash,google/gemini-2.5-flash-lite",
+        "models": "deepseek/deepseek-v4.1-flash-1214,qwen/qwen3.7-flash,google/gemini-2.5-flash-lite",
         "judge": "anthropic/claude-haiku-5.5",
         "description": "3-family cheap OpenRouter panel (DeepSeek + Qwen + Gemini Flash-Lite) with Claude Haiku cross-family judge.",
     },
     "diverse-4": {
-        "models": "deepseek/deepseek-v4.1-flash-1017,qwen/qwen3.7-flash,google/gemini-2.5-flash-lite,mistralai/mistral-small-3.2-24b-instruct",
+        "models": "deepseek/deepseek-v4.1-flash-1214,qwen/qwen3.7-flash,google/gemini-2.5-flash-lite,mistralai/mistral-small-3.2-24b-instruct",
         "judge": "anthropic/claude-haiku-5.5",
         "description": "4-family cheap OpenRouter panel (+ Mistral Small 3.2) for broad disagreement/outlier coverage.",
     },
     "cheap-fast": {
-        "models": "deepseek/deepseek-v4.1-flash-1017:50,qwen/qwen3.7-flash:50",
+        "models": "deepseek/deepseek-v4.1-flash-1214:50,qwen/qwen3.7-flash:50",
         "judge": "google/gemini-2.5-flash-lite",
-        "description": "Ultra-cheap, high-throughput 2-family panel ($0.02-$0.03/M input).",
+        "description": "Ultra-cheap, high-throughput 2-family panel ($0.03-$0.15/M input).",
     },
     "local-hybrid": {
         "models": "local:qwen3-8b",
@@ -161,7 +163,7 @@ BUILTIN_PANEL_PRESETS: dict[str, dict[str, str]] = {
 _CROSS_FAMILY_CANDIDATES: tuple[tuple[str, str], ...] = (
     ("anthropic", "anthropic/claude-haiku-5.5"),
     ("google", "google/gemini-2.5-flash-lite"),
-    ("deepseek", "deepseek/deepseek-v4.1-flash-1017"),
+    ("deepseek", "deepseek/deepseek-v4.1-flash-1214"),
     ("qwen", "qwen/qwen3.7-flash"),
     ("mistralai", "mistralai/mistral-small-3.2-24b-instruct"),
 )

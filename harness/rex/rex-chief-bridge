@@ -71,7 +71,7 @@ LAUNCHD_LABEL = "com.rex.chief-bridge"
 _RULE_RE = re.compile(r"^\s*[─━═\-⎯_]{10,}\s*$")
 _PROMPT_LINE_RE = re.compile(r"^\s*([>❯])(.*)$")
 _FOOTER_RE = re.compile(r"^\s*(?:\? for shortcuts|esc to cancel|●|○|└|⎿|auto\s*·|shift\+tab|ctrl\+)", re.IGNORECASE)
-_ACTIVE_WORKING_FOOTER_RE = re.compile(r"\besc to cancel\b", re.IGNORECASE)
+_ACTIVE_WORKING_FOOTER_RE = re.compile(r"\besc to (?:cancel|interrupt)\b", re.IGNORECASE)
 
 
 def analyze_prompt_lines(lines: list[str] | None) -> tuple[bool, str, str]:
@@ -594,6 +594,11 @@ class BridgeEngine:
         want = self.chief_target.lower()
         return meta.window_label.lower() == want or (not want.startswith("block:") and want in meta.window_label.lower())
 
+    def _is_chief_sender(self, from_agent: str) -> bool:
+        return self._is_chief(from_agent, None) or from_agent.strip().lower() in {
+            "chief", self.chief_target.strip().lower(),
+        }
+
     def _resolve_meta(self, block_id: str) -> BlockMeta | None:
         meta = self.topology.get(block_id)
         if meta is None:
@@ -761,11 +766,12 @@ class BridgeEngine:
     def _update_chief_state(self, new_state: str) -> None:
         old = self.chief_state
         self.chief_state = new_state
-        if new_state in {"working", "blocked"}:
+        if new_state == "blocked":
             self.flush_due_at = None
             if self.chief_block_id:
                 self._prompt_stable.pop(self.chief_block_id, None)
-        elif old == "working" and new_state in {"done", "idle"} and self.pending_alerts:
+        elif (old in {"working", "blocked"} and new_state in {"done", "idle"}
+              and self.pending_alerts and self.flush_due_at is None):
             self.flush_due_at = self.clock() + SETTLE_SECONDS
 
     def _is_duplicate(
@@ -931,15 +937,17 @@ class BridgeEngine:
             return bool(_bus().is_paused(scope, include_stops=False, db_path=self.bus_db_path)[0])
         return False
 
-    def pane_prompt_is_safe_to_inject(self, session_id: str, block_id: str) -> tuple[bool, str]:
-        """Fail-closed pre-injection guard: idle OSC state + empty prompt + 2-poll stability."""
+    def pane_prompt_is_safe_to_inject(
+        self, session_id: str, block_id: str, *, allow_working: bool = False,
+    ) -> tuple[bool, str]:
+        """Require a safe state and an unchanged empty prompt across two polls."""
         now = self.clock()
         try:
             live_state = self.client.get_program_state(session_id, block_id)
         except Exception:
             self._prompt_stable.pop(block_id, None)
             return (False, "state_error")
-        if live_state in {"working", "blocked"}:
+        if live_state == "blocked" or (live_state == "working" and not allow_working):
             self._prompt_stable.pop(block_id, None)
             return (False, f"state_{live_state}")
 
@@ -970,10 +978,10 @@ class BridgeEngine:
         return (True, "safe")
 
     def chief_prompt_is_safe_to_inject(self) -> tuple[bool, str]:
-        """Check that Chief's pane is idle with an empty, settled prompt before injecting."""
+        """Background subagents can keep Chief's OSC state working at an empty prompt."""
         if not self.chief_session_id or not self.chief_block_id:
             return (False, "no_chief_target")
-        return self.pane_prompt_is_safe_to_inject(self.chief_session_id, self.chief_block_id)
+        return self.pane_prompt_is_safe_to_inject(self.chief_session_id, self.chief_block_id, allow_working=True)
 
     def _try_deliver_worker_steer(self, block_id: str) -> bool:
         entry = self.pending_worker_steers.get(block_id)
@@ -1035,6 +1043,13 @@ class BridgeEngine:
             return True
         return (record_id == "ping" or app == "rex-ping") and _bus().extract_bus_id(stripped) is not None
 
+    def _doorbell_pending_or_sent(self, bus_id: int) -> bool:
+        return (
+            bus_id in self.delivered_bus_ids
+            or bus_id in self._pending_bus_ids
+            or _bus().is_doorbell_sent(bus_id, db_path=self.bus_db_path)
+        )
+
     def _handle_explicit_ping(self, event: WakeupEvent) -> None:
         if self._is_chief(event.block_id, self.topology.get(event.block_id)):
             return
@@ -1042,15 +1057,11 @@ class BridgeEngine:
         raw_msg = event.msg.strip()
         bus_id = bus.extract_bus_id(raw_msg)
         if bus_id is not None:
-            if (
-                bus_id in self.delivered_bus_ids
-                or bus_id in self._pending_bus_ids
-                or bus.is_doorbell_sent(bus_id, db_path=self.bus_db_path)
-            ):
+            if self._doorbell_pending_or_sent(bus_id):
                 return
             existing = bus.read_message(bus_id, db_path=self.bus_db_path)
             if existing is not None:
-                if self._is_chief(existing["from_agent"], None):
+                if self._is_chief_sender(existing["from_agent"]):
                     return
                 if self._is_paused(existing["from_agent"]) or self._is_paused("chief"):
                     return
@@ -1065,6 +1076,8 @@ class BridgeEngine:
             return
         clean_body_msg = raw_msg[len("[rex-ping]") :].strip() if raw_msg.startswith("[rex-ping]") else raw_msg
         from_label = event.window_label or event.block_id
+        if self._is_chief_sender(from_label):
+            return
         state = event.new_state if event.new_state in bus.VALID_STATE_SET else "info"
         summary = _short_msg(clean_body_msg or f"ping from {from_label}", 120)
         capture_tail = getattr(self.client, "capture_tail", None)
@@ -1072,6 +1085,7 @@ class BridgeEngine:
         body = format_alert_body(dataclasses.replace(event, msg=clean_body_msg or event.msg), tail)
         env = bus.send_message(
             to_agent="chief",
+            doorbell=False,
             summary=summary,
             state=state,
             from_agent=from_label,
@@ -1235,6 +1249,17 @@ class BridgeEngine:
                 self.chief_state = self.client.get_program_state(self.chief_session_id, self.chief_block_id)
         return self.chief_state
 
+    def _drain_bus_chief_doorbells(self) -> None:
+        bus = _bus()
+        for message in bus.list_pending_chief_doorbells(db_path=self.bus_db_path):
+            bus_id, sender = message["id"], message["from_agent"]
+            if self._doorbell_pending_or_sent(bus_id) or self._is_chief_sender(sender):
+                continue
+            if self._is_paused(sender) or self._is_paused("chief") or bus.alert_suppressed(bus_id, db_path=self.bus_db_path):
+                continue
+            doorbell = format_doorbell_message(bus_id, sender, message["state"], message["summary"])
+            self._queue_alert_text(doorbell, bus_id=bus_id)
+
     def _drain_ping_spool(self) -> None:
         if not self.ping_queue_path.exists():
             return
@@ -1277,15 +1302,11 @@ class BridgeEngine:
             raw_bus_id = obj.get("bus_id")
             bus_id = int(raw_bus_id) if isinstance(raw_bus_id, int) else bus.extract_bus_id(raw_text)
             if bus_id is not None:
-                if (
-                    bus_id in self.delivered_bus_ids
-                    or bus_id in self._pending_bus_ids
-                    or bus.is_doorbell_sent(bus_id, db_path=self.bus_db_path)
-                ):
+                if self._doorbell_pending_or_sent(bus_id):
                     continue
                 existing = bus.read_message(bus_id, db_path=self.bus_db_path)
                 if existing is not None:
-                    if self._is_chief(existing["from_agent"], None):
+                    if self._is_chief_sender(existing["from_agent"]):
                         continue
                     if self._is_paused(existing["from_agent"]) or self._is_paused("chief"):
                         continue
@@ -1295,7 +1316,7 @@ class BridgeEngine:
                     self._queue_alert_text(doorbell, bus_id=existing["id"])
                     continue
                 label = str(obj.get("label") or "track")
-                if self._is_paused(label) or self._is_paused("chief"):
+                if self._is_chief_sender(label) or self._is_paused(label) or self._is_paused("chief"):
                     continue
                 state = str(obj.get("state") or "info")
                 summary = str(obj.get("summary") or raw_text or "ping")
@@ -1305,6 +1326,8 @@ class BridgeEngine:
             if not raw_text:
                 continue
             label = str(obj.get("label") or "track").strip() or "track"
+            if self._is_chief_sender(label):
+                continue
             state = str(obj.get("state") or "info").strip()
             if state not in bus.VALID_STATE_SET:
                 state = "info"
@@ -1313,6 +1336,7 @@ class BridgeEngine:
                 summary = raw_text[len("[rex-ping]") :].strip() if raw_text.startswith("[rex-ping]") else raw_text
             env = bus.send_message(
                 to_agent="chief",
+                doorbell=False,
                 summary=_short_msg(summary, 120),
                 state=state,
                 from_agent=label,
@@ -1394,8 +1418,8 @@ class BridgeEngine:
         cur_now = self.clock() if now is None else now
         if self.flush_due_at is not None and cur_now < self.flush_due_at:
             return
-        if self._refresh_chief_live() in {"working", "blocked"}:
-            self.flush_due_at = None
+        if self._refresh_chief_live() == "blocked":
+            self._update_chief_state("blocked")
             return
         if not self.chief_block_id or not self.chief_session_id:
             return
@@ -1532,7 +1556,7 @@ class BridgeEngine:
         self._wall_offset = now - self.clock()
         _bus().reset_heartbeats(now, db_path=self.bus_db_path)
         self._prompt_stable.clear()
-        _bus().send_message(to_agent="chief", from_agent="rex-bridge", summary="host_wake",
+        _bus().send_message(to_agent="chief", from_agent="rex-bridge", summary="host_wake", doorbell=False,
                             body=f"Host resumed after {wall_delta - mono_delta:.1f}s", db_path=self.bus_db_path)
         self.refresh_topology(seed_states=True)
         return True
@@ -1663,7 +1687,7 @@ class BridgeEngine:
             label = meta.window_label or bid
             summary = f"unresponsive: no heartbeat or output for {stalled:.0f}s"
             env = bus.send_message(to_agent="chief", from_agent=label, state="error", summary=summary,
-                                   task_id=bid, db_path=self.bus_db_path)
+                                   task_id=bid, doorbell=False, db_path=self.bus_db_path)
             self._queue_alert_text(format_doorbell_message(env["id"], label, "error", summary),
                                    bus_id=env["id"], source_block_id=bid, is_escalation=True)
 
@@ -1688,6 +1712,7 @@ class BridgeEngine:
         self._probe_workers(now)
         self._scan_queues(now)
         self._drain_ping_spool()
+        self._drain_bus_chief_doorbells()
 
         for bid in list(self.pending_worker_steers):
             due = self._worker_retry_at.get(bid, 0.0)
@@ -1721,6 +1746,7 @@ class BridgeEngine:
             )
             env = _bus().send_message(
                 to_agent="chief",
+                doorbell=False,
                 summary=summary,
                 state=esc.event.new_state,
                 from_agent=from_label,
@@ -1919,7 +1945,7 @@ def run_bridge(
                             break
                         engine.handle_ndjson_line(val)
                     except queue.Empty:
-                        if engine.pending_alerts and engine.flush_due_at is None and engine._refresh_chief_live() not in {"working", "blocked"}:
+                        if engine.pending_alerts and engine.flush_due_at is None and engine._refresh_chief_live() != "blocked":
                             engine.flush_due_at = engine.clock() + SETTLE_SECONDS
                     wall, mono = time.time(), time.monotonic()
                     engine.detect_host_wake(wall - last_wall, mono - last_mono)

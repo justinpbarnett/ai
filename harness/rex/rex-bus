@@ -20,8 +20,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-VALID_STATES: tuple[str, ...] = ("working", "done", "blocked", "error", "info", "steer", "stopped", "aborted")
+VALID_STATES: tuple[str, ...] = (
+    "working", "done", "blocked", "error", "info", "steer", "stopped", "aborted", "ping", "handoff",
+)
 VALID_STATE_SET: frozenset[str] = frozenset(VALID_STATES)
+ALERTABLE_CHIEF_STATES: frozenset[str] = frozenset({"blocked", "error", "done", "ping", "handoff"})
 VALID_POLICIES: tuple[str, ...] = ("steer", "enqueue")
 VALID_POLICY_SET: frozenset[str] = frozenset(VALID_POLICIES)
 SUMMARY_MAX = 140
@@ -52,6 +55,10 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_to_read ON messages (to_agent, read_at, id);
 CREATE INDEX IF NOT EXISTS idx_messages_reply ON messages (reply_to);
 CREATE INDEX IF NOT EXISTS idx_messages_task ON messages (task_id);
+CREATE TABLE IF NOT EXISTS doorbell_requests (
+    message_id INTEGER PRIMARY KEY,
+    requested_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS doorbell_deliveries (
     message_id INTEGER PRIMARY KEY,
     sent_at TEXT NOT NULL
@@ -414,6 +421,7 @@ def record_completion_once(run_id: str, **kwargs: Any) -> dict[str, Any]:
     if not run_id.strip():
         raise ValueError("Missing run ID")
     kwargs.setdefault("state", "done")
+    kwargs.setdefault("doorbell", False)
     return send_message(run_id=run_id, **kwargs)
 
 
@@ -434,6 +442,7 @@ def send_message(
     resource: str | None = None,
     lease_epoch: int | None = None,
     owner: str | None = None,
+    doorbell: bool | None = None,
     db_path: Path | None = None,
 ) -> dict[str, Any]:
     """Insert a structured A2A-shaped envelope into the SQLite WAL bus."""
@@ -453,6 +462,11 @@ def send_message(
         raise ValueError(f"Refusing self-alert message ({clean_from} -> {clean_to}, state={state}).")
     clean_task = _norm_line(task_id)
     clean_decision = str(needs_decision or "").strip()
+    want_doorbell = bool(doorbell) if doorbell is not None else (
+        clean_to.lower() == "chief"
+        and clean_from.lower() not in {"chief", "rex-bridge"}
+        and (state in ALERTABLE_CHIEF_STATES or bool(clean_decision))
+    )
     clean_artifacts = [str(ref).strip() for ref in (artifacts or []) if str(ref).strip()]
     artifacts_json = json.dumps(clean_artifacts)
     hashes = {}
@@ -485,6 +499,9 @@ def send_message(
                 existing = conn.execute("SELECT * FROM messages WHERE idempotency_key=?", (idempotency_key,)).fetchone()
             if existing is not None:
                 out = _row_to_dict(existing)
+                out["doorbell"] = conn.execute(
+                    "SELECT 1 FROM doorbell_requests WHERE message_id = ?", (out["id"],)
+                ).fetchone() is not None
                 out["mirror_path"] = str(message_mirror_path(out["id"], db_path=db_path))
                 return out
             cur = conn.execute(
@@ -513,6 +530,11 @@ def send_message(
                 ),
             )
             msg_id = int(cur.lastrowid or 0)
+            if want_doorbell:
+                conn.execute(
+                    "INSERT OR IGNORE INTO doorbell_requests(message_id, requested_at) VALUES (?, ?)",
+                    (msg_id, ts),
+                )
             if completion:
                 conn.execute(
                     "INSERT INTO run_completions(run_id, agent, message_id, state, logged_at) VALUES(?,?,?,?,?)",
@@ -521,6 +543,7 @@ def send_message(
         row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
         assert row is not None
         out = _row_to_dict(row)
+        out["doorbell"] = want_doorbell
         mirror = write_message_mirror(out, db_path=db_path)
         out["mirror_path"] = str(mirror)
         return out
@@ -1025,6 +1048,27 @@ def mark_doorbell_sent(msg_id: int, *, db_path: Path | None = None) -> bool:
         return cur.rowcount > 0
 
 
+def list_pending_chief_doorbells(*, limit: int = 50, db_path: Path | None = None) -> list[dict[str, Any]]:
+    """Only explicit requests can wake Chief, including after a bridge restart."""
+    path = Path(db_path) if db_path is not None else default_db_path()
+    if not path.exists():
+        return []
+    with contextlib.closing(_connect(path)) as conn:
+        rows = conn.execute("""
+            SELECT m.* FROM messages m
+            WHERE m.id IN (SELECT message_id FROM doorbell_requests)
+              AND LOWER(m.to_agent) = 'chief' AND m.read_at IS NULL
+              AND NOT EXISTS (SELECT 1 FROM doorbell_deliveries d WHERE d.message_id = m.id)
+              AND NOT EXISTS (
+                  SELECT 1 FROM control c
+                  WHERE c.scope IN ('all', 'chief', LOWER(m.from_agent))
+                    AND (c.paused = 1 OR c.skip_through_id >= m.id)
+              )
+            ORDER BY m.id ASC LIMIT ?
+        """, (max(1, int(limit)),))
+        return [_row_to_dict(row) for row in rows]
+
+
 def is_doorbell_sent(msg_id: int, *, db_path: Path | None = None) -> bool:
     """Return True if a doorbell has already been delivered for `msg_id`."""
     with contextlib.closing(_connect(db_path)) as conn:
@@ -1423,6 +1467,8 @@ def main(argv: list[str] | None = None) -> int:
     body_grp.add_argument("--stdin", action="store_true", help="Read full body from stdin.")
     p_send.add_argument("--artifact", action="append", default=[], help="Artifact ref (path, URL, commit). Repeatable.")
     p_send.add_argument("--needs-decision", default="", help="Explicit decision prompt if human/Chief input is needed.")
+    p_send.add_argument("--doorbell", action=argparse.BooleanOptionalAction, default=None,
+                        help="Override Chief notification for this message (default: alertable states or decisions).")
     p_send.add_argument("--task-id", default="", help="Task/ticket/track identifier.")
     p_send.add_argument("--reply-to", type=int, default=None, help="Parent message ID for threading.")
     p_send.add_argument("--from", dest="from_agent", default=None, help="Sender label (auto-detected if omitted).")
@@ -1526,6 +1572,7 @@ def main(argv: list[str] | None = None) -> int:
                 body=body,
                 artifacts=args.artifact,
                 needs_decision=args.needs_decision,
+                doorbell=args.doorbell,
                 reply_to=args.reply_to,
                 delivery_policy=args.policy,
                 resource=args.resource, lease_epoch=args.lease_epoch, owner=args.owner,

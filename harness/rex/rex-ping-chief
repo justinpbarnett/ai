@@ -19,7 +19,7 @@ from types import ModuleType
 from typing import Any
 
 SEND_ENTER_DELAY = 0.15
-VALID_STATES = ("working", "done", "blocked", "error", "info", "steer")
+VALID_STATES = ("working", "done", "blocked", "error", "info", "steer", "ping", "handoff")
 _SIBLING_CACHE: dict[str, ModuleType] = {}
 
 
@@ -78,7 +78,7 @@ def _chief_prompt_safe(session_id: str, block_id: str) -> tuple[bool, str]:
     if not ok1:
         return (False, reason1)
     time.sleep(bridge.PROMPT_SETTLE_SECONDS)
-    if _chief_state(session_id, block_id) in {"working", "blocked"}:
+    if _chief_state(session_id, block_id) == "blocked":
         return (False, "chief_busy")
     cap2 = _capture_prompt_lines(session_id, block_id, 15)
     ok2, reason2, fp2 = bridge.analyze_prompt_lines(cap2)
@@ -291,6 +291,7 @@ def send_or_queue_ping(
 
     envelope = bus.send_message(
         to_agent="chief",
+        doorbell=False,
         summary=short_summary,
         state=state,
         from_agent=label,
@@ -312,7 +313,7 @@ def send_or_queue_ping(
         chief_st = "unknown"
     defer_reason = "chief_unavailable" if not bid or chief_st == "unknown" else ""
     if not force and not defer_reason:
-        if chief_st in {"working", "blocked"}:
+        if chief_st == "blocked":
             defer_reason = f"state_{chief_st}"
         elif bus.is_paused("chief", db_path=db_path)[0] or bus.is_paused(label, db_path=db_path)[0]:
             defer_reason = "paused"
@@ -320,6 +321,9 @@ def send_or_queue_ping(
             safe, prompt_reason = _chief_prompt_safe(sid, bid)
             if not safe:
                 defer_reason = prompt_reason
+            elif bus.alert_suppressed(bus_id, db_path=db_path):
+                # A pause or resume can arrive between the two prompt captures.
+                defer_reason = "paused"
 
     if not defer_reason:
         with bus.delivery_lock("chief", db_path=db_path):
@@ -403,7 +407,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--needs-decision", default="", help="Explicit decision prompt for Chief/user.")
     parser.add_argument("--task-id", default="", help="Task/track ID (defaults to sender).")
     parser.add_argument("--reply-to", type=int, default=None, help="Optional parent rex-bus message ID.")
-    parser.add_argument("--force", action="store_true", help="Send immediately even if Chief is working.")
+    parser.add_argument("--force", action="store_true", help="Bypass Chief state, pause, and prompt safety checks.")
     parser.add_argument("--dedup-recent", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--osc-stdout", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--json", action="store_true", help="Print JSON result.")

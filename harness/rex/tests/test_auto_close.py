@@ -290,7 +290,7 @@ def test_bridge_auto_closes_exit0_after_tail_and_bus_while_keeping_errors_and_ke
     bus_mod.set_track_meta("block:w3", anchor="interactive-tab", tier="neon", notify_chief=False, auto_close=False, db_path=db_path)
 
     client = _AutoCloseFakeClient(
-        {"block:chief": "working", "block:w1": "working", "block:w2": "working", "block:w3": "working"},
+        {"block:chief": "blocked", "block:w1": "working", "block:w2": "working", "block:w3": "working"},
         tails={
             "block:w1": ["42 passed in 1.2s", "Committed abc1234 locally."],
             "block:w2": ["AssertionError: expected 200 got 500"],
@@ -314,7 +314,7 @@ def test_bridge_auto_closes_exit0_after_tail_and_bus_while_keeping_errors_and_ke
 
     # Simulate rex-ping-chief firing inside w1 wrapper right before bridge handles OSC done + child_exited(0)
     monkeypatch.setattr(ping_mod, "_resolve_chief", lambda _t: ("session:1", "block:chief"))
-    monkeypatch.setattr(ping_mod, "_chief_state", lambda _s, _b: "working")
+    monkeypatch.setattr(ping_mod, "_chief_state", client.get_program_state)
     monkeypatch.setattr(ping_mod, "_rex_run", lambda args, timeout=10: None)
     monkeypatch.setenv("REX_NOTIFY_CHIEF", "1")
     monkeypatch.setenv("REX_BLOCK", "block:w1")
@@ -343,7 +343,7 @@ def test_bridge_auto_closes_exit0_after_tail_and_bus_while_keeping_errors_and_ke
     assert eng.auto_closed_count == 1
 
     # Simulate Rex server emitting block_closed for w1; queued ping_queue doorbell MUST NOT be pruned!
-    eng.maybe_flush()  # drains ping_queue while Chief is still working
+    eng.maybe_flush()  # drains ping_queue while Chief is still blocked
     eng.handle_ndjson_line(
         json.dumps(
             {

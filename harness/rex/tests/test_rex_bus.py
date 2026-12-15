@@ -400,7 +400,7 @@ def test_ping_chief_to_bus_to_bridge_1line_doorbell_and_no_tail_dump(
 
     monkeypatch.setenv("REX_BUS_DB", str(db_path))
     monkeypatch.setattr(ping_mod, "_resolve_chief", lambda _t: ("session:1", "block:chief"))
-    monkeypatch.setattr(ping_mod, "_chief_state", lambda _s, _b: "working")
+    monkeypatch.setattr(ping_mod, "_chief_state", lambda _s, _b: "blocked")
     monkeypatch.setattr(ping_mod, "_rex_run", lambda args, timeout=10: None)
 
     # 1. rex-ping-chief writes full envelope + emits OSC 7501 carrying bus#1 + <=120-char summary
@@ -441,7 +441,7 @@ def test_ping_chief_to_bus_to_bridge_1line_doorbell_and_no_tail_dump(
     #    reuses bus#1 (no duplicate DB row!), delivers EXACTLY ONE 1-line doorbell when Chief settles!
     now = [100.0]
     client = _FakeRexClient(
-        {"block:chief": "working", "block:w1": "working", "block:w2": "working"},
+        {"block:chief": "blocked", "block:w1": "working", "block:w2": "working"},
         active_wids={"window:w1"},  # focused on w1 — explicit ping still wakes Chief!
         focused_bids={"block:w1"},
         tails={"block:w2": ["ERROR line 1", "Stack trace line 2", "Secret multiline output"]},
@@ -458,7 +458,7 @@ def test_ping_chief_to_bus_to_bridge_1line_doorbell_and_no_tail_dump(
     eng.refresh_topology(seed_states=True)
     eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", app="rex-ping", msg=osc_msg, record_id="ping"))
     eng.maybe_flush()
-    assert client.deliveries == []  # Chief working
+    assert client.deliveries == []  # Chief blocked
 
     client.states["block:chief"] = "done"
     eng.handle_ndjson_line(_status_ev("session:1", "block:chief", "done"))

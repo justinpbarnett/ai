@@ -821,16 +821,18 @@ def test_mode_b_ping_chief_and_busy_spool(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert saved_ok is not None
     assert saved_ok["body"] == "Deploy passed\nready"
 
-    # Chief busy (working) -> stores in bus.db and queues to ping_queue.jsonl; bridge reuses bus#2 when Chief settles
+    # Chief's main turn is active. The bridge reuses bus#2 once the prompt settles.
     sent.clear()
     monkeypatch.setattr(ping_mod, "_chief_state", lambda _s, _b: "working")
+    busy_prompt = [*_EMPTY_AGY_PROMPT[:-1], "esc to cancel"]
+    monkeypatch.setattr(ping_mod, "_capture_prompt_lines", lambda *_: busy_prompt)
     res_q = ping_mod.send_or_queue_ping("DB migrated", sender="PROJ-8", state="done", queue_path=spool, osc_tty="/nonexistent/tty")
     assert res_q["status"] == "queued"
     assert res_q["bus_id"] == 2
     assert sent == []
 
     now = [300.0]
-    client = _FakeRexClient({"block:chief": "working"})
+    client = _FakeRexClient({"block:chief": "working"}, prompts={"block:chief": busy_prompt})
     eng = bridge_mod.BridgeEngine(
         chief_target="chief",
         client=client,
@@ -841,8 +843,9 @@ def test_mode_b_ping_chief_and_busy_spool(monkeypatch: pytest.MonkeyPatch, tmp_p
     )
     eng.refresh_topology(seed_states=True)
     eng.maybe_flush()
-    assert client.deliveries == []  # still working
+    assert client.deliveries == []  # main turn still active
 
+    client.prompts.clear()
     client.states["block:chief"] = "done"
     eng.handle_ndjson_line(_status_ev("session:1", "block:chief", "done"))
     now[0] += 2.0

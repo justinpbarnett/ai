@@ -534,7 +534,7 @@ def test_category_guards():
                     assert "fcntl.flock" in ast.unparse(node.body[0]) and "LOCK_EX" in ast.unparse(node.body[0])
                     checked.add(path.name)
     assert {"build_wrapped_shell", "rex-ping-chief", "rex-chief-bridge"} <= checked
-    assert 'engine._refresh_chief_live() not in {"working", "blocked"}' in (REX_DIR / "rex-chief-bridge").read_text()
+    assert 'engine._refresh_chief_live() != "blocked"' in (REX_DIR / "rex-chief-bridge").read_text()
     for name in ("read_inbox", "_record_silent_inbox", "send_or_queue_ping"):
         path = REX_DIR / ("rex-ping-chief" if name == "send_or_queue_ping" else "rex-chief-bridge")
         func = next(n for n in ast.walk(ast.parse(path.read_text())) if isinstance(n, ast.FunctionDef) and n.name == name)

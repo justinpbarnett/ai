@@ -1,0 +1,249 @@
+"""Exercise astra-exec through its CLI without contacting Codex or opening panes."""
+
+import ast
+import json
+import os
+import runpy
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from rex_fixtures import snapshot_index
+
+CLI = Path(__file__).resolve().parents[1] / "astra-exec"
+SPAWN = CLI.with_name("rex-spawn-track")
+KEYS = ("OPENAI_API_KEY", "CODEX_API_KEY")
+FIELDS = {
+    "status", "exit_code", "model", "effort", "target_dir", "worktree", "command", "summary", "quota_paused"
+}
+
+FAKE_CHILD = '''#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+
+cmd = sys.argv[1:]
+record = {"argv": cmd, "keys": [k for k in ("OPENAI_API_KEY", "CODEX_API_KEY") if k in os.environ]}
+if "--handoff-file" in cmd:
+    record["brief"] = Path(cmd[cmd.index("--handoff-file") + 1]).read_text()
+with Path("calls").open("a") as log:
+    print(json.dumps(record), file=log)
+if "--output-last-message" in cmd:
+    Path(cmd[cmd.index("--output-last-message") + 1]).write_text(os.getenv("LAST", "  fixed  "))
+print(os.getenv("OUT", "progress"), flush=True)
+print(os.getenv("ERR", ""), file=sys.stderr)
+time.sleep(float(os.getenv("DELAY", "0")))
+sys.exit(int(os.getenv("EXIT", "0")))
+'''
+
+
+@pytest.fixture(autouse=True)
+def fake_children(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for key in ("EXIT", "LAST", "OUT", "ERR", "DELAY"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("CODEX_API_KEY", "ck-test")
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    cache = tmp_path / ".codex/models_cache.json"
+    cache.parent.mkdir()
+    cache.write_text(json.dumps({"models": [{"slug": "gpt-6.3-astra"}]}))
+    for name in ("codex", "rex"):
+        path = tmp_path / name
+        path.write_text(FAKE_CHILD)
+        path.chmod(0o755)
+
+
+@pytest.fixture
+def sibling(tmp_path):
+    # Import the real helpers, but record any attempt to launch the sibling CLI.
+    shutil.copy(CLI, tmp_path)
+    script = tmp_path / SPAWN.name
+    script.write_text(
+        "#!/usr/bin/env python3\nimport runpy\n"
+        f"if __name__ != '__main__':\n    globals().update(runpy.run_path({str(SPAWN)!r}))\n"
+        f"else:\n    exec({FAKE_CHILD!r})\n"
+    )
+    script.chmod(0o755)
+    return tmp_path / CLI.name
+
+
+def invoke(*args, cli=CLI, stdin="", **env):
+    proc = subprocess.run(
+        [cli, "--json", *args], input=stdin, text=True, capture_output=True, env={**os.environ, **env}, timeout=15
+    )
+    assert proc.stdout, proc.stderr
+    data = json.loads(proc.stdout)
+    assert FIELDS <= data.keys()
+    assert data["exit_code"] == proc.returncode
+    return data
+
+
+def calls():
+    return [json.loads(line) for line in Path("calls").read_text().splitlines()]
+
+
+@pytest.mark.parametrize(("flags", "effort"), [((), "high"), (("--fast",), "medium")])
+def test_headless_scrubs_keys_and_captures_summary(tmp_path, flags, effort):
+    data = invoke(*flags, "--prompt", "Fix bug")
+    assert data["status"] == "ok" and data["exit_code"] == 0
+    assert data["summary"] == "fixed" and data["quota_paused"] is False
+    assert data["model"] == "gpt-6.3-astra" and data["effort"] == effort
+    assert data["target_dir"] == str(tmp_path) and data["worktree"] is None
+    (child,) = calls()
+    assert child["keys"] == []
+    args = child["argv"]
+    assert args == [
+        "exec", "-m", "gpt-6.3-astra", "-c", f'model_reasoning_effort="{effort}"',
+        "-C", str(tmp_path), "-s", "workspace-write", "--output-last-message", args[-2], "Fix bug",
+    ]
+    assert data["command"] == ["codex", *args]
+    last = Path(args[-2])
+    assert last.name == "last_message.txt" and not last.parent.exists()
+
+
+def test_subprocess_env_guard():
+    tree = ast.parse(CLI.read_text())
+    launches = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) in {"subprocess.run", "subprocess.Popen"}
+    ]
+    assert launches
+    for call in launches:
+        env = [kw.value for kw in call.keywords if kw.arg == "env"]
+        assert len(env) == 1 and ast.unparse(env[0]) == "_scrub_env()"
+    constants = {
+        node.targets[0].id: node.value for node in tree.body
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+    }
+    assert ast.literal_eval(constants["SCRUBBED_ENV_KEYS"]) == KEYS
+    scrub = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_scrub_env")
+    loop = next(node for node in scrub.body if isinstance(node, ast.For))
+    assert ast.unparse(loop.iter) == "SCRUBBED_ENV_KEYS"
+    assert any(ast.unparse(stmt) == "env.pop(key, None)" for stmt in loop.body)
+    source = {**dict.fromkeys(KEYS, "test"), "PATH": "/bin"}
+    assert runpy.run_path(str(CLI))["_scrub_env"](source) == {"PATH": "/bin"}
+    assert all(key in source for key in KEYS)
+
+
+def test_git_worktree_preview_creation_and_common_dir(tmp_path):
+    repo = tmp_path / "project"
+    subprocess.run(["git", "init", "-q", repo], check=True)
+    snapshot_index(repo)
+    git = tmp_path / "git"
+    git.write_text(
+        '#!/bin/sh\nif [ -n "${OPENAI_API_KEY+x}${CODEX_API_KEY+x}" ]; then touch leaked; fi\n'
+        f'exec "{shutil.which("git")}" "$@"\n'
+    )
+    git.chmod(0o755)
+    subdir = repo / "subdir"
+    subdir.mkdir()
+    flags = ("--repo", subdir, "--worktree", "--anchor", "task / 5", "--branch", "feature", "--prompt", "Fix")
+    wt = tmp_path / "project.worktrees/task-5"
+    assert invoke(*flags, "--dry-run")["worktree"] == str(wt)
+    assert not wt.parent.exists() and not Path("calls").exists()
+    result = invoke(*flags)
+    assert result["worktree"] == result["target_dir"] == str(wt)
+    args = calls()[0]["argv"]
+    assert args[args.index("-C") + 1] == str(wt)
+    assert args[args.index("--add-dir") + 1] == str(repo / ".git")
+    assert not Path("leaked").exists()
+    assert subprocess.check_output(["git", "-C", wt, "branch", "--show-current"], text=True).strip() == "feature"
+
+
+@pytest.mark.parametrize("marker", ["429", "usage_limit", "usage limit", "rate_limit", "rate limit", "quota exceeded", "too many requests"])
+@pytest.mark.parametrize(("stream", "code"), [("ERR", "1"), ("OUT", "0"), ("LAST", "0")])
+def test_quota_pauses_once(marker, stream, code):
+    data = invoke("--prompt", "Fix", EXIT=code, **{stream: f"ERROR: {marker.upper()}"})
+    assert data["status"] == "QUOTA_PAUSED"
+    assert data["exit_code"] == 75 and data["quota_paused"] is True
+    assert len(calls()) == 1
+
+
+@pytest.mark.parametrize("notice", [
+    "Status: 429",
+    '{"status":429,"code":"rate_limit"}',
+    '{"code":"usage_limit"}',
+    "Rate limit. Please try again in 5 minutes.",
+    "You've hit your usage limit.",
+])
+def test_quota_notice_despite_zero_exit(notice):
+    result = invoke("--prompt", "Fix", ERR=notice)
+    assert result["status"] == "QUOTA_PAUSED" and result["exit_code"] == 75
+    assert len(calls()) == 1
+
+
+@pytest.mark.parametrize("summary", [
+    "Added whitespace cleanup in rate limit module.",
+    "Fixed rate limit error handling.",
+    "Added tests for 429 responses.",
+])
+def test_successful_limit_related_edits_do_not_pause(summary):
+    result = invoke("--prompt", "Fix", LAST=summary)
+    assert result["status"] == "ok" and result["summary"] == summary
+
+
+@pytest.mark.parametrize("mode", ["headless", "rex"])
+def test_handoff_ceiling_in_bytes(mode, sibling):
+    flags = ("--mode", mode, "--worktree")
+    brief = "é" * 8192
+    over = brief + "!"
+    result = invoke(*flags, "--prompt", over, cli=sibling)
+    assert result["status"] == "error" and "16384" in result["summary"]
+    assert invoke(*flags, "--dry-run", stdin=brief, cli=sibling)["status"] == "dry_run"
+    forced = invoke(*flags, "--dry-run", "--force", stdin=over, cli=sibling)
+    assert forced["status"] == "dry_run"
+    if mode == "rex":
+        assert forced["command"][-1] == "--force"
+    assert not Path("calls").exists()
+
+
+@pytest.mark.parametrize(("effort", "tier"), [("high", "astra"), ("medium", "astra-fast")])
+def test_rex_dry_run_exact_command(tmp_path, sibling, effort, tier):
+    file = tmp_path / "brief.md"
+    file.write_text("Fix")
+    data = invoke(
+        "--mode", "rex", "--dry-run", "--anchor", "TEST-SMOKE", "--effort", effort, "--worktree",
+        "--branch", "test", "--notify-chief", "--handoff-file", file, cli=sibling,
+    )
+    assert data["status"] == "dry_run" and data["exit_code"] == 0 and data["quota_paused"] is False
+    assert data["command"] == [
+        str(tmp_path / SPAWN.name), "--anchor", "TEST-SMOKE", "--repo", str(tmp_path), "--worktree",
+        "--branch", "test", "--tier", tier, "--handoff-file", str(file), "--notify-chief",
+    ]
+    assert not Path("calls").exists() and not Path(data["worktree"]).exists()
+
+
+def test_rex_launch_scrub_and_temporary_brief(sibling):
+    data = invoke("--mode", "rex", "--fast", stdin="Fix this", cli=sibling)
+    assert data["status"] == "ok" and data["summary"] == "progress"
+    (child,) = calls()
+    assert child["keys"] == [] and child["brief"] == "Fix this"
+    assert child["argv"] == data["command"][1:]
+    assert child["argv"][1].startswith("astra-")
+    assert child["argv"][-3:-1] == ["astra-fast", "--handoff-file"]
+    assert not Path(child["argv"][-1]).exists()
+
+
+@pytest.mark.parametrize("mode", ["headless", "rex"])
+def test_unique_automatic_worktrees(mode):
+    previews = [invoke("--mode", mode, "--dry-run", "--worktree", "--prompt", "Fix") for _ in range(2)]
+    assert previews[0]["worktree"] != previews[1]["worktree"]
+    for data in previews:
+        assert Path(data["worktree"]).name.startswith("astra-")
+        assert data["target_dir"] == data["worktree"]
+        assert not Path(data["worktree"]).exists()
+
+
+def test_input_errors_cd_and_summary_fallback(tmp_path):
+    for flags in [(), ("--prompt", " "), ("--handoff-file", "missing.md")]:
+        assert invoke(*flags)["status"] == "error"
+    assert not Path("calls").exists()
+    data = invoke("--cd", tmp_path, "--repo", tmp_path / "other", stdin="Check", LAST="", OUT="  ok  ")
+    assert data["target_dir"] == str(tmp_path) and data["summary"] == "ok"
+    error = invoke("--prompt", "Fix", LAST=" ", OUT="", ERR="failed", EXIT="3")
+    assert error["status"] == "error" and error["exit_code"] == 3 and error["summary"] == "failed"
+    timeout = invoke("--prompt", "Fix", "--timeout", "0.1", DELAY="5", LAST="", OUT="")
+    assert timeout["status"] == "error" and timeout["exit_code"] == 124
+    assert "timed out" in timeout["summary"]

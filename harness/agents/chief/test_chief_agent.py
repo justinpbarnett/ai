@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-import os
+import subprocess
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -13,6 +13,8 @@ import pytest
 CHIEF_DIR = Path(__file__).resolve().parent
 AGENTS_DIR = CHIEF_DIR.parent
 REPO_ROOT = AGENTS_DIR.parent.parent
+NATIVE_DIR = AGENTS_DIR / "chief-native"
+AGENT_NAMES = ("chief", "chief-native", "worker", "research")
 CHIEF_MD = CHIEF_DIR / "agent.md"
 WORKER_MD = AGENTS_DIR / "worker" / "agent.md"
 RESEARCH_MD = AGENTS_DIR / "research" / "agent.md"
@@ -179,11 +181,13 @@ def test_antigravity_agents_harnesses_toml_and_symlinks(tmp_path: Path, monkeypa
     assert agy_cfg.get("target") == "~/.gemini/config"
     links = agy_cfg.get("symlinks", {})
     assert links.get("agents/chief") == "harness/agents/chief"
+    assert links.get("agents/chief-native") == "harness/agents/chief-native"
     assert links.get("agents/worker") == "harness/agents/worker"
     assert links.get("agents/research") == "harness/agents/research"
 
     import sys
 
+    real_home = Path.home()
     sys.path.insert(0, str(REPO_ROOT))
     try:
         import install as install_mod
@@ -192,7 +196,7 @@ def test_antigravity_agents_harnesses_toml_and_symlinks(tmp_path: Path, monkeypa
         fake_home.mkdir()
         monkeypatch.setenv("HOME", str(fake_home))
         install_mod.configure_harness("antigravity", agy_cfg, uninstall=False, dry_run=False)
-        for name in ("chief", "worker", "research"):
+        for name in AGENT_NAMES:
             dest = fake_home / ".gemini" / "config" / "agents" / name
             assert dest.is_symlink()
             assert dest.resolve() == (AGENTS_DIR / name).resolve()
@@ -201,10 +205,9 @@ def test_antigravity_agents_harnesses_toml_and_symlinks(tmp_path: Path, monkeypa
             sys.path.remove(str(REPO_ROOT))
 
     # Also validate live machine wiring when ~/.gemini/config exists outside minimal CI.
-    real_home = Path(os.path.expanduser("~"))
     live_agents = real_home / ".gemini" / "config" / "agents"
-    if live_agents.exists():
-        for name in ("chief", "worker", "research"):
+    if live_agents.exists() and not (REPO_ROOT / ".git").is_file():
+        for name in AGENT_NAMES:
             dest = live_agents / name
             assert dest.is_symlink(), f"Expected symlink at {dest}"
             assert dest.resolve() == (AGENTS_DIR / name).resolve()
@@ -224,3 +227,102 @@ def test_chief_and_skill_expose_rex_canvas_trigger_table() -> None:
         assert prim in text
     assert "\u2014" not in text and "\u2013" not in text
     assert " - " not in text and " -- " not in text
+
+
+def test_native_chief_reuses_guard_and_requires_native_workers():
+    chief, _ = _parse_frontmatter(CHIEF_MD)
+    native, body = _parse_frontmatter(NATIVE_DIR / "agent.md")
+    assert native["name"] == "chief-native"
+    assert native["mainAgent"] is True and native["subagent"] is False
+    assert native["inheritMcp"] is True and native["inheritCustomizations"] is True
+    assert "model" not in native
+    assert native["tools"] == chief["tools"]
+    assert native["hooks"] == ["hooks.json"]
+    assert "native-only" in body.lower() and "do not call astra-exec" in body.lower()
+    hooks = json.loads((NATIVE_DIR / "hooks.json").read_text())
+    pre = hooks["chief-guard"]["PreToolUse"][0]
+    assert pre["matcher"] == "run_command|edit_file|write_file"
+    hook = pre["hooks"][0]
+    assert hook["type"] == "command"
+    assert hook["command"] == "python3 ../chief/guard.py"
+    assert (NATIVE_DIR / hook["command"].split()[1]).resolve() == CHIEF_DIR / "guard.py"
+
+
+def test_astra_default_and_worker_contract():
+    _, chief = _parse_frontmatter(CHIEF_MD)
+    dispatch = chief.split("### Mode B Wakeup Protocol", 1)[0]
+    assert 'Model="flash_lite"' not in dispatch
+    worker, body = _parse_frontmatter(WORKER_MD)
+    assert worker["name"] == "worker"
+    assert worker["mainAgent"] is False and worker["subagent"] is True
+    assert "model" not in worker
+    assert worker["commandExecutionPolicy"] == "auto"
+    assert "run_command" in worker["tools"]
+    for token in ("astra-exec", "gpt-6.3-astra", "--mode rex", "--worktree", "QUOTA_PAUSED", "native-only"):
+        assert token in dispatch and token in body
+    assert "75" in body and "OpenAI API" in body
+
+
+@pytest.mark.parametrize("path", sorted(AGENTS_DIR.rglob("*.md")))
+def test_agent_markdown_hygiene(path):
+    text = path.read_text(encoding="utf-8")
+    assert len(text.splitlines()) <= 80, path
+    assert "\u2014" not in text and "\u2013" not in text, path
+
+
+def test_astra_mode_and_agya_end_to_end(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    stub = tmp_path / "stub agy"
+    stub.write_text(
+        "#!/usr/bin/env python3\nimport json, os, sys\n"
+        "assert 'OPENAI_API_KEY' not in os.environ and 'CODEX_API_KEY' not in os.environ\n"
+        "print(json.dumps(sys.argv[1:]))\n"
+    )
+    stub.chmod(0o755)
+    monkeypatch.setenv("AGY_BIN", str(stub))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("CODEX_API_KEY", "ck-test")
+    mode = AGENTS_DIR / "astra-mode"
+    launcher = AGENTS_DIR / "agya"
+    config = tmp_path / ".gemini/config"
+    state = config / "default-chief-agent"
+
+    def status():
+        return json.loads(subprocess.check_output([mode, "status", "--json"]))
+
+    def check_profile(selection, agent):
+        info = status()
+        assert (info["mode"], info["agent"]) == (selection, agent)
+        args = ["--dangerously-skip-permissions", "--agent", agent]
+        assert info["command"] == "agy " + " ".join(args)
+        extra = ["--prompt", "two words", "*"]
+        assert json.loads(subprocess.check_output([launcher, *extra])) == args + extra
+
+    check_profile("astra", "chief")
+    assert not state.exists()
+    assert list(status()["symlinks"].values()) == ["missing"] * 7
+    for selection, agent in (("native", "chief-native"), ("astra", "chief")):
+        assert agent in subprocess.check_output([mode, selection], text=True)
+        assert state.read_text() == agent + "\n"
+        check_profile(selection, agent)
+
+    agents = config / "agents"
+    agents.mkdir()
+    for name in AGENT_NAMES:
+        (agents / name).symlink_to(AGENTS_DIR / name)
+    local_bin = tmp_path / ".local/bin"
+    local_bin.mkdir(parents=True)
+    for script in (mode, launcher, AGENTS_DIR.parent / "rex/astra-exec"):
+        (local_bin / script.name).symlink_to(script)
+    assert list(status()["symlinks"].values()) == ["ok"] * 7
+    (agents / "chief").unlink()
+    (agents / "chief").symlink_to(tmp_path / "missing")
+    assert status()["symlinks"][str(agents / "chief")] == "broken"
+    assert "broken" in subprocess.check_output([mode, "status"], text=True)
+
+    state.write_text("")
+    check_profile("astra", "chief")
+    state.write_text("chief\n--extra\n")
+    for cmd in ([launcher], [mode, "status"]):
+        proc = subprocess.run(cmd, text=True, capture_output=True)
+        assert proc.returncode != 0 and "Invalid profile" in proc.stderr

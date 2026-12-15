@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""Run a bounded Astra brief through Codex CLI or launch a Rex track."""
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import uuid
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+SPAWN_BIN = Path(__file__).resolve().with_name("rex-spawn-track")
+QUOTA_PAUSED_EXIT_CODE = 75
+SCRUBBED_ENV_KEYS = ("OPENAI_API_KEY", "CODEX_API_KEY")
+
+
+def _load_spawn():
+    loader = importlib.machinery.SourceFileLoader("rex_spawn_track", str(SPAWN_BIN))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+spawn = _load_spawn()
+HANDOFF_MAX_BYTES = spawn.HANDOFF_MAX_BYTES
+LIMIT = re.compile(r"\b429\b|usage[ _]limit|rate[ _]limit|quota exceeded|too many requests", re.I)
+LIMIT_ERROR = re.compile(
+    r'^\s*(?:error\b|failed\b|429\b|too many requests\b)'
+    r'|\berror"?\s*:|\bquota exceeded\b'
+    r'|\b(?:status(?:[ _]code)?|http(?:/[\d.]+)?)["\s:=]+429\b'
+    r'|["\'](?:code|type)["\']\s*:\s*["\'](?:usage|rate)_limit'
+    r'|\b(?:usage|rate)[ _]limit(?:ed|[ _](?:reached|exceeded|hit))\b'
+    r'|\b(?:hit|reached|exceeded) (?:your |the |a )?(?:usage|rate) limit\b'
+    r'|\b(?:try again|retry (?:after|in))\b',
+    re.I,
+)
+
+
+def _scrub_env(source: Mapping[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ if source is None else source)
+    for key in SCRUBBED_ENV_KEYS:
+        env.pop(key, None)
+    return env
+
+
+@dataclass
+class Result:
+    model: str = field(default_factory=spawn.resolve_astra_model)
+    effort: str = "high"
+    target_dir: str | None = None
+    worktree: str | None = None
+    command: list[str] = field(default_factory=list)
+    summary: str = ""
+    status: str = "error"
+    exit_code: int = 1
+    quota_paused: bool = False
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError(message)
+
+
+def _parse_args(argv):
+    parser = Parser(description=__doc__)
+    parser.add_argument("--mode", choices=("headless", "rex"), default="headless")
+    parser.add_argument("--repo", type=Path, default=Path("."))
+    parser.add_argument("--cd", type=Path, help="Override the headless working directory")
+    parser.add_argument("--worktree", action="store_true")
+    parser.add_argument("--anchor")
+    parser.add_argument("--branch")
+    parser.add_argument("--effort", choices=("medium", "high"), default="high")
+    parser.add_argument("--fast", action="store_true", help="Use medium effort")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--handoff-file", type=Path)
+    source.add_argument("--prompt", help="Brief text (default: stdin)")
+    parser.add_argument("--force", action="store_true", help=f"Allow briefs over {HANDOFF_MAX_BYTES} bytes")
+    parser.add_argument("--notify-chief", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--timeout", type=float, metavar="SEC", help="Time limit for headless Codex")
+    return parser.parse_args(argv)
+
+
+def _brief(args):
+    if args.handoff_file:
+        return spawn._read_handoff_file(str(args.handoff_file), force=args.force)[1]
+    text = args.prompt
+    if text is None and not sys.stdin.isatty():
+        text = sys.stdin.read()
+    if not text or not text.strip():
+        raise ValueError("Provide a non-empty --prompt, --handoff-file or stdin brief")
+    spawn._guard_handoff_size(text, label="Astra brief", force=args.force)
+    return text
+
+
+def _rex_command(args, repo, anchor, effort, brief, tmp):
+    handoff = args.handoff_file
+    if handoff:
+        handoff = handoff.expanduser().resolve()
+    elif args.dry_run:
+        handoff = Path("<temp>/brief.md")
+    else:
+        handoff = tmp / "brief.md"
+        handoff.write_text(brief, encoding="utf-8")
+    tier = "astra-fast" if effort == "medium" else "astra"
+    return [
+        str(SPAWN_BIN), "--anchor", anchor, "--repo", repo,
+        *(["--worktree"] if args.worktree else []),
+        *(["--branch", args.branch] if args.branch else []),
+        "--tier", tier, "--handoff-file", str(handoff),
+        *(["--notify-chief"] if args.notify_chief else []),
+        *(["--force"] if args.force else []),
+    ]
+
+
+def _codex_command(result, last_message, brief):
+    sandbox, _ = spawn._codex_sandbox_opts([])
+    add_dirs = spawn._codex_add_dir_opts([], target_dir=result.target_dir, allow_git_probe=True)
+    return [
+        "codex", "exec", "-m", result.model, "-c", f'model_reasoning_effort="{result.effort}"',
+        "-C", result.target_dir, *sandbox, *add_dirs, "--output-last-message", str(last_message),
+        *(["--"] if brief.startswith("-") else []), brief,
+    ]
+
+
+def _quota_paused(code, output):
+    if code == QUOTA_PAUSED_EXIT_CODE:
+        return True
+    if code:
+        return bool(LIMIT.search(output))
+    # Successful summaries can discuss rate limit handling without reporting a limit.
+    for line in output.splitlines():
+        if LIMIT.search(line) and (LIMIT.fullmatch(line.strip()) or LIMIT_ERROR.search(line)):
+            return True
+    return False
+
+
+def _execute(args, result, tmp):
+    brief = _brief(args)
+    repo = str(args.repo.expanduser().resolve())
+    rex = args.mode == "rex"
+    anchor = spawn._slug(args.anchor or f"astra-{os.getpid()}-{uuid.uuid4().hex[:8]}")
+    if args.worktree:
+        if rex or args.dry_run:
+            result.worktree = str(spawn._local_worktree_paths(repo, anchor, preview=True)[1])
+        else:
+            result.worktree = spawn._ensure_local_worktree(repo, anchor, args.branch)
+    result.target_dir = result.worktree or repo
+    if not rex and args.cd:
+        result.target_dir = str(args.cd.expanduser().resolve())
+
+    last_message = tmp / "last_message.txt"
+    if rex:
+        result.command = _rex_command(args, repo, anchor, result.effort, brief, tmp)
+    else:
+        result.command = _codex_command(result, last_message, brief)
+    if args.dry_run:
+        result.status = "dry_run"
+        result.exit_code = 0
+        return
+
+    try:
+        proc = subprocess.run(
+            result.command, env=_scrub_env(), text=True, capture_output=True, check=False,
+            timeout=None if rex else args.timeout,
+        )
+        code, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired as exc:
+        code = 124
+        stdout = (exc.stdout or b"").decode(errors="replace")
+        stderr = (exc.stderr or b"").decode(errors="replace") + f"\nCodex timed out after {args.timeout}s"
+    last = last_message.read_text(encoding="utf-8").strip() if last_message.is_file() else ""
+    result.summary = last or stdout.strip() or stderr.strip()[-4096:]
+    if _quota_paused(code, "\n".join((stderr, stdout, last))):
+        result.status = "QUOTA_PAUSED"
+        result.exit_code = QUOTA_PAUSED_EXIT_CODE
+        result.quota_paused = True
+    else:
+        result.status = "ok" if code == 0 else "error"
+        result.exit_code = code
+
+
+def main(argv):
+    result = Result()
+    try:
+        args = _parse_args(argv)
+        result.effort = "medium" if args.fast else args.effort
+        with tempfile.TemporaryDirectory(prefix="astra-exec-") as directory:
+            _execute(args, result, Path(directory))
+    except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+        result.summary = str(exc)
+    if "--json" in argv:
+        print(json.dumps(asdict(result)))
+    elif result.status == "dry_run":
+        print(shlex.join(result.command))
+    elif result.exit_code:
+        print(f"{result.status}: {result.summary}", file=sys.stderr)
+    else:
+        print(result.summary)
+    return result.exit_code
+
+
+if __name__ == "__main__":
+    # Git probes inside the shared Rex helpers inherit this CLI's environment.
+    for key in SCRUBBED_ENV_KEYS:
+        os.environ.pop(key, None)
+    raise SystemExit(main(sys.argv[1:]))

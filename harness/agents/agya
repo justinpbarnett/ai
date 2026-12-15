@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+state="$HOME/.gemini/config/default-chief-agent"
+active=chief
+if [[ -f "$state" ]]; then
+    active=$(<"$state")
+fi
+case "$active" in
+    "") active=chief ;;
+    chief|chief-native) ;;
+    *) echo "Invalid profile in $state. Run astra-mode astra or astra-mode native." >&2; exit 2 ;;
+esac
+
+unset OPENAI_API_KEY CODEX_API_KEY
+exec "${AGY_BIN:-agy}" --dangerously-skip-permissions --agent "$active" "$@"

@@ -558,11 +558,19 @@ def _run_text(cmd: list[str], *, timeout: int = 12) -> str:
     return proc.stdout
 
 
+def _local_worktree_paths(repo: str, anchor: str, *, preview: bool = False) -> tuple[Path, Path]:
+    root = Path(repo).expanduser()
+    try:
+        root = Path(_run_text(["git", "-C", str(root), "rev-parse", "--show-toplevel"]).strip())
+    except RuntimeError:
+        if not preview:
+            raise
+    return root, root.parent / f"{root.name}.worktrees" / _slug(anchor)
+
+
 def _ensure_local_worktree(repo: str, anchor: str, branch: str | None) -> str:
-    repo_root = Path(_run_text(["git", "-C", str(Path(repo).expanduser()), "rev-parse", "--show-toplevel"]).strip())
-    slug = _slug(anchor)
-    wt_path = repo_root.parent / f"{repo_root.name}.worktrees" / slug
-    target_branch = branch or f"track/{slug}"
+    repo_root, wt_path = _local_worktree_paths(repo, anchor)
+    target_branch = branch or f"track/{_slug(anchor)}"
     if wt_path.exists():
         check = subprocess.run(["git", "-C", str(wt_path), "rev-parse", "--is-inside-work-tree"], text=True, capture_output=True, check=False)
         if check.returncode == 0:

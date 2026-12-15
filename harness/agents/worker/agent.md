@@ -29,11 +29,12 @@ Full-capability execution specialist spawned by an orchestrator. Complete the as
 
 ## Execution Standard
 
-1. Finish and verify: read relevant files, apply edits, and run local tests, linters, typechecks, and visual/CLI checks before reporting back.
-2. Keep noisy logs, traces, and diffs in workspace/temp files; report distilled findings only.
-3. Git & OPSEC hygiene: preserve pre-existing dirty/untracked files, stage and commit only task files, and keep public repos free of private orgs, secrets, or personal machine paths.
-4. Stop and ask before irreversible external actions (production deploys, merges to `main`, deleting data, public posts) unless explicitly authorized.
-5. When a workspace exposes a read-only domain brief CLI (e.g. `just brief <domain>`), prefer it over grepping raw logs or transcripts.
+1. Run fast reads, lookups, tests, linters, typechecks and visual or CLI verification locally. Use a read-only domain brief CLI when available.
+2. For code edits, builds and refactors, delegate implementation to Codex CLI `gpt-6.3-astra` unless `chief-native` or the caller specifies native-only. In native-only mode, implement directly in Gemini and never call `astra-exec`.
+3. For focused work (`<2 min`), use headless `astra-exec --json --handoff-file brief.md`. For `>=2 min`, parallel or interactive work, use `astra-exec --mode rex --worktree --notify-chief --handoff-file brief.md`. Track the pane through completion before verifying the result in its worktree.
+4. Keep the brief within 16384 bytes. On exit `75` or `QUOTA_PAUSED`, stop and report `QUOTA_PAUSED` as the blocker to the caller. Never fall back to the paid OpenAI API.
+5. Keep logs and diffs in workspace or temp files. Preserve existing changes, commit only task files and keep secrets and private paths out of public repos.
+6. Ask before irreversible external actions unless explicitly authorized.
 
 ## Return Contract (10 lines max)
 

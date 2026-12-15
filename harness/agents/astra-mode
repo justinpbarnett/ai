@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Select the Chief profile for future agya launches."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+PROFILES = {"astra": "chief", "native": "chief-native"}
+CONFIG = Path.home() / ".gemini/config"
+STATE = CONFIG / "default-chief-agent"
+AGENTS = Path(__file__).resolve().parent
+
+
+def link_health(path, expected):
+    if not path.is_symlink():
+        return "not a symlink" if path.exists() else "missing"
+    if not path.exists():
+        return "broken"
+    if path.resolve() != expected.resolve():
+        return "wrong target"
+    if path.is_file() and not os.access(path, os.X_OK):
+        return "not executable"
+    return "ok"
+
+
+def symlinks():
+    links = {CONFIG / "agents" / name: AGENTS / name for name in (*PROFILES.values(), "worker", "research")}
+    local_bin = Path.home() / ".local/bin"
+    links[local_bin / "astra-exec"] = AGENTS.parent / "rex/astra-exec"
+    for name in ("astra-mode", "agya"):
+        links[local_bin / name] = AGENTS / name
+    return {str(path): link_health(path, target) for path, target in links.items()}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=(*PROFILES, "status"))
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+
+    if args.mode != "status":
+        active = PROFILES[args.mode]
+        CONFIG.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=CONFIG) as directory:
+            staged = Path(directory) / STATE.name
+            staged.write_text(active + "\n", encoding="utf-8")
+            staged.replace(STATE)
+    else:
+        active = STATE.read_text(encoding="utf-8").rstrip("\n") if STATE.exists() else ""
+        active = active or PROFILES["astra"]
+        if active not in PROFILES.values():
+            parser.error(f"Invalid profile in {STATE}. Run astra-mode astra or astra-mode native.")
+
+    mode = "astra" if active == PROFILES["astra"] else "native"
+    command = f"agy --dangerously-skip-permissions --agent {active}"
+    if args.json:
+        print(json.dumps(dict(mode=mode, agent=active, command=command, symlinks=symlinks())))
+    else:
+        print(f"{mode} ({active})")
+        if args.mode == "status":
+            print(command)
+            for path, health in symlinks().items():
+                print(f"{health:15} {path}")
+
+
+if __name__ == "__main__":
+    main()

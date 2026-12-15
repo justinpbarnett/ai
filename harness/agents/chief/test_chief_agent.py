@@ -169,12 +169,14 @@ def test_neon_lead_contract(monkeypatch: pytest.MonkeyPatch) -> None:
     assert lead["inheritMcp"] is True and lead["inheritCustomizations"] is True
     assert lead["commandExecutionPolicy"] == "auto" and "model" not in lead
     assert lead["tools"] == worker["tools"]
-    assert len(NEON_LEAD_MD.read_text().splitlines()) <= 62
+    assert len(NEON_LEAD_MD.read_text().splitlines()) <= 65
     for token in (
         'Model="pro"', "gpt-6.3-astra", "astra-exec --json --handoff-file",
         "astra-exec --mode rex --worktree --notify-chief --handoff-file",
         "--fast", "--tier astra-fast", "16384", "16KB", "180K", "272K",
         "QUOTA_PAUSED", "75", "OpenAI API", "OPENAI_API_KEY", "CODEX_API_KEY",
+        "/fanout best-of-n", "/fanout evolve", "deepseek/deepseek-v4.1-flash-1214",
+        "61.1%", "$0.003/M",
         "<=2", "git diff", "independent", "audit", "oracle", "tests", "linters",
         "merge", "send_message", "10 lines", "Decision / Blocker",
         "--effort", 'service_tier="fast"', "--tier opus", "read-only oracle", "reward_hack",

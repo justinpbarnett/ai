@@ -23,6 +23,8 @@ from typing import Any
 STATE_PRIORITY = {"blocked": 0, "error": 1, "done": 2, "working": 3, "idle": 4, "": 5}
 SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 STEER_INLINE_MAX = 180
+DRAFT_REASONS = {"prompt_has_text", "prompt_multiline_draft"}
+DRAFT_HINT = "target pane has an unsent user draft in the input box; use --enqueue instead"
 SUPPORTED_TIERS: tuple[str, ...] = ("local", "astra-fast", "astra", "opus", "neon")
 PREFERRED_ASTRA_MODEL = "gpt-6.3-astra"
 DEFAULT_ASTRA_MODEL = "gpt-6.2-astra"
@@ -675,10 +677,16 @@ def build_wrapped_shell(
     local_slot_owner: str | None = None,
     lease_epoch: int | None = None,
     run_id: str | None = None,
+    session: str | None = None,
+    clear_track_session: bool = False,
 ) -> str:
     """Build POSIX wrapper script that emits working/done/error OSC 7501 around CMD."""
     run_id = run_id or uuid.uuid4().hex
     parts = [f"export REX_RUN_ID={shlex.quote(run_id)}"]
+    if clear_track_session:
+        parts.append("unset REX_TRACK_SESSION")
+    elif session:
+        parts.append(f"export REX_TRACK_SESSION={shlex.quote(session)}")
     if local_slot:
         parts.append(f"export REX_LOCAL_SLOT={shlex.quote(local_slot)}")
         fence = ""
@@ -733,20 +741,61 @@ def build_wrapped_shell(
     return "; ".join(parts)
 
 
-def _resolve_session(host: str | None, explicit_session: str | None, anchor: str) -> str | None:
-    if explicit_session:
-        return explicit_session
-    if not host and os.environ.get("REX_BLOCK"):
-        return None
-    sessions = _run_json(_rex_cmd(host, "ls", "--json")).get("sessions") or []
-    if sessions:
-        return str(sessions[0]["session_id"])
-    created = _run_json(_rex_cmd(host, "new", anchor, "--json"))
-    return str(created["session_id"])
+def _session_options(args: argparse.Namespace) -> tuple[str | None, bool, bool]:
+    explicit_session = (getattr(args, "session", None) or "").strip() or None
+    explicit_new = bool(getattr(args, "new_session", False))
+    same_session = bool(getattr(args, "same_session", False))
+    if explicit_new and same_session:
+        raise ValueError("--new-session and --same-session cannot be combined.")
+    if same_session and explicit_session:
+        raise ValueError("--same-session and --session cannot be combined.")
+    return explicit_session, explicit_new, same_session
+
+
+def _inherited_session(label: str, caller: str | None) -> str:
+    if label.startswith("session:"):
+        return label
+    sessions = _run_json(_rex_cmd(None, "ls", "--json")).get("sessions") or []
+    matches = [str(s["session_id"]) for s in sessions if s.get("label") == label]
+    if len(matches) == 1:
+        return matches[0]
+    if caller:
+        for sid in matches:
+            view = _run_json(_rex_cmd(None, "session", "inspect", sid, "--json"))
+            if any(b.get("block_id") == caller for w in view.get("windows") or []
+                   for layer in w.get("layers") or [] for b in layer.get("blocks") or []):
+                return sid
+    return label
+
+
+def _resolve_session(host: str | None, anchor: str, *, explicit: str | None,
+                     new: bool, isolate: bool, inherited: str | None) -> tuple[str | None, str | None, bool]:
+    """Return window target, known label, and whether we own a new session ID."""
+    if not new:
+        if explicit:
+            return explicit, None if explicit.startswith("session:") else explicit, False
+        caller = os.environ.get("REX_BLOCK") if not host else None
+        if not isolate:
+            if inherited:
+                label = None if inherited.startswith("session:") else inherited
+                return _inherited_session(inherited, caller), label, False
+            if caller:
+                return None, None, False
+        sessions = _run_json(_rex_cmd(host, "ls", "--json")).get("sessions") or []
+        for sess in sessions:
+            if not isolate or sess.get("label") == anchor:
+                return str(sess["session_id"]), sess.get("label"), False
+
+    label = explicit or anchor
+    created = _run_json(_rex_cmd(host, "api", "call", "session.create", json.dumps({"label": label})))
+    sid = created.get("session_id")
+    return str(sid or label), label, bool(sid)
 
 
 def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
     """Create optional worktree, open named Rex window, and return structured metadata."""
+    explicit_session, explicit_new, same_session = _session_options(args)
+    env_track_session = os.environ.get("REX_TRACK_SESSION", "").strip() or None
     anchor = args.anchor
     run_id = uuid.uuid4().hex
     host = getattr(args, "host", None)
@@ -817,6 +866,9 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
     branch = str(getattr(args, "branch", None) or "")
     target_dir = repo_arg
     raw_cmd = list(cmd)
+    isolate = tier == "neon" and not same_session and not explicit_session
+    inherited = None if host or same_session else env_track_session
+    created_session = False
 
     try:
         if use_worktree:
@@ -926,10 +978,12 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
             or "track"
         )
 
-        session_id = _resolve_session(host, getattr(args, "session", None), anchor)
+        session_id, session_label, created_session = _resolve_session(
+            host, anchor, explicit=explicit_session, new=explicit_new, isolate=isolate, inherited=inherited,
+        )
         rex_args = _rex_cmd(host, "window", "new", anchor)
         if session_id:
-            rex_args += ["-s", session_id]
+            rex_args += ["-s", session_id, "--env", f"REX_TRACK_SESSION={session_id}"]
         if not host or not use_worktree or explicit_cwd:
             rex_args += ["-c", spawn_cwd]
         rex_args += ["--env", f"REX_TRACK_NAME={anchor}", "--env", f"REX_RUN_ID={run_id}"]
@@ -961,7 +1015,8 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
         if keep_rex_open:
             rex_args += ["--keep-open"]
         rex_args += ["--json"]
-        if resolved_cmd or remote_wt:
+        clear_track_session = same_session and session_id is None
+        if resolved_cmd or remote_wt or clear_track_session:
             wrapper = build_wrapped_shell(
                 resolved_cmd,
                 anchor=anchor,
@@ -977,11 +1032,18 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
                 local_slot_owner=slot_owner,
                 lease_epoch=slot_info["lease_epoch"] if slot_info else None,
                 run_id=run_id,
+                session=session_id,
+                clear_track_session=clear_track_session,
             )
+            if clear_track_session and not resolved_cmd:
+                wrapper += '; exec "${SHELL:-/bin/sh}" -l'
             rex_args += ["--", "/bin/sh", "-c", wrapper]
 
         created = _run_json(rex_args, timeout=20)
     except Exception:
+        if created_session:
+            with contextlib.suppress(Exception):
+                _run_text(_rex_cmd(host, "session", "kill", session_id))
         if claimed_slot:
             with contextlib.suppress(Exception):
                 _bus().release_resource(claimed_slot, owner=slot_owner, db_path=bus_db_path,
@@ -1014,6 +1076,10 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
         "block_id": primary_block_id,
         "host": host or "local",
     }
+    if session_id and (explicit_new or isolate or explicit_session or inherited):
+        result["session_id"] = session_id
+        if session_label:
+            result["session"] = session_label
     if not host or explicit_auto is True:
         result["auto_close"] = auto_close
     if notify_chief:
@@ -1138,31 +1204,67 @@ def collect_status(hosts: list[str | None]) -> list[dict[str, Any]]:
     return panes
 
 
-def _resolve_target(target: str, *, host: str | None) -> tuple[str, str, str, str, str]:
-    """Resolve a block ID/label/suffix or window ID/label/suffix to (sid, slabel, wid, wlabel, bid)."""
+def _resolve_target(target: str, *, host: str | None, session: str | None = None) -> tuple[str, str, str, str, str]:
+    """Rank matches across the fleet, preserving Rex order within each rank."""
+    if not target.strip():
+        raise ValueError("Target must not be empty.")
+    prefix, _, child = target.partition("/")
+    qualified_exact = qualified_label = qualified_suffix = None
+    block_label = active_window = first_window = suffix = None
     sessions = _run_json(_rex_cmd(host, "ls", "--json")).get("sessions") or []
     for sess in sessions:
         sid = str(sess["session_id"])
         slabel = str(sess.get("label") or "")
+        if session and session != slabel and not sid.endswith(session):
+            continue
+        qualified = child if prefix and (prefix == slabel or sid.endswith(prefix)) else ""
         view = _run_json(_rex_cmd(host, "session", "inspect", sid, "--json"))
         for win in view.get("windows") or []:
             wid = str(win.get("window_id") or "")
             wlabel = str(win.get("label") or "")
-            wblocks = [b for layer in (win.get("layers") or []) for b in (layer.get("blocks") or [])]
-            if target in {wid, wlabel} or wid.endswith(target):
-                bid = str(win.get("focused_block_id") or (wblocks[0]["block_id"] if wblocks else ""))
-                if bid:
-                    return (sid, slabel, wid, wlabel, bid)
-            for blk in wblocks:
+            blocks = [b for layer in win.get("layers") or [] for b in layer.get("blocks") or []]
+            focused = str(win.get("focused_block_id") or (blocks[0]["block_id"] if blocks else ""))
+            if not focused:
+                continue
+            window = (sid, slabel, wid, wlabel, focused)
+            if target in {wid, wlabel}:
+                return window
+            if qualified and qualified in {wid, wlabel}:
+                qualified_exact = qualified_exact or window
+            if qualified and wid.endswith(qualified):
+                qualified_suffix = qualified_suffix or window
+            if target in {sid, slabel}:
+                first_window = first_window or window
+                if wid == view.get("active_window_id"):
+                    active_window = active_window or window
+            if wid.endswith(target):
+                suffix = suffix or window
+            for blk in blocks:
                 bid = str(blk["block_id"])
-                if target in {bid, str(blk.get("label") or "")} or bid.endswith(target):
-                    return (sid, slabel, wid, wlabel, bid)
+                blabel = blk.get("label")
+                block = (sid, slabel, wid, wlabel, bid)
+                if target == bid:
+                    return block
+                if qualified and qualified == bid:
+                    qualified_exact = qualified_exact or block
+                if qualified and qualified == blabel:
+                    qualified_label = qualified_label or block
+                if qualified and bid.endswith(qualified):
+                    qualified_suffix = qualified_suffix or block
+                if target == blabel:
+                    block_label = block_label or block
+                if bid.endswith(target):
+                    suffix = suffix or block
+    best = (qualified_exact or qualified_label or qualified_suffix or block_label
+            or active_window or first_window or suffix)
+    if best:
+        return best
     raise RuntimeError(f"Target not found: {target}")
 
 
-def peek_target(target: str, *, host: str | None, lines: int) -> dict[str, Any]:
+def peek_target(target: str, *, host: str | None, lines: int, session: str | None = None) -> dict[str, Any]:
     """Capture recent output, program_status, and process info for a block or window."""
-    sid, slabel, wid, wlabel, bid = _resolve_target(target, host=host)
+    sid, slabel, wid, wlabel, bid = _resolve_target(target, host=host, session=session)
     cap = _run_text(_rex_cmd(host, "capture", "-s", sid, "-b", bid, "--trim", "--unwrap"))
     ps = _run_json(_rex_cmd(host, "block", "call", "-s", sid, "-b", bid, "program_status"))
     proc = _run_json(_rex_cmd(host, "block", "call", "-s", sid, "-b", bid, "process"))
@@ -1183,10 +1285,10 @@ def peek_target(target: str, *, host: str | None, lines: int) -> dict[str, Any]:
 
 
 def stop_target(
-    target: str, *, host: str | None = None, turn_epoch: int | None = None, bus_db_path: Path | None = None,
+    target: str, *, session: str | None = None, host: str | None = None, turn_epoch: int | None = None, bus_db_path: Path | None = None,
 ) -> dict[str, Any]:
     """Reject an unverifiable turn before sending a single interrupt to the resolved block."""
-    sid, _, _, label, bid = _resolve_target(target, host=host)
+    sid, _, _, label, bid = _resolve_target(target, host=host, session=session)
     if host and turn_epoch is not None:
         return {"stopped": False, "reason": "remote_epoch_unavailable", "block_id": bid}
 
@@ -1210,6 +1312,7 @@ def steer_target(
     message: str,
     *,
     host: str | None,
+    session: str | None = None,
     sender: str = "chief",
     force: bool = False,
     enter: bool = True,
@@ -1223,7 +1326,7 @@ def steer_target(
         raise ValueError("Steer message must not be empty.")
     handoff_warning = _guard_handoff_size(clean_msg, label="Steer brief", force=force)
     clean_sender = re.sub(r"[^A-Za-z0-9_.-]+", "-", sender.strip()).strip("-") or "chief"
-    sid, slabel, wid, wlabel, bid = _resolve_target(target, host=host)
+    sid, slabel, wid, wlabel, bid = _resolve_target(target, host=host, session=session)
     ps = _run_json(_rex_cmd(host, "block", "call", "-s", sid, "-b", bid, "program_status"))
     records = ps.get("records") or []
     states = {str(r.get("state") or "") for r in records}
@@ -1232,17 +1335,26 @@ def steer_target(
     recipient = wlabel or target
     busy = bool(states & {"working", "running"}) and "blocked" not in states and not force
     with bus.delivery_lock(recipient, db_path=bus_db_path):
-        queued = bus.peek_next_queued_for_agent(recipient, db_path=bus_db_path)
-        reason = "older_queued" if queued else ""
-        if bus.is_paused(recipient, db_path=bus_db_path)[0]:
-            reason = "paused"
+        reason = ""
+        # Bus reads initialize SQLite. Avoid creating a mailbox for a refused steer.
+        if (bus_db_path or bus.default_db_path()).exists():
+            if bus.peek_next_queued_for_agent(recipient, db_path=bus_db_path):
+                reason = "older_queued"
+            if bus.is_paused(recipient, db_path=bus_db_path)[0]:
+                reason = "paused"
         if busy and enqueue:
             reason = "queued_for_done"
-        if not reason and not busy and state in {"idle", "done"}:
+        if not reason and not busy:
             try:
                 raw = _run_text(_rex_cmd(host, "capture", "-s", sid, "-b", bid, "--trim", "--unwrap"))
                 safe, why, _ = _sibling("rex-chief-bridge").analyze_prompt_lines(raw.splitlines())
-                if not safe:
+                if why in DRAFT_REASONS and force and not enqueue:
+                    return {
+                        "steered": False, "reason": why, "host": host or "local",
+                        "session_id": sid, "session": slabel, "window_id": wid,
+                        "window": wlabel, "block_id": bid, "state": state, "hint": DRAFT_HINT,
+                    }
+                if not safe and (not force or enqueue):
                     reason = why
             except (RuntimeError, OSError, subprocess.TimeoutExpired):
                 reason = "capture_failed"
@@ -1414,6 +1526,19 @@ def _prune_skip_reason(
     return (None, {"exit_code": exit_code})
 
 
+def _safe_to_prune_session(host: str | None, sid: str, chief_name: str, closed_ids: set[str]) -> bool:
+    """Recheck for new windows, a renamed chief, or a vanished peer before killing."""
+    try:
+        sessions = _run_json(_rex_cmd(host, "ls", "--json")).get("sessions") or []
+        current = next((s for s in sessions if s.get("session_id") == sid), None)
+        if len(sessions) <= 1 or not current or str(current.get("label") or "").strip().lower() == chief_name:
+            return False
+        view = _run_json(_rex_cmd(host, "session", "inspect", sid, "--json"))
+        return all(w.get("window_id") in closed_ids for w in view.get("windows") or [])
+    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+
+
 def _sweep_windows(
     hosts: list[str | None],
     *,
@@ -1432,12 +1557,15 @@ def _sweep_windows(
         except Exception as exc:
             skipped.append({"host": hlabel, "session": "-", "window": "-", "window_id": "-", "reason": str(exc)})
             continue
+        remaining_sessions = len(sessions)
         for sess in sessions:
             sid = str(sess["session_id"])
             slabel = str(sess.get("label") or "")
             view = _run_json(_rex_cmd(host, "session", "inspect", sid, "--json"))
             active_wid = str(view.get("active_window_id") or "")
-            for win in view.get("windows") or []:
+            windows = view.get("windows") or []
+            closed_ids = set()
+            for win in windows:
                 wid = str(win.get("window_id") or "")
                 wlabel = str(win.get("label") or "")
                 reason, extra = check_fn(
@@ -1455,7 +1583,13 @@ def _sweep_windows(
                     continue
                 if not dry_run:
                     _run_text(_rex_cmd(host, "window", "close", "-s", sid, wid))
+                    closed_ids.add(wid)
                 closed.append(entry)
+            if (check_fn is _prune_skip_reason and not dry_run and len(closed_ids) == len(windows)
+                    and remaining_sessions > 1 and slabel.strip().lower() != chief_name
+                    and _safe_to_prune_session(host, sid, chief_name, closed_ids)):
+                _run_text(_rex_cmd(host, "session", "kill", sid))
+                remaining_sessions -= 1
     return {"dry_run": dry_run, "closed": closed, "skipped": skipped}
 
 
@@ -1493,7 +1627,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--handoff-file", metavar="PATH", help="Clean-room brief file for --tier (enforces <=16 KB / 16384-byte ceiling unless --force).")
     parser.add_argument("--slot-ttl", type=int, default=DEFAULT_LOCAL_SLOT_TTL, help=f"Lease TTL in seconds for --tier local slots (default: {DEFAULT_LOCAL_SLOT_TTL}).")
     parser.add_argument("--app", help="App identifier for OSC 7501.")
-    parser.add_argument("--session", help="Target Rex session ID or label.")
+    parser.add_argument("--session", help="Target Rex session ID or label, or label for --new-session.")
+    placement = parser.add_mutually_exclusive_group()
+    placement.add_argument("--new-session", action="store_true", help="Create a session named by --session or --anchor.")
+    placement.add_argument("--same-session", action="store_true", help="Stay in the caller session, even for Neon.")
     parser.add_argument("--focus", action="store_true", help="Focus the newly opened window.")
     close_grp = parser.add_mutually_exclusive_group()
     close_grp.add_argument(
@@ -1526,7 +1663,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--prune", action="store_true", help="Sweep and close any dead/'Shell exited' non-chief windows safely.")
     parser.add_argument("--dry-run", action="store_true", help="Preview --cleanup / --prune actions without closing windows.")
     parser.add_argument("--json", action="store_true", help="Emit JSON for --status, --peek, --steer, --cleanup, or --prune.")
+    # argparse requires the two --steer operands to be adjacent.
+    if "--steer" in raw_argv:
+        start = raw_argv.index("--steer")
+        while start + 2 < len(raw_argv) and raw_argv[start + 2] in {"--force", "--enqueue"}:
+            raw_argv.insert(start, raw_argv.pop(start + 2))
+            start += 1
     args = parser.parse_args(raw_argv)
+    session = getattr(args, "session", None)
+    try:
+        _session_options(args)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.effort is not None and args.tier not in {"astra-fast", "astra"}:
         parser.error("--effort requires --tier astra or --tier astra-fast.")
 
@@ -1537,7 +1685,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--turn-epoch requires --stop")
     if args.stop:
         try:
-            res = stop_target(args.stop, host=args.host, turn_epoch=args.turn_epoch)
+            res = stop_target(args.stop, host=args.host, session=session, turn_epoch=args.turn_epoch)
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
             print(str(exc), file=sys.stderr)
             return 1
@@ -1550,6 +1698,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.steer[0],
                 args.steer[1],
                 host=args.host,
+                session=session,
                 sender=args.from_label,
                 force=args.force,
                 enter=not args.no_enter,
@@ -1565,9 +1714,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[STEERED] {res['host']} {res['session']}/{res['window']} ({res['block_id']}) state={res['state']}: {res['text']}")
         elif res.get("queued"):
             print(f"[QUEUED] {res['host']} {res['session']}/{res['window']} ({res['block_id']}) bus#{res['bus_id']} (auto-deliver on done)")
-        else:
-            print(f"Refused: {res['window']} ({res['block_id']}) is actively {res['state']}; {res['hint']}", file=sys.stderr)
-        return 0 if (res["steered"] or res.get("queued")) else 1
+        if not res["steered"] and not res.get("queued"):
+            if res.get("reason") in DRAFT_REASONS:
+                print(f"Refused: {DRAFT_HINT}", file=sys.stderr)
+            elif not args.json:
+                print(f"Refused: {res['window']} ({res['block_id']}) is actively {res['state']}; {res['hint']}", file=sys.stderr)
+            return 1
+        return 0
 
     if args.cleanup or args.prune:
         result = prune_dead(hosts, dry_run=args.dry_run) if args.prune else cleanup_done(hosts, dry_run=args.dry_run)
@@ -1604,7 +1757,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.peek:
-        info = peek_target(args.peek, host=args.host, lines=args.lines)
+        info = peek_target(args.peek, host=args.host, session=session, lines=args.lines)
         if args.json:
             print(json.dumps(info, indent=2))
         else:

@@ -429,3 +429,24 @@ def test_input_errors_cd_and_summary_fallback(tmp_path):
     timeout = invoke("--prompt", "Fix", "--timeout", "0.1", DELAY="5", LAST="", OUT="")
     assert timeout["status"] == "error" and timeout["exit_code"] == 124
     assert "timed out" in timeout["summary"]
+
+
+@pytest.mark.parametrize("flags,expected", [
+    ([], ["--session", "session:neon"]),
+    (["--session", "other"], ["--session", "other"]),
+    (["--same-session"], ["--same-session"]),
+    (["--new-session"], ["--new-session"]),
+    (["--new-session", "--session", "job"], ["--new-session", "--session", "job"]),
+])
+def test_rex_session_placement(flags, expected):
+    data = invoke("--mode", "rex", "--prompt", "work", "--dry-run", *flags, REX_TRACK_SESSION=" session:neon ")
+    cmd = data["command"]
+    start = cmd.index(expected[0])
+    assert cmd[start:start + len(expected)] == expected
+    assert cmd.count("--session") == expected.count("--session")
+
+
+@pytest.mark.parametrize("flags", [("--new-session",), ("--session", "job")])
+def test_conflicting_rex_sessions(flags):
+    data = invoke("--mode", "rex", "--prompt", "work", "--same-session", *flags)
+    assert data["exit_code"] != 0 and not Path("calls").exists()

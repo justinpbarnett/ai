@@ -63,7 +63,7 @@ CONTENT_DEDUP_SECONDS = 600.0
 DEFAULT_ESCALATE_DELAY = 10.0
 SETTLE_SECONDS = 1.5
 PROMPT_SETTLE_SECONDS = 1.5
-PROMPT_CAPTURE_LINES = 15
+PROMPT_CAPTURE_LINES = 40
 DEFAULT_DEFER_NOTIFY_AFTER = 30.0
 SEND_ENTER_DELAY = 0.15
 LAUNCHD_LABEL = "com.rex.chief-bridge"
@@ -81,28 +81,33 @@ def analyze_prompt_lines(lines: list[str] | None) -> tuple[bool, str, str]:
     """
     if lines is None or not any(ln.strip() for ln in lines):
         return (False, "capture_empty", "")
-    window = list(lines[-20:])
+    window = list(lines[-PROMPT_CAPTURE_LINES:])
     non_empty_tail = [ln for ln in window if ln.strip()][-4:]
-    if any(_ACTIVE_WORKING_FOOTER_RE.search(ln) for ln in non_empty_tail):
-        return (False, "tui_working", "")
+    working = any(_ACTIVE_WORKING_FOOTER_RE.search(ln) for ln in non_empty_tail)
 
     # 1. Rule-bounded TUI input box (Antigravity `─── / > / ───`, Claude Code `─── / ❯ / ───`)
     rule_idxs = [i for i, ln in enumerate(window) if _RULE_RE.match(ln)]
+    # A tall draft can leave only its bottom rule in the capture.
+    if len(rule_idxs) == 1:
+        rule_idxs.insert(0, -1)
     for pos in range(len(rule_idxs) - 1, 0, -1):
         top_i, bot_i = rule_idxs[pos - 1], rule_idxs[pos]
         inner = window[top_i + 1 : bot_i]
-        prompt_indices = [i for i, ln in enumerate(inner) if _PROMPT_LINE_RE.match(ln)]
-        if not prompt_indices:
+        first_p = next((i for i, ln in enumerate(inner) if _PROMPT_LINE_RE.match(ln)), None)
+        if first_p is None:
             continue
-        first_p = prompt_indices[0]
-        if any(ln.strip() for ln in inner[:first_p]):
+        if top_i >= 0 and any(ln.strip() for ln in inner[:first_p]):
             return (False, "prompt_has_text", "")
+        if any(ln.strip() for ln in inner[first_p + 1 :]):
+            return (False, "prompt_multiline_draft", "")
         match = _PROMPT_LINE_RE.match(inner[first_p])
         assert match is not None
         if match.group(2).strip():
             return (False, "prompt_has_text", "")
-        if any(ln.strip() for ln in inner[first_p + 1 :]):
-            return (False, "prompt_multiline_draft", "")
+        if top_i < 0:
+            break  # A partial box cannot establish an empty prompt.
+        if working:
+            return (False, "tui_working", "")
         if any(ln.strip() and not (_RULE_RE.match(ln) or _FOOTER_RE.match(ln)) for ln in window[bot_i + 1:]):
             return (False, "unexpected_prompt_footer", "")
         fp = "\n".join(ln.rstrip() for ln in window[top_i : bot_i + 1])
@@ -110,16 +115,18 @@ def analyze_prompt_lines(lines: list[str] | None) -> tuple[bool, str, str]:
 
     # 2. Borderless prompt fallback (Claude Code or minimal CLI prompt without `───` rules)
     idx = len(window) - 1
-    while idx >= 0 and (not window[idx].strip() or _FOOTER_RE.match(window[idx])):
+    while idx >= 0 and not _PROMPT_LINE_RE.match(window[idx]) and (
+        not window[idx].strip() or _FOOTER_RE.match(window[idx]) or _ACTIVE_WORKING_FOOTER_RE.search(window[idx])
+    ):
         idx -= 1
-    if idx < 0:
-        return (False, "no_prompt_found", "")
-    bottom = window[idx]
+    bottom = window[idx] if idx >= 0 else ""
     match = _PROMPT_LINE_RE.match(bottom)
+    if match and match.group(2).strip():
+        return (False, "prompt_has_text", "")
+    if working:
+        return (False, "tui_working", "")
     if not match:
         return (False, "no_prompt_found", "")
-    if match.group(2).strip():
-        return (False, "prompt_has_text", "")
     return (True, "empty_prompt", bottom.rstrip())
 
 
@@ -258,28 +265,29 @@ class RexClient:
 
     def fetch_focus(self) -> tuple[set[str], set[str]]:
         clients = _rex_json(["client", "ls", "--json"]).get("clients") or []
-        app_sessions = {
-            str(sid)
-            for c in clients
-            if (c.get("info") or {}).get("kind") == "app"
-            for sid in (c.get("session_ids") or [])
-        }
+        apps = [c for c in clients if (c.get("info") or {}).get("kind") == "app"]
+        app_client_ids = {c["client_id"] for c in apps if c.get("client_id")}
+        app_sessions = {str(sid) for c in apps for sid in c.get("session_ids") or []}
         if not app_sessions:
             app_sessions = {str(s["session_id"]) for s in (_rex_json(["ls", "--json"]).get("sessions") or [])}
-        active_wids: set[str] = set()
-        focused_bids: set[str] = set()
+        focus = []
+        owned_focus = []
         for sid in app_sessions:
             with contextlib.suppress(Exception):
                 view = _rex_json(["session", "inspect", sid, "--json"])
                 awid = str(view.get("active_window_id") or "")
-                if awid:
-                    active_wids.add(awid)
-                for win in view.get("windows") or []:
-                    if str(win.get("window_id") or "") == awid:
-                        fbid = str(win.get("focused_block_id") or "")
-                        if fbid:
-                            focused_bids.add(fbid)
-        return (active_wids, focused_bids)
+                windows = view.get("windows") or []
+                active = next((w for w in windows if w.get("window_id") == awid), {})
+                pair = (awid, str(active.get("focused_block_id") or ""))
+                focus.append(pair)
+                # Rex.app also attaches to unvisited sessions without owning their blocks.
+                if app_client_ids and any(
+                    blk.get("owner") in app_client_ids
+                    for win in windows for layer in win.get("layers") or [] for blk in layer.get("blocks") or []
+                ):
+                    owned_focus.append(pair)
+        visible = owned_focus or focus
+        return {wid for wid, _ in visible if wid}, {bid for _, bid in visible if bid}
 
     def get_program_record(self, session_id: str, block_id: str) -> tuple[str, str]:
         ps = _rex_json(["block", "call", "-s", session_id, "-b", block_id, "program_status"])
@@ -563,7 +571,7 @@ class BridgeEngine:
                 except Exception:
                     continue
 
-    def _refresh_focus(self) -> None:
+    def _refresh_focus(self) -> bool:
         fetch_focus = getattr(self.client, "fetch_focus", None)
         if callable(fetch_focus):
             with contextlib.suppress(Exception):
@@ -571,6 +579,8 @@ class BridgeEngine:
                 self.active_window_ids = set(awids)
                 self.focused_block_ids = set(fbids)
                 self._cancel_focused_escalations()
+                return True
+        return False
 
     def _is_focused(self, block_id: str, meta: BlockMeta | None) -> bool:
         if block_id in self.focused_block_ids:
@@ -615,7 +625,20 @@ class BridgeEngine:
             evt = json.loads(text)
         except json.JSONDecodeError:
             return
-        if not isinstance(evt, dict) or evt.get("type") != "session_event":
+        if not isinstance(evt, dict):
+            return
+        if evt.get("type") in {"session_created", "session_destroyed"}:
+            if evt["type"] == "session_destroyed":
+                closed_sid = str((evt.get("payload") or {}).get("session_id") or "")
+                for bid, meta in list(self.topology.items()):
+                    if closed_sid and meta.session_id == closed_sid:
+                        self._mark_block_closed(bid)
+            with contextlib.suppress(Exception):
+                self.refresh_topology(seed_states=False)
+            if evt["type"] == "session_destroyed":
+                self._prune_stale_pending_alerts()
+            return
+        if evt.get("type") != "session_event":
             return
         sp = evt.get("payload") or {}
         sid = str(sp.get("session_id") or "")
@@ -623,10 +646,14 @@ class BridgeEngine:
         itype = inner.get("type")
         ip = inner.get("payload") or {}
 
-        if itype == "active_window_changed":
+        if itype == "block_owner_changed":
             self._refresh_focus()
+            return
+
+        if itype == "active_window_changed":
+            refreshed = self._refresh_focus()
             wid = str(ip.get("window_id") or "")
-            if wid:
+            if wid and not refreshed:
                 self.active_window_ids.add(wid)
                 self._cancel_focused_escalations()
             return

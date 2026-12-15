@@ -92,6 +92,10 @@ def _parse_args(argv):
     parser.add_argument("--cd", type=Path, help="Override the headless working directory")
     parser.add_argument("--worktree", action="store_true")
     parser.add_argument("--anchor")
+    parser.add_argument("--session", help="Rex session ID or label")
+    placement = parser.add_mutually_exclusive_group()
+    placement.add_argument("--new-session", action="store_true")
+    placement.add_argument("--same-session", action="store_true")
     parser.add_argument("--branch")
     effort = parser.add_mutually_exclusive_group()
     effort.add_argument("--effort", choices=ASTRA_EFFORT_LEVELS, default=None)
@@ -104,7 +108,10 @@ def _parse_args(argv):
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--timeout", type=float, metavar="SEC", help="Time limit for headless Codex")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.same_session and args.session:
+        parser.error("--same-session and --session cannot be combined.")
+    return args
 
 
 def _brief(args):
@@ -120,6 +127,17 @@ def _brief(args):
 
 
 def _rex_command(args, repo, anchor, effort, brief, tmp):
+    placement = []
+    if args.new_session:
+        placement.append("--new-session")
+        if args.session:
+            placement.extend(["--session", args.session])
+    elif args.same_session:
+        placement.append("--same-session")
+    else:
+        target_session = (args.session or os.environ.get("REX_TRACK_SESSION", "")).strip()
+        if target_session:
+            placement.extend(["--session", target_session])
     handoff = args.handoff_file
     if handoff:
         handoff = handoff.expanduser().resolve()
@@ -133,6 +151,7 @@ def _rex_command(args, repo, anchor, effort, brief, tmp):
         str(SPAWN_BIN), "--anchor", anchor, "--repo", repo,
         *(["--worktree"] if args.worktree else []),
         *(["--branch", args.branch] if args.branch else []),
+        *placement,
         "--tier", tier,
         *(["--effort", effort] if effort not in {"medium", "high"} else []),
         "--handoff-file", str(handoff),

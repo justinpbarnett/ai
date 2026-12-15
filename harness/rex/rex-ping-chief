@@ -54,7 +54,7 @@ def _bridge() -> ModuleType:
     return _load_sibling("rex_chief_bridge", "rex-chief-bridge")
 
 
-def _capture_prompt_lines(session_id: str, block_id: str, lines: int = 15) -> list[str] | None:
+def _capture_prompt_lines(session_id: str, block_id: str, lines: int = 40) -> list[str] | None:
     try:
         proc = subprocess.run(
             [_rex_bin(), "capture", "-s", session_id, "-b", block_id, "--trim", "--unwrap"],
@@ -73,14 +73,14 @@ def _capture_prompt_lines(session_id: str, block_id: str, lines: int = 15) -> li
 def _chief_prompt_safe(session_id: str, block_id: str) -> tuple[bool, str]:
     """Fail-closed check: Chief prompt must be empty and unchanged across 2 captures."""
     bridge = _bridge()
-    cap1 = _capture_prompt_lines(session_id, block_id, 15)
+    cap1 = _capture_prompt_lines(session_id, block_id, bridge.PROMPT_CAPTURE_LINES)
     ok1, reason1, fp1 = bridge.analyze_prompt_lines(cap1)
     if not ok1:
         return (False, reason1)
     time.sleep(bridge.PROMPT_SETTLE_SECONDS)
     if _chief_state(session_id, block_id) == "blocked":
         return (False, "chief_busy")
-    cap2 = _capture_prompt_lines(session_id, block_id, 15)
+    cap2 = _capture_prompt_lines(session_id, block_id, bridge.PROMPT_CAPTURE_LINES)
     ok2, reason2, fp2 = bridge.analyze_prompt_lines(cap2)
     if not ok2:
         return (False, reason2)

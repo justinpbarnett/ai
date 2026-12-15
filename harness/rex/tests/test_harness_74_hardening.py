@@ -54,10 +54,10 @@ def steer(text):
                             delivery_policy="enqueue", summary=text)["id"]
 
 
-def mock_target(monkeypatch, prompt="❯ "):
+def mock_target(monkeypatch, prompt="❯ ", state="idle"):
     calls = []
     monkeypatch.setattr(spawn, "_resolve_target", lambda *a, **k: (SID, "main", "w", LABEL, BID))
-    monkeypatch.setattr(spawn, "_run_json", lambda cmd: {"records": [{"state": "idle"}]})
+    monkeypatch.setattr(spawn, "_run_json", lambda cmd: {"records": [{"state": state}]})
 
     def run(cmd, **kwargs):
         if "capture" in cmd:
@@ -282,6 +282,84 @@ def test_unsafe_steer_enqueued(monkeypatch, prompt):
     result = spawn.steer_target(LABEL, "later", host=None)
     assert result["queued"] and not calls
     assert bus.peek_next_queued_for_agent(LABEL)["body"] == "later"
+
+
+RULE = "─" * 79
+AGY_DRAFT = [
+    RULE,
+    "> what are your recommendations? I'll also want to simplify all the summaries.",
+    "  make sure all summaries and descriptions are run through /draft skill...",
+    RULE,
+]
+
+
+@pytest.mark.parametrize("state", ["idle", "done", "working", "blocked", "error", "unset"])
+@pytest.mark.parametrize("footer", [[], ["esc to cancel"]])
+@pytest.mark.parametrize("prompt,reason", [
+    ([RULE, "> draft", RULE], "prompt_has_text"),
+    (AGY_DRAFT, "prompt_multiline_draft"),
+])
+def test_force_refuses_draft(monkeypatch, capsys, state, footer, prompt, reason):
+    calls = mock_target(monkeypatch, "\n".join(prompt + footer), state)
+    monkeypatch.setattr(spawn._bus(), "send_message", lambda **kw: pytest.fail("unexpected bus send"))
+    assert spawn.main(["--steer", LABEL, "--force", "next", "--json"]) == 1
+    output = capsys.readouterr()
+    hint = "target pane has an unsent user draft in the input box; use --enqueue instead"
+    assert output.err == f"Refused: {hint}\n"
+    assert json.loads(output.out) == {
+        "steered": False, "reason": reason, "host": "local", "session_id": SID,
+        "session": "main", "window_id": "w", "window": LABEL, "block_id": BID,
+        "state": state, "hint": hint,
+    }
+    assert not calls and not bus.default_db_path().exists()
+
+
+@pytest.mark.parametrize("flags,state", [
+    (["--force", "--enqueue"], "working"), (["--enqueue"], "working"), ([], "blocked"),
+])
+def test_draft_queues_steer(monkeypatch, capsys, flags, state):
+    calls = mock_target(monkeypatch, "\n".join(AGY_DRAFT + ["esc to cancel"]), state)
+    assert spawn.main(["--steer", LABEL, *flags, "next", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["queued"] and not result["steered"] and not calls
+    assert bus.peek_next_queued_for_agent(LABEL)["body"] == "next"
+
+
+def test_force_working_empty_box(monkeypatch):
+    calls = mock_target(monkeypatch, "\n".join([RULE, ">", RULE, "? for shortcuts   auto · chief"]), "working")
+    assert spawn.main(["--steer", LABEL, "--force", "next"]) == 0
+    assert [cmd[1] for cmd in calls] == ["send", "send-key"]
+    assert calls[-1][-1] == "enter"
+
+
+@pytest.mark.parametrize("prompt,reason", [
+    ([RULE, "> draft", *(["continued"] * 25), RULE], "prompt_multiline_draft"),
+    (["> draft", RULE], "prompt_has_text"),
+    ([">", "continued", RULE], "prompt_multiline_draft"),
+    (["❯ draft"], "prompt_has_text"),
+    ([">"], "tui_working"),
+])
+def test_draft_before_active_footer(prompt, reason):
+    assert bridge.analyze_prompt_lines(prompt + ["esc to cancel"]) == (False, reason, "")
+
+
+@pytest.mark.parametrize("state", ["idle", "working"])
+@pytest.mark.parametrize("footer", [[], ["esc to cancel"]])
+def test_agy_draft_defers_both_doorbells(engine, monkeypatch, state, footer):
+    chief = "block:chief"
+    engine.client.states[chief] = state
+    engine.client.prompts[chief] = AGY_DRAFT + footer
+    engine.eng.handle_ndjson_line(_status_ev(SID, chief, state))
+    monkeypatch.setattr(ping, "_resolve_chief", lambda _: (SID, chief))
+    monkeypatch.setattr(ping, "_chief_state", engine.client.get_program_state)
+    monkeypatch.setattr(ping, "_capture_prompt_lines", engine.client.capture_prompt_lines)
+    monkeypatch.setattr(ping, "_rex_run", lambda cmd: pytest.fail(str(cmd)))
+    result = ping.send_or_queue_ping("Update", sender=LABEL, state="ping",
+                                     queue_path=engine.eng.ping_queue_path, osc_tty="/nonexistent/tty")
+    assert result["status"] == "queued" and result["defer_reason"] == "prompt_multiline_draft"
+    engine.tick()
+    engine.tick()
+    assert engine.eng.pending_alerts and not engine.client.deliveries
 
 
 def test_rapid_fifo_with_delivery_failure(engine, monkeypatch):

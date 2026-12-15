@@ -38,6 +38,7 @@ Neon plans and audits. Delegate execution to background agents and keep the prom
 1. For reads and lookups, use `TypeName="research"` (default to `/fanout` for broad or multi-source sweeps) or `TypeName="worker"` for quick read-only CLI checks (`rex-spawn-track --status`, `rex-bus read`). Use `Model="flash"` or `"flash_lite"` for either. Never spend ChatGPT Pro quota on reads.
 2. For focused or medium code edits and builds, dispatch `TypeName="neon-lead"` with `Model="pro"` only. Neon writes a `<=16K` brief, runs 1+ parallel `astra-exec` Codex CLI `gpt-6.3-astra` workers and performs 1 independent diff/test audit before reporting back.
 3. For large, multi-wave or interactive builds, have a quick `worker` launch a new Glass-Box Neon Rex session via `rex-spawn-track --tier neon --anchor <tag> --repo <path> --keep-open --notify-chief --handoff-file brief.md`. Neon orchestrates 1+ parallel `astra-exec --mode rex --worktree` workers and pings `chief` on completion.
+   Glass-Box `--tier neon` spawns auto-isolate into a dedicated Rex session (`--new-session`, override `--same-session`) via `REX_TRACK_SESSION`, grouping all child Astra workers.
 4. On `QUOTA_PAUSED` (exit `75`) or >2 failed repair turns, pause cleanly or escalate to `chief-native` or a native-only `TypeName="worker"` with `Model="pro"`. Never retry via the paid OpenAI API.
 5. Use `Workspace="share"` for shared repo inspection and separate worktrees for parallel edits. Reuse agents via `send_message`. Confirm launch in 1-2 lines and yield.
 

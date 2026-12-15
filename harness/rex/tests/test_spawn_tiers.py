@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import ast
 import importlib.machinery
 import importlib.util
@@ -155,6 +156,7 @@ def test_tier_astra_presets_interactive_exec_worktree_and_notify(
     )
     assert rc2 == 0
     out2 = json.loads(capsys.readouterr().out)
+    assert out2["reasoning_effort"] == expected_effort
     assert out2["handoff_file"] == str(brief)
     assert out2["handoff_bytes"] == len(brief.read_bytes())
     assert out2["notify_chief"] is True
@@ -178,6 +180,62 @@ def test_tier_astra_presets_interactive_exec_worktree_and_notify(
     assert expected_exec in wrapper2
     assert "export REX_NOTIFY_CHIEF=1" in wrapper2
     assert f"rex-ping-chief --from A-exec-{expected_effort}" in wrapper2
+
+
+@pytest.mark.parametrize("handoff", [False, True], ids=["interactive", "exec"])
+@pytest.mark.parametrize(
+    ("tier", "effort"),
+    [("astra", level) for level in spawn_mod.ASTRA_EFFORT_LEVELS] + [("astra-fast", "low")],
+)
+def test_astra_effort_override(monkeypatch, tmp_path, capsys, tier, effort, handoff):
+    calls = _mock_rex_spawn(monkeypatch)
+    monkeypatch.setenv("REX_ASTRA_MODEL", "gpt-6.3-astra")
+    args = ["--anchor", "A-effort", "--repo", str(tmp_path), "--tier", tier, "--effort", effort]
+    if handoff:
+        brief = tmp_path / "brief.md"
+        brief.write_text("Check the changes.", encoding="utf-8")
+        args.extend(["--handoff-file", str(brief)])
+
+    assert spawn_mod.main(args) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["tier"] == tier
+    assert out["reasoning_effort"] == effort
+    command = ["codex", "exec"] if handoff else ["codex"]
+    command.extend(["-m", "gpt-6.3-astra", "-c", f'model_reasoning_effort="{effort}"'])
+    assert shlex.join(command) in calls[-1][-1]
+
+
+@pytest.mark.parametrize("effort", ["continuous", "minimal", "none", "ultrafast"])
+def test_invalid_astra_effort(capsys, effort):
+    with pytest.raises(SystemExit) as exc:
+        spawn_mod.main(["--anchor", "A", "--tier", "astra", "--effort", effort])
+    assert exc.value.code == 2
+    assert "--effort" in capsys.readouterr().err
+
+    with pytest.raises(ValueError, match="Unsupported --effort") as error:
+        spawn_mod.spawn_track(argparse.Namespace(anchor="A", tier="astra", effort=effort), [])
+    assert ", ".join(spawn_mod.ASTRA_EFFORT_LEVELS) in str(error.value)
+
+
+@pytest.mark.parametrize("tier", [None, "local", "opus", "neon"])
+def test_effort_requires_astra_tier(capsys, tier):
+    flags = ["--tier", tier] if tier else []
+    with pytest.raises(SystemExit) as exc:
+        spawn_mod.main(["--anchor", "A", *flags, "--effort", "low"])
+    assert exc.value.code == 2
+    assert "--effort requires --tier astra" in capsys.readouterr().err
+
+    with pytest.raises(ValueError, match="--effort requires --tier astra"):
+        spawn_mod.spawn_track(argparse.Namespace(anchor="A", tier=tier, effort="low"), [])
+
+
+def test_help_lists_astra_efforts(capsys):
+    with pytest.raises(SystemExit) as exc:
+        spawn_mod.main(["--help"])
+    assert exc.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "--effort" in help_text
+    assert ",".join(spawn_mod.ASTRA_EFFORT_LEVELS) in help_text
 
 
 def test_tier_astra_explicit_cwd_and_subcommands(
@@ -448,7 +506,7 @@ def test_tier_flag_incompatibilities_and_zero_oauth_invariant(
     tree = ast.parse(source)
     assert isinstance(tree, ast.Module)
     lower = source.lower()
-    for forbidden in ("oauth", "antigravity-auth", "opencode", "--full-auto"):
+    for forbidden in ("oauth", "antigravity-auth", "opencode", "--full-auto", "service_tier"):
         assert forbidden not in lower, f"Forbidden token {forbidden!r} in rex-spawn-track"
 
     repo = tmp_path / "inv-repo"

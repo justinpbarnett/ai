@@ -35,6 +35,20 @@ Run in the background as Neon (`Model="pro"`, never `flash` or `flash_lite`). In
 4. For `>=2 min`, parallel or interactive work, run `astra-exec --mode rex --worktree --notify-chief --handoff-file brief.md`. Use `--fast` for medium effort (Rex `--tier astra-fast`). Track each pane through completion.
 5. On `QUOTA_PAUSED` or exit `75`, stop immediately and report `QUOTA_PAUSED` to `chief`. Never fall back to the paid OpenAI API.
 
+## Astra Thinking Levels (--effort)
+
+The catalog accepts `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, and `persistent`. Values `none`, `minimal`, and `continuous` are invalid.
+
+| Effort | Quota burn | Use for | Avoid |
+| --- | --- | --- | --- |
+| `low` | ~1x | Single-file lint, boilerplate, copy or schema tweaks | Multi-file logic |
+| `medium` (`--fast`) | ~2.6x | Scoped features, UI/CRUD, migrations, first-pass implementation | Complex multi-file builds |
+| `high` (default) | ~5.0x | Multi-file builds, clean-room ports (`<=2` repairs) | Static visual/CSS QA (use `--tier opus`) |
+| `xhigh` | ~7.0x | Only after `high` fails gates or for deep work on race conditions, security or systems (`<=180K` tokens) | Routine first passes |
+| `max` / `persistent` | ~15.7x / ~47.5x | `max` only if `xhigh` fails. `persistent` only for verifiable 24h kernel/CUDA/optimization loops with a locked read-only oracle and explicit Chief/user approval | Routine retries or mutable oracles (`reward_hack` risk) |
+
+NEVER invoke `ultra` (its `(1+N) x xhigh` subagents clash with Neon `--worktree`). NEVER enable `service_tier="fast"` (2x burn).
+
 ## Verification and merge
 
 Run tests and linters in each worktree. Perform 1 independent Neon diff and oracle audit pass. Inspect `git diff` against the starting state, check new files and verify behavior against the spec's acceptance checks.

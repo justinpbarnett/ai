@@ -14,6 +14,7 @@ from rex_fixtures import snapshot_index
 
 CLI = Path(__file__).resolve().parents[1] / "astra-exec"
 SPAWN = CLI.with_name("rex-spawn-track")
+EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 KEYS = ("OPENAI_API_KEY", "CODEX_API_KEY")
 FIELDS = {
     "status", "exit_code", "model", "effort", "target_dir", "worktree", "command", "summary", "quota_paused"
@@ -84,7 +85,10 @@ def calls():
     return [json.loads(line) for line in Path("calls").read_text().splitlines()]
 
 
-@pytest.mark.parametrize(("flags", "effort"), [((), "high"), (("--fast",), "medium")])
+@pytest.mark.parametrize(
+    ("flags", "effort"),
+    [((), "high"), (("--fast",), "medium")] + [(("--effort", level), level) for level in EFFORTS],
+)
 def test_headless_scrubs_keys_and_captures_summary(tmp_path, flags, effort):
     data = invoke(*flags, "--prompt", "Fix bug")
     assert data["status"] == "ok" and data["exit_code"] == 0
@@ -99,8 +103,34 @@ def test_headless_scrubs_keys_and_captures_summary(tmp_path, flags, effort):
         "-C", str(tmp_path), "-s", "workspace-write", "--json", "--output-last-message", args[-2], "Fix bug",
     ]
     assert data["command"] == ["codex", *args]
+    assert "service_tier" not in " ".join(data["command"])
     last = Path(args[-2])
     assert last.name == "last_message.txt" and not last.parent.exists()
+
+
+def test_astra_effort_catalog():
+    source = SPAWN.read_text()
+    levels = next(
+        node.value for node in ast.parse(source).body
+        if isinstance(node, ast.AnnAssign) and ast.unparse(node.target) == "ASTRA_EFFORT_LEVELS"
+    )
+    assert ast.literal_eval(levels) == EFFORTS
+    assert "service_tier" not in source
+    assert "service_tier" not in CLI.read_text()
+
+
+@pytest.mark.parametrize("mode", ["headless", "rex"])
+@pytest.mark.parametrize("flags", [
+    *(("--effort", value) for value in ("continuous", "minimal", "none", "bogus", "ultrafast")),
+    ("--fast", "--effort", "low"),
+    ("--fast", "--effort", "medium"),
+    ("--effort", "high", "--fast"),
+])
+def test_invalid_or_conflicting_effort_never_launches(sibling, mode, flags):
+    data = invoke("--mode", mode, *flags, "--prompt", "Fix", cli=sibling)
+    assert data["status"] == "error" and data["exit_code"] == 1
+    assert "--effort" in data["summary"]
+    assert data["command"] == [] and not Path("calls").exists()
 
 
 def test_subprocess_env_guard():
@@ -341,8 +371,8 @@ def test_handoff_ceiling_in_bytes(mode, sibling):
     assert not Path("calls").exists()
 
 
-@pytest.mark.parametrize(("effort", "tier"), [("high", "astra"), ("medium", "astra-fast")])
-def test_rex_dry_run_exact_command(tmp_path, sibling, effort, tier):
+@pytest.mark.parametrize("effort", EFFORTS)
+def test_rex_dry_run_exact_command(tmp_path, sibling, effort):
     file = tmp_path / "brief.md"
     file.write_text("Fix")
     data = invoke(
@@ -350,21 +380,31 @@ def test_rex_dry_run_exact_command(tmp_path, sibling, effort, tier):
         "--branch", "test", "--notify-chief", "--handoff-file", file, cli=sibling,
     )
     assert data["status"] == "dry_run" and data["exit_code"] == 0 and data["quota_paused"] is False
+    assert data["effort"] == effort
+    tier_args = {
+        "medium": ["--tier", "astra-fast"],
+        "high": ["--tier", "astra"],
+    }.get(effort, ["--tier", "astra", "--effort", effort])
     assert data["command"] == [
         str(tmp_path / SPAWN.name), "--anchor", "TEST-SMOKE", "--repo", str(tmp_path), "--worktree",
-        "--branch", "test", "--tier", tier, "--handoff-file", str(file), "--notify-chief",
+        "--branch", "test", *tier_args, "--handoff-file", str(file), "--notify-chief",
     ]
     assert not Path("calls").exists() and not Path(data["worktree"]).exists()
 
 
-def test_rex_launch_scrub_and_temporary_brief(sibling):
-    data = invoke("--mode", "rex", "--fast", stdin="Fix this", cli=sibling)
+@pytest.mark.parametrize(("flags", "tier_args"), [
+    (["--fast"], ["--tier", "astra-fast"]),
+    (["--effort", "persistent"], ["--tier", "astra", "--effort", "persistent"]),
+    (["--effort", "low"], ["--tier", "astra", "--effort", "low"]),
+])
+def test_rex_launch_scrub_and_temporary_brief(sibling, flags, tier_args):
+    data = invoke("--mode", "rex", *flags, stdin="Fix this", cli=sibling)
     assert data["status"] == "ok" and data["summary"] == "progress"
     (child,) = calls()
     assert child["keys"] == [] and child["brief"] == "Fix this"
     assert child["argv"] == data["command"][1:]
     assert child["argv"][1].startswith("astra-")
-    assert child["argv"][-3:-1] == ["astra-fast", "--handoff-file"]
+    assert child["argv"][4:-1] == [*tier_args, "--handoff-file"]
     assert not Path(child["argv"][-1]).exists()
 
 

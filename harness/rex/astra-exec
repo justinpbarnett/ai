@@ -31,6 +31,7 @@ def _load_spawn():
 
 
 spawn = _load_spawn()
+ASTRA_EFFORT_LEVELS = spawn.ASTRA_EFFORT_LEVELS
 HANDOFF_MAX_BYTES = spawn.HANDOFF_MAX_BYTES
 CODEX_EVENT_TYPES = {
     "thread.started", "turn.started", "turn.completed", "turn.failed", "error",
@@ -92,8 +93,9 @@ def _parse_args(argv):
     parser.add_argument("--worktree", action="store_true")
     parser.add_argument("--anchor")
     parser.add_argument("--branch")
-    parser.add_argument("--effort", choices=("medium", "high"), default="high")
-    parser.add_argument("--fast", action="store_true", help="Use medium effort")
+    effort = parser.add_mutually_exclusive_group()
+    effort.add_argument("--effort", choices=ASTRA_EFFORT_LEVELS, default=None)
+    effort.add_argument("--fast", action="store_true", help="Use medium effort")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--handoff-file", type=Path)
     source.add_argument("--prompt", help="Brief text (default: stdin)")
@@ -131,7 +133,9 @@ def _rex_command(args, repo, anchor, effort, brief, tmp):
         str(SPAWN_BIN), "--anchor", anchor, "--repo", repo,
         *(["--worktree"] if args.worktree else []),
         *(["--branch", args.branch] if args.branch else []),
-        "--tier", tier, "--handoff-file", str(handoff),
+        "--tier", tier,
+        *(["--effort", effort] if effort not in {"medium", "high"} else []),
+        "--handoff-file", str(handoff),
         *(["--notify-chief"] if args.notify_chief else []),
         *(["--force"] if args.force else []),
     ]
@@ -326,7 +330,7 @@ def main(argv):
     result = Result()
     try:
         args = _parse_args(argv)
-        result.effort = "medium" if args.fast else args.effort
+        result.effort = "medium" if args.fast else (args.effort or "high")
         with tempfile.TemporaryDirectory(prefix="astra-exec-") as directory:
             _execute(args, result, Path(directory))
     except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as exc:

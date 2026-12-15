@@ -27,6 +27,8 @@ SUPPORTED_TIERS: tuple[str, ...] = ("local", "astra-fast", "astra", "opus", "neo
 PREFERRED_ASTRA_MODEL = "gpt-6.3-astra"
 DEFAULT_ASTRA_MODEL = "gpt-6.2-astra"
 ASTRA_MODEL_RE = re.compile(r"^gpt-(\d+(?:\.\d+)*)-astra$")
+ASTRA_EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
+ASTRA_EFFORT_SET: frozenset[str] = frozenset(ASTRA_EFFORT_LEVELS)
 OPUS_MODEL = "opus"
 NEON_MODEL = "gemini-4-neon"
 HANDOFF_MAX_BYTES = 16 * 1024
@@ -241,7 +243,7 @@ def _build_codex_tier_command(
     model: str | None = None,
     allow_git_probe: bool = True,
 ) -> list[str]:
-    """Build native `codex` command for `astra-fast` (`medium`) or `astra` (`high`)."""
+    """Build the native Codex command with the resolved Astra effort."""
     astra_model = model or resolve_astra_model()
     base_opts = ["-m", astra_model, "-c", f'model_reasoning_effort="{effort}"']
     extra = list(cmd)
@@ -407,6 +409,14 @@ def _resolve_auto_close(
     if getattr(args, "no_keep_open", False):
         return True
     return is_oneshot_command(resolved_cmd, handoff_text=handoff_text)
+
+
+def _validate_astra_effort(raw: str | None, *, tier: str) -> str:
+    if raw is None:
+        return "medium" if tier == "astra-fast" else "high"
+    if raw not in ASTRA_EFFORT_SET:
+        raise ValueError(f"Unsupported --effort {raw!r} (expected one of: {', '.join(ASTRA_EFFORT_LEVELS)}).")
+    return raw
 
 
 def _validate_local_thinking(raw: str | None) -> str:
@@ -744,6 +754,7 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
     use_worktree = bool(getattr(args, "worktree", False))
     slug = _slug(anchor)
     tier = getattr(args, "tier", None)
+    effort_raw = getattr(args, "effort", None)
     thinking_raw = getattr(args, "thinking", None)
     handoff_raw = getattr(args, "handoff_file", None)
     force = bool(getattr(args, "force", False))
@@ -761,6 +772,11 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
         raise ValueError(f"Unsupported --tier {tier!r} (expected one of: {', '.join(SUPPORTED_TIERS)}).")
     if tier != "local" and thinking_raw is not None:
         raise ValueError("--thinking requires --tier local.")
+    effort = None
+    if tier in {"astra-fast", "astra"}:
+        effort = _validate_astra_effort(effort_raw, tier=tier)
+    elif effort_raw is not None:
+        raise ValueError("--effort requires --tier astra or --tier astra-fast.")
     if tier is not None and getattr(args, "agent", None):
         raise ValueError(f"--tier {tier} cannot be combined with --agent.")
 
@@ -862,8 +878,7 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
                     local_thinking,
                     *raw_cmd,
                 ]
-        elif tier in {"astra-fast", "astra"}:
-            effort = "medium" if tier == "astra-fast" else "high"
+        elif effort is not None:
             astra_model = resolve_astra_model()
             resolved_cmd = _build_codex_tier_command(
                 raw_cmd,
@@ -1015,12 +1030,12 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
             result["slot_expires_at"] = slot_info["expires_at"]
         elif force:
             result["slot_forced"] = True
-    elif tier in {"astra-fast", "astra"}:
+    elif effort is not None:
         assert astra_model is not None
         result["tier"] = tier
         result["cli"] = "codex"
         result["model"] = astra_model
-        result["reasoning_effort"] = "medium" if tier == "astra-fast" else "high"
+        result["reasoning_effort"] = effort
     elif tier == "opus":
         result["tier"] = "opus"
         result["cli"] = "claude"
@@ -1470,6 +1485,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", help="Remote Rex host label or ssh:// target.")
     parser.add_argument("--agent", help="Agent command when no command follows -- (or prefix; default $REX_DEFAULT_AGENT / agyy; 'shell' for plain shell).")
     parser.add_argument("--tier", choices=SUPPORTED_TIERS, help="Execution tier (astra-fast, astra, opus, neon, or local clean-room pi with 4-slot lease).")
+    parser.add_argument(
+        "--effort", choices=ASTRA_EFFORT_LEVELS, default=None,
+        help="Override the default reasoning effort for --tier astra (high) or --tier astra-fast (medium).",
+    )
     parser.add_argument("--thinking", metavar="{low,high,xhigh}", default=None, help="Thinking level for --tier local (default: low; 'medium' is unsupported).")
     parser.add_argument("--handoff-file", metavar="PATH", help="Clean-room brief file for --tier (enforces <=16 KB / 16384-byte ceiling unless --force).")
     parser.add_argument("--slot-ttl", type=int, default=DEFAULT_LOCAL_SLOT_TTL, help=f"Lease TTL in seconds for --tier local slots (default: {DEFAULT_LOCAL_SLOT_TTL}).")
@@ -1508,6 +1527,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Preview --cleanup / --prune actions without closing windows.")
     parser.add_argument("--json", action="store_true", help="Emit JSON for --status, --peek, --steer, --cleanup, or --prune.")
     args = parser.parse_args(raw_argv)
+    if args.effort is not None and args.tier not in {"astra-fast", "astra"}:
+        parser.error("--effort requires --tier astra or --tier astra-fast.")
 
     extra = [h for h in re.split(r"[\s,]+", os.environ.get("REX_REMOTE_HOSTS", "")) if h]
     hosts: list[str | None] = [args.host] if args.host else [None, *dict.fromkeys(extra)]

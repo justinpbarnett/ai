@@ -127,7 +127,8 @@ def test_chief_tiered_dispatch_rules_and_wakeup_tier() -> None:
     assert "guard.py" in inline_section
 
 
-def test_chief_cross_family_routing_is_lean_and_dash_free() -> None:
+def test_chief_cross_family_routing_is_lean_and_dash_free(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert len(CHIEF_MD.read_text().splitlines()) <= 72
     _, body = _parse_frontmatter(CHIEF_MD)
     assert "### Cross-Family Routing" in body
     section = body.split("### Cross-Family Routing", 1)[1].split("### Mode B Wakeup Protocol", 1)[0]
@@ -139,6 +140,8 @@ def test_chief_cross_family_routing_is_lean_and_dash_free() -> None:
         "--tier neon",
         "--tier astra-fast",
         "--tier astra",
+        "--effort",
+        'service_tier="fast"',
         "--tier opus",
         "--tier local",
         "gpt-6.3-astra",
@@ -151,19 +154,14 @@ def test_chief_cross_family_routing_is_lean_and_dash_free() -> None:
     ):
         assert token in section, f"Missing cross-family token {token!r} in chief/agent.md"
 
-    lib_dir = str(REPO_ROOT / "harness" / "lib")
-    sys.path.insert(0, lib_dir)
-    try:
-        import outbound_prose
+    monkeypatch.syspath_prepend(REPO_ROOT / "harness" / "lib")
+    import outbound_prose
 
-        hits = outbound_prose.scan_ai_typography(section)
-        assert hits == [], f"Unexpected AI typography / prose dash in Cross-Family Routing: {hits}"
-    finally:
-        if lib_dir in sys.path:
-            sys.path.remove(lib_dir)
+    hits = outbound_prose.scan_ai_typography(section)
+    assert hits == [], f"Unexpected AI typography / prose dash in Cross-Family Routing: {hits}"
 
 
-def test_neon_lead_contract() -> None:
+def test_neon_lead_contract(monkeypatch: pytest.MonkeyPatch) -> None:
     worker, _ = _parse_frontmatter(WORKER_MD)
     lead, body = _parse_frontmatter(NEON_LEAD_MD)
     assert lead["name"] == "neon-lead"
@@ -171,7 +169,7 @@ def test_neon_lead_contract() -> None:
     assert lead["inheritMcp"] is True and lead["inheritCustomizations"] is True
     assert lead["commandExecutionPolicy"] == "auto" and "model" not in lead
     assert lead["tools"] == worker["tools"]
-    assert len(NEON_LEAD_MD.read_text().splitlines()) <= 55
+    assert len(NEON_LEAD_MD.read_text().splitlines()) <= 62
     for token in (
         'Model="pro"', "gpt-6.3-astra", "astra-exec --json --handoff-file",
         "astra-exec --mode rex --worktree --notify-chief --handoff-file",
@@ -179,8 +177,18 @@ def test_neon_lead_contract() -> None:
         "QUOTA_PAUSED", "75", "OpenAI API", "OPENAI_API_KEY", "CODEX_API_KEY",
         "<=2", "git diff", "independent", "audit", "oracle", "tests", "linters",
         "merge", "send_message", "10 lines", "Decision / Blocker",
+        "--effort", 'service_tier="fast"', "--tier opus", "read-only oracle", "reward_hack",
     ):
         assert token in body
+
+    catalog = body.split("## Astra Thinking Levels (--effort)", 1)[1].split("|", 1)[0]
+    for effort in ("low", "medium", "high", "xhigh", "max", "ultra", "persistent"):
+        assert f"`{effort}`" in catalog
+
+    monkeypatch.syspath_prepend(REPO_ROOT / "harness" / "lib")
+    import outbound_prose
+
+    assert outbound_prose.scan_ai_typography(body) == []
 
 
 def test_research_agent_matches_worker_schema_and_is_strictly_readonly() -> None:

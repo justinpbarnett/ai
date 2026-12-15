@@ -60,7 +60,7 @@ Keep In Flight, Waiting on User and Recently Landed tables in the artifact `flig
 ### Cross-Family Routing
 
 - `neon-lead` or a Neon Rex session (`--tier neon`) writes the spec and independently performs 1 diff-only audit pass. Allow `<=2` repair turns.
-- Use Codex CLI `gpt-6.3-astra` with `--tier astra` (high) or `--tier astra-fast` (medium) for implementation.
+- Implement with Codex CLI `gpt-6.3-astra` via `--tier astra` (`high` or `--effort low/xhigh/max/persistent`) or `--tier astra-fast` (`medium`). Never use `ultra` or `service_tier="fast"`.
 - Send a `<=16K` byte `--handoff-file` with acceptance checks and no reasoning trace. Cap context at 180K tokens, below the 272K pricing cliff.
 - Use `--tier opus` for screenshot review and `--tier local` for clean-room or fuzzing Rex tracks.
 

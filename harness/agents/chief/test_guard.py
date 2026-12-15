@@ -597,3 +597,82 @@ def test_shared_outbound_prose_hygiene_and_no_duplicate_guard() -> None:
     assert "outbound_prose" in gate_src and "outbound_prose" in guard_src
     assert "PROSE_DASH_CLAUSE" not in gate_src and "PROSE_DASH_CLAUSE" not in guard_src
 
+
+@pytest.mark.parametrize("route,paths", [
+    ("comment", ["pr-comment.md", "jira-reply.txt", "slack/comment.md", "email_reply.rst"]),
+    ("slack", ["slack-email.txt", "dm-pr.md", "DM2.md"]),
+    ("email", ["mail-jira.txt", "pr_email.md"]),
+    ("pr", ["pr", "pr_body.md", "pr-body.md", "prbody.md", "pr-issue.md", "pr_124.md"]),
+    ("ticket", ["ticket.md", "jira.md", "issue.md", "myissue.txt", "gh_issue.md", "jira-tweet.md"]),
+    ("social", ["x-post.md", "tweet.md", "linkedin.md", "xpost.md", "post.md"]),
+    ("technical", ["draft-post.md", "advisory.md", "bounty.md", "report.md", "announcement.md",
+                   "changelog.md", "message.md", "outreach.md", "release-note.md", "oss-walkthrough/x.md"]),
+    (None, ["post-mortem.md", "post_run.md", "post-run.md", "issue.json", "notes.md", "artifacts/pr.md"]),
+])
+def test_outbound_route_priority(tmp_path, route, paths):
+    root = tmp_path / "tmp"
+    classify = guard.outbound_prose.classify_outbound_channel
+    for path in paths:
+        assert classify(root / path, [root], root / "artifacts") == route, path
+        assert classify(tmp_path / path, [root]) is None
+
+
+def test_workspace_name_does_not_override_channel_in_system_tmp(tmp_path):
+    root = tmp_path / "reply-project" / "tmp"
+    classify = guard.outbound_prose.classify_outbound_channel
+    assert classify(root / "pr.md", [tmp_path, root]) == "pr"
+    assert classify(root / "notes.md", [tmp_path, root]) is None
+
+
+def _write_draft(filename, text):
+    return guard.evaluate(_payload("write_file", {"Path": f"tmp/{filename}", "Content": text}))
+
+
+@pytest.mark.parametrize("filename,channel,text,rule", [
+    ("pr-comment.md", "comment", "One. Two. Three. Four.", "SENTENCE_BUDGET"),
+    ("jira-reply.md", "comment", "next " * 56, "WORD_BUDGET"),
+    ("dm.txt", "slack", "- A\n- B\n- C", "BULLET_WALL"),
+    ("slack.md", "slack", "Certainly!", "AI_FILLER"),
+    ("email.md", "email", "One.\n\nTwo.\n\nThree.", "PARAGRAPH_BUDGET"),
+    ("mail.md", "email", "- **Note:** Yes", "INLINE_HEADER_BULLET"),
+    ("pr-12.md", "pr", "It's ready.", "STE_LINT_FAILED"),
+    ("jira.txt", "ticket", "It's ready.", "STE_LINT_FAILED"),
+    ("issue.md", "ticket", "A pivotal fix.", "AI_SLOP"),
+])
+def test_channel_denial_points_to_lint_command(filename, channel, text, rule):
+    result = _write_draft(filename, text)
+    assert result["decision"] == "deny"
+    assert "OUTBOUND_LINT_FAILED" in result["reason"]
+    assert f"outbound-lint --channel {channel}" in result["reason"]
+    assert rule in result["reason"]
+    if rule == "STE_LINT_FAILED":
+        assert "/to-ste" in result["reason"]
+
+
+def test_channel_gate_order_and_ste_scope(tmp_path, monkeypatch):
+    monkeypatch.setenv("STE_LINT_SCRIPT", str(tmp_path / "missing.py"))
+    for filename in ("pr-reply.md", "jira-comment.md", "slack.md", "dm.md", "email.md", "tweet.md"):
+        assert _write_draft(filename, "I'll check it.") == {"decision": "allow"}
+    for filename in ("draft-post.md", "report.md", "pr.md", "ticket.md"):
+        assert "STE_LINT_UNAVAILABLE" in _write_draft(filename, "Check it.")["reason"]
+    for filename in ("x-post.md", "message.md", "oss-walkthrough/intro.md"):
+        reason = _write_draft(filename, "Let's delve.")["reason"]
+        assert "OUTBOUND_LINT_FAILED" in reason and "AI_SLOP" in reason
+        assert "STE_LINT_UNAVAILABLE" not in reason
+    reason = _write_draft("pr.md", "Delve \u2014 now.")["reason"]
+    assert reason.startswith("AI_TELL_TYPOGRAPHY in outbound draft")
+    assert "outbound-lint --channel pr" in reason
+    assert "STE_LINT_UNAVAILABLE" not in reason
+
+
+def test_channel_budget_uses_complete_draft_for_append_and_edit(tmp_path):
+    draft = tmp_path / "tmp" / "comment.md"
+    draft.parent.mkdir()
+    draft.write_text("One. Two. Three.")
+    for name, args in [
+        ("write_file", {"Content": "Four.", "Append": True}),
+        ("edit_file", {"Target": "Three.", "Replacement": "Three. Four."}),
+    ]:
+        result = guard.evaluate(_payload(name, {"Path": str(draft), **args}, workspace_paths=[str(tmp_path)]))
+        assert result["decision"] == "deny"
+        assert "SENTENCE_BUDGET" in result["reason"]

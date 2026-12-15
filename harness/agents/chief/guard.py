@@ -21,19 +21,20 @@ from typing import Any
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
-def _load_outbound_prose() -> Any:
-    mod_path = _REPO_ROOT / "harness" / "lib" / "outbound_prose.py"
+def _load_outbound_lint() -> Any:
+    mod_path = _REPO_ROOT / "skills" / "draft" / "scripts" / "outbound_lint.py"
     if not mod_path.is_file():
-        raise FileNotFoundError(f"Missing shared outbound prose module: {mod_path}")
-    spec = importlib.util.spec_from_file_location("_dev_ai_outbound_prose", mod_path)
+        raise FileNotFoundError(f"Missing outbound linter: {mod_path}")
+    spec = importlib.util.spec_from_file_location("_dev_ai_outbound_lint", mod_path)
     if spec is None or spec.loader is None:
-        raise ImportError(f"Could not load outbound prose module from {mod_path}")
+        raise ImportError(f"Could not load outbound linter from {mod_path}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
 
 
-outbound_prose = _load_outbound_prose()
+outbound_lint = _load_outbound_lint()
+outbound_prose = outbound_lint.outbound_prose
 
 RUN_COMMAND_DENY_REASON = (
     "Chief mode never runs shell commands inline. "
@@ -175,29 +176,43 @@ def _validate_outbound_draft(
     target: Path,
     payload: dict[str, Any],
 ) -> str | None:
-    kind = outbound_prose.classify_tmp_outbound_target(
+    route = outbound_prose.classify_outbound_channel(
         target,
         _tmp_write_roots(payload),
         artifact_dir=_resolve_artifact_dir(payload),
     )
-    if kind == "none":
+    if route is None:
         return None
 
     text = _extract_candidate_text(name, args, target)
     if text is None:
         return None
 
+    hint = f" Run `outbound-lint --channel {route}`." if route in outbound_lint.CHANNELS else ""
     hits = outbound_prose.scan_ai_typography(text)
     if hits:
+        if hint:
+            hint = f" OUTBOUND_LINT_FAILED.{hint}"
         return (
             f"AI_TELL_TYPOGRAPHY in outbound draft {target.name}: "
             f"{outbound_prose.format_typography_failure(hits)}. "
             "Rewrite prose outside code blocks using plain ASCII "
             "(- only in compounds/flags/bullets, commas, colons, parentheses, periods, straight quotes) "
-            "and zero clause-joining dashes."
+            f"and zero clause-joining dashes.{hint}"
         )
 
-    if kind == "technical":
+    if route in outbound_lint.CHANNELS:
+        result = outbound_lint.lint_text(text, channel=route, repo_root=_REPO_ROOT)
+        issues = result["violations"]
+        if result["ste"] and not result["ste"]["passed"]:
+            hint += " Fix /to-ste violations or restore ste-lint.py."
+    else:
+        issues = outbound_lint.scan_ai_slop(text)
+    if issues:
+        details = " ".join(f"{v['rule']} (line {v['line']}): {v['message']}" for v in issues)
+        return f"OUTBOUND_LINT_FAILED for {target.name}: {details}{hint}"
+
+    if route == "technical":
         ste = outbound_prose.run_ste_lint(text, mode="flavored", repo_root=_REPO_ROOT)
         if not ste.get("ok"):
             return (

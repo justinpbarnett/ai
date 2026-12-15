@@ -8,10 +8,8 @@ duplicating regexes or code-stripping logic.
 
 from __future__ import annotations
 
-import json
 import os
 import re
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -74,8 +72,8 @@ _TECHNICAL_SUBSTRINGS = (
 )
 
 
-def strip_markdown_code(text: str) -> str:
-    """Return prose outside fenced code blocks, inline backtick spans, and URLs."""
+def strip_markdown_code(text: str, *, inline: str = " ", url: str = " ") -> str:
+    """Preserve line numbers and optionally count inline spans and URLs as words."""
     out: list[str] = []
     in_fence = False
     fence_char = ""
@@ -100,12 +98,12 @@ def strip_markdown_code(text: str) -> str:
             out.append("")
 
     stripped = "\n".join(out)
-    stripped = _INLINE_CODE_RE.sub(" ", stripped)
+    stripped = _INLINE_CODE_RE.sub(inline, stripped)
     stripped = _MD_LINK_RE.sub(r"\1", stripped)
-    return _URL_RE.sub(" ", stripped)
+    return _URL_RE.sub(url, stripped)
 
 
-def scan_ai_typography(text: str, *, source: str | None = None) -> list[dict[str, str]]:
+def scan_ai_typography(text: str, *, source: str | None = None) -> list[dict[str, Any]]:
     """Detect Unicode em/en dashes, curly quotes, ellipsis, NBSP, and spaced prose dashes.
 
     Fenced code blocks, inline code spans, URLs, markdown bullets, horizontal rules,
@@ -113,16 +111,16 @@ def scan_ai_typography(text: str, *, source: str | None = None) -> list[dict[str
     are preserved without false positives.
     """
     prose = strip_markdown_code(text)
-    hits: list[dict[str, str]] = []
+    hits: list[dict[str, Any]] = []
 
-    for line in prose.splitlines():
+    for number, line in enumerate(prose.splitlines(), 1):
         if not line.strip() or _HR_RE.match(line) or _TABLE_SEP_RE.match(line):
             continue
         snippet = line.strip()[:80]
         for kind, pat in _UNICODE_TYPOGRAPHY_PATTERNS:
             m = pat.search(line)
             if m:
-                item = {"kind": kind, "match": m.group(0), "context": snippet}
+                item = {"kind": kind, "match": m.group(0), "context": snippet, "line": number}
                 if source:
                     item["source"] = source
                 hits.append(item)
@@ -131,7 +129,7 @@ def scan_ai_typography(text: str, *, source: str | None = None) -> list[dict[str
         prose_line = _TABLE_DASH_CELL_RE.sub(" ", prose_line)
         pm = _PROSE_DASH_RE.search(prose_line)
         if pm:
-            item = {"kind": "PROSE_DASH_CLAUSE", "match": pm.group(0), "context": snippet}
+            item = {"kind": "PROSE_DASH_CLAUSE", "match": pm.group(0), "context": snippet, "line": number}
             if source:
                 item["source"] = source
             hits.append(item)
@@ -179,6 +177,9 @@ def run_ste_lint(
     timeout_seconds: float = 3.0,
 ) -> dict[str, Any]:
     """Run `ste-lint.py --mode <mode> --json` and fail closed on missing/failing output."""
+    import json
+    import subprocess
+
     resolved = script_path if script_path is not None else find_ste_lint_script(repo_root=repo_root)
     if resolved is None or not resolved.is_file():
         return {
@@ -230,6 +231,11 @@ def run_ste_lint(
             "script": str(resolved),
         }
 
+    return summarize_ste(data, resolved, mode)
+
+
+def summarize_ste(data: dict[str, Any], resolved: Path, mode: str) -> dict[str, Any]:
+    """Give the CLI and in-process STE runners the same categories and samples."""
     em_dash = int(data.get("em_dash(slop-marker)", 0) or 0)
     total = int(data.get("total", 0) or 0)
     total_per100w = float(data.get("total_per100w", 0.0) or 0.0)
@@ -326,7 +332,39 @@ def classify_tmp_outbound_target(
     return "none"
 
 
-def format_typography_failure(hits: list[dict[str, str]]) -> str:
+def classify_outbound_channel(
+    target: Path, tmp_roots: list[Path], artifact_dir: Path | None = None
+) -> str | None:
+    """Prefer the audience of a reply over the type of document it discusses."""
+    if artifact_dir is not None and target.is_relative_to(artifact_dir):
+        return None
+    if target.suffix.lower() not in PROSE_EXTENSIONS:
+        return None
+    # A workspace may itself live under the system temporary directory.
+    roots = (p for p in tmp_roots if target != p and target.is_relative_to(p))
+    root = max(roots, key=lambda p: len(p.parts), default=None)
+    if root is None:
+        return None
+
+    relative = target.relative_to(root).with_suffix("").as_posix().lower()
+    tokens = {token.rstrip("0123456789") for token in re.split(r"[-_./\s]+", relative)}
+    if tokens & {"comment", "reply"}:
+        return "comment"
+    if tokens & {"slack", "dm"}:
+        return "slack"
+    if tokens & {"email", "mail"}:
+        return "email"
+    if tokens & {"pr", "prbody"} or target.stem.lower().startswith(("pr-", "pr_")):
+        return "pr"
+    if tokens & {"ticket", "jira", "issue", "myissue"}:
+        return "ticket"
+
+    # Retain the existing social, technical and scratch-file conventions.
+    kind = classify_tmp_outbound_target(target, [root], artifact_dir)
+    return None if kind == "none" else kind
+
+
+def format_typography_failure(hits: list[dict[str, Any]]) -> str:
     """Format a concise summary of AI typography hits for fail-closed error messages."""
     preview = "; ".join(f"{h['kind']} ({h['context']})" for h in hits[:4])
     extra = f" (+{len(hits) - 4} more)" if len(hits) > 4 else ""

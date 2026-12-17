@@ -77,6 +77,26 @@ def _bus() -> ModuleType:
     return _sibling("rex-bus")
 
 
+def _resolve_caller_session(bus_db_path: Path | None) -> tuple[str | None, str | None]:
+    bus = _bus()
+    if (bus_db_path or bus.default_db_path()).exists():
+        session = bus.resolve_current_session(db_path=bus_db_path)
+        if session:
+            return session["session_id"], session["handle"]
+    return None, None
+
+
+def _session_env(bus_session_id: str | None, parent_session_id: str | None, parent_handle: str | None) -> dict[str, str]:
+    env = {}
+    if bus_session_id:
+        env["REX_SESSION_ID"] = bus_session_id
+    if parent_session_id:
+        env["REX_PARENT_SESSION_ID"] = parent_session_id
+    if parent_handle:
+        env["REX_PARENT_HANDLE"] = parent_handle
+    return env
+
+
 def _has_flag(tokens: list[str], flags: frozenset[str]) -> bool:
     return any(
         tok in flags or any(tok.startswith(f"{flag}=") for flag in flags if flag.startswith("--"))
@@ -679,6 +699,9 @@ def build_wrapped_shell(
     run_id: str | None = None,
     session: str | None = None,
     clear_track_session: bool = False,
+    bus_session_id: str | None = None,
+    parent_session_id: str | None = None,
+    parent_handle: str | None = None,
 ) -> str:
     """Build POSIX wrapper script that emits working/done/error OSC 7501 around CMD."""
     run_id = run_id or uuid.uuid4().hex
@@ -687,6 +710,11 @@ def build_wrapped_shell(
         parts.append("unset REX_TRACK_SESSION")
     elif session:
         parts.append(f"export REX_TRACK_SESSION={shlex.quote(session)}")
+    for key, value in _session_env(bus_session_id, parent_session_id, parent_handle).items():
+        parts.append(f"export {key}={shlex.quote(value)}")
+    leave = ""
+    if bus_session_id and cmd:
+        leave = f"rex-bus leave --session-id {shlex.quote(bus_session_id)} >/dev/null 2>&1 || true"
     if local_slot:
         parts.append(f"export REX_LOCAL_SLOT={shlex.quote(local_slot)}")
         fence = ""
@@ -695,7 +723,8 @@ def build_wrapped_shell(
             fence = f" --lease-epoch {int(lease_epoch)}"
         release = (f"rex-bus release {shlex.quote(local_slot)} --owner {shlex.quote(local_slot_owner or anchor)}"
                    f"{fence} >/dev/null 2>&1 || true")
-        parts.extend([f"trap {shlex.quote(release)} EXIT", "trap 'exit 129' HUP",
+        cleanup = f"{release}; {leave}" if leave else release
+        parts.extend([f"trap {shlex.quote(cleanup)} EXIT", "trap 'exit 129' HUP",
                       "trap 'exit 130' INT", "trap 'exit 143' TERM"])
     if remote_worktree:
         repo, wt, wt_branch = remote_worktree
@@ -726,7 +755,7 @@ def build_wrapped_shell(
         parts.append(_osc_snippet("working", app, anchor, preview))
         parts.append(f"{shlex.join(cmd)}; rc=$?")
         if local_slot:
-            parts.extend([release, "trap - EXIT"])
+            parts.extend([release, f"trap {shlex.quote(leave)} EXIT" if leave else "trap - EXIT"])
         done_cmd = _osc_snippet("done", app, anchor, "Completed (exit 0)")
         err_cmd = _osc_snippet("error", app, anchor, "Command failed", shell_msg_expr='"Failed (exit $rc)"')
         if notify_chief:
@@ -737,6 +766,10 @@ def build_wrapped_shell(
         should_hold = bool(auto_close) if hold_on_error is None else bool(hold_on_error)
         hold = ' && printf "\\n[glassbox] Failed (exit %s) — press Enter to close\\n" "$rc" && { read -r _ </dev/tty 2>/dev/null || sleep 86400; }' if should_hold else ""
         parts.append(f'if [ "$rc" -eq 0 ]; then {done_cmd}; else {err_cmd}{hold}; fi')
+        if leave:
+            parts.append(leave)
+            if local_slot:
+                parts.append("trap - EXIT")
         parts.append('exit "$rc"')
     return "; ".join(parts)
 
@@ -987,6 +1020,17 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
         if not host or not use_worktree or explicit_cwd:
             rex_args += ["-c", spawn_cwd]
         rex_args += ["--env", f"REX_TRACK_NAME={anchor}", "--env", f"REX_RUN_ID={run_id}"]
+        child_bus_session_id = parent_session_id = parent_handle = None
+        if not host:
+            child_bus_session_id = f"sess-{uuid.uuid4().hex[:12]}"
+            with contextlib.suppress(Exception):
+                parent_session_id, parent_handle = _resolve_caller_session(bus_db_path)
+            for key, value in _session_env(child_bus_session_id, parent_session_id, parent_handle).items():
+                rex_args += ["--env", f"{key}={value}"]
+        if not host or tier == "local":
+            env_bus_db = str(bus_db_path or "") or os.environ.get("REX_BUS_DB", "").strip()
+            if env_bus_db:
+                rex_args += ["--env", f"REX_BUS_DB={env_bus_db}"]
         if not host and auto_close:
             rex_args += ["--env", "REX_AUTO_CLOSE=1"]
         if notify_chief:
@@ -1005,9 +1049,6 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
             rex_args += ["--env", f"REX_LOCAL_THINKING={local_thinking}"]
             if claimed_slot:
                 rex_args += ["--env", f"REX_LOCAL_SLOT={claimed_slot}"]
-            env_bus_db = str(bus_db_path or "") or os.environ.get("REX_BUS_DB", "").strip()
-            if env_bus_db:
-                rex_args += ["--env", f"REX_BUS_DB={env_bus_db}"]
 
         if not getattr(args, "focus", False):
             rex_args += ["--focus=false"]
@@ -1034,6 +1075,9 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
                 run_id=run_id,
                 session=session_id,
                 clear_track_session=clear_track_session,
+                bus_session_id=child_bus_session_id,
+                parent_session_id=parent_session_id,
+                parent_handle=parent_handle,
             )
             if clear_track_session and not resolved_cmd:
                 wrapper += '; exec "${SHELL:-/bin/sh}" -l'
@@ -1054,9 +1098,10 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
     primary_block_id = str(block_ids[0]) if block_ids else None
     if not host and primary_block_id:
         with contextlib.suppress(Exception):
+            bus = _bus()
             if slot_info:
-                _bus().bind_claim(claimed_slot, slot_owner, slot_info["lease_epoch"], primary_block_id, db_path=bus_db_path)
-            _bus().set_track_meta(
+                bus.bind_claim(claimed_slot, slot_owner, slot_info["lease_epoch"], primary_block_id, db_path=bus_db_path)
+            bus.set_track_meta(
                 primary_block_id,
                 run_id=run_id,
                 anchor=anchor,
@@ -1064,6 +1109,24 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
                 tier=tier or "",
                 notify_chief=notify_chief,
                 auto_close=auto_close,
+                parent_session_id=parent_session_id or "",
+                parent_handle=parent_handle or "",
+                db_path=bus_db_path,
+            )
+            bus.join_session(
+                session_id=child_bus_session_id,
+                handle=bus.normalize_provisional_handle(anchor),
+                role="neon" if tier == "neon" else "worker",
+                harness=app,
+                block_id=primary_block_id,
+                window_id=str(created.get("window_id") or ""),
+                window_label=anchor,
+                rex_session=session_id or "",
+                cwd=target_dir,
+                parent_session_id=parent_session_id,
+                parent_handle=parent_handle,
+                auto_close=auto_close,
+                auto_suffix=True,
                 db_path=bus_db_path,
             )
     result: dict[str, Any] = {
@@ -1076,6 +1139,12 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
         "block_id": primary_block_id,
         "host": host or "local",
     }
+    if child_bus_session_id and primary_block_id:
+        result["bus_session_id"] = child_bus_session_id
+    if parent_session_id:
+        result["parent_session_id"] = parent_session_id
+    if parent_handle:
+        result["parent_handle"] = parent_handle
     if session_id and (explicit_new or isolate or explicit_session or inherited):
         result["session_id"] = session_id
         if session_label:

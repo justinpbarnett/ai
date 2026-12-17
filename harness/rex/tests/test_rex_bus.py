@@ -9,6 +9,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import select
 import shutil
 import sqlite3
 import subprocess
@@ -158,6 +159,8 @@ def test_rex_bus_wal_mode_and_concurrent_writes(tmp_path: Path) -> None:
     conn = sqlite3.connect(str(db_path))
     journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
     cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)").fetchall()}
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert {"sessions", "session_aliases", "message_mentions"} <= tables
     conn.close()
 
     assert journal_mode.lower() == "wal"
@@ -180,6 +183,9 @@ def test_rex_bus_wal_mode_and_concurrent_writes(tmp_path: Path) -> None:
         "artifact_hashes_json",
         "run_id",
         "status",
+        "from_session_id",
+        "mentions_json",
+        "channel",
     }
 
     def _writer(idx: int) -> int:
@@ -202,6 +208,275 @@ def test_rex_bus_wal_mode_and_concurrent_writes(tmp_path: Path) -> None:
     assert stats["total"] == 40
     assert stats["unread"] == 40
     assert stats["by_recipient"]["chief"] == {"total": 40, "unread": 40}
+
+
+def _bus_cli(*args):
+    return json.loads(subprocess.check_output([sys.executable, BUS_SCRIPT, *args, "--json"], text=True))
+
+
+def test_presence_cli_and_active_alias_ownership(monkeypatch):
+    sid = subprocess.check_output(
+        [sys.executable, BUS_SCRIPT, "join", "--handle", "@Ada", "--role", "chief", "--block", "local:a",
+         "--session-id", "first", "--print-id"], text=True,
+    ).strip()
+    assert sid == "first"
+    monkeypatch.setenv("REX_SESSION_ID", sid)
+    assert _bus_cli("rename", "Ada-New")["aliases"] == ["ada"]
+    assert _bus_cli("join", "--block", "local:a")["handle"] == "ada-new"
+    with pytest.raises(ValueError, match="already in use"):
+        bus_mod.join_session(handle="ADA", block_id="local:b")
+    other = _bus_cli("join", "--handle", "ada", "--block", "local:b", "--auto-suffix")
+    assert other["handle"] == "ada-1"
+    assert _bus_cli("rename", "ada", "--block", "local:a")["aliases"] == ["ada-new"]
+    assert [r["handle"] for r in _bus_cli("who", "--role", "chief")] == ["ada"]
+    assert _bus_cli("leave", "--session-id", sid)["left"]
+    assert _bus_cli("leave", "--session-id", sid) == {"left": False, "reason": "not_found"}
+    assert len(_bus_cli("who", "--all")) == 2
+    assert bus_mod.get_session(sid)["aliases"] == []
+    assert _bus_cli("rename", "ada-new", "--block", "local:b")["handle"] == "ada-new"
+
+
+def test_provisional_names_and_atomic_suffixes():
+    assert bus_mod.validate_handle(" @Foo-BAR2 ") == "foo-bar2"
+    for bad in ["a", "3abc", "a_b", "abc.xyz", "a" * 33, "@@example", *bus_mod.RESERVED_HANDLES]:
+        with pytest.raises(ValueError):
+            bus_mod.validate_handle(bad)
+    assert bus_mod.normalize_provisional_handle("@---Foo...BAR--89!") == "foo-bar-89"
+    for raw in ["", "a", "123", " % "]:
+        assert bus_mod.HANDLE_RE.fullmatch(bus_mod.normalize_provisional_handle(raw))
+    assert bus_mod.join_session(window_label="Chief")["handle"] == "chief-1"
+    assert bus_mod.join_session(window_label="chief")["handle"] == "chief-2"
+    with pytest.raises(ValueError):
+        bus_mod.join_session(handle="chief")
+
+    def join(i):
+        return bus_mod.join_session(handle="a" * 32, auto_suffix=True, block_id=f"local:{i}")["handle"]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+        assert set(pool.map(join, range(5))) == {"a" * 32, *("a" * 30 + f"-{i}" for i in range(1, 5))}
+
+
+def test_join_metadata_idempotence_and_prune(monkeypatch):
+    bus_mod.set_track_meta("block:x", parent_session_id="parent", parent_handle="creator")
+    track = bus_mod.set_track_meta("block:x", auto_close=True)
+    assert (track["parent_session_id"], track["parent_handle"]) == ("parent", "creator")
+    view = {"session_id": "rex", "windows": [{"window_id": "win", "label": "chief",
+            "layers": [{"blocks": [{"block_id": "block:x"}]}]}]}
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, json.dumps(view)))
+    first = bus_mod.join_session(block_id="block:x", now_ts=10)
+    sid = first["session_id"]
+    assert first["pid"] is None and first["role"] == "chief" and first["auto_close"]
+    assert first["parent_handle"] == "creator" and first["parent_session_id"] == "parent"
+    assert first["window_id"] == "win" and first["rex_session"] == "rex"
+    adopted = bus_mod.join_session(block_id="block:x", pid=os.getpid(), now_ts=11)
+    assert adopted["session_id"] == sid and adopted["joined_at"] == 10
+    bus_mod.rename_session("new-name", session_id=sid)
+    assert bus_mod.join_session(session_id=sid, harness="codex")["handle"] == "new-name"
+    monkeypatch.setattr(bus_mod, "_pid_alive", lambda pid: False)
+    replacement = bus_mod.join_session(block_id="block:x", handle="chief-1", pid=100)
+    assert replacement["session_id"] != sid
+    old = bus_mod.get_session(sid)
+    assert old["status"] == "dead" and not old["aliases"]
+    assert bus_mod.prune_dead_sessions(pid_alive_fn=lambda pid: False) == [replacement["session_id"]]
+    assert bus_mod.get_active_session_by_block("block:x") is None
+
+
+def test_cli_pid_walk_skips_transient_shells(monkeypatch):
+    monkeypatch.setattr(os, "getppid", lambda: 42)
+    commands = iter(["43 /bin/zsh -lc rex-bus join", "44 sh -c run", "45 codex"])
+
+    def ps(cmd, **kwargs):
+        assert cmd[:4] == ["ps", "-o", "ppid=,args=", "-p"]
+        return subprocess.CompletedProcess(cmd, 0, next(commands))
+
+    monkeypatch.setattr(subprocess, "run", ps)
+    assert bus_mod._harness_pid() == 44
+
+
+def _join(name, role="worker", **kwargs):
+    return bus_mod.join_session(session_id=name, handle=name, block_id=f"local:{name}", role=role, **kwargs)
+
+
+def _targets(msg):
+    with sqlite3.connect(bus_mod.default_db_path()) as db:
+        rows = db.execute("""
+            SELECT session_id FROM message_mentions WHERE message_id=? AND wake_requested=1
+              AND delivered_at IS NULL AND read_at IS NULL
+        """, (msg["id"],))
+        return {row[0] for row in rows}
+
+
+def test_mentions_aliases_fences_and_sender(monkeypatch):
+    _join("alice")
+    _join("bob")
+    _join("charlie")
+    bus_mod.rename_session("robert", session_id="bob")
+    monkeypatch.setenv("REX_SESSION_ID", "alice")
+    msg = bus_mod.send_message(to_agent="main", summary="Hello (@BOB.) [@robert] @alice hi@charlie.com @file.py",
+                               body="  ~~~python\n@charlie\n  ~~~\n```sh\n@charlie\n```")
+    assert msg["from_session_id"] == msg["from_agent"] == "alice"
+    assert _targets(msg) == {"bob"}
+    assert [m["token"] for m in msg["mentions"]] == ["@bob", "@robert", "@alice"]
+    assert bus_mod.list_inbox(for_agent="@bob")[0]["id"] == msg["id"]
+    assert not bus_mod.list_inbox(for_agent="me")
+    assert not _targets(bus_mod.send_message(to_agent="robert", summary="Quiet"))
+    assert not _targets(bus_mod.send_message(to_agent="@bob", summary="Quiet", doorbell=False))
+    bridge = bus_mod.send_message(to_agent="main", summary="@bob", from_agent="rex-bridge")
+    assert not _targets(bridge) and bridge["from_session_id"] is None
+    assert _targets(bus_mod.send_message(to_agent="main", target_session_id="charlie", summary="Hi")) == {"charlie"}
+
+
+def test_chief_focus_fallback_and_doorbell_ownership():
+    _join("older", "chief", now_ts=10)
+    legacy = bus_mod.send_message(to_agent="chief", from_agent="test", state="done", summary="Legacy")
+    assert not _targets(legacy) and legacy["doorbell"]
+    assert [m["id"] for m in bus_mod.list_pending_chief_doorbells()] == [legacy["id"]]
+    explicit = bus_mod.send_message(to_agent="chief", state="info", doorbell=True, summary="Ring once")
+    assert _targets(explicit) == {"older"}
+    assert [m["id"] for m in bus_mod.list_pending_chief_doorbells()] == [legacy["id"]]
+    assert bus_mod.suppress_mention_wake(explicit["id"], "older")
+    assert not _targets(explicit)
+    assert [m["id"] for m in bus_mod.list_pending_chief_doorbells()] == [legacy["id"]]
+    _join("newer", "chief", now_ts=20)
+    assert _targets(bus_mod.send_message(to_agent="chief", summary="Routine")) == set()
+    assert _targets(bus_mod.send_message(to_agent="chief", summary="Done", state="done")) == {"newer"}
+    assert _targets(bus_mod.send_message(to_agent="main", summary="@chief", focused_block_ids={"local:older"})) == {"older"}
+    assert _targets(bus_mod.send_message(to_agent="@chief", summary="Hi", from_session_id="newer")) == {"older"}
+    assert _targets(bus_mod.send_message(to_agent="@chiefs", summary="Hi")) == {"older", "newer"}
+    bus_mod.leave_session(session_id="older")
+    fallback = bus_mod.send_message(to_agent="@older", summary="Still here?")
+    assert _targets(fallback) == {"newer"}
+    assert fallback["mentions"][0]["fallback_note"] == "[fallback from departed @older]"
+    assert bus_mod.resolve_session_or_fallback("older")["session_id"] == "newer"
+    assert [m["id"] for m in bus_mod.list_inbox(for_agent="chief")] == [1, 2, 3, 4, 5, 6, 7]
+
+
+def test_everyone_independent_inboxes_and_hook(monkeypatch):
+    _join("alpha", "chief")
+    _join("beta", "chief")
+    _join("short", auto_close=True)
+    _join("tracked")
+    bus_mod.set_track_meta("local:tracked", auto_close=True)
+    msg = bus_mod.send_message(to_agent="broadcast", summary="Morning")
+    assert _targets(msg) == {"alpha", "beta"}
+    assert not bus_mod.list_inbox(session_id="short")
+    assert bus_mod.list_inbox(for_agent="@alpha", mark_read=True)[0]["read_at"]
+    assert not bus_mod.list_inbox(session_id="alpha", unread=True)
+    assert bus_mod.get_session("alpha")["last_seen_msg_id"] == msg["id"]
+    assert bus_mod.read_message(msg["id"])["read_at"] is None
+    assert _targets(msg) == {"beta"}
+    monkeypatch.setenv("REX_BLOCK", "local:beta")
+    assert bus_mod.list_inbox(for_agent="me", unread=True)[0]["read_at"] is None
+    assert "Morning" in bus_mod.handle_hook_stdin()["hookSpecificOutput"]["additionalContext"]
+    assert not bus_mod.handle_hook_stdin()
+    beta = bus_mod.get_session("beta")
+    assert beta["last_seen_msg_id"] == msg["id"] and beta["last_human_input_at"] > 0
+    monkeypatch.delenv("REX_BLOCK")
+    assert bus_mod.read_message(msg["id"])["read_at"]
+    second = bus_mod.send_message(to_agent="main", summary="@everyone")
+    assert bus_mod.read_message(second["id"], session_id="beta", mark_read=True)["read_at"]
+    assert bus_mod.read_message(second["id"], for_agent="@alpha")["read_at"] is None
+    assert _targets(bus_mod.send_message(to_agent="@workers", summary="Group")) == {"short", "tracked"}
+
+
+def test_chat_cli_and_follow(monkeypatch):
+    _join("target")
+    plain = _bus_cli("say", "Plain text", "--channel", "dev", "--from", "someone")
+    assert plain["to_agent"] == "main" and plain["channel"] == "dev" and plain["mentions_json"] == "[]"
+    assert not bus_mod.has_message_mentions(plain["id"]) and not plain["doorbell"]
+    forced = _bus_cli("say", "@target please review", "--force", "--reply-to", "1")
+    assert forced["mentions"][0]["force"] and forced["reply_to"] == 1
+    assert _targets(forced) == {"target"}
+    quiet = _bus_cli("say", "Quiet", "--to", "@target", "--no-doorbell")
+    assert not _targets(quiet)
+    assert [m["id"] for m in _bus_cli("tail", "--channel", "dev")] == [1]
+    assert [m["id"] for m in _bus_cli("tail", "--limit", "2")] == [2, 3]
+    monkeypatch.setenv("REX_SESSION_ID", "target")
+    assert [m["id"] for m in _bus_cli("tail", "--mentions-only", "--for", "me")] == [2, 3]
+    assert _bus_cli("who")[0]["pending_wakes"] == 1
+    assert _bus_cli("who")[0]["unread_mentions"] == 2
+    with subprocess.Popen([sys.executable, BUS_SCRIPT, "tail", "--limit", "1", "--follow", "--json"],
+                          stdout=subprocess.PIPE, text=True) as proc:
+        try:
+            assert select.select([proc.stdout], [], [], 5)[0]
+            assert json.loads(proc.stdout.readline())["id"] == 3
+            _bus_cli("say", "Next post")
+            assert select.select([proc.stdout], [], [], 5)[0]
+            assert json.loads(proc.stdout.readline())["id"] == 4
+        finally:
+            proc.terminate()
+
+
+def test_bridge_wake_lifecycle_and_formatting():
+    _join("first", "chief")
+    msg = bus_mod.send_message(to_agent="first", from_agent="alice", summary="Hi")
+    assert bus_mod.request_mention_wake(msg["id"], "first")
+    assert bus_mod.has_pending_mention_wake(msg["id"])
+    assert bus_mod.suppress_mention_wake(msg["id"], "first")
+    assert not bus_mod.has_pending_mention_wake(msg["id"])
+    assert bus_mod.request_mention_wake(msg["id"], "first")
+    bus_mod.leave_session(session_id="first")
+    _join("second", "chief")
+    assert bus_mod.reroute_departed_mention(msg["id"], "first", "second", fallback_token="@first")
+    assert _targets(msg) == {"second"}
+    assert bus_mod.list_pending_session_mentions()[0]["fallback_note"] == "[fallback from departed @first]"
+    group = bus_mod.send_message(to_agent="@all", from_agent="bob", summary="Hello")
+    assert bus_mod.format_mention_wake([msg], target_handle="second") == (
+        "[rex-bus #1 @alice -> @second | info] Hi (run: rex-bus read 1)"
+    )
+    assert bus_mod.format_mention_wake([msg, group], target_handle="second") == (
+        "[rex-bus #1,#2 @alice,@bob -> @second] 2 mentions (run: rex-bus inbox --for me --unread)"
+    )
+    assert bus_mod.mark_mention_delivered([1, 2], "second", now_ts=10) == 2
+    assert bus_mod.mark_mention_delivered([1, 2], "second") == 0
+    assert bus_mod.last_everyone_delivered_at("second") == 10
+    assert not bus_mod.list_pending_session_mentions()
+    assert len(bus_mod.list_inbox(session_id="second", unread=True)) == 2
+
+
+def test_hook_me_by_track_name_and_rejoin_inference(monkeypatch):
+    original = bus_mod.join_session(block_id="local:one", handle="agent-one", now_ts=1)
+    assert original["role"] == "interactive"
+    rejoined = bus_mod.join_session(block_id="local:one", harness="neon")
+    assert rejoined["session_id"] == original["session_id"] and rejoined["role"] == "neon"
+    monkeypatch.setenv("REX_TRACK_NAME", "agent-one")
+    bus_mod.send_message(to_agent="@agent-one", summary="Check")
+    output = bus_mod.handle_hook_stdin(for_agent="me")
+    assert "for agent-one (1)" in output["hookSpecificOutput"]["additionalContext"]
+    current = bus_mod.get_session(original["session_id"])
+    assert current["last_active_at"] == current["last_human_input_at"] > 0
+    assert not bus_mod.handle_hook_stdin(for_agent="me", raw_stdin='{"hook_event_name":"Stop"}')
+    assert bus_mod.get_session(original["session_id"])["last_human_input_at"] == current["last_human_input_at"]
+
+
+def test_reroute_to_already_read_recipient_reconciles_legacy_read():
+    _join("first", "chief")
+    _join("second", "chief")
+    msg = bus_mod.send_message(to_agent="@chiefs", summary="Both")
+    bus_mod.read_message(msg["id"], mark_read=True, session_id="second")
+    bus_mod.leave_session(session_id="first")
+    assert bus_mod.reroute_departed_mention(msg["id"], "first", "second", fallback_token="first")
+    assert not bus_mod.list_pending_session_mentions()
+    assert not bus_mod.list_inbox(for_agent="chief", unread=True)
+
+
+def test_upgrade_early_presence_table_preserves_session_and_track(tmp_path):
+    db_path = tmp_path / "presence.db"
+    with sqlite3.connect(db_path) as db:
+        db.executescript("""
+            CREATE TABLE sessions (
+                session_id TEXT PRIMARY KEY, handle TEXT NOT NULL, role TEXT NOT NULL, block_id TEXT NOT NULL,
+                status TEXT NOT NULL, last_active_at REAL NOT NULL, joined_at REAL NOT NULL
+            );
+            INSERT INTO sessions VALUES ('sid', 'alice', 'chief', 'local:test', 'active', 1, 1);
+            CREATE TABLE tracks (block_id TEXT PRIMARY KEY, anchor TEXT, window_label TEXT, tier TEXT,
+                                 notify_chief INTEGER, updated_at TEXT);
+            INSERT INTO tracks VALUES ('local:test', 'alice', 'chief', 'alpha', 0, '2026-01-01');
+        """)
+    row = bus_mod.get_session("sid", db_path=db_path)
+    assert row["handle"] == "alice" and not row["auto_close"] and row["last_human_input_at"] == 0
+    track = bus_mod.get_track_meta("local:test", db_path=db_path)
+    assert track["anchor"] == "alice" and track["parent_session_id"] is None and track["parent_handle"] is None
 
 
 def test_rex_bus_cli_send_read_thread_broadcast_and_stats(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -677,6 +952,7 @@ def test_rex_bus_v1_schema_migration_preserves_existing_rows(tmp_path: Path) -> 
     m1 = bus_mod.read_message(1, db_path=db_path)
     m2 = bus_mod.read_message(2, db_path=db_path)
     assert m1 is not None and m1["summary"] == "First report" and m1["delivery_policy"] == "steer" and m1["delivered_at"] is None
+    assert m1["from_session_id"] is None and m1["mentions"] == [] and m1["channel"] == "main"
     assert m2 is not None and m2["summary"] == "Queued audit" and m2["state"] == "steer" and m2["delivered_at"] is None
 
     conn = sqlite3.connect(str(db_path))

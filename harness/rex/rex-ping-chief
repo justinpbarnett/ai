@@ -220,6 +220,54 @@ def _bridge_is_running() -> bool:
     return False
 
 
+def _resolve_target_session(
+    chief_target: str, caller_block: str, caller_session_id: str | None, db_path: Path,
+) -> dict[str, Any] | None:
+    if not db_path.exists():
+        return None
+    bus = _bus()
+    if chief_target:
+        # Explicit Rex window and block names bypass the chat registry.
+        return bus.resolve_session_or_fallback(chief_target, db_path=db_path) if chief_target.startswith("@") else None
+
+    parent_id = os.environ.get("REX_PARENT_SESSION_ID", "").strip()
+    parent_handle = os.environ.get("REX_PARENT_HANDLE", "").strip()
+    if not (parent_id or parent_handle) and caller_block:
+        track = bus.get_track_meta(caller_block, db_path=db_path) or {}
+        parent_id, parent_handle = track.get("parent_session_id"), track.get("parent_handle")
+    if not (parent_id or parent_handle) and caller_session_id:
+        session = bus.get_session(caller_session_id, db_path=db_path) or {}
+        parent_id, parent_handle = session.get("parent_session_id"), session.get("parent_handle")
+    if parent_id or parent_handle:
+        parent_ref = parent_id or f"@{parent_handle.lstrip('@')}"
+        return bus.resolve_session_or_fallback(parent_ref, db_path=db_path)
+
+    # Preserve the legacy Chief mailbox unless multiple Chiefs need disambiguation.
+    if len(bus.list_sessions(role="chief", db_path=db_path)) >= 2:
+        return bus.resolve_chief_session(db_path=db_path)
+    return None
+
+
+def _target_pane(target: str, resolved: dict[str, Any] | None) -> tuple[str, str]:
+    block_id = ""
+    if resolved and resolved.get("block_id"):
+        block_id = resolved["block_id"]
+        if resolved.get("rex_session"):
+            return resolved["rex_session"], block_id
+        target = block_id if block_id.startswith("block:") else f"block:{block_id}"
+    try:
+        return _resolve_chief(target)
+    except (RuntimeError, OSError, subprocess.TimeoutExpired):
+        return "", block_id
+
+
+def _live_chief_state(sid: str, bid: str) -> str:
+    try:
+        return _chief_state(sid, bid) if bid else "unknown"
+    except (RuntimeError, OSError, subprocess.TimeoutExpired):
+        return "unknown"
+
+
 def send_or_queue_ping(
     summary: str,
     *,
@@ -249,27 +297,45 @@ def send_or_queue_ping(
     if not full_body and ("\n" in raw_summary or len(" ".join(raw_summary.split())) > 120):
         full_body = raw_summary
     label = " ".join((sender or _default_from_label()).split()) or "track"
-    target = (chief_target or os.environ.get("REX_CHIEF_WINDOW") or "chief").strip() or "chief"
-    try:
-        sid, bid = _resolve_chief(target)
-    except (RuntimeError, OSError, subprocess.TimeoutExpired):
-        sid, bid = "", ""
-    caller_block = os.environ.get("REX_BLOCK", "").strip()
-    if caller_block and caller_block == bid:
-        raise ValueError(f"Refusing self-ping from Chief block {bid}.")
     db_path = _resolve_db_path(bus_db_path, queue_path)
+    caller_session_id = os.environ.get("REX_SESSION_ID", "").strip() or None
+    caller_block = os.environ.get("REX_BLOCK", "").strip()
+    chief_target = (chief_target or "").strip()
+    target = chief_target or os.environ.get("REX_CHIEF_WINDOW", "").strip() or "chief"
+    resolved = _resolve_target_session(chief_target, caller_block, caller_session_id, db_path)
+    sid, bid = _target_pane(target, resolved)
+    target_session_id = resolved["session_id"] if resolved else None
+    target_handle = resolved["handle"] if resolved else None
+    target_role = resolved["role"] if resolved else "chief"
+    fallback_note = (resolved or {}).get("fallback_note") or ""
+    to_agent = f"@{target_handle}" if target_handle else "chief"
+    if caller_block and bid and caller_block == bid:
+        raise ValueError(f"Refusing self-ping from Chief block {bid}.")
+    if caller_session_id and caller_session_id == target_session_id:
+        raise ValueError(f"Refusing self-ping from session {caller_session_id}.")
+
+    target_fields = {}
+    if target_session_id:
+        target_fields = {"target_session_id": target_session_id, "target_handle": target_handle}
+
+    def format_wake(message: dict[str, Any]) -> str:
+        if target_session_id:
+            return bus.format_mention_wake([message], target_handle=target_handle or to_agent, fallback_note=fallback_note)
+        return bus.format_doorbell(message["id"], label, state, short_summary)
 
     run_id = os.environ.get("REX_RUN_ID", "") if dedup_recent and state == "done" else ""
     if dedup_recent:
-        existing = bus.find_recent_message(
-            to_agent="chief",
-            from_agent=label,
-            state=state,
-            summary=short_summary,
-            max_age_seconds=5.0,
-            db_path=db_path,
-        )
-        if existing is not None and (not run_id or existing["run_id"] == run_id):
+        for recipient in (to_agent, "chief") if target_session_id else ("chief",):
+            existing = bus.find_recent_message(
+                to_agent=recipient,
+                from_agent=label,
+                state=state,
+                summary=short_summary,
+                max_age_seconds=5.0,
+                db_path=db_path,
+            )
+            if existing is None or (run_id and existing["run_id"] != run_id):
+                continue
             active_bridge = (
                 bridge_active
                 if bridge_active is not None
@@ -279,18 +345,20 @@ def send_or_queue_ping(
                 bool(caller_block) and bus.is_track_notify_chief(caller_block, db_path=db_path)
             )
             if bus.is_doorbell_sent(existing["id"], db_path=db_path) or (active_bridge and notify_enabled):
-                doorbell = bus.format_doorbell(existing["id"], label, state, short_summary)
                 return {
+                    **target_fields,
                     "status": "deduped",
                     "bus_id": existing["id"],
                     "chief_block_id": bid,
-                    "chief_state": _chief_state(sid, bid) if bid else "unknown",
-                    "text": doorbell,
+                    "chief_state": _live_chief_state(sid, bid),
+                    "text": format_wake(existing),
                     "db_path": str(db_path),
                 }
 
     envelope = bus.send_message(
-        to_agent="chief",
+        to_agent=to_agent,
+        from_session_id=caller_session_id,
+        target_session_id=target_session_id,
         doorbell=False,
         summary=short_summary,
         state=state,
@@ -305,31 +373,45 @@ def send_or_queue_ping(
         db_path=db_path,
     )
     bus_id = int(envelope["id"])
-    doorbell = bus.format_doorbell(bus_id, label, state, short_summary)
+    doorbell = format_wake(envelope)
 
-    try:
-        chief_st = _chief_state(sid, bid) if bid else "unknown"
-    except (RuntimeError, OSError, subprocess.TimeoutExpired):
-        chief_st = "unknown"
+    def paused() -> bool:
+        scopes = (
+            target_handle or "chief",
+            *((f"session:{target_handle}",) if target_handle else ()),
+            f"role:{target_role}",
+            label,
+        )
+        return any(bus.is_paused(scope, db_path=db_path)[0] for scope in scopes)
+
+    chief_st = _live_chief_state(sid, bid)
     defer_reason = "chief_unavailable" if not bid or chief_st == "unknown" else ""
     if not force and not defer_reason:
         if chief_st == "blocked":
             defer_reason = f"state_{chief_st}"
-        elif bus.is_paused("chief", db_path=db_path)[0] or bus.is_paused(label, db_path=db_path)[0]:
+        elif paused():
             defer_reason = "paused"
         else:
             safe, prompt_reason = _chief_prompt_safe(sid, bid)
             if not safe:
                 defer_reason = prompt_reason
-            elif bus.alert_suppressed(bus_id, db_path=db_path):
+            elif bus.alert_suppressed(bus_id, db_path=db_path) or paused():
                 # A pause or resume can arrive between the two prompt captures.
                 defer_reason = "paused"
 
+    result = {
+        **target_fields,
+        "bus_id": bus_id,
+        "chief_block_id": bid,
+        "chief_state": chief_st,
+        "text": doorbell,
+        "db_path": str(db_path),
+    }
     if not defer_reason:
-        with bus.delivery_lock("chief", db_path=db_path):
+        lock_key = target_session_id or "chief"
+        with bus.delivery_lock(lock_key, db_path=db_path):
             if bus.is_doorbell_sent(bus_id, db_path=db_path):
-                return {"status": "deduped", "bus_id": bus_id, "chief_block_id": bid,
-                        "chief_state": chief_st, "text": doorbell, "db_path": str(db_path)}
+                return {**result, "status": "deduped"}
             try:
                 _rex_run(["send", "-s", sid, "-b", bid, doorbell])
                 time.sleep(SEND_ENTER_DELAY)
@@ -337,12 +419,20 @@ def send_or_queue_ping(
             except (RuntimeError, OSError, subprocess.SubprocessError):
                 defer_reason = "send_failed"
             else:
+                if target_session_id:
+                    # Only requested wakes can be marked delivered. Keep the mention
+                    # silent until the direct send succeeds under the session lock.
+                    bus.request_mention_wake(bus_id, target_session_id, db_path=db_path)
+                    bus.mark_mention_delivered([bus_id], target_session_id, db_path=db_path)
                 bus.mark_doorbell_sent(bus_id, db_path=db_path)
 
     if defer_reason:
+        if target_session_id:
+            bus.request_mention_wake(bus_id, target_session_id, db_path=db_path)
         spool = queue_path or (_state_dir() / "ping_queue.jsonl")
         spool.parent.mkdir(parents=True, exist_ok=True)
         entry = {
+            **target_fields,
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "bus_id": bus_id,
             "idempotency_key": envelope["idempotency_key"] or f"doorbell:{bus_id}",
@@ -350,32 +440,16 @@ def send_or_queue_ping(
             "state": state,
             "summary": short_summary,
             "text": doorbell,
-            "block_id": os.environ.get("REX_BLOCK", ""),
+            "block_id": caller_block,
         }
         with spool.open("a", encoding="utf-8") as fh:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
             fh.write(json.dumps(entry) + "\n")
-        osc_msg = _emit_osc_ping(
-            bus_id=bus_id,
-            label=label,
-            state=state,
-            short_summary=short_summary,
-            osc_tty=osc_tty,
-            osc_stdout=osc_stdout,
-        )
-        return {
-            "status": "queued",
-            "defer_reason": defer_reason,
-            "bus_id": bus_id,
-            "chief_block_id": bid,
-            "chief_state": chief_st,
-            "text": doorbell,
-            "osc_msg": osc_msg,
-            "queue_path": str(spool),
-            "db_path": str(db_path),
-        }
+        result.update(status="queued", defer_reason=defer_reason, queue_path=str(spool))
+    else:
+        result["status"] = "delivered"
 
-    osc_msg = _emit_osc_ping(
+    result["osc_msg"] = _emit_osc_ping(
         bus_id=bus_id,
         label=label,
         state=state,
@@ -383,22 +457,14 @@ def send_or_queue_ping(
         osc_tty=osc_tty,
         osc_stdout=osc_stdout,
     )
-    return {
-        "status": "delivered",
-        "bus_id": bus_id,
-        "chief_block_id": bid,
-        "chief_state": chief_st,
-        "text": doorbell,
-        "osc_msg": osc_msg,
-        "db_path": str(db_path),
-    }
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Send an explicit rex-bus + 1-line doorbell wakeup to Chief.")
     parser.add_argument("summary", help="Summary message to store in rex-bus and ping Chief.")
     parser.add_argument("--from", dest="sender", help="Source label (defaults to $REX_TRACK_NAME, window label, or cwd).")
-    parser.add_argument("--chief", help="Chief window/block target (default $REX_CHIEF_WINDOW / chief).")
+    parser.add_argument("--chief", help="Override the parent with an @handle, Rex window, or block ID.")
     parser.add_argument("--state", choices=VALID_STATES, default="info", help="Envelope state (default: info).")
     body_grp = parser.add_mutually_exclusive_group()
     body_grp.add_argument("--body", default="", help="Optional full markdown/text body.")

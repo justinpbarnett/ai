@@ -31,6 +31,13 @@ SUMMARY_MAX = 140
 DOORBELL_SUMMARY_MAX = 120
 BUS_ID_RE = re.compile(r"(?:\brex-bus\s*#|\bbus#)(\d+)\b", re.IGNORECASE)
 
+VALID_ROLES = ("chief", "neon", "worker", "interactive")
+ROLE_PLURALS = {"chiefs": "chief", "neons": "neon", "workers": "worker", "interactives": "interactive"}
+RESERVED_HANDLES = frozenset({*VALID_ROLES, *ROLE_PLURALS, "everyone", "all", "broadcast", "me", "system"})
+HANDLE_RE = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
+FENCED_CODE_RE = re.compile(r"^[ \t]*(```|~~~).*?(?:^[ \t]*\1[ \t]*$|\Z)", re.M | re.S)
+MENTION_RE = re.compile(r"(?:^|[\s(\[])@([a-zA-Z0-9][a-zA-Z0-9._-]*)")
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -50,7 +57,10 @@ CREATE TABLE IF NOT EXISTS messages (
     idempotency_key TEXT,
     artifact_hashes_json TEXT NOT NULL DEFAULT '{}',
     run_id TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT ''
+    status TEXT NOT NULL DEFAULT '',
+    from_session_id TEXT,
+    mentions_json TEXT NOT NULL DEFAULT '[]',
+    channel TEXT NOT NULL DEFAULT 'main'
 );
 CREATE INDEX IF NOT EXISTS idx_messages_to_read ON messages (to_agent, read_at, id);
 CREATE INDEX IF NOT EXISTS idx_messages_reply ON messages (reply_to);
@@ -114,9 +124,55 @@ CREATE TABLE IF NOT EXISTS tracks (
     track_state TEXT NOT NULL DEFAULT '',
     stop_reason TEXT NOT NULL DEFAULT '',
     unresponsive INTEGER NOT NULL DEFAULT 0,
-    stale_working_timeout REAL NOT NULL DEFAULT 600
+    stale_working_timeout REAL NOT NULL DEFAULT 600,
+    parent_session_id TEXT,
+    parent_handle TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_tracks_anchor ON tracks (anchor);
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id TEXT PRIMARY KEY,
+    handle TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'interactive',
+    harness TEXT NOT NULL DEFAULT 'unknown',
+    block_id TEXT NOT NULL,
+    window_id TEXT,
+    window_label TEXT,
+    rex_session TEXT,
+    pid INTEGER,
+    cwd TEXT,
+    parent_session_id TEXT,
+    parent_handle TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    auto_close INTEGER NOT NULL DEFAULT 0,
+    last_seen_msg_id INTEGER NOT NULL DEFAULT 0,
+    last_active_at REAL NOT NULL,
+    last_human_input_at REAL NOT NULL DEFAULT 0.0,
+    joined_at REAL NOT NULL,
+    left_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_active_handle ON sessions(LOWER(handle)) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS idx_sessions_block ON sessions(block_id, status);
+CREATE INDEX IF NOT EXISTS idx_sessions_role ON sessions(role, status);
+CREATE TABLE IF NOT EXISTS session_aliases (
+    alias TEXT NOT NULL,
+    session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    created_at REAL NOT NULL,
+    PRIMARY KEY (alias, session_id)
+);
+CREATE INDEX IF NOT EXISTS idx_session_aliases_alias ON session_aliases(LOWER(alias));
+CREATE TABLE IF NOT EXISTS message_mentions (
+    message_id INTEGER NOT NULL REFERENCES messages(id),
+    target_token TEXT NOT NULL,
+    session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    wake_requested INTEGER NOT NULL DEFAULT 1,
+    delivered_at REAL,
+    delivery_attempts INTEGER NOT NULL DEFAULT 0,
+    last_attempt_at REAL,
+    read_at REAL,
+    PRIMARY KEY (message_id, session_id)
+);
+CREATE INDEX IF NOT EXISTS idx_mentions_pending ON message_mentions(session_id, wake_requested, delivered_at);
+CREATE INDEX IF NOT EXISTS idx_mentions_unread ON message_mentions(session_id, read_at);
 """
 
 
@@ -180,6 +236,20 @@ def _rex_bin() -> str:
     return str(mac_bundled) if mac_bundled.exists() else "rex"
 
 
+def _inspect_block(block_id):
+    with contextlib.suppress(Exception):
+        proc = subprocess.run([_rex_bin(), "session", "inspect", "--json"],
+                              env={**os.environ, "REX_BLOCK": block_id}, capture_output=True,
+                              text=True, timeout=2, check=True)
+        view = json.loads(proc.stdout)
+        for win in view.get("windows") or []:
+            for layer in win.get("layers") or []:
+                if any(b.get("block_id") == block_id for b in layer.get("blocks") or []):
+                    return {"window_id": win.get("window_id"), "window_label": win.get("label"),
+                            "rex_session": view.get("session_id")}
+    return {}
+
+
 def detect_agent_name(*, cwd_hint: str | None = None) -> str:
     """Auto-detect sender/recipient label from `$REX_TRACK_NAME`, active Rex tab, or cwd."""
     for env_key in ("REX_TRACK_NAME", "REX_PING_FROM"):
@@ -188,37 +258,9 @@ def detect_agent_name(*, cwd_hint: str | None = None) -> str:
             return val
     caller_block = os.environ.get("REX_BLOCK", "").strip()
     if caller_block:
-        with contextlib.suppress(Exception):
-            proc = subprocess.run(
-                [_rex_bin(), "ls", "--json"],
-                text=True,
-                capture_output=True,
-                timeout=3,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                sessions = json.loads(proc.stdout).get("sessions") or []
-                for sess in sessions:
-                    sid = str(sess.get("session_id") or "")
-                    if not sid:
-                        continue
-                    inspect = subprocess.run(
-                        [_rex_bin(), "session", "inspect", sid, "--json"],
-                        text=True,
-                        capture_output=True,
-                        timeout=3,
-                        check=False,
-                    )
-                    if inspect.returncode != 0 or not inspect.stdout.strip():
-                        continue
-                    view = json.loads(inspect.stdout)
-                    for win in view.get("windows") or []:
-                        for layer in win.get("layers") or []:
-                            for blk in layer.get("blocks") or []:
-                                if str(blk.get("block_id") or "") == caller_block:
-                                    label = str(win.get("label") or "").strip()
-                                    if label:
-                                        return label
+        label = str(_inspect_block(caller_block).get("window_label") or "").strip()
+        if label:
+            return label
     if cwd_hint:
         name = Path(cwd_hint).name
         if name:
@@ -235,6 +277,13 @@ def _migrate(conn: sqlite3.Connection) -> None:
             "artifact_hashes_json TEXT NOT NULL DEFAULT '{}'",
             "run_id TEXT NOT NULL DEFAULT ''",
             "status TEXT NOT NULL DEFAULT ''",
+            "from_session_id TEXT",
+            "mentions_json TEXT NOT NULL DEFAULT '[]'",
+            "channel TEXT NOT NULL DEFAULT 'main'",
+        ),
+        "sessions": (
+            "auto_close INTEGER NOT NULL DEFAULT 0",
+            "last_human_input_at REAL NOT NULL DEFAULT 0.0",
         ),
         "claims": (
             "lease_epoch INTEGER NOT NULL DEFAULT 1",
@@ -262,6 +311,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
             "stop_reason TEXT NOT NULL DEFAULT ''",
             "unresponsive INTEGER NOT NULL DEFAULT 0",
             "stale_working_timeout REAL NOT NULL DEFAULT 600",
+            "parent_session_id TEXT",
+            "parent_handle TEXT",
         ),
     }
     for table, fields in additions.items():
@@ -324,6 +375,307 @@ def init_db(db_path: Path | None = None) -> Path:
     return path
 
 
+def validate_handle(raw: str) -> str:
+    handle = raw.strip().removeprefix("@").lower()
+    if handle in RESERVED_HANDLES:
+        raise ValueError(f"Reserved handle: {handle}")
+    if not HANDLE_RE.fullmatch(handle):
+        raise ValueError("Invalid handle. Use 2–32 letters, digits or hyphens, starting with a letter.")
+    return handle
+
+
+def normalize_provisional_handle(raw: str, *, fallback_prefix: str = "agent") -> str:
+    def slug(value: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+
+    name = slug(raw.strip().removeprefix("@"))
+    prefix = slug(fallback_prefix)
+    if not re.match("^[a-z]", prefix) or len(prefix) < 2:
+        prefix = "agent"
+    if not name or not name[0].isalpha() or len(name) < 2:
+        name = f"{prefix}-{name}" if name else prefix
+    return name[:32].rstrip("-")
+
+
+def _by_handle(conn, handle):
+    name = handle.strip().removeprefix("@").lower()
+    row = conn.execute("SELECT * FROM sessions WHERE status='active' AND LOWER(handle)=?", (name,)).fetchone()
+    if row is None:
+        row = conn.execute("""
+            SELECT s.* FROM session_aliases a JOIN sessions s USING(session_id)
+            WHERE LOWER(a.alias)=? AND s.status='active'
+        """, (name,)).fetchone()
+    return row
+
+
+def _available_handle(conn, raw, session_id, auto_suffix):
+    base = raw.strip().removeprefix("@").lower()
+    if not (auto_suffix and base in RESERVED_HANDLES):
+        base = validate_handle(raw)
+    candidate = base
+    n = 0
+    while True:
+        owner = _by_handle(conn, candidate)
+        if candidate not in RESERVED_HANDLES and (not owner or owner["session_id"] == session_id):
+            return candidate
+        if not auto_suffix:
+            raise ValueError(f"Handle already in use: @{base}")
+        n += 1
+        suffix = f"-{n}"
+        candidate = base[:32 - len(suffix)].rstrip("-") + suffix
+
+
+def _active_session(conn, session_id=None, block_id=None, handle=None):
+    if not (session_id or block_id or handle):
+        session_id = os.environ.get("REX_SESSION_ID", "").strip()
+        block_id = os.environ.get("REX_BLOCK", "").strip()
+    if session_id:
+        row = conn.execute("SELECT * FROM sessions WHERE session_id=? AND status='active'", (session_id,)).fetchone()
+        if row:
+            return row
+    if block_id:
+        row = conn.execute("""
+            SELECT * FROM sessions WHERE block_id=? AND status='active'
+            ORDER BY last_active_at DESC, rowid DESC LIMIT 1
+        """, (block_id,)).fetchone()
+        if row:
+            return row
+    return _by_handle(conn, handle) if handle else None
+
+
+def _session_dict(conn, row):
+    if row is None:
+        return None
+    aliases = conn.execute("SELECT alias FROM session_aliases WHERE session_id=? ORDER BY alias", (row["session_id"],))
+    return {**row, "aliases": [a[0] for a in aliases], "auto_close": bool(row["auto_close"])}
+
+
+def get_session(session_id, *, db_path=None):
+    with contextlib.closing(_connect(db_path)) as conn:
+        return _session_dict(conn, conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone())
+
+
+def get_active_session_by_block(block_id, *, db_path=None):
+    return resolve_current_session(block_id=block_id, db_path=db_path) if block_id else None
+
+
+def resolve_current_session(*, session_id=None, block_id=None, handle=None, db_path=None):
+    with contextlib.closing(_connect(db_path)) as conn:
+        return _session_dict(conn, _active_session(conn, session_id, block_id, handle))
+
+
+def list_sessions(*, role=None, include_inactive=False, db_path=None) -> list[dict[str, Any]]:
+    with contextlib.closing(_connect(db_path)) as conn:
+        rows = conn.execute("""
+            SELECT s.*,
+                (SELECT COUNT(*) FROM message_mentions mm WHERE mm.session_id=s.session_id
+                    AND mm.read_at IS NULL) AS unread_mentions,
+                (SELECT COUNT(*) FROM message_mentions mm WHERE mm.session_id=s.session_id
+                    AND mm.read_at IS NULL AND mm.wake_requested=1 AND mm.delivered_at IS NULL) AS pending_wakes
+            FROM sessions s WHERE (? OR s.status='active') AND (? IS NULL OR s.role=?)
+            ORDER BY s.handle, s.joined_at
+        """, (include_inactive, role, role))
+        return [_session_dict(conn, row) for row in rows]
+
+
+def _depart(conn, sid, status, now):
+    conn.execute("UPDATE sessions SET status=?, left_at=? WHERE session_id=?", (status, now, sid))
+    conn.execute("DELETE FROM session_aliases WHERE session_id=?", (sid,))
+
+
+def leave_session(*, session_id=None, block_id=None, status="left", db_path=None, now_ts=None):
+    if status not in ("left", "dead"):
+        raise ValueError("Expected status left or dead")
+    with contextlib.closing(_connect(db_path)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = _active_session(conn, session_id, block_id)
+        if not row:
+            return {"left": False, "reason": "not_found"}
+        _depart(conn, row["session_id"], status, time.time() if now_ts is None else now_ts)
+        return {"left": True, "session_id": row["session_id"], "handle": row["handle"], "status": status}
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def _parents(pid):
+    for _ in range(4):
+        if not pid or pid <= 1:
+            break
+        try:
+            proc = subprocess.run(["ps", "-o", "ppid=,args=", "-p", str(pid)], timeout=1,
+                                  capture_output=True, text=True, check=True)
+            parent, args = proc.stdout.strip().split(maxsplit=1)
+            pid = int(parent)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            break
+        yield pid, args
+
+
+def _harness_pid():
+    initial = pid = os.getppid()
+    for parent, args in _parents(pid):
+        if not re.match(r"^(?:\S*/)?-?(?:ba|z)?sh\s+-[a-zA-Z]*c(?:\s|$)", args):
+            return pid
+        pid = parent
+    return initial
+
+
+def prune_dead_sessions(*, live_block_ids=None, pid_alive_fn=None, now_ts=None, db_path=None):
+    alive = pid_alive_fn or _pid_alive
+    now = time.time() if now_ts is None else now_ts
+    with contextlib.closing(_connect(db_path)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        dead = []
+        for row in conn.execute("SELECT session_id, block_id, pid FROM sessions WHERE status='active'").fetchall():
+            block = row["block_id"]
+            missing = live_block_ids is not None and not block.startswith(("local:", "pid:")) and block not in live_block_ids
+            if missing or (row["pid"] is not None and not alive(row["pid"])):
+                _depart(conn, row["session_id"], "dead", now)
+                dead.append(row["session_id"])
+        return dead
+
+
+def touch_session_activity(*, session_id=None, block_id=None, human_input=False, now_ts=None, db_path=None):
+    now = time.time() if now_ts is None else now_ts
+    with contextlib.closing(_connect(db_path)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = _active_session(conn, session_id, block_id)
+        if row is None:
+            return False
+        conn.execute("""
+            UPDATE sessions SET last_active_at=?,
+                last_human_input_at=CASE WHEN ? THEN ? ELSE last_human_input_at END WHERE session_id=?
+        """, (now, human_input, now, row["session_id"]))
+        return True
+
+
+def _change_handle(conn, row, name, now):
+    sid = row["session_id"]
+    if name != row["handle"]:
+        conn.execute("INSERT OR IGNORE INTO session_aliases(alias,session_id,created_at) VALUES(?,?,?)",
+                     (row["handle"], sid, now))
+        conn.execute("DELETE FROM session_aliases WHERE session_id=? AND LOWER(alias)=?", (sid, name))
+    conn.execute("UPDATE sessions SET handle=?, last_active_at=? WHERE session_id=?", (name, now, sid))
+
+
+def rename_session(new_handle, *, session_id=None, block_id=None, auto_suffix=False, window_rename=False,
+                   db_path=None, now_ts=None):
+    with contextlib.closing(_connect(db_path)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = _active_session(conn, session_id, block_id)
+        if not row:
+            raise ValueError("Active session not found")
+        sid = row["session_id"]
+        name = _available_handle(conn, new_handle, sid, auto_suffix)
+        _change_handle(conn, row, name, time.time() if now_ts is None else now_ts)
+        result = _session_dict(conn, _active_session(conn, sid))
+    if window_rename and (row["window_id"] or row["block_id"].startswith("block:")):
+        with contextlib.suppress(Exception):
+            cmd = [_rex_bin(), "window", "rename"]
+            if row["rex_session"]:
+                cmd.extend(["-s", row["rex_session"]])
+            if row["window_id"]:
+                cmd.append(row["window_id"])
+            subprocess.run([*cmd, name], env={**os.environ, "REX_BLOCK": row["block_id"]},
+                           capture_output=True, timeout=2, check=True)
+    return result
+
+
+def _infer_role(window_label, harness):
+    if window_label and window_label.lower() == (os.getenv("REX_CHIEF_WINDOW") or "chief").lower():
+        return "chief"
+    if os.getenv("REX_TRACK_TIER") == "neon" or harness == "neon":
+        return "neon"
+    if os.getenv("REX_TRACK_NAME") or os.getenv("REX_RUN_ID"):
+        return "worker"
+    return "interactive"
+
+
+def join_session(*, handle=None, role=None, harness=None, block_id=None, window_id=None, window_label=None,
+                 rex_session=None, pid=None, cwd=None, session_id=None, parent_session_id=None, parent_handle=None,
+                 auto_close=None, auto_suffix=False, db_path=None, now_ts=None) -> dict[str, Any]:
+    if role is not None and role not in VALID_ROLES:
+        raise ValueError(f"Invalid role: {role}")
+    if pid is not None and not 0 < pid <= 2**31 - 1:
+        raise ValueError("Invalid PID")
+    block_id = block_id or os.environ.get("REX_BLOCK", "").strip()
+    if not block_id and session_id:
+        block_id = (get_session(session_id, db_path=db_path) or {}).get("block_id")
+    block_id = block_id or (f"pid:{pid}" if pid else f"local:{uuid.uuid4().hex[:12]}")
+    if block_id.startswith("block:") and not (window_id and window_label and rex_session):
+        info = _inspect_block(block_id)
+        window_id = window_id or info.get("window_id")
+        window_label = window_label or info.get("window_label")
+        rex_session = rex_session or info.get("rex_session")
+    now = time.time() if now_ts is None else now_ts
+    with contextlib.closing(_connect(db_path)) as conn, conn:
+        # Never run ps under the WAL writer lock. Check ownership again after taking it.
+        ancestors = set()
+        if pid and not session_id and conn.execute("""
+            SELECT 1 FROM sessions WHERE block_id=? AND status='active' AND pid!=?
+        """, (block_id, pid)).fetchone():
+            ancestors = {parent for parent, _ in _parents(pid)}
+        conn.execute("BEGIN IMMEDIATE")
+        current = _active_session(conn, session_id) if session_id else None
+        rows = conn.execute("""
+            SELECT * FROM sessions WHERE block_id=? AND status='active' ORDER BY last_active_at DESC, rowid DESC
+        """, (block_id,)).fetchall()
+        for row in rows:
+            if row["session_id"] == session_id:
+                continue
+            old_pid = row["pid"]
+            if old_pid and old_pid != pid and not _pid_alive(old_pid):
+                _depart(conn, row["session_id"], "dead", now)
+            elif not session_id and not current:
+                if old_pid is None or old_pid == pid or old_pid in ancestors:
+                    current = row
+        previous = dict(current) if current else {}
+        sid = session_id or previous.get("session_id") or uuid.uuid4().hex
+        if session_id and not current and conn.execute("SELECT 1 FROM sessions WHERE session_id=?", (sid,)).fetchone():
+            raise ValueError("Session has already departed")
+        track = conn.execute("SELECT * FROM tracks WHERE block_id=?", (block_id,)).fetchone()
+        track = dict(track) if track else {}
+        harness = harness or previous.get("harness") or "unknown"
+        window_label = window_label or previous.get("window_label") or track.get("window_label")
+        inferred_role = _infer_role(window_label, harness)
+        if not role:
+            role = previous.get("role", inferred_role) if inferred_role == "interactive" else inferred_role
+        if auto_close is None:
+            auto_close = os.getenv("REX_AUTO_CLOSE") == "1" or track.get("auto_close", previous.get("auto_close", 0))
+        parent_session_id = (parent_session_id or os.getenv("REX_PARENT_SESSION_ID")
+                             or track.get("parent_session_id") or previous.get("parent_session_id"))
+        parent_handle = (parent_handle or os.getenv("REX_PARENT_HANDLE")
+                         or track.get("parent_handle") or previous.get("parent_handle"))
+        if handle is None and current:
+            name = current["handle"]
+        else:
+            base = os.getenv("REX_TRACK_NAME") or window_label or (Path(cwd).name if cwd and role != "chief" else None) or role
+            raw = normalize_provisional_handle(base) if handle is None else handle
+            name = _available_handle(conn, raw, sid, auto_suffix or handle is None)
+        if current and name != current["handle"]:
+            _change_handle(conn, current, name, now)
+        conn.execute("""
+            INSERT INTO sessions(session_id,handle,role,harness,block_id,window_id,window_label,rex_session,pid,
+                                 cwd,parent_session_id,parent_handle,auto_close,last_active_at,joined_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(session_id) DO UPDATE SET role=excluded.role,harness=excluded.harness,
+                block_id=excluded.block_id,window_id=COALESCE(excluded.window_id,sessions.window_id),
+                window_label=excluded.window_label,rex_session=COALESCE(excluded.rex_session,sessions.rex_session),
+                pid=COALESCE(excluded.pid,sessions.pid),cwd=excluded.cwd,parent_session_id=excluded.parent_session_id,
+                parent_handle=excluded.parent_handle,auto_close=excluded.auto_close,last_active_at=excluded.last_active_at
+        """, (sid, name, role, harness, block_id, window_id, window_label, rex_session, pid,
+              str(cwd or previous.get("cwd") or Path.cwd()), parent_session_id, parent_handle, auto_close, now, now))
+        return _session_dict(conn, _active_session(conn, sid))
+
+
 def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     raw_artifacts = str(row["artifacts_json"] or "[]")
     try:
@@ -337,6 +689,10 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "id": int(row["id"]),
         "ts": str(row["ts"]),
         "from_agent": str(row["from_agent"]),
+        "from_session_id": row["from_session_id"],
+        "mentions": json.loads(row["mentions_json"]),
+        "mentions_json": row["mentions_json"],
+        "channel": row["channel"],
         "to_agent": str(row["to_agent"]),
         "task_id": str(row["task_id"] or ""),
         "state": str(row["state"]),
@@ -425,6 +781,143 @@ def record_completion_once(run_id: str, **kwargs: Any) -> dict[str, Any]:
     return send_message(run_id=run_id, **kwargs)
 
 
+def _chief(conn, focused_block_ids=None, exclude_session_id=None):
+    chiefs = conn.execute("""
+        SELECT * FROM sessions WHERE status='active' AND role='chief' AND session_id IS NOT ?
+        ORDER BY last_active_at DESC, rowid DESC
+    """, (exclude_session_id,)).fetchall()
+    if not chiefs:
+        return None
+    return next((row for row in chiefs if row["block_id"] in (focused_block_ids or ())), chiefs[0])
+
+
+def resolve_chief_session(*, focused_block_ids=None, exclude_session_id=None, db_path=None):
+    with contextlib.closing(_connect(db_path)) as conn:
+        return _session_dict(conn, _chief(conn, focused_block_ids, exclude_session_id))
+
+
+def _departed(conn, name):
+    return conn.execute("""
+        SELECT role FROM sessions WHERE status IN ('left','dead') AND LOWER(handle)=?
+        ORDER BY left_at DESC, rowid DESC LIMIT 1
+    """, (name,)).fetchone()
+
+
+def _resolve_target(conn, name, focus, exclude=None):
+    if name == "chief":
+        return _chief(conn, focus, exclude), ""
+    row = _by_handle(conn, name)
+    if not row:
+        departed = _departed(conn, name)
+        if departed and departed["role"] == "chief":
+            return _chief(conn, focus, exclude), f"[fallback from departed @{name}]"
+    return row, ""
+
+
+def resolve_session_or_fallback(target, *, focused_block_ids=None, db_path=None):
+    with contextlib.closing(_connect(db_path)) as conn:
+        raw = str(target or "").strip()
+        if not raw:
+            return None
+        by_id = conn.execute("SELECT * FROM sessions WHERE session_id=?", (raw,)).fetchone()
+        if by_id is not None:
+            if by_id["status"] == "active":
+                return {**_session_dict(conn, by_id), "fallback_note": ""}
+            if by_id["role"] == "chief":
+                fb = _chief(conn, focused_block_ids, exclude_session_id=raw)
+                if fb is not None:
+                    return {**_session_dict(conn, fb), "fallback_note": f"[fallback from departed @{by_id['handle']}]"}
+            return None
+        name = raw.removeprefix("@").lower()
+        row, note = _resolve_target(conn, name, focused_block_ids)
+        if not row:
+            return None
+        return {**_session_dict(conn, row), "fallback_note": note}
+
+
+def extract_mentions(text: str) -> list[str]:
+    """Return unique tokens in source order, before checking dotted names against the registry."""
+    matches = MENTION_RE.findall(FENCED_CODE_RE.sub(" ", text))
+    return list(dict.fromkeys("@" + name.lower().rstrip(".") for name in matches))
+
+
+def _mention_targets(conn, token, focus, sender):
+    name = token[1:]
+    if name in ("everyone", "all", "broadcast"):
+        return conn.execute("""
+            SELECT s.* FROM sessions s LEFT JOIN tracks t ON t.block_id=s.block_id
+            WHERE s.status='active' AND s.auto_close=0 AND COALESCE(t.auto_close,0)=0
+        """), ""
+    if name in ROLE_PLURALS:
+        return conn.execute("SELECT * FROM sessions WHERE role=? AND status='active'", (ROLE_PLURALS[name],)), ""
+    row, note = _resolve_target(conn, name, focus, sender)
+    return [row] if row else [], note
+
+
+def _route_mentions(conn, recipient, summary, body, sender, target_session_id, focus, doorbell,
+                    want_doorbell, bridge, force_wake):
+    # Resolve in the message's write transaction. A later rename/focus change cannot move its inbox.
+    tokens = dict.fromkeys(extract_mentions(summary) + extract_mentions(body or ""))
+    direct = None
+    if target_session_id:
+        direct = _active_session(conn, target_session_id)
+        if not direct:
+            departed = conn.execute(
+                "SELECT handle, role FROM sessions WHERE session_id=?", (target_session_id,)
+            ).fetchone()
+            if departed and departed["role"] == "chief":
+                tokens["@" + departed["handle"]] = None
+            else:
+                raise ValueError("Target session is not active")
+        else:
+            tokens["@" + direct["handle"]] = None
+    elif recipient.startswith("@"):
+        tokens[recipient.rstrip(".")] = None
+    elif recipient == "broadcast":
+        tokens["@everyone"] = None
+
+    explicit = set(tokens)
+    legacy = False
+    if recipient == "chief" and not direct:
+        tokens["@chief"] = None
+        count = conn.execute("SELECT COUNT(*) FROM sessions WHERE status='active' AND role='chief'").fetchone()[0]
+        legacy = want_doorbell and count <= 1 and not (sender and count and not _chief(conn, focus, sender))
+    elif not direct and recipient not in ("main", "broadcast") and not recipient.startswith("@"):
+        if _by_handle(conn, recipient) or _departed(conn, recipient):
+            tokens["@" + recipient] = None
+
+    mentions = []
+    deliveries = {}
+    for token in tokens:
+        if "." in token and not _by_handle(conn, token[1:]) and not _departed(conn, token[1:]):
+            continue
+        targets, note = _mention_targets(conn, token, focus, sender)
+        entry = {"token": token}
+        if note:
+            entry["fallback_note"] = note
+        if force_wake:
+            entry["force"] = True
+        mentions.append(entry)
+        if doorbell is not None:
+            wake = doorbell
+        elif token in explicit:
+            wake = not bridge
+        else:
+            wake = token == "@chief" and want_doorbell and not legacy
+        for target in targets:
+            sid = target["session_id"]
+            if sid != sender and (sid not in deliveries or (wake and not deliveries[sid][1])):
+                deliveries[sid] = (token, wake)
+
+    # An explicit mention owns delivery for this envelope, including an alertable bare Chief target.
+    if legacy and doorbell is None and any(wake for _, wake in deliveries.values()):
+        legacy = False
+        for sid, (token, wake) in deliveries.items():
+            if token == "@chief":
+                deliveries[sid] = (token, True)
+    return json.dumps(mentions), deliveries, legacy
+
+
 def send_message(
     *,
     to_agent: str,
@@ -443,6 +936,11 @@ def send_message(
     lease_epoch: int | None = None,
     owner: str | None = None,
     doorbell: bool | None = None,
+    from_session_id: str | None = None,
+    target_session_id: str | None = None,
+    channel: str = "main",
+    focused_block_ids: set[str] | None = None,
+    force_wake: bool = False,
     db_path: Path | None = None,
 ) -> dict[str, Any]:
     """Insert a structured A2A-shaped envelope into the SQLite WAL bus."""
@@ -456,8 +954,20 @@ def send_message(
     clean_summary = clamp_summary(summary, limit=SUMMARY_MAX)
     if not clean_summary:
         raise ValueError("--summary must not be empty.")
-    clean_from = _norm_line(from_agent) if from_agent else detect_agent_name()
+    explicit_sender_sid = bool(from_session_id)
+    sender = None
+    if from_session_id or os.getenv("REX_SESSION_ID") or os.getenv("REX_BLOCK"):
+        sender = resolve_current_session(session_id=from_session_id, db_path=db_path)
+    clean_from = _norm_line(from_agent) if from_agent else (sender["handle"] if sender else detect_agent_name())
     clean_from = clean_from or "agent"
+    from_session_id = None
+    if sender and clean_from.lower() != "rex-bridge":
+        sender_names = {sender["handle"], *sender["aliases"]}
+        if sender.get("window_label"):
+            sender_names.add(normalize_provisional_handle(sender["window_label"]))
+            sender_names.add(sender["window_label"].strip().lower())
+        if explicit_sender_sid or clean_from.lower().removeprefix("@") in sender_names:
+            from_session_id = sender["session_id"]
     if clean_from.lower() == clean_to.lower() and state in {"blocked", "error"}:
         raise ValueError(f"Refusing self-alert message ({clean_from} -> {clean_to}, state={state}).")
     clean_task = _norm_line(task_id)
@@ -504,13 +1014,18 @@ def send_message(
                 ).fetchone() is not None
                 out["mirror_path"] = str(message_mirror_path(out["id"], db_path=db_path))
                 return out
+            mentions_json, deliveries, legacy = _route_mentions(
+                conn, clean_to.lower(), summary, body, from_session_id, target_session_id, focused_block_ids,
+                doorbell, want_doorbell, clean_from.lower() == "rex-bridge", force_wake,
+            )
             cur = conn.execute(
                 """
                 INSERT INTO messages (
                     ts, from_agent, to_agent, task_id, state, summary,
                     body, artifacts_json, needs_decision, reply_to, read_at,
-                    delivery_policy, delivered_at, idempotency_key, artifact_hashes_json, run_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?)
+                    delivery_policy, delivered_at, idempotency_key, artifact_hashes_json, run_id,
+                    from_session_id, mentions_json, channel
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ts,
@@ -526,11 +1041,14 @@ def send_message(
                     delivery_policy,
                     idempotency_key or None,
                     json.dumps(hashes),
-                    run_id,
+                    run_id, from_session_id, mentions_json, channel.strip() or "main",
                 ),
             )
             msg_id = int(cur.lastrowid or 0)
-            if want_doorbell:
+            conn.executemany("""
+                INSERT INTO message_mentions(message_id,target_token,session_id,wake_requested) VALUES(?,?,?,?)
+            """, [(msg_id, token, sid, wake) for sid, (token, wake) in deliveries.items()])
+            if legacy:
                 conn.execute(
                     "INSERT OR IGNORE INTO doorbell_requests(message_id, requested_at) VALUES (?, ?)",
                     (msg_id, ts),
@@ -543,77 +1061,138 @@ def send_message(
         row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
         assert row is not None
         out = _row_to_dict(row)
-        out["doorbell"] = want_doorbell
+        out["doorbell"] = legacy
         mirror = write_message_mirror(out, db_path=db_path)
         out["mirror_path"] = str(mirror)
         return out
 
 
+def _inbox_target(conn, session_id, for_agent, *, cwd_hint=None, fallback_label=None):
+    label = (for_agent or "").strip().lower()
+    if session_id:
+        return _active_session(conn, session_id), label
+    if label == "me":
+        row = _active_session(conn)
+        if row:
+            return row, row["handle"]
+        label = (fallback_label or detect_agent_name(cwd_hint=cwd_hint)).lower()
+        return _by_handle(conn, label), label
+    if label.startswith("@"):
+        return _by_handle(conn, label), label
+    return None, label
+
+
+def _mark_read(conn, messages, sid):
+    now = time.time()
+    stamp = _utc_now(now_ts=now)
+    ids = [m["id"] for m in messages]
+    if sid:
+        conn.executemany("""
+            UPDATE message_mentions SET read_at=? WHERE message_id=? AND session_id=? AND read_at IS NULL
+        """, [(now, mid, sid) for mid in ids])
+        conn.execute("UPDATE sessions SET last_seen_msg_id=MAX(last_seen_msg_id,?) WHERE session_id=?",
+                     (max(ids), sid))
+    conn.executemany("""
+        UPDATE messages SET read_at=? WHERE id=? AND read_at IS NULL AND
+            (? IS NULL OR NOT EXISTS (
+                SELECT 1 FROM message_mentions WHERE message_id=messages.id AND read_at IS NULL
+            ))
+    """, [(stamp, mid, sid) for mid in ids])
+    for msg in messages:
+        if msg["read_at"] is None:
+            msg["read_at"] = now if msg["_mentioned"] else stamp
+
+
+def _messages(conn, *, for_agent=None, session_id=None, unread=False, mark_read=False, limit=50,
+              msg_id=None, channel=None, mentions_only=False, after_id=None):
+    if msg_id is not None and not session_id and not for_agent:
+        row, label = _active_session(conn), ""
+    else:
+        row, label = _inbox_target(conn, session_id, for_agent)
+    if mark_read:
+        conn.execute("BEGIN IMMEDIATE")
+    sid = row["session_id"] if row else None
+    clauses = []
+    params = [sid]
+    if msg_id is not None:
+        clauses.append("m.id=?")
+        params.append(msg_id)
+    elif row:
+        clauses.append("""
+            (mm.session_id IS NOT NULL OR (
+                m.mentions_json='[]' AND NOT EXISTS (SELECT 1 FROM message_mentions WHERE message_id=m.id)
+                AND (LOWER(m.to_agent) IN (?, 'broadcast') OR LOWER(m.to_agent) IN (
+                    SELECT LOWER(alias) FROM session_aliases WHERE session_id=?))
+            ))
+        """)
+        params.extend([row["handle"], sid])
+    elif session_id or label.startswith("@"):
+        return []
+    elif label == "chief":
+        clauses.append("""
+            (LOWER(m.to_agent) IN ('chief','broadcast') OR EXISTS (
+                SELECT 1 FROM json_each(m.mentions_json)
+                WHERE json_extract(value,'$.token') IN ('@chief','@chiefs','@everyone','@all','@broadcast')
+            ))
+        """)
+    elif label:
+        clauses.append("LOWER(m.to_agent) IN (?, 'broadcast')")
+        params.append(label)
+    if unread:
+        clauses.append("effective_read_at IS NULL")
+    if channel:
+        clauses.append("m.channel=?")
+        params.append(channel)
+    if mentions_only:
+        clauses.append("mm.session_id IS NOT NULL" if sid else "m.mentions_json != '[]'")
+    if after_id is not None:
+        clauses.append("m.id>?")
+        params.append(after_id)
+    where = "WHERE " + " AND ".join(clauses) if clauses else ""
+    order = "DESC" if after_id is None else "ASC"
+    rows = conn.execute(f"""
+        SELECT m.*, mm.session_id AS recipient_sid,
+            CASE WHEN mm.session_id IS NULL THEN m.read_at ELSE mm.read_at END AS effective_read_at
+        FROM messages m LEFT JOIN message_mentions mm ON mm.message_id=m.id AND mm.session_id=?
+        {where} ORDER BY m.id {order} LIMIT ?
+    """, (*params, max(1, limit)))
+    messages = [{**_row_to_dict(r), "read_at": r["effective_read_at"], "_mentioned": bool(r["recipient_sid"])}
+                for r in rows]
+    if after_id is None:
+        messages.reverse()
+    if mark_read and messages:
+        if msg_id is not None and not messages[0]["_mentioned"]:
+            sid = None
+        _mark_read(conn, messages, sid)
+    for message in messages:
+        del message["_mentioned"]
+    return messages
+
+
 def read_message(
-    msg_id: int,
-    *,
-    mark_read: bool = False,
-    db_path: Path | None = None,
+    msg_id: int, *, mark_read: bool = False, session_id=None, for_agent=None, db_path: Path | None = None,
 ) -> dict[str, Any] | None:
-    """Fetch a single message by ID, optionally marking it read."""
-    with contextlib.closing(_connect(db_path)) as conn:
-        row = conn.execute("SELECT * FROM messages WHERE id = ?", (int(msg_id),)).fetchone()
-        if row is None:
-            return None
-        if mark_read and row["read_at"] is None:
-            now = _utc_now()
-            with conn:
-                conn.execute("UPDATE messages SET read_at = ? WHERE id = ? AND read_at IS NULL", (now, int(msg_id)))
-            row = conn.execute("SELECT * FROM messages WHERE id = ?", (int(msg_id),)).fetchone()
-            assert row is not None
-        out = _row_to_dict(row)
-        mirror = message_mirror_path(int(out["id"]), db_path=db_path)
-        if not mirror.exists():
-            write_message_mirror(out, db_path=db_path)
-        out["mirror_path"] = str(mirror)
-        return out
+    """Fetch a single message by ID, optionally marking it read for the calling session."""
+    with contextlib.closing(_connect(db_path)) as conn, conn:
+        messages = _messages(conn, msg_id=int(msg_id), session_id=session_id, for_agent=for_agent, mark_read=mark_read)
+    if not messages:
+        return None
+    out = messages[0]
+    mirror = message_mirror_path(int(out["id"]), db_path=db_path)
+    if not mirror.exists():
+        write_message_mirror(out, db_path=db_path)
+    out["mirror_path"] = str(mirror)
+    return out
 
 
 def list_inbox(
-    *,
-    for_agent: str | None = None,
-    unread: bool = False,
-    mark_read: bool = False,
-    limit: int = 50,
-    db_path: Path | None = None,
+    *, for_agent: str | None = None, unread: bool = False, mark_read: bool = False,
+    limit: int = 50, session_id: str | None = None, db_path: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """List inbox messages (including `broadcast` when `--for` is set), optionally marking read."""
-    clauses: list[str] = []
-    params: list[Any] = []
-    if for_agent and for_agent.strip():
-        clauses.append("(LOWER(to_agent) = LOWER(?) OR LOWER(to_agent) = 'broadcast')")
-        params.append(for_agent.strip())
-    if unread:
-        clauses.append("read_at IS NULL")
-    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    lim = max(1, int(limit))
-
-    with contextlib.closing(_connect(db_path)) as conn:
-        rows = conn.execute(
-            f"SELECT * FROM messages {where_sql} ORDER BY id DESC LIMIT ?",
-            (*params, lim),
-        ).fetchall()
-        rows.reverse()
-        messages = [_row_to_dict(r) for r in rows]
-        if mark_read and messages:
-            unread_ids = [m["id"] for m in messages if m["read_at"] is None]
-            if unread_ids:
-                now = _utc_now()
-                placeholders = ",".join("?" for _ in unread_ids)
-                with conn:
-                    conn.execute(
-                        f"UPDATE messages SET read_at = ? WHERE read_at IS NULL AND id IN ({placeholders})",
-                        (now, *unread_ids),
-                    )
-                for msg in messages:
-                    if msg["read_at"] is None:
-                        msg["read_at"] = now
-        return messages
+    """Use legacy recipient labels or an independent inbox for a concrete session."""
+    with contextlib.closing(_connect(db_path)) as conn, conn:
+        return _messages(conn, for_agent=for_agent, session_id=session_id, unread=unread,
+                         mark_read=mark_read, limit=limit)
 
 
 def get_thread(msg_id: int, *, db_path: Path | None = None) -> list[dict[str, Any]]:
@@ -868,6 +1447,8 @@ def set_pause(
         if not paused:
             if was_paused or skip_missed:
                 cutoff = last_id
+                if skip_missed:
+                    start = 0
                 skipped = conn.execute("""
                     UPDATE messages SET status='skipped', delivered_at=?, read_at=?
                     WHERE id>? AND (?='all' OR LOWER(to_agent)=?)
@@ -1059,6 +1640,7 @@ def list_pending_chief_doorbells(*, limit: int = 50, db_path: Path | None = None
             WHERE m.id IN (SELECT message_id FROM doorbell_requests)
               AND LOWER(m.to_agent) = 'chief' AND m.read_at IS NULL
               AND NOT EXISTS (SELECT 1 FROM doorbell_deliveries d WHERE d.message_id = m.id)
+              AND NOT EXISTS (SELECT 1 FROM message_mentions mm WHERE mm.message_id = m.id AND mm.wake_requested = 1)
               AND NOT EXISTS (
                   SELECT 1 FROM control c
                   WHERE c.scope IN ('all', 'chief', LOWER(m.from_agent))
@@ -1067,6 +1649,131 @@ def list_pending_chief_doorbells(*, limit: int = 50, db_path: Path | None = None
             ORDER BY m.id ASC LIMIT ?
         """, (max(1, int(limit)),))
         return [_row_to_dict(row) for row in rows]
+
+
+def _set_mention_wake(msg_id, session_id, wake, db_path):
+    with contextlib.closing(_connect(db_path)) as conn, conn:
+        matched = conn.execute("""
+            UPDATE message_mentions SET wake_requested=? WHERE message_id=? AND session_id=?
+            AND delivered_at IS NULL AND read_at IS NULL
+        """, (wake, msg_id, session_id)).rowcount > 0
+        if matched and not wake:
+            # Dropping the last wake must not re-enable the parallel legacy request.
+            conn.execute("DELETE FROM doorbell_requests WHERE message_id=?", (msg_id,))
+        return matched
+
+
+def request_mention_wake(msg_id, session_id, *, db_path=None) -> bool:
+    return _set_mention_wake(msg_id, session_id, True, db_path)
+
+
+def suppress_mention_wake(msg_id, session_id, *, db_path=None) -> bool:
+    return _set_mention_wake(msg_id, session_id, False, db_path)
+
+
+def has_message_mentions(msg_id, *, db_path=None) -> bool:
+    with contextlib.closing(_connect(db_path)) as conn:
+        return conn.execute("SELECT 1 FROM message_mentions WHERE message_id=?", (msg_id,)).fetchone() is not None
+
+
+def has_pending_mention_wake(msg_id, *, db_path=None) -> bool:
+    with contextlib.closing(_connect(db_path)) as conn:
+        return conn.execute("""
+            SELECT 1 FROM message_mentions WHERE message_id=? AND wake_requested=1
+            AND delivered_at IS NULL AND read_at IS NULL
+        """, (msg_id,)).fetchone() is not None
+
+
+def list_pending_session_mentions(*, limit=100, db_path=None) -> list[dict[str, Any]]:
+    """Keep departed targets visible so the bridge can reroute or suppress their wakes."""
+    path = Path(db_path or default_db_path())
+    if not path.exists():
+        return []
+    with contextlib.closing(_connect(path)) as conn:
+        rows = conn.execute("""
+            SELECT m.*, mm.session_id, mm.target_token, mm.delivery_attempts, mm.last_attempt_at,
+                   s.handle, s.role, s.block_id, s.window_id, s.rex_session, s.status AS session_status,
+                   s.last_human_input_at
+            FROM message_mentions mm JOIN messages m ON m.id=mm.message_id JOIN sessions s USING(session_id)
+            WHERE mm.wake_requested=1 AND mm.delivered_at IS NULL AND mm.read_at IS NULL
+            AND NOT EXISTS (
+                SELECT 1 FROM control c
+                WHERE c.scope IN (
+                    'all', s.handle, s.role, 'session:' || LOWER(s.handle), 'role:' || LOWER(s.role), LOWER(m.from_agent)
+                )
+                AND (c.paused=1 OR (c.skip_through_id>=m.id AND m.id>c.paused_after_id))
+            )
+            ORDER BY mm.message_id, mm.session_id LIMIT ?
+        """, (max(1, limit),))
+        pending = []
+        for row in rows:
+            msg = {**row, **_row_to_dict(row), "message_id": row["id"], "read_at": None, "delivered_at": None}
+            entry = next((e for e in msg["mentions"] if e["token"] == row["target_token"]), {})
+            msg["force_wake"] = bool(entry.get("force"))
+            msg["fallback_note"] = entry.get("fallback_note", "")
+            pending.append(msg)
+        return pending
+
+
+def mark_mention_delivered(msg_ids, session_id, *, now_ts=None, db_path=None) -> int:
+    now = time.time() if now_ts is None else now_ts
+    with contextlib.closing(_connect(db_path)) as conn, conn:
+        return conn.executemany("""
+            UPDATE message_mentions SET delivered_at=?, last_attempt_at=?, delivery_attempts=delivery_attempts+1
+            WHERE message_id=? AND session_id=? AND wake_requested=1 AND delivered_at IS NULL AND read_at IS NULL
+        """, [(now, now, mid, session_id) for mid in msg_ids]).rowcount
+
+
+def reroute_departed_mention(msg_id, old_session_id, new_session_id, *, fallback_token, db_path=None) -> bool:
+    with contextlib.closing(_connect(db_path)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("""
+            SELECT m.mentions_json, mm.target_token FROM message_mentions mm
+            JOIN sessions s USING(session_id) JOIN messages m ON m.id=mm.message_id
+            WHERE mm.message_id=? AND mm.session_id=? AND s.status!='active' AND m.from_session_id IS NOT ?
+              AND mm.read_at IS NULL AND mm.delivered_at IS NULL AND mm.wake_requested=1
+        """, (msg_id, old_session_id, new_session_id)).fetchone()
+        if not row or not _active_session(conn, new_session_id):
+            return False
+        # If both Chiefs were already addressed, retain the successor's read/delivery state.
+        conn.execute("DELETE FROM message_mentions WHERE message_id=? AND session_id=?", (msg_id, old_session_id))
+        conn.execute("""
+            INSERT INTO message_mentions(message_id,session_id,target_token) VALUES(?,?,?)
+            ON CONFLICT(message_id,session_id) DO UPDATE SET wake_requested=1
+        """, (msg_id, new_session_id, row["target_token"]))
+        entries = json.loads(row["mentions_json"])
+        for entry in entries:
+            if entry["token"] == row["target_token"]:
+                entry["fallback_note"] = f"[fallback from departed @{fallback_token.lstrip('@')}]"
+        conn.execute("""
+            UPDATE messages SET mentions_json=?,
+                read_at=CASE WHEN EXISTS (
+                    SELECT 1 FROM message_mentions WHERE message_id=messages.id AND read_at IS NULL
+                ) THEN NULL ELSE COALESCE(read_at, ?) END
+            WHERE id=?
+        """, (json.dumps(entries), _utc_now(), msg_id))
+        return True
+
+
+def last_everyone_delivered_at(session_id, *, db_path=None) -> float | None:
+    with contextlib.closing(_connect(db_path)) as conn:
+        return conn.execute("""
+            SELECT MAX(delivered_at) FROM message_mentions WHERE session_id=?
+            AND target_token IN ('@everyone','@all','@broadcast')
+        """, (session_id,)).fetchone()[0]
+
+
+def format_mention_wake(messages, *, target_handle, fallback_note="") -> str:
+    target = "@" + _norm_line(target_handle).lstrip("@")
+    senders = ",".join(dict.fromkeys("@" + _norm_line(m["from_agent"]).lstrip("@") for m in messages))
+    ids = ",".join(f"#{int(m['id'])}" for m in messages)
+    note = _norm_line(fallback_note)
+    prefix = f"[rex-bus {ids} {senders} -> {target}"
+    if len(messages) == 1:
+        msg = messages[0]
+        summary = clamp_summary(msg["summary"], DOORBELL_SUMMARY_MAX)
+        return _norm_line(f"{prefix} | {msg['state']}] {note} {summary} (run: rex-bus read {msg['id']})")
+    return _norm_line(f"{prefix}] {note} {len(messages)} mentions (run: rex-bus inbox --for me --unread)")
 
 
 def is_doorbell_sent(msg_id: int, *, db_path: Path | None = None) -> bool:
@@ -1088,6 +1795,8 @@ def set_track_meta(
     notify_chief: bool = False,
     auto_close: bool = False,
     run_id: str = "",
+    parent_session_id: str = "",
+    parent_handle: str = "",
     db_path: Path | None = None,
 ) -> dict[str, Any]:
     """Record or update spawned track metadata (`notify_chief`, `auto_close`) in `bus.db`."""
@@ -1099,7 +1808,7 @@ def set_track_meta(
     clean_tier = _norm_line(tier)
     now_iso = _utc_now()
     path = Path(db_path) if db_path is not None else default_db_path()
-    should_persist = bool(notify_chief or auto_close or run_id)
+    should_persist = bool(notify_chief or auto_close or run_id or parent_session_id or parent_handle)
     if not should_persist and not path.exists():
         return {
             "run_id": run_id,
@@ -1107,6 +1816,8 @@ def set_track_meta(
             "anchor": clean_anchor,
             "window_label": clean_window,
             "tier": clean_tier,
+            "parent_session_id": parent_session_id,
+            "parent_handle": parent_handle,
             "notify_chief": False,
             "auto_close": False,
             "updated_at": now_iso,
@@ -1114,8 +1825,9 @@ def set_track_meta(
     with contextlib.closing(_connect(path)) as conn, conn:
         conn.execute(
             """
-            INSERT INTO tracks (block_id, anchor, window_label, tier, notify_chief, auto_close, updated_at, run_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO tracks (block_id, anchor, window_label, tier, notify_chief, auto_close, updated_at,
+                                run_id, parent_session_id, parent_handle)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(block_id) DO UPDATE SET
                 anchor = excluded.anchor,
                 window_label = excluded.window_label,
@@ -1123,6 +1835,8 @@ def set_track_meta(
                 notify_chief = excluded.notify_chief,
                 auto_close = excluded.auto_close,
                 run_id = COALESCE(NULLIF(excluded.run_id,''), tracks.run_id),
+                parent_session_id = COALESCE(NULLIF(excluded.parent_session_id,''), tracks.parent_session_id),
+                parent_handle = COALESCE(NULLIF(excluded.parent_handle,''), tracks.parent_handle),
                 updated_at = excluded.updated_at
             """,
             (
@@ -1132,10 +1846,15 @@ def set_track_meta(
                 clean_tier,
                 1 if notify_chief else 0,
                 1 if auto_close else 0,
-                now_iso, run_id,
+                now_iso, run_id, parent_session_id, parent_handle,
             ),
         )
+        parent_session_id, parent_handle = conn.execute(
+            "SELECT parent_session_id, parent_handle FROM tracks WHERE block_id=?", (clean_bid,)
+        ).fetchone()
     return {
+        "parent_session_id": parent_session_id,
+        "parent_handle": parent_handle,
         "run_id": run_id,
         "block_id": clean_bid,
         "anchor": clean_anchor,
@@ -1394,12 +2113,19 @@ def handle_hook_stdin(
 
     event_name = str(payload.get("hook_event_name") or payload.get("hookEventName") or "UserPromptSubmit")
     cwd_hint = str(payload.get("cwd") or "").strip() or None
-    target = (
-        (for_agent or "").strip()
-        or str(payload.get("agent") or "").strip()
-        or detect_agent_name(cwd_hint=cwd_hint)
-    )
-    unread_msgs = list_inbox(for_agent=target, unread=True, mark_read=True, limit=20, db_path=db_path)
+    override = (for_agent or "").strip() or "me"
+    with contextlib.closing(_connect(db_path)) as conn:
+        session, target = _inbox_target(
+            conn, None, override, cwd_hint=cwd_hint, fallback_label=str(payload.get("agent") or "").strip(),
+        )
+        if not session and override != "me":
+            session = _by_handle(conn, target)
+    sid = None
+    if session:
+        sid = session["session_id"]
+        target = session["handle"]
+        touch_session_activity(session_id=sid, human_input=event_name == "UserPromptSubmit", db_path=db_path)
+    unread_msgs = list_inbox(for_agent=target, session_id=sid, unread=True, mark_read=True, limit=20, db_path=db_path)
     if not unread_msgs:
         return None
 
@@ -1453,9 +2179,111 @@ def _format_inbox_row(msg: dict[str, Any]) -> str:
     )
 
 
+def _tail(args):
+    after_id = None
+    with contextlib.closing(_connect()) as conn:
+        while True:
+            # A filtered poll can skip unrelated posts through this ID, even on an empty batch.
+            high_water = conn.execute("SELECT COALESCE(MAX(id),0) FROM messages").fetchone()[0]
+            items = _messages(conn, channel=args.channel, limit=args.limit, mentions_only=args.mentions_only,
+                              for_agent=args.for_agent, after_id=after_id)
+            if args.json and not args.follow:
+                print(json.dumps(items))
+                return
+            for item in items:
+                print(json.dumps(item) if args.json else _format_inbox_row(item), flush=True)
+            if not args.follow:
+                return
+            if after_id is not None and len(items) >= max(1, args.limit):
+                after_id = items[-1]["id"]
+                continue
+            after_id = max(high_water, items[-1]["id"] if items else 0)
+            time.sleep(0.25)
+
+
+def _presence_command(args):
+    params = vars(args).copy()
+    command = params.pop("cmd")
+    params.pop("json")
+    if command == "join":
+        params.pop("print_id")
+        if params["pid"] is None:
+            params["pid"] = _harness_pid()
+        result = join_session(**params)
+    elif command == "leave":
+        result = leave_session(**params)
+    elif command == "rename":
+        result = rename_session(**params)
+    else:
+        result = list_sessions(**params)
+    if command == "join" and args.print_id:
+        print(result["session_id"])
+    elif args.json:
+        print(json.dumps(result, indent=2))
+    elif command == "who":
+        for row in result:
+            aliases = ", ".join("@" + a for a in row["aliases"])
+            print(f"@{row['handle']} {row['role']} {row['status']} {row['block_id']} "
+                  f"unread={row['unread_mentions']} pending={row['pending_wakes']} {aliases}".rstrip())
+    elif command == "leave":
+        print(f"@{result['handle']} {result['status']}" if result["left"] else "No active session.")
+    else:
+        print(f"@{result['handle']} {result['role']} {result['session_id']}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Local SQLite WAL mailbox for Glass-Box Rex agents.")
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    join = sub.add_parser("join", help="Register a session on this block.")
+    join.add_argument("--handle")
+    join.add_argument("--role", choices=VALID_ROLES)
+    join.add_argument("--harness")
+    join.add_argument("--block", dest="block_id")
+    join.add_argument("--window-id")
+    join.add_argument("--window-label")
+    join.add_argument("--rex-session")
+    join.add_argument("--pid", type=int)
+    join.add_argument("--cwd")
+    join.add_argument("--session-id")
+    join.add_argument("--parent-session-id")
+    join.add_argument("--parent-handle")
+    join.add_argument("--auto-close", action="store_true", default=None)
+    join.add_argument("--auto-suffix", action="store_true")
+    join.add_argument("--print-id", action="store_true")
+
+    rename = sub.add_parser("rename", help="Change a session handle and retain the previous alias.")
+    rename.add_argument("new_handle")
+    rename.add_argument("--auto-suffix", action="store_true")
+    rename.add_argument("--window-rename", action="store_true")
+    leave = sub.add_parser("leave", help="Retire a session and free its aliases.")
+    leave.add_argument("--status", choices=("left", "dead"), default="left")
+    for command in (rename, leave):
+        selector = command.add_mutually_exclusive_group()
+        selector.add_argument("--session-id")
+        selector.add_argument("--block", dest="block_id")
+    who = sub.add_parser("who", help="List active sessions.")
+    who.add_argument("--role", choices=VALID_ROLES)
+    who.add_argument("--all", dest="include_inactive", action="store_true")
+
+    say = sub.add_parser("say", help="Post chat text, waking mentioned sessions.")
+    say.add_argument("text")
+    say.add_argument("--to", dest="to_agent", default="main")
+    say.add_argument("--from", dest="from_agent")
+    say.add_argument("--state", choices=VALID_STATES, default="info")
+    say.add_argument("--channel", default="main")
+    say.add_argument("--reply-to", type=int)
+    say.add_argument("--no-doorbell", dest="doorbell", action="store_false", default=None)
+    say.add_argument("--force", action="store_true")
+
+    tail = sub.add_parser("tail", help="Show recent chat in chronological order.")
+    tail.add_argument("--limit", type=int, default=25)
+    tail.add_argument("--channel")
+    tail.add_argument("--follow", action="store_true")
+    tail.add_argument("--mentions-only", action="store_true")
+    tail.add_argument("--for", dest="for_agent")
+    for command in (join, rename, leave, who, say, tail):
+        command.add_argument("--json", action="store_true")
 
     p_send = sub.add_parser("send", help="Send a structured message to an agent or broadcast.")
     p_send.add_argument("--to", dest="to_agent", required=True, help="Recipient agent (chief, track name, or broadcast).")
@@ -1482,11 +2310,14 @@ def main(argv: list[str] | None = None) -> int:
 
     p_read = sub.add_parser("read", help="Read a full message envelope by ID.")
     p_read.add_argument("id", type=int, help="Message ID.")
+    p_read.add_argument("--for", dest="for_agent")
+    p_read.add_argument("--session-id")
     p_read.add_argument("--mark-read", action="store_true", help="Mark message as read.")
     p_read.add_argument("--json", action="store_true", help="Emit JSON envelope.")
 
     p_inbox = sub.add_parser("inbox", help="List inbox messages (includes broadcast when --for is set).")
     p_inbox.add_argument("--for", dest="for_agent", default=None, help="Recipient filter (includes broadcast).")
+    p_inbox.add_argument("--session-id")
     p_inbox.add_argument("--unread", action="store_true", help="Only unread messages.")
     p_inbox.add_argument("--mark-read", action="store_true", help="Mark returned messages as read.")
     p_inbox.add_argument("--limit", type=int, default=50, help="Max messages to return (default 50).")
@@ -1547,6 +2378,19 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
+    if args.cmd == "tail":
+        with contextlib.suppress(KeyboardInterrupt, BrokenPipeError):
+            _tail(args)
+        return 0
+
+    if args.cmd in {"join", "leave", "rename", "who"}:
+        try:
+            _presence_command(args)
+        except (ValueError, OSError) as exc:
+            print(json.dumps({"reason": str(exc)}) if args.json else str(exc), file=sys.stdout if args.json else sys.stderr)
+            return 1
+        return 0
+
     if args.cmd in {"verify-claim", "verify-artifacts"}:
         if args.cmd == "verify-claim":
             valid = verify_claim(args.resource, owner=args.owner, lease_epoch=args.lease_epoch)
@@ -1556,27 +2400,24 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result))
         return 0 if result["valid"] else 1
 
-    if args.cmd == "send":
-        body = args.body
-        if args.body_file is not None:
-            body = args.body_file.read_text(encoding="utf-8")
-        elif args.stdin:
-            body = sys.stdin.read()
+    if args.cmd in {"send", "say"}:
+        if args.cmd == "say":
+            options = {"summary": args.text, "channel": args.channel, "force_wake": args.force,
+                       "body": args.text if args.text != clamp_summary(args.text) else ""}
+        else:
+            body = args.body
+            if args.body_file is not None:
+                body = args.body_file.read_text(encoding="utf-8")
+            elif args.stdin:
+                body = sys.stdin.read()
+            options = dict(summary=args.summary, task_id=args.task_id, body=body, artifacts=args.artifact,
+                           needs_decision=args.needs_decision, delivery_policy=args.policy, resource=args.resource,
+                           lease_epoch=args.lease_epoch, owner=args.owner, run_id=args.run_id,
+                           idempotency_key=args.idempotency_key)
         try:
             msg = send_message(
-                to_agent=args.to_agent,
-                summary=args.summary,
-                state=args.state,
-                from_agent=args.from_agent,
-                task_id=args.task_id,
-                body=body,
-                artifacts=args.artifact,
-                needs_decision=args.needs_decision,
-                doorbell=args.doorbell,
-                reply_to=args.reply_to,
-                delivery_policy=args.policy,
-                resource=args.resource, lease_epoch=args.lease_epoch, owner=args.owner,
-                run_id=args.run_id, idempotency_key=args.idempotency_key,
+                to_agent=args.to_agent, state=args.state, from_agent=args.from_agent,
+                doorbell=args.doorbell, reply_to=args.reply_to, **options,
             )
         except (ValueError, OSError) as exc:
             print(json.dumps({"reason": str(exc)}) if args.json else str(exc), file=sys.stdout if args.json else sys.stderr)
@@ -1589,7 +2430,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "read":
-        msg = read_message(args.id, mark_read=args.mark_read)
+        msg = read_message(args.id, mark_read=args.mark_read, session_id=args.session_id, for_agent=args.for_agent)
         if msg is None:
             print(f"Message #{args.id} not found.", file=sys.stderr)
             return 1
@@ -1601,7 +2442,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "inbox":
         items = list_inbox(
-            for_agent=args.for_agent,
+            session_id=args.session_id, for_agent=args.for_agent,
             unread=args.unread,
             mark_read=args.mark_read,
             limit=args.limit,

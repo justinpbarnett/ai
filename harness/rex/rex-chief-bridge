@@ -64,6 +64,10 @@ DEFAULT_ESCALATE_DELAY = 10.0
 SETTLE_SECONDS = 1.5
 PROMPT_SETTLE_SECONDS = 1.5
 PROMPT_CAPTURE_LINES = 40
+EVERYONE_TOKENS = {"@everyone", "@all", "@broadcast"}
+EVERYONE_INTERVAL = 30.0
+PAIR_WINDOW = 60.0
+PAIR_WAKE_LIMIT = 4
 DEFAULT_DEFER_NOTIFY_AFTER = 30.0
 SEND_ENTER_DELAY = 0.15
 LAUNCHD_LABEL = "com.rex.chief-bridge"
@@ -404,6 +408,12 @@ class BridgeEngine:
         self.stale_working_timeout = max(0.0, stale_working_timeout)
         self._wall_offset = time.time() - clock()
         self._next_probe = self._next_queue_scan = 0.0
+        self._next_session_prune = self._next_focus_touch = 0.0
+        self._session_flush_due_at: dict[str, float] = {}
+        self._last_everyone_wake: dict[str, float] = {}
+        self._pair_wakes: dict[frozenset[str], list[float]] = {}
+        self._breaker_noticed_at: dict[frozenset[str], float] = {}
+        self._dry_run_mentions: set[tuple[str, int]] = set()
         self.topology: dict[str, BlockMeta] = {}
         self.active_window_ids: set[str] = set()
         self.focused_block_ids: set[str] = set()
@@ -419,7 +429,8 @@ class BridgeEngine:
         self.last_delivered: dict[tuple[str, str], tuple[str, float]] = {}
         self.escalations: dict[str, EscalationTimer] = {}
         self.pending_alerts: list[str] = []
-        self._pending_bus_ids: set[int] = set()
+        self._pending_alert_ids: set[int] = set()
+        self._pending_mention_ids: set[int] = set()
         self._pending_escalation_sources: dict[str, str] = {}
         self.delivered_bus_ids: set[int] = set()
         self._bridge_created_bus_ids: set[int] = set()
@@ -475,7 +486,7 @@ class BridgeEngine:
                 self._pending_escalation_sources.pop(alert, None)
                 bus_id = _bus().extract_bus_id(alert)
                 if bus_id is not None:
-                    self._pending_bus_ids.discard(bus_id)
+                    self._pending_alert_ids.discard(bus_id)
                 continue
             kept.append(alert)
         if len(kept) != len(self.pending_alerts):
@@ -491,7 +502,6 @@ class BridgeEngine:
         for gone_bid in prev_bids - set(new_topology):
             self._mark_block_closed(gone_bid)
 
-        self._refresh_focus()
         want = self.chief_target.lower()
         exact: BlockMeta | None = None
         partial: BlockMeta | None = None
@@ -526,6 +536,8 @@ class BridgeEngine:
             self.chief_session_id = None
             self.chief_state = "unset"
 
+        self._reconcile_sessions(live_topology=True)
+        self._refresh_focus()
         for bid, meta in self.topology.items():
             if self._is_chief(bid, meta):
                 self.known_chief_block_ids.add(bid)
@@ -571,16 +583,60 @@ class BridgeEngine:
                 except Exception:
                     continue
 
+    def _reconcile_sessions(self, *, live_topology: bool = False) -> None:
+        if self.dry_run:
+            return
+        bus = _bus()
+        wall_now = self.clock() + self._wall_offset
+        bus.prune_dead_sessions(
+            live_block_ids=set(self.topology) if live_topology else None,
+            pid_alive_fn=_pid_alive, now_ts=wall_now, db_path=self.bus_db_path,
+        )
+        if not live_topology:
+            return
+        chiefs = bus.list_sessions(role="chief", include_inactive=True, db_path=self.bus_db_path)
+        self.known_chief_block_ids.update(s["block_id"] for s in chiefs if s["status"] == "active")
+        active_chief_windows = {s["window_id"] for s in chiefs if s["status"] == "active" and s.get("window_id")}
+        # A shell can outlive its harness. Wait for fresh OSC activity or an
+        # explicit join before reusing a dead Chief's address on that block.
+        dead_panes = {s["block_id"] for s in chiefs if s["status"] == "dead" and s["pid"] is not None}
+        ordered = sorted(self.topology.items(), key=lambda item: (0 if item[0] == self.chief_block_id else 1, item[0]))
+        for bid, meta in ordered:
+            if bid in self.closed_block_ids or bid in dead_panes or not self._is_chief(bid, meta):
+                continue
+            if bid != self.chief_block_id and meta.window_label.lower() != self.chief_target.lower():
+                continue
+            if meta.window_id and meta.window_id in active_chief_windows:
+                continue
+            if bus.get_active_session_by_block(bid, db_path=self.bus_db_path) is None:
+                bus.join_session(
+                    role="chief", harness="unknown", block_id=bid, window_id=meta.window_id,
+                    window_label=meta.window_label, rex_session=meta.session_id,
+                    now_ts=wall_now, db_path=self.bus_db_path,
+                )
+                self.known_chief_block_ids.add(bid)
+                if meta.window_id:
+                    active_chief_windows.add(meta.window_id)
+
     def _refresh_focus(self) -> bool:
         fetch_focus = getattr(self.client, "fetch_focus", None)
-        if callable(fetch_focus):
-            with contextlib.suppress(Exception):
-                awids, fbids = fetch_focus()
-                self.active_window_ids = set(awids)
-                self.focused_block_ids = set(fbids)
-                self._cancel_focused_escalations()
-                return True
-        return False
+        if not callable(fetch_focus):
+            return False
+        try:
+            awids, fbids = fetch_focus()
+        except Exception:
+            return False
+        previous = self.focused_block_ids
+        self.active_window_ids = set(awids)
+        self.focused_block_ids = set(fbids)
+        self._cancel_focused_escalations()
+        now = self.clock()
+        if (not self.dry_run and self.bus_db_path.exists()
+                and (previous != self.focused_block_ids or now >= self._next_focus_touch)):
+            for bid in self.focused_block_ids:
+                _bus().touch_session_activity(block_id=bid, now_ts=now + self._wall_offset, db_path=self.bus_db_path)
+            self._next_focus_touch = now + 1.0
+        return True
 
     def _is_focused(self, block_id: str, meta: BlockMeta | None) -> bool:
         if block_id in self.focused_block_ids:
@@ -709,6 +765,30 @@ class BridgeEngine:
             app = str(rec.get("effective_app") or rec.get("app") or "")
             msg = str(rec.get("msg") or "")
             record_id = str(bp.get("id") or "")
+            if meta is not None and raw_state != "clear" and not self.dry_run:
+                bus = _bus()
+                wall_now = self.clock() + self._wall_offset
+                if bus.get_active_session_by_block(bid, db_path=self.bus_db_path) is None:
+                    sibling_chief = is_chief and bool(meta.window_id) and any(
+                        s.get("window_id") == meta.window_id
+                        for s in bus.list_sessions(role="chief", db_path=self.bus_db_path)
+                    )
+                    if not sibling_chief:
+                        track = bus.get_track_meta(bid, db_path=self.bus_db_path) or {}
+                        role = "worker" if track else "interactive"
+                        if is_chief:
+                            role = "chief"
+                        elif track.get("tier") == "neon":
+                            role = "neon"
+                        bus.join_session(
+                            role=role, harness=app or "unknown", block_id=bid, window_id=meta.window_id,
+                            window_label=meta.window_label, rex_session=meta.session_id,
+                            auto_close=bool(track.get("auto_close")), now_ts=wall_now, db_path=self.bus_db_path,
+                        )
+                human_input = raw_state == "working" and msg == "Working on prompt"
+                bus.touch_session_activity(
+                    block_id=bid, human_input=human_input, now_ts=wall_now, db_path=self.bus_db_path,
+                )
             if is_chief:
                 self.known_chief_block_ids.add(bid)
                 if meta is not None:
@@ -910,8 +990,54 @@ class BridgeEngine:
             self.log.warning("Failed auto-close for %s: %s", bid, exc)
             return False
 
+    def _parent_route(self, bid: str) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        """Return the wake recipient and bus arguments for the same inbox."""
+        bus = _bus()
+        track = bus.get_track_meta(bid, db_path=self.bus_db_path) or {}
+        ref = (track.get("parent_session_id") or track.get("parent_handle") or "").strip()
+        parent = bus.resolve_session_or_fallback(
+            ref, focused_block_ids=self.focused_block_ids, db_path=self.bus_db_path,
+        ) if ref else None
+        if not parent:
+            return None, {"to_agent": "chief"}
+
+        route = {"to_agent": f"@{parent['handle']}", "target_session_id": parent["session_id"],
+                 "focused_block_ids": self.focused_block_ids}
+        # The bus attaches the fallback note when it resolves the original address.
+        if parent.get("fallback_note"):
+            if track.get("parent_session_id"):
+                route["target_session_id"] = ref
+            else:
+                route["to_agent"] = f"@{ref.lstrip('@')}"
+                del route["target_session_id"]
+        return parent, route
+
+    def _request_parent_wake(
+        self, parent: dict[str, Any], env: dict[str, Any], route: dict[str, Any],
+    ) -> None:
+        scopes = ("all", env["from_agent"], parent["handle"], f"role:{parent['role']}")
+        if self.dry_run or any(self._is_paused(scope) for scope in scopes):
+            return
+        bus = _bus()
+        sid = parent["session_id"]
+        if bus.request_mention_wake(env["id"], sid, db_path=self.bus_db_path):
+            return
+        # A wrapper can win run_id deduplication with a bare Chief envelope.
+        # Preserve its completion and point the missing parent inbox at that run.
+        if env["to_agent"] != "chief" or not env["run_id"]:
+            return
+        if any(m["id"] == env["id"] for m in bus.list_inbox(session_id=sid, db_path=self.bus_db_path)):
+            return
+        notice = bus.send_message(
+            **route, from_agent=env["from_agent"], task_id=env["task_id"], summary=env["summary"],
+            state=env["state"], reply_to=env["id"], body=f"Completion details in rex-bus #{env['id']}",
+            idempotency_key=f"parent:{sid}:{env['id']}", doorbell=False, db_path=self.bus_db_path,
+        )
+        bus.request_mention_wake(notice["id"], sid, db_path=self.bus_db_path)
+
     def _record_silent_inbox(
-        self, event: WakeupEvent, *, existing_msg: dict[str, Any] | None = None
+        self, event: WakeupEvent, *, existing_msg: dict[str, Any] | None = None,
+        route: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         self.inbox_path.parent.mkdir(parents=True, exist_ok=True)
         entry = {
@@ -945,7 +1071,7 @@ class BridgeEngine:
             env = existing_msg
             if env is None:
                 env = bus.record_completion_once(
-                    run_id, to_agent="chief", from_agent=label, task_id=label,
+                    run_id, **(route or {"to_agent": "chief"}), from_agent=label, task_id=label,
                     summary=_short_msg(event.msg or f"{event.app or 'track'} done", 140),
                     body=format_alert_body(event, tail), idempotency_key=f"completion:{run_id}",
                     db_path=self.bus_db_path,
@@ -1004,11 +1130,15 @@ class BridgeEngine:
             return (False, "prompt_settling")
         return (True, "safe")
 
-    def chief_prompt_is_safe_to_inject(self) -> tuple[bool, str]:
+    def chief_prompt_is_safe_to_inject(
+        self, session_id: str | None = None, block_id: str | None = None,
+    ) -> tuple[bool, str]:
         """Background subagents can keep Chief's OSC state working at an empty prompt."""
-        if not self.chief_session_id or not self.chief_block_id:
+        session_id = session_id or self.chief_session_id
+        block_id = block_id or self.chief_block_id
+        if not session_id or not block_id:
             return (False, "no_chief_target")
-        return self.pane_prompt_is_safe_to_inject(self.chief_session_id, self.chief_block_id, allow_working=True)
+        return self.pane_prompt_is_safe_to_inject(session_id, block_id, allow_working=True)
 
     def _try_deliver_worker_steer(self, block_id: str) -> bool:
         entry = self.pending_worker_steers.get(block_id)
@@ -1070,6 +1200,10 @@ class BridgeEngine:
             return True
         return (record_id == "ping" or app == "rex-ping") and _bus().extract_bus_id(stripped) is not None
 
+    @property
+    def _pending_bus_ids(self) -> set[int]:
+        return self._pending_alert_ids | self._pending_mention_ids
+
     def _doorbell_pending_or_sent(self, bus_id: int) -> bool:
         return (
             bus_id in self.delivered_bus_ids
@@ -1085,6 +1219,11 @@ class BridgeEngine:
         bus_id = bus.extract_bus_id(raw_msg)
         if bus_id is not None:
             if self._doorbell_pending_or_sent(bus_id):
+                return
+            if bus.has_message_mentions(bus_id, db_path=self.bus_db_path):
+                # A single Chief may also have an independent legacy doorbell request.
+                self._drain_bus_chief_doorbells()
+                self._flush_pending_alerts_if_safe()
                 return
             existing = bus.read_message(bus_id, db_path=self.bus_db_path)
             if existing is not None:
@@ -1222,7 +1361,8 @@ class BridgeEngine:
                 from_label = event.window_label or event.block_id
                 summary = _short_msg(event.msg or f"{event.app or 'track'} done", 120)
                 existing_env: dict[str, Any] | None = None
-                if is_notify:
+                parent, route = self._parent_route(bid) if is_notify else (None, None)
+                if is_notify and not parent:
                     with contextlib.suppress(Exception):
                         cand = _bus().find_recent_message(
                             to_agent="chief",
@@ -1235,9 +1375,11 @@ class BridgeEngine:
                         if (cand is not None and int(cand["id"]) not in self._bridge_created_bus_ids
                                 and (not event.run_id or cand["run_id"] == event.run_id)):
                             existing_env = cand
-                env = self._record_silent_inbox(event, existing_msg=existing_env)
+                env = self._record_silent_inbox(event, existing_msg=existing_env, route=route)
                 if is_notify and existing_env is None and env is not None:
-                    if not (self._is_paused(from_label) or self._is_paused("chief")):
+                    if parent:
+                        self._request_parent_wake(parent, env, route)
+                    elif not (self._is_paused(from_label) or self._is_paused("chief")):
                         doorbell = format_doorbell_message(env["id"], from_label, "done", summary)
                         self._enqueue_or_deliver_text(doorbell, bus_id=env["id"], source_block_id=bid)
                     else:
@@ -1287,9 +1429,200 @@ class BridgeEngine:
             doorbell = format_doorbell_message(bus_id, sender, message["state"], message["summary"])
             self._queue_alert_text(doorbell, bus_id=bus_id)
 
+    def _emit_circuit_breaker_notice(
+        self, sender: str, handle: str, pair: frozenset[str], now: float,
+    ) -> None:
+        last = self._breaker_noticed_at.get(pair)
+        if self.dry_run or (last is not None and now - last < PAIR_WINDOW):
+            return
+        _bus().send_message(
+            to_agent="main", channel="main", from_agent="rex-bridge", state="info", doorbell=False,
+            summary=(f"Circuit breaker suppressed automated wakes between {sender} and {handle} "
+                     f"after {PAIR_WAKE_LIMIT} wakes in {PAIR_WINDOW:g}s"),
+            db_path=self.bus_db_path,
+        )
+        self._breaker_noticed_at[pair] = now
+
+    def _reroute_departed_mentions(self, pending: list[dict[str, Any]]) -> bool:
+        bus = _bus()
+        changed = False
+        for row in pending:
+            if row["session_status"] == "active" or self.dry_run:
+                continue
+            target_sid = row["session_id"]
+            if row["role"] != "chief":
+                bus.suppress_mention_wake(row["id"], target_sid, db_path=self.bus_db_path)
+                continue
+            fallback = bus.resolve_chief_session(
+                focused_block_ids=self.focused_block_ids, exclude_session_id=target_sid, db_path=self.bus_db_path,
+            )
+            if fallback and bus.reroute_departed_mention(
+                row["id"], target_sid, fallback["session_id"], fallback_token=row["handle"], db_path=self.bus_db_path,
+            ):
+                changed = True
+        return changed
+
+    def _deliverable_mentions(
+        self, rows: list[dict[str, Any]], now: float, *, locked: bool = False,
+    ) -> list[dict[str, Any]]:
+        bus = _bus()
+        target = rows[0]
+        target_sid = target["session_id"]
+        last_ev = self._last_everyone_wake.get(target_sid)
+        if (locked or last_ev is None) and any(r["target_token"] in EVERYONE_TOKENS for r in rows):
+            wall_ev = bus.last_everyone_delivered_at(target_sid, db_path=self.bus_db_path)
+            if wall_ev is not None:
+                last_ev = wall_ev - self._wall_offset
+                self._last_everyone_wake[target_sid] = last_ev
+
+        deliverable = []
+        deferred = False
+        sender_inputs: dict[str, float] = {}
+        for row in rows:
+            sender = row["from_session_id"]
+            if sender and sender != target_sid:
+                pair = frozenset((sender, target_sid))
+                if sender not in sender_inputs:
+                    source = bus.get_session(sender, db_path=self.bus_db_path) or {}
+                    sender_inputs[sender] = float(source.get("last_human_input_at") or 0)
+                cutoff = max(sender_inputs[sender], float(target["last_human_input_at"] or 0)) - self._wall_offset
+                history = [t for t in self._pair_wakes.get(pair, ()) if now - t <= PAIR_WINDOW and t >= cutoff]
+                self._pair_wakes[pair] = history
+                if len(history) >= PAIR_WAKE_LIMIT:
+                    if not self.dry_run and bus.suppress_mention_wake(row["id"], target_sid, db_path=self.bus_db_path):
+                        self._emit_circuit_breaker_notice(row["from_agent"], target["handle"], pair, now)
+                    continue
+            if (row["target_token"] in EVERYONE_TOKENS and not row["force_wake"]
+                    and last_ev is not None and now - last_ev < EVERYONE_INTERVAL):
+                deferred = True
+                continue
+            deliverable.append(row)
+
+        # A deferred broadcast must not delay a direct mention or a forced broadcast.
+        if last_ev is not None:
+            deadline = last_ev + EVERYONE_INTERVAL
+            if deliverable and self._session_flush_due_at.get(target_sid) == deadline:
+                self._session_flush_due_at.pop(target_sid)
+            elif deferred and not deliverable:
+                self._session_flush_due_at[target_sid] = max(self._session_flush_due_at.get(target_sid, 0), deadline)
+        return deliverable
+
+    def _mention_target_paused(self, target: dict[str, Any]) -> bool:
+        handle = target["handle"]
+        return any(self._is_paused(scope) for scope in (f"session:{handle}", f"role:{target['role']}", handle, "all"))
+
+    def _legacy_chief_doorbell(self, row: dict[str, Any]) -> bool:
+        # With one Chief, --doorbell creates both a request and an implicit mention.
+        return (row["to_agent"].lower() == "chief" and row["mentions"] == [{"token": "@chief"}]
+                and len(_bus().list_sessions(role="chief", db_path=self.bus_db_path)) == 1)
+
+    def _pending_session_mentions(self) -> list[dict[str, Any]]:
+        # A busy recipient can occupy the entire first page indefinitely.
+        limit = 100
+        while True:
+            pending = _bus().list_pending_session_mentions(limit=limit, db_path=self.bus_db_path)
+            if len(pending) < limit:
+                return pending
+            limit *= 2
+
+    def _drain_session_mentions(self, now: float) -> None:
+        bus = _bus()
+        pending = self._pending_session_mentions()
+        if self._reroute_departed_mentions(pending):
+            pending = self._pending_session_mentions()
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for row in pending:
+            if row["target_token"] == "@chief" and self._is_chief_sender(row["from_agent"]):
+                if not self.dry_run:
+                    bus.suppress_mention_wake(row["id"], row["session_id"], db_path=self.bus_db_path)
+                continue
+            if row["session_status"] == "active" and (row["session_id"], row["id"]) not in self._dry_run_mentions:
+                groups.setdefault(row["session_id"], []).append(row)
+        self._pending_mention_ids = {r["id"] for rows in groups.values() for r in rows}
+        for sid in list(self._session_flush_due_at):
+            if sid not in groups or self._session_flush_due_at[sid] <= now:
+                self._session_flush_due_at.pop(sid)
+
+        for target_sid, rows in groups.items():
+            target = rows[0]
+            if self._mention_target_paused(target):
+                continue
+            bid = target["block_id"]
+            meta = self.topology.get(bid)
+            rex_sid = meta.session_id if meta else target["rex_session"]
+            if not rex_sid or not bid or bid in self.closed_block_ids or (self.topology and not meta):
+                continue
+            deliverable = self._deliverable_mentions(rows, now)
+            if not deliverable or now < self._session_flush_due_at.get(target_sid, 0):
+                continue
+            if target["role"] == "chief":
+                safe, reason = self.chief_prompt_is_safe_to_inject(rex_sid, bid)
+            else:
+                safe, reason = self.pane_prompt_is_safe_to_inject(rex_sid, bid)
+            retry_at = now + max(0.25, self.prompt_settle_seconds)
+            if not safe:
+                self._session_flush_due_at[target_sid] = retry_at
+                self.log.debug("Deferred mention for %s: %s", target["handle"], reason)
+                continue
+
+            with bus.delivery_lock(target_sid, db_path=self.bus_db_path):
+                # has_pending_mention_wake alone can refer to another broadcast recipient.
+                ids = {r["id"] for r in deliverable}
+                if not any(bus.has_pending_mention_wake(mid, db_path=self.bus_db_path) for mid in ids):
+                    self._prompt_stable.pop(bid, None)
+                    continue
+                current = [r for r in self._pending_session_mentions()
+                           if r["session_id"] == target_sid and r["id"] in ids and r["session_status"] == "active"
+                           and r["block_id"] == bid and r["role"] == target["role"]]
+                if not current or self._mention_target_paused(current[0]):
+                    self._prompt_stable.pop(bid, None)
+                    continue
+                deliverable = self._deliverable_mentions(current, now, locked=True)
+                if not deliverable:
+                    continue
+                everyone = any(m["target_token"] in EVERYONE_TOKENS for m in deliverable)
+                notes = list(dict.fromkeys(m["fallback_note"] for m in deliverable if m["fallback_note"]))
+                if everyone and len(deliverable) == 1:
+                    notes.append("[fyi, no reply unless tasked]")
+                legacy_ids = {m["id"] for m in deliverable if self._legacy_chief_doorbell(m)}
+                if len(deliverable) == 1 and legacy_ids:
+                    msg = deliverable[0]
+                    wake_line = format_doorbell_message(msg["id"], msg["from_agent"], msg["state"], msg["summary"])
+                else:
+                    wake_line = bus.format_mention_wake(
+                        deliverable, target_handle=current[0]["handle"], fallback_note=" ".join(notes),
+                    )
+                self._prompt_stable.pop(bid, None)
+                if self.dry_run:
+                    print(f"[DRY-RUN -> {bid}] {wake_line}", flush=True)
+                    self._dry_run_mentions.update((target_sid, m["id"]) for m in deliverable)
+                else:
+                    try:
+                        self.client.deliver(rex_sid, bid, wake_line)
+                    except Exception as exc:
+                        self.log.error("Failed mention delivery to %s: %s", bid, exc)
+                        self._session_flush_due_at[target_sid] = retry_at
+                        continue
+                    bus.mark_mention_delivered(
+                        [m["id"] for m in deliverable], target_sid, now_ts=now + self._wall_offset,
+                        db_path=self.bus_db_path,
+                    )
+                    for mid in legacy_ids:
+                        bus.mark_doorbell_sent(mid, db_path=self.bus_db_path)
+                self._pending_mention_ids.difference_update(m["id"] for m in deliverable)
+                for sender in {m["from_session_id"] for m in deliverable}:
+                    if sender and sender != target_sid:
+                        self._pair_wakes[frozenset((sender, target_sid))].append(now)
+                if everyone:
+                    self._last_everyone_wake[target_sid] = now
+                self._session_flush_due_at.pop(target_sid, None)
+                self.delivered_count += 1
+
     def _drain_ping_spool(self) -> None:
         if not self.ping_queue_path.exists():
             return
+        bus = _bus()
+        legacy = []
         try:
             with self.ping_queue_path.open("r+", encoding="utf-8") as fh:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
@@ -1301,10 +1634,28 @@ class BridgeEngine:
                         item = json.loads(raw)
                     except json.JSONDecodeError:
                         continue
-                    mid = item.get("bus_id") if isinstance(item, dict) else None
+                    if not isinstance(item, dict):
+                        continue
+                    mid = item.get("bus_id")
+                    if not isinstance(mid, int):
+                        mid = bus.extract_bus_id(str(item.get("text") or ""))
+                    if mid is not None and bus.has_message_mentions(mid, db_path=self.bus_db_path):
+                        if bus.has_pending_mention_wake(mid, db_path=self.bus_db_path):
+                            retained.append(raw)
+                            continue
+                        # rex-ping-chief writes a silent implicit @chief inbox copy.
+                        # Its durable retry is still owned by the legacy doorbell.
+                        if not item.get("idempotency_key") or not item.get("text") or not item.get("label"):
+                            continue
+                        msg = bus.read_message(mid, db_path=self.bus_db_path)
+                        if (not msg or not self._legacy_chief_doorbell(msg)
+                                or item["idempotency_key"] != (msg["idempotency_key"] or f"doorbell:{mid}")
+                                or item["label"] != msg["from_agent"]):
+                            continue
+                    legacy.append((item, mid))
                     if (isinstance(mid, int) and mid not in self.delivered_bus_ids
-                            and not _bus().is_doorbell_sent(mid, db_path=self.bus_db_path)
-                            and not _bus().alert_suppressed(mid, db_path=self.bus_db_path)):
+                            and not bus.is_doorbell_sent(mid, db_path=self.bus_db_path)
+                            and not bus.alert_suppressed(mid, db_path=self.bus_db_path)):
                         retained.append(raw)
                 if retained != lines:
                     fh.seek(0)
@@ -1312,22 +1663,11 @@ class BridgeEngine:
                     fh.writelines(raw + "\n" for raw in retained)
         except OSError:
             return
-        bus = _bus()
-        for raw in lines:
-            if not raw.strip():
-                continue
-            try:
-                obj = json.loads(raw)
-                if not isinstance(obj, dict):
-                    continue
-            except (json.JSONDecodeError, TypeError):
-                continue
+        for obj, bus_id in legacy:
             spool_bid = str(obj.get("block_id") or "").strip()
             if spool_bid and self._is_chief(spool_bid, self.topology.get(spool_bid)):
                 continue
             raw_text = str(obj.get("text") or "").strip()
-            raw_bus_id = obj.get("bus_id")
-            bus_id = int(raw_bus_id) if isinstance(raw_bus_id, int) else bus.extract_bus_id(raw_text)
             if bus_id is not None:
                 if self._doorbell_pending_or_sent(bus_id):
                     continue
@@ -1397,7 +1737,7 @@ class BridgeEngine:
             return
         self.pending_alerts.append(one_line)
         if bus_id is not None:
-            self._pending_bus_ids.add(bus_id)
+            self._pending_alert_ids.add(bus_id)
         if is_escalation and source_block_id:
             self._pending_escalation_sources[one_line] = source_block_id
 
@@ -1412,7 +1752,7 @@ class BridgeEngine:
             return
         if self.defer_notify_after <= 0 or (now - self._chief_defer_since) < self.defer_notify_after:
             return
-        keys: list[str] = [f"bus:{bid}" for bid in sorted(self._pending_bus_ids)]
+        keys: list[str] = [f"bus:{bid}" for bid in sorted(self._pending_alert_ids)]
         if not keys:
             keys = [f"txt:{_norm_msg(a)}" for a in self.pending_alerts if _norm_msg(a)]
         unnotified = [k for k in keys if k not in self._defer_notified_keys]
@@ -1437,7 +1777,7 @@ class BridgeEngine:
             mid = _bus().extract_bus_id(text)
             if mid is not None and _bus().alert_suppressed(mid, db_path=self.bus_db_path):
                 self.pending_alerts.remove(text)
-                self._pending_bus_ids.discard(mid)
+                self._pending_alert_ids.discard(mid)
                 self._pending_escalation_sources.pop(text, None)
         if not self.pending_alerts:
             self.flush_due_at = None
@@ -1456,9 +1796,9 @@ class BridgeEngine:
             self.flush_due_at = cur_now + max(0.25, self.prompt_settle_seconds)
             self.log.debug("Deferred Chief doorbell (%s); %d pending", reason, len(self.pending_alerts))
             return
-        if self._deliver_texts(self.pending_alerts, bus_ids=set(self._pending_bus_ids)):
+        if self._deliver_texts(self.pending_alerts, bus_ids=set(self._pending_alert_ids)):
             self.pending_alerts.clear()
-            self._pending_bus_ids.clear()
+            self._pending_alert_ids.clear()
             self._pending_escalation_sources.clear()
             self._drain_ping_spool()
             self._prompt_stable.pop(self.chief_block_id, None)
@@ -1713,8 +2053,12 @@ class BridgeEngine:
                 continue
             label = meta.window_label or bid
             summary = f"unresponsive: no heartbeat or output for {stalled:.0f}s"
-            env = bus.send_message(to_agent="chief", from_agent=label, state="error", summary=summary,
+            parent, route = self._parent_route(bid)
+            env = bus.send_message(**route, from_agent=label, state="error", summary=summary,
                                    task_id=bid, doorbell=False, db_path=self.bus_db_path)
+            if parent:
+                self._request_parent_wake(parent, env, route)
+                continue
             self._queue_alert_text(format_doorbell_message(env["id"], label, "error", summary),
                                    bus_id=env["id"], source_block_id=bid, is_escalation=True)
 
@@ -1736,6 +2080,9 @@ class BridgeEngine:
 
     def maybe_flush(self) -> None:
         now = self.clock()
+        if now >= self._next_session_prune and self.bus_db_path.exists():
+            self._reconcile_sessions()
+            self._next_session_prune = now + 2.0
         self._probe_workers(now)
         self._scan_queues(now)
         self._drain_ping_spool()
@@ -1771,8 +2118,9 @@ class BridgeEngine:
                 if esc.event.new_state == "blocked"
                 else ""
             )
+            parent, route = self._parent_route(bid)
             env = _bus().send_message(
-                to_agent="chief",
+                **route,
                 doorbell=False,
                 summary=summary,
                 state=esc.event.new_state,
@@ -1782,6 +2130,9 @@ class BridgeEngine:
                 needs_decision=needs_decision,
                 db_path=self.bus_db_path,
             )
+            if parent:
+                self._request_parent_wake(parent, env, route)
+                continue
             if self._is_paused(from_label) or self._is_paused("chief"):
                 self.log.info("Paused scope skipped doorbell for %s (bus#%d logged)", from_label, env["id"])
                 continue
@@ -1790,12 +2141,14 @@ class BridgeEngine:
                 doorbell, bus_id=env["id"], source_block_id=bid, is_escalation=True
             )
 
+        self._drain_session_mentions(now)
         self._flush_pending_alerts_if_safe(now=now)
 
     def next_timeout(self, cap: float = 0.5) -> float:
         now = self.clock()
         deadlines = [esc.due_at for esc in self.escalations.values()]
         deadlines.extend(self._worker_retry_at.values())
+        deadlines.extend(self._session_flush_due_at.values())
         if self.flush_due_at is not None:
             deadlines.append(self.flush_due_at)
         if not deadlines:
@@ -1888,6 +2241,8 @@ def _write_status(status_path: Path, engine: BridgeEngine, *, running: bool) -> 
 def _pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
+        return True
+    except PermissionError:
         return True
     except OSError:
         return False

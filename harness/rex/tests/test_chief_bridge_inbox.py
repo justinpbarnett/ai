@@ -1,10 +1,9 @@
-"""Bounded Mode B completion history and delivery through the real Rex bus."""
-
 import json
 
 import pytest
 
-from test_rex_bus import _FakeRexClient, _status_ev, bridge_mod as bridge, bus_mod as bus
+from rex_fixtures import BusClient, bus_status_ev
+from test_rex_bus import bridge_mod as bridge, bus_mod as bus
 
 CHIEF, WORKER, PEER = "block:chief", "block:w1", "block:w2"
 
@@ -13,7 +12,7 @@ class InboxBridge:
     def __init__(self):
         self.now = 100.0
         self.path = bridge._state_dir() / "chief_inbox.jsonl"
-        self.client = _FakeRexClient({CHIEF: "idle", WORKER: "idle", PEER: "idle"})
+        self.client = BusClient({CHIEF: "idle", WORKER: "idle", PEER: "idle"})
         self.engine = bridge.BridgeEngine(
             chief_target="chief", client=self.client, inbox_path=self.path, clock=lambda: self.now,
         )
@@ -24,7 +23,7 @@ class InboxBridge:
 
     def status(self, bid, state, msg=""):
         self.client.states[bid] = state
-        self.engine.handle_ndjson_line(_status_ev("session:1", bid, state, msg=msg))
+        self.engine.handle_ndjson_line(bus_status_ev("session:1", bid, state, msg=msg))
 
     def complete(self, msg, bid=WORKER):
         self.status(bid, "working")
@@ -132,15 +131,15 @@ def test_routine_noise_suppressed_across_turns_and_after_drain():
     inbox.complete("Build passed", PEER)
     inbox.complete("Lint passed")
     inbox.now += 601
-    inbox.complete("Build passed")  # Still unread, even though a later summary exists.
+    inbox.complete("Build passed")
     assert inbox.engine.inbox_logged_count == bus.get_stats()["total"] == 3
     drained = bridge.read_inbox(inbox.path, unread_only=True, mark_read=True)
     assert [e["summary"] for e in drained] == ["Build passed", "Build passed", "Lint passed"]
     assert len({e["run_id"] for e in drained}) == 3
     inbox.now += 601
-    inbox.complete("Lint passed")  # Last for this block, even after being read.
+    inbox.complete("Lint passed")
     assert not bridge.read_inbox(inbox.path, unread_only=True)
-    inbox.complete("Build passed")  # Older, read, and superseded.
+    inbox.complete("Build passed")
     assert inbox.engine.inbox_logged_count == bus.get_stats()["total"] == 4
     assert bridge._unread_inbox_count(inbox.path) == 1
 

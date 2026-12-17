@@ -1,18 +1,14 @@
-"""Unit and invariant tests for track `auto_close` lifecycle, bridge post-log close, and `--prune`."""
-
 from __future__ import annotations
 
 import ast
-import importlib.machinery
-import importlib.util
 import json
 import sqlite3
-import sys
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
 import pytest
+
+from rex_fixtures import FakeRexClient, ast_class_methods, exit_ev as _exit_ev, load_rex_script, status_ev as _status_ev
 
 REX_DIR = Path(__file__).resolve().parents[1]
 BUS_SCRIPT = REX_DIR / "rex-bus"
@@ -20,138 +16,25 @@ SPAWN_SCRIPT = REX_DIR / "rex-spawn-track"
 BRIDGE_SCRIPT = REX_DIR / "rex-chief-bridge"
 PING_SCRIPT = REX_DIR / "rex-ping-chief"
 
-
-def _load_script(name: str, path: Path) -> ModuleType:
-    existing = sys.modules.get(name)
-    if existing is not None:
-        return existing
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    spec = importlib.util.spec_from_loader(name, loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    loader.exec_module(mod)
-    return mod
+bus_mod = load_rex_script("rex_bus", BUS_SCRIPT)
+spawn_mod = load_rex_script("rex_spawn_track", SPAWN_SCRIPT)
+bridge_mod = load_rex_script("rex_chief_bridge", BRIDGE_SCRIPT)
+ping_mod = load_rex_script("rex_ping_chief", PING_SCRIPT)
 
 
-bus_mod = _load_script("rex_bus", BUS_SCRIPT)
-spawn_mod = _load_script("rex_spawn_track", SPAWN_SCRIPT)
-bridge_mod = _load_script("rex_chief_bridge", BRIDGE_SCRIPT)
-ping_mod = _load_script("rex_ping_chief", PING_SCRIPT)
+class _AutoCloseFakeClient(FakeRexClient):
+    notify_deferred = None
 
+    def __init__(self, states: dict[str, str], **opts: Any) -> None:
+        super().__init__(states, active_wids={"window:chief"}, **opts)
 
-def _status_ev(sid: str, bid: str, state: str, *, app: str = "codex", msg: str = "") -> str:
-    return json.dumps(
-        {
-            "type": "session_event",
-            "payload": {
-                "session_id": sid,
-                "event": {
-                    "type": "block_event",
-                    "payload": {
-                        "block_id": bid,
-                        "creator_name": "com.superlogical.terminal",
-                        "name": "program_status_changed",
-                        "payload": {
-                            "id": "",
-                            "record": {
-                                "state": state,
-                                "app": app,
-                                "effective_app": app,
-                                "msg": msg,
-                                "updated_at": "2026-12-13T23:00:00Z",
-                            },
-                            "reason": "report",
-                        },
-                    },
-                },
-            },
-        }
-    )
-
-
-def _exit_ev(sid: str, bid: str, exit_code: int, error: str = "") -> str:
-    payload: dict[str, Any] = {"exit_code": exit_code}
-    if error:
-        payload["error"] = error
-    return json.dumps(
-        {
-            "type": "session_event",
-            "payload": {
-                "session_id": sid,
-                "event": {
-                    "type": "block_event",
-                    "payload": {
-                        "block_id": bid,
-                        "creator_name": "com.superlogical.terminal",
-                        "name": "child_exited",
-                        "payload": payload,
-                    },
-                },
-            },
-        }
-    )
-
-
-_EMPTY_PROMPT = [
-    "────────────────────────────────────────────────────",
-    ">",
-    "────────────────────────────────────────────────────",
-    "? for shortcuts                                      auto · chief",
-]
-
-
-class _AutoCloseFakeClient:
-    def __init__(
-        self,
-        states: dict[str, str],
-        *,
-        tails: dict[str, list[str]] | None = None,
-        procs: dict[str, dict[str, Any]] | None = None,
-    ) -> None:
-        self.states = dict(states)
-        self.tails = dict(tails or {})
-        self.procs = dict(procs or {})
-        self.deliveries: list[tuple[str, str, str]] = []
-        self.closed_blocks: list[tuple[str, str]] = []
-        self.events_log: list[tuple[str, Any]] = []
-
-    def fetch_topology(self) -> dict[str, Any]:
+    def _default_topology(self) -> dict[str, Any]:
         return {
             "block:chief": bridge_mod.BlockMeta("session:1", "gentle-hollow", "window:chief", "chief", "block:chief"),
             "block:w1": bridge_mod.BlockMeta("session:1", "gentle-hollow", "window:w1", "worker-one", "block:w1"),
             "block:w2": bridge_mod.BlockMeta("session:1", "gentle-hollow", "window:w2", "worker-two", "block:w2"),
             "block:w3": bridge_mod.BlockMeta("session:1", "gentle-hollow", "window:w3", "interactive-tab", "block:w3"),
         }
-
-    def fetch_focus(self) -> tuple[set[str], set[str]]:
-        return ({"window:chief"}, {"block:chief"})
-
-    def get_program_record(self, session_id: str, block_id: str) -> tuple[str, str]:
-        return (self.states.get(block_id, "unset"), "")
-
-    def get_program_state(self, session_id: str, block_id: str) -> str:
-        return self.states.get(block_id, "unset")
-
-    def get_process(self, session_id: str, block_id: str) -> dict[str, Any]:
-        return self.procs.get(block_id, {"foreground": None, "child": None, "last_exit": {"exit_code": 0}})
-
-    def capture_tail_checked(self, session_id: str, block_id: str, lines: int = 20) -> list[str] | None:
-        return list(self.tails.get(block_id, []))[-lines:]
-
-    def capture_tail(self, session_id: str, block_id: str, lines: int = 20) -> list[str]:
-        return list(self.tails.get(block_id, []))[-lines:]
-
-    def capture_prompt_lines(self, session_id: str, block_id: str, lines: int = 15) -> list[str] | None:
-        return list(_EMPTY_PROMPT)
-
-    def deliver(self, session_id: str, block_id: str, text: str) -> None:
-        self.deliveries.append((session_id, block_id, text))
-        self.events_log.append(("deliver", text))
-
-    def close_block(self, session_id: str, block_id: str) -> None:
-        self.closed_blocks.append((session_id, block_id))
-        self.events_log.append(("close_block", block_id))
 
 
 def test_auto_close_defaults_and_cli_overrides(
@@ -183,7 +66,6 @@ def test_auto_close_defaults_and_cli_overrides(
     monkeypatch.delenv("REX_DEFAULT_AGENT", raising=False)
     monkeypatch.setattr(spawn_mod, "_run_json", fake_run_json)
 
-    # 1. One-shot workers default to auto_close=True (recorded in bus.db tracks table)
     oneshot_cases = [
         ["--anchor", "os-handoff-astra", "--repo", "/tmp", "--tier", "astra", "--handoff-file", str(brief)],
         ["--anchor", "os-exec-astra", "--repo", "/tmp", "--tier", "astra-fast", "--", "exec", "Fix bug"],
@@ -200,7 +82,6 @@ def test_auto_close_defaults_and_cli_overrides(
         assert "--keep-open" in calls[-1]
         assert "REX_AUTO_CLOSE=1" in calls[-1]
 
-    # 2. Interactive agent & shell tabs default to auto_close=False (0)
     interactive_cases = [
         ["--anchor", "probe", "--repo", "/tmp"],
         ["--anchor", "workshop-tasks", "--repo", "/tmp", "--", "agyy", "-i", "Orchestrate tasks"],
@@ -219,7 +100,6 @@ def test_auto_close_defaults_and_cli_overrides(
         assert bus_mod.is_track_auto_close(out["block_id"], db_path=db_path) is False
         assert "REX_AUTO_CLOSE=1" not in calls[-1]
 
-    # 3. Explicit --keep-open overrides one-shot worker default to False (0)
     assert (
         spawn_mod.main(
             ["--anchor", "keep-worker", "--repo", "/tmp", "--tier", "astra", "--handoff-file", str(brief), "--keep-open"]
@@ -231,14 +111,12 @@ def test_auto_close_defaults_and_cli_overrides(
     meta_keep = bus_mod.get_track_meta(out_keep["block_id"], db_path=db_path)
     assert meta_keep is not None and meta_keep["auto_close"] is False
 
-    # 4. Explicit --auto-close overrides interactive agent spawn to True (1)
     assert spawn_mod.main(["--anchor", "force-close-neon", "--repo", "/tmp", "--tier", "neon", "--auto-close", "--", "Audit"]) == 0
     out_force = json.loads(capsys.readouterr().out)
     assert out_force["auto_close"] is True
     assert bus_mod.is_track_auto_close(out_force["block_id"], db_path=db_path) is True
     assert "agy --dangerously-skip-permissions -p " in calls[-1][-1]
 
-    # 5. Combining --auto-close and --keep-open fails fast
     with pytest.raises(SystemExit) as exc_conflict:
         spawn_mod.main(["--anchor", "bad", "--repo", "/tmp", "--auto-close", "--keep-open"])
     assert exc_conflict.value.code == 2
@@ -282,11 +160,8 @@ def test_bridge_auto_closes_exit0_after_tail_and_bus_while_keeping_errors_and_ke
     db_path = tmp_path / "bus.db"
     inbox_path = tmp_path / "inbox.jsonl"
 
-    # w1: auto_close=1 + notify_chief=1 (simulates rex-ping-chief running before bridge done + exit 0)
     bus_mod.set_track_meta("block:w1", anchor="worker-one", tier="astra", notify_chief=True, auto_close=True, db_path=db_path)
-    # w2: auto_close=1 (fails with exit 1 -> MUST stay open for crash inspection)
     bus_mod.set_track_meta("block:w2", anchor="worker-two", tier="astra", notify_chief=True, auto_close=True, db_path=db_path)
-    # w3: auto_close=0 (interactive tab -> NEVER closes on done or exit 0)
     bus_mod.set_track_meta("block:w3", anchor="interactive-tab", tier="neon", notify_chief=False, auto_close=False, db_path=db_path)
 
     client = _AutoCloseFakeClient(
@@ -312,7 +187,6 @@ def test_bridge_auto_closes_exit0_after_tail_and_bus_while_keeping_errors_and_ke
     )
     eng.refresh_topology(seed_states=True)
 
-    # Simulate rex-ping-chief firing inside w1 wrapper right before bridge handles OSC done + child_exited(0)
     monkeypatch.setattr(ping_mod, "_resolve_chief", lambda _t: ("session:1", "block:chief"))
     monkeypatch.setattr(ping_mod, "_chief_state", client.get_program_state)
     monkeypatch.setattr(ping_mod, "_rex_run", lambda args, timeout=10: None)
@@ -330,9 +204,8 @@ def test_bridge_auto_closes_exit0_after_tail_and_bus_while_keeping_errors_and_ke
     )
     assert ping_res["status"] == "queued"
 
-    # Bridge sees w1 working -> done, enriches tail onto bus#1, then child_exited(0) auto-closes w1!
     eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="Completed (exit 0)"))
-    assert client.closed_blocks == []  # still alive until child_exited(0)
+    assert client.closed_blocks == []
     msg1 = bus_mod.read_message(1, db_path=db_path)
     assert msg1 is not None
     assert "Committed abc1234 locally." in msg1["body"]
@@ -342,8 +215,7 @@ def test_bridge_auto_closes_exit0_after_tail_and_bus_while_keeping_errors_and_ke
     assert client.closed_blocks == [("session:1", "block:w1")]
     assert eng.auto_closed_count == 1
 
-    # Simulate Rex server emitting block_closed for w1; queued ping_queue doorbell MUST NOT be pruned!
-    eng.maybe_flush()  # drains ping_queue while Chief is still blocked
+    eng.maybe_flush()
     eng.handle_ndjson_line(
         json.dumps(
             {
@@ -354,18 +226,15 @@ def test_bridge_auto_closes_exit0_after_tail_and_bus_while_keeping_errors_and_ke
     )
     assert len(eng.pending_alerts) == 1
 
-    # w2 (auto_close=1) fails with exit 1 -> NEVER closes, escalates error to Chief!
     client.states["block:w2"] = "error"
     eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "error", msg="Failed (exit 1)"))
     eng.handle_ndjson_line(_exit_ev("session:1", "block:w2", 1, "exit status 1"))
     assert client.closed_blocks == [("session:1", "block:w1")]
 
-    # w3 (auto_close=0) finishes Turn 1 AND even exits 0 -> NEVER auto-closes!
     eng.handle_ndjson_line(_status_ev("session:1", "block:w3", "done", msg="Turn 1 done"))
     eng.handle_ndjson_line(_exit_ev("session:1", "block:w3", 0))
     assert client.closed_blocks == [("session:1", "block:w1")]
 
-    # Chief settles -> delivers BOTH queued w1 done doorbell and w2 error escalation!
     now[0] += 11.0
     eng.maybe_flush()
     client.states["block:chief"] = "done"
@@ -396,7 +265,6 @@ def test_bridge_auto_close_captures_tail_even_without_prior_osc_done(tmp_path: P
     )
     eng.refresh_topology(seed_states=True)
 
-    # Command exits 0 directly without emitting OSC working/done first
     eng.handle_ndjson_line(_exit_ev("session:1", "block:w1", 0))
     assert client.closed_blocks == [("session:1", "block:w1")]
     msgs = bus_mod.list_inbox(for_agent="chief", db_path=db_path)
@@ -432,7 +300,6 @@ def test_prune_dead_sweeps_only_exited_non_chief_tabs(
             for wid, label, bid, creator, _ in windows
         ],
     }
-    # Add a split window where 1 pane exited and 1 pane is still live -> MUST be skipped
     inspect_payload["windows"].append(
         {
             "window_id": "window:mixed_split",
@@ -496,9 +363,7 @@ def test_prune_dead_sweeps_only_exited_non_chief_tabs(
 
 def test_auto_close_static_safety_invariants() -> None:
     """AST guard preventing premature tab close before rex-bus/tail capture or on non-zero exits."""
-    bridge_tree = ast.parse(BRIDGE_SCRIPT.read_text(encoding="utf-8"), filename=str(BRIDGE_SCRIPT))
-    bridge_cls = next(n for n in bridge_tree.body if isinstance(n, ast.ClassDef) and n.name == "BridgeEngine")
-    methods = {n.name: n for n in bridge_cls.body if isinstance(n, ast.FunctionDef)}
+    methods = ast_class_methods(BRIDGE_SCRIPT, "BridgeEngine")
 
     def _call_names(fn: ast.FunctionDef) -> list[tuple[str, int]]:
         out: list[tuple[str, int]] = []
@@ -509,25 +374,21 @@ def test_auto_close_static_safety_invariants() -> None:
                     out.append((name, node.lineno))
         return out
 
-    # 1. handle_ndjson_line must call _process_transition before _auto_close_exited_block
     nd_calls = _call_names(methods["handle_ndjson_line"])
     trans_lines = [ln for name, ln in nd_calls if name == "_process_transition"]
     close_lines = [ln for name, ln in nd_calls if name == "_auto_close_exited_block"]
     assert trans_lines and close_lines and max(trans_lines) < min(close_lines)
 
-    # 2. _process_transition must never call close_block or _auto_close_exited_block directly
     trans_calls = {name for name, _ in _call_names(methods["_process_transition"])}
     assert "close_block" not in trans_calls
     assert "_auto_close_exited_block" not in trans_calls
 
-    # 3. _auto_close_exited_block must verify _is_chief, _is_auto_close, and live process/exit status before close_block
     auto_calls = _call_names(methods["_auto_close_exited_block"])
     auto_names = {name for name, _ in auto_calls}
     assert {"_is_chief", "_is_auto_close", "close_fn"}.issubset(auto_names) or {"_is_chief", "_is_auto_close"}.issubset(auto_names)
     rec_calls = {name for name, _ in _call_names(methods["_record_silent_inbox"])}
     assert "_capture_cleaned_tail" in rec_calls
 
-    # 4. _prune_skip_reason must check _base_window_skip_reason and last_exit
     spawn_tree = ast.parse(SPAWN_SCRIPT.read_text(encoding="utf-8"), filename=str(SPAWN_SCRIPT))
     prune_fn = next(n for n in spawn_tree.body if isinstance(n, ast.FunctionDef) and n.name == "_prune_skip_reason")
     prune_names = {name for name, _ in _call_names(prune_fn)}

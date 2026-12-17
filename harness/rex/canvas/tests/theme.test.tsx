@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import { testRender } from "@opentui/react/test-utils";
-import { act } from "react";
 import { RexCanvasApp } from "../src/App.tsx";
 import type { RexCanvasSpec } from "../src/schema.ts";
 import {
@@ -12,8 +11,7 @@ import {
   THEME,
   toneStyle,
 } from "../src/theme.ts";
-
-(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+import { disposeCanvas, renderCanvas } from "./helpers.ts";
 
 function parseHexRgb(hex: string): [number, number, number] {
   const m = /^#([0-9a-fA-F]{6})$/.exec(hex.trim());
@@ -188,14 +186,10 @@ describe("Pattern 26 theme tokens, contrast, and rendering", () => {
       height: 36,
     });
     try {
-      await act(async () => {
-        await mobile.renderOnce();
-      });
-      const mFrame = mobile.captureCharFrame();
+      const mFrame = await renderCanvas(mobile);
       for (const ln of mFrame.split("\n")) {
         expect(ln.length).toBeLessThanOrEqual(44);
       }
-      // Sharp Pattern 26 corners (single + heavy active), zero rounded corners
       expect(mFrame).toContain("■ Pattern 26 Review");
       expect(mFrame).toContain("┏");
       expect(mFrame).toContain("┌");
@@ -213,12 +207,12 @@ describe("Pattern 26 theme tokens, contrast, and rendering", () => {
       }
       expect(bgColors.has("#0B0C0E")).toBe(true);
       expect(bgColors.has("#141517")).toBe(true);
-      expect(bgColors.has("#FFD60A")).toBe(true); // inverted header OPEN badge
+      expect(bgColors.has("#FFD60A")).toBe(true);
       expect(fgColors.has("#FFD60A")).toBe(true);
       expect(fgColors.has("#22C55E")).toBe(true);
       expect(fgColors.has("#E5484D")).toBe(true);
     } finally {
-      await mobile.dispose();
+      await disposeCanvas(mobile);
     }
 
     const desktop = await testRender(<RexCanvasApp initialSpec={makeThemeSpec()} />, {
@@ -226,14 +220,11 @@ describe("Pattern 26 theme tokens, contrast, and rendering", () => {
       height: 36,
     });
     try {
-      await act(async () => {
-        await desktop.renderOnce();
-      });
-      const dFrame = desktop.captureCharFrame();
+      const dFrame = await renderCanvas(desktop);
       expect(dFrame).toContain("p26 · rex-canvas");
       expect(dFrame).not.toContain("╭");
     } finally {
-      await desktop.dispose();
+      await disposeCanvas(desktop);
     }
 
     const slate = await testRender(<RexCanvasApp initialSpec={makeThemeSpec("slate")} />, {
@@ -241,14 +232,11 @@ describe("Pattern 26 theme tokens, contrast, and rendering", () => {
       height: 28,
     });
     try {
-      await act(async () => {
-        await slate.renderOnce();
-      });
-      const sFrame = slate.captureCharFrame();
+      const sFrame = await renderCanvas(slate);
       expect(sFrame).toContain("◆ Pattern 26 Review");
       expect(sFrame).toContain("╭");
     } finally {
-      await slate.dispose();
+      await disposeCanvas(slate);
     }
   });
 });

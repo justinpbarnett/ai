@@ -46,13 +46,6 @@ export interface CanvasTheme {
 
 export const DEFAULT_THEME: ThemeName = "pattern26";
 
-/**
- * Pattern 26 screen & instrument-brutalism palette grounded in:
- * - ~/dev/design/STANDARD.md (§1.2 Screen, §4.1 Static reference boards)
- * - ~/dev/design/decisions.md (lines 37, 86, 103)
- * - skills/pattern-html/kit/style.css
- * - skills/x/scripts/render_card.py
- */
 export const PATTERN26_THEME: CanvasTheme = {
   name: "pattern26",
   brandMark: "■",

@@ -286,7 +286,6 @@ describe("pinned comment sanitization & batch flush", () => {
       ],
     });
 
-    // --no-bus writes atomic JSON callback file without invoking rex-bus and rejects symlinks
     const dir = mkdtempSync(path.join(os.tmpdir(), "rex-canvas-comments-"));
     tempDirs.push(dir);
     const outFile = path.join(dir, "comments.json");

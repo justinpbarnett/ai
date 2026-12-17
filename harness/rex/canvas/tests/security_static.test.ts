@@ -18,6 +18,23 @@ function listSourceFiles(dir: string): string[] {
 
 const FORBIDDEN_IMPORTS = new Set(["child_process", "node:child_process"]);
 
+function scanSanitizer(jsCode: string): string[] {
+  const violations: string[] = [];
+  const writer = jsCode.match(/function writeAtomicUtf8File\b[\s\S]*?^}/m)?.[0] ?? "";
+  if (/\bDate\.now\(/.test(jsCode)) violations.push("predictable temp filename");
+  if (!/\bopenSync\([^;]*(?:"wx"|\bO_EXCL\b)/.test(writer)) violations.push("missing exclusive temp open");
+  if (!/\bfsyncSync\([^)]*\);[\s\S]*\brenameSync\(/.test(writer)) violations.push("missing fsync before rename");
+
+  // Pin the disjoint ECMA-48 ranges. Other escape patterns need only one
+  // variable-length byte class per sequence.
+  const csi = /(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]/g;
+  if (!jsCode.includes(`const CSI_RE = ${csi};`)) violations.push("unsafe CSI byte ranges");
+  for (const [, name, pattern] of jsCode.matchAll(/const (OSC|C1_OSC|STRING_ESC|ESC_SHORT)_RE = (.+);/g)) {
+    if (/\][*+].*\][*+]/.test(pattern)) violations.push(`multiple repeated classes in ${name}_RE`);
+  }
+  return violations;
+}
+
 export function scanCompiledSource(filePath: string, sourceText: string): string[] {
   const loader = filePath.endsWith(".tsx") ? "tsx" : "ts";
   const transpiler = new Bun.Transpiler({ loader });
@@ -33,6 +50,7 @@ export function scanCompiledSource(filePath: string, sourceText: string): string
 
   // transformSync strips all TypeScript types and comments using Bun's Zig parser.
   const jsCode = transpiler.transformSync(sourceText);
+  if (baseName === "sanitize.ts") violations.push(...scanSanitizer(jsCode));
   const checks: { name: string; re: RegExp; allowedFiles?: Set<string> }[] = [
     { name: "eval(", re: /\beval\s*\(/ },
     { name: "new Function(", re: /\bnew\s+Function\s*\(/ },
@@ -61,6 +79,32 @@ export function scanCompiledSource(filePath: string, sourceText: string): string
 }
 
 describe("static security guardrails", () => {
+  const safe = String.raw`
+      const CSI_RE = /(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]/g;
+      function writeAtomicUtf8File() {
+        const tmp = randomUUID() + ".tmp";
+        const fd = openSync(tmp, "wx", 0o600);
+        fsyncSync(fd);
+        renameSync(tmp, dest);
+      }
+  `;
+  const scan = (source: string) => scanCompiledSource("sanitize.ts", source);
+
+  test("rejects predictable, non-exclusive, and unsynced atomic writes independently", () => {
+    expect(scan(safe)).toEqual([]);
+    expect(scan(safe.replace("randomUUID()", "Date.now()"))).toEqual(["predictable temp filename"]);
+    expect(scan(safe.replace('"wx"', '"w"'))).toEqual(["missing exclusive temp open"]);
+    expect(scan(safe.replace("fsyncSync(fd);", ""))).toEqual(["missing fsync before rename"]);
+  });
+
+  test("rejects overlapping repeated escape classes", () => {
+    const oldCsi = String.raw`const CSI_RE = /(?:\x1b\[|\x9b)[[\]()#;?0-9:]*[ -/]*[@-~]/g;`;
+    expect(scan(safe.replace(/const CSI_RE = .+;/, oldCsi))).toEqual(["unsafe CSI byte ranges"]);
+    expect(scan(safe + "const ESC_SHORT_RE = /[ #]*[ -/]*[0-~]/g;")).toEqual([
+      "multiple repeated classes in ESC_SHORT_RE"
+    ]);
+  });
+
   test("canvas src contains zero eval, shell execution, spread min/max, or bypassed trust boundaries", () => {
     const srcDir = path.resolve(import.meta.dir, "../src");
     const files = listSourceFiles(srcDir);

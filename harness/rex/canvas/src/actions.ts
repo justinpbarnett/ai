@@ -16,7 +16,7 @@ import {
   stripTerminalEscapes,
   writeAtomicUtf8File,
 } from "./sanitize.ts";
-import { isTaskId, type RexAction, type Scalar, type Tone } from "./schema.ts";
+import { isTaskId, MAX_ARTIFACTS, type RexAction, type Scalar, type Tone } from "./schema.ts";
 import { validateOpenUrl } from "./url.ts";
 
 export { CalcError, evaluateCalc, fmtUsd, validateCalc, validateOpenUrl };
@@ -25,6 +25,7 @@ export type { CalcContext };
 export const MAX_TEMPLATE_EXPANSIONS = 256;
 export const MAX_INTERPOLATED_LEN = 262_144;
 export const SPAWN_TIMEOUT_MS = 15_000;
+const SPAWN_GRACE_MS = 200;
 
 export interface ActionContext {
   form: Record<string, Scalar>;
@@ -139,114 +140,155 @@ export function resolveRexBin(): string {
   return "rex";
 }
 
-export async function defaultSpawn(argv: string[], input?: string, maxOutput = 65536): Promise<SpawnResult> {
+function clampUtf8(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text) <= maxBytes) return text;
+  const bytes = Buffer.allocUnsafe(maxBytes);
+  const written = bytes.write(text);
+  return bytes.toString("utf8", 0, written);
+}
+
+async function readStreamBounded(reader: ReadableStreamDefaultReader<Uint8Array>, maxBytes: number): Promise<string> {
+  const bytes = Buffer.allocUnsafe(maxBytes);
+  let used = 0;
+  let truncated = false;
+  // Keep draining both pipes after the limit so the child can finish writing.
+  while (true) {
+    const { done, value: chunk } = await reader.read();
+    if (done) break;
+    const count = Math.min(chunk.byteLength, maxBytes - used);
+    if (count < chunk.byteLength) truncated = true;
+    if (count === 0) continue;
+    bytes.set(chunk.subarray(0, count), used);
+    used += count;
+  }
+  // Discard an incomplete UTF-8 character at the truncation boundary.
+  const text = new TextDecoder().decode(bytes.subarray(0, used), { stream: truncated });
+  // Replacement characters for malformed bytes can expand the decoded output.
+  return clampUtf8(text, maxBytes);
+}
+
+export async function defaultSpawn(
+  argv: string[],
+  input?: string,
+  maxOutput = 65536,
+  timeoutMs = SPAWN_TIMEOUT_MS
+): Promise<SpawnResult> {
   if (argv.length === 0) {
     throw new Error("Empty argv passed to defaultSpawn");
+  }
+  if (!Number.isSafeInteger(maxOutput) || maxOutput < 0) {
+    throw new Error("Invalid output byte limit");
   }
   const proc = Bun.spawn(argv, {
     stdin: input === undefined ? "ignore" : new TextEncoder().encode(input),
     stdout: "pipe",
     stderr: "pipe",
   });
+  const stdoutReader = proc.stdout.getReader();
+  const stderrReader = proc.stderr.getReader();
   let timedOut = false;
+  let escalation: ReturnType<typeof setTimeout> | undefined;
+  let drainTimer: ReturnType<typeof setTimeout> | undefined;
+  function kill(signal: "SIGTERM" | "SIGKILL") {
+    if (proc.exitCode !== null || proc.signalCode !== null) return;
+    try {
+      proc.kill(signal);
+    } catch {
+      // The child may have exited between the check and the signal.
+    }
+  }
   const timer = setTimeout(() => {
     timedOut = true;
-    try {
-      proc.kill();
-    } catch {
-      // Ignore already-exited process
-    }
-  }, SPAWN_TIMEOUT_MS);
-  try {
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    if (timedOut) {
-      return {
-        exitCode: 124,
-        stdout: clampString(stdout, 8192),
-        stderr: `Command timed out after ${SPAWN_TIMEOUT_MS}ms`,
-      };
-    }
-    return {
-      exitCode,
-      stdout: clampString(stdout, maxOutput),
-      stderr: clampString(stderr, 16384),
-    };
-  } finally {
+    kill("SIGTERM");
+    escalation = setTimeout(() => kill("SIGKILL"), SPAWN_GRACE_MS);
+  }, timeoutMs);
+  const exited = proc.exited.finally(() => {
     clearTimeout(timer);
+    clearTimeout(escalation);
+    // Descendants may inherit the pipes and hold them open after the child exits.
+    drainTimer = setTimeout(() => {
+      void Promise.allSettled([stdoutReader.cancel(), stderrReader.cancel()]);
+    }, SPAWN_GRACE_MS);
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    readStreamBounded(stdoutReader, maxOutput),
+    readStreamBounded(stderrReader, 16384),
+    exited,
+  ]).finally(() => clearTimeout(drainTimer));
+  if (timedOut) {
+    return {
+      exitCode: 124,
+      stdout: clampUtf8(stdout, 8192),
+      stderr: `Command timed out after ${timeoutMs}ms`,
+    };
   }
+  return { exitCode, stdout, stderr };
+}
+
+function busRecipient(raw: string): string {
+  const to = stripTerminalEscapes(raw, { singleLine: true }).trim() || "chief";
+  if (to.startsWith("-") || /\s/.test(to)) throw new Error(`Invalid rex-bus recipient '${to}'`);
+  return to;
+}
+
+function busSender(fromAgent?: string): string {
+  const raw = fromAgent ?? process.env.REX_CANVAS_FROM ?? "rex-canvas";
+  const sender = stripTerminalEscapes(raw, { singleLine: true }).trim();
+  return sender && !sender.startsWith("-") && !/\s/.test(sender) ? sender : "rex-canvas";
+}
+
+function baseBusArgs(to: string, state: string, summary: string, fromAgent?: string): string[] {
+  return [
+    "send",
+    `--to=${to}`,
+    `--state=${state}`,
+    `--summary=${summary}`,
+    `--from=${busSender(fromAgent)}`,
+    "--json",
+  ];
 }
 
 export function buildRexBusArgs(
   action: Extract<RexAction, { type: "rex_bus" }>,
   ctx: ActionContext
 ): string[] {
-  const to =
-    stripTerminalEscapes(interpolateTemplate(action.to, ctx), { singleLine: true }).trim() || "chief";
-  if (to.startsWith("-") || /\s/.test(to)) {
-    throw new Error(`Invalid rex-bus recipient '${to}'`);
+  const to = busRecipient(interpolateTemplate(action.to, ctx));
+  const single = (text: string) => stripTerminalEscapes(interpolateTemplate(text, ctx), { singleLine: true });
+  const summary = clampString(single(action.summary).replace(/\s+/g, " ").trim() || "Canvas event", 140);
+  const argv = baseBusArgs(to, action.state, summary, ctx.fromAgent);
+
+  function addField(flag: string, value: string | undefined, limit: number) {
+    if (value === undefined) return;
+    const clean = clampString(single(value).trim(), limit);
+    if (clean) argv.push(`--${flag}=${clean}`);
   }
-
-  const summary =
-    clampString(
-      stripTerminalEscapes(interpolateTemplate(action.summary, ctx), { singleLine: true })
-        .replace(/\s+/g, " ")
-        .trim() || "Canvas event",
-      140
-    );
-
-  const rawFrom = stripTerminalEscapes(
-    ctx.fromAgent ?? process.env.REX_CANVAS_FROM ?? "rex-canvas",
-    { singleLine: true }
-  ).trim();
-  const fromAgent = rawFrom && !rawFrom.startsWith("-") && !/\s/.test(rawFrom) ? rawFrom : "rex-canvas";
-
-  const argv: string[] = [
-    "send",
-    `--to=${to}`,
-    `--state=${action.state}`,
-    `--summary=${summary}`,
-    `--from=${fromAgent}`,
-    "--json",
-  ];
 
   if (action.body !== undefined) {
     const body = clampString(stripTerminalEscapes(interpolateTemplate(action.body, ctx)), 65536);
     if (body) argv.push(`--body=${body}`);
   }
-  if (action.task_id !== undefined) {
-    const taskId = clampString(
-      stripTerminalEscapes(interpolateTemplate(action.task_id, ctx), { singleLine: true }).trim(),
-      256
-    );
-    if (taskId) argv.push(`--task-id=${taskId}`);
-  }
-  if (action.needs_decision !== undefined) {
-    const decision = clampString(
-      stripTerminalEscapes(interpolateTemplate(action.needs_decision, ctx), { singleLine: true }).trim(),
-      512
-    );
-    if (decision) argv.push(`--needs-decision=${decision}`);
-  }
-  if (action.reply_to !== undefined) {
-    argv.push(`--reply-to=${action.reply_to}`);
-  }
-  if (action.policy !== undefined) {
-    argv.push(`--policy=${action.policy}`);
-  }
+  addField("task-id", action.task_id, 256);
+  addField("needs-decision", action.needs_decision, 512);
+  if (action.reply_to !== undefined) argv.push(`--reply-to=${action.reply_to}`);
+  if (action.policy !== undefined) argv.push(`--policy=${action.policy}`);
   if (action.artifacts) {
-    for (const art of action.artifacts.slice(0, 32)) {
-      const resolved = clampString(
-        stripTerminalEscapes(interpolateTemplate(art, ctx), { singleLine: true }).trim(),
-        2048
-      );
-      if (resolved) argv.push(`--artifact=${resolved}`);
-    }
+    for (const art of action.artifacts.slice(0, MAX_ARTIFACTS)) addField("artifact", art, 2048);
   }
   return argv;
+}
+
+function failure(error: unknown, prefix = ""): ActionFeedback {
+  const msg = error instanceof Error ? error.message : String(error);
+  return { ok: false, tone: "danger", message: stripTerminalEscapes(prefix + msg, { singleLine: true }) };
+}
+
+function commandDetail({ stderr, stdout, exitCode }: SpawnResult): string {
+  const detail = stderr.trim() || stdout.trim() || `exit ${exitCode}`;
+  return stripTerminalEscapes(detail, { singleLine: true });
+}
+
+function processFailure(detail: string | number, prefix: string): ActionFeedback {
+  return { ok: false, tone: "danger", message: `${prefix} failed: ${detail}` };
 }
 
 async function sendRexBusCommand(
@@ -256,18 +298,13 @@ async function sendRexBusCommand(
 ): Promise<ActionFeedback> {
   const busBin = resolveRexBusBin();
   const res = await spawn([busBin, ...busArgs]);
-  if (res.exitCode !== 0) {
-    const detail = stripTerminalEscapes(res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`, {
-      singleLine: true,
-    });
-    return { ok: false, tone: "danger", message: `rex-bus failed: ${detail}` };
-  }
+  if (res.exitCode !== 0) return processFailure(commandDetail(res), "rex-bus");
   let busId: number | undefined;
   try {
     const parsed = JSON.parse(res.stdout) as { id?: unknown };
     if (typeof parsed.id === "number") busId = parsed.id;
   } catch {
-    // Non-JSON output fallback
+    busId = undefined;
   }
   return {
     ok: true,
@@ -308,19 +345,13 @@ export async function flushPinnedComments(
     return { ok: false, tone: "info", message: "No pinned comments to send (press c to comment)" };
   }
 
-  const plural = count === 1 ? "" : "s";
   const jsonBody = JSON.stringify(clean, null, 2);
 
   if (opts.commentsOutPath) {
     try {
       writeAtomicUtf8File(opts.commentsOutPath, `${jsonBody}\n`, MAX_SPEC_BYTES);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return {
-        ok: false,
-        tone: "danger",
-        message: stripTerminalEscapes(`Failed saving comments: ${msg}`, { singleLine: true }),
-      };
+      return failure(err, "Failed saving comments: ");
     }
   }
 
@@ -328,16 +359,12 @@ export async function flushPinnedComments(
     try {
       await opts.onFlushComments(clean);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return {
-        ok: false,
-        tone: "danger",
-        message: stripTerminalEscapes(`Comment callback failed: ${msg}`, { singleLine: true }),
-      };
+      return failure(err, "Comment callback failed: ");
     }
   }
 
   if (opts.noBus) {
+    const plural = count === 1 ? "" : "s";
     const destLabel = opts.commentsOutPath ? path.basename(opts.commentsOutPath) : "stdout/headless";
     return {
       ok: true,
@@ -349,19 +376,21 @@ export async function flushPinnedComments(
     };
   }
 
-  const to = stripTerminalEscapes(opts.to ?? "chief", { singleLine: true }).trim() || "chief";
-  if (to.startsWith("-") || /\s/.test(to)) {
-    return {
-      ok: false,
-      tone: "danger",
-      message: stripTerminalEscapes(`Invalid rex-bus recipient '${to}'`, { singleLine: true }),
-    };
+  return sendPinnedComments(clean, jsonBody, count, opts);
+}
+
+async function sendPinnedComments(
+  clean: PinnedCommentBatchPayload,
+  jsonBody: string,
+  count: number,
+  opts: FlushCommentsOptions
+): Promise<ActionFeedback> {
+  let to: string;
+  try {
+    to = busRecipient(opts.to ?? "chief");
+  } catch (err) {
+    return failure(err);
   }
-  const rawFrom = stripTerminalEscapes(
-    opts.fromAgent ?? process.env.REX_CANVAS_FROM ?? "rex-canvas",
-    { singleLine: true }
-  ).trim();
-  const fromAgent = rawFrom && !rawFrom.startsWith("-") && !/\s/.test(rawFrom) ? rawFrom : "rex-canvas";
 
   const targetsPreview = clean.comments
     .slice(0, 3)
@@ -372,19 +401,11 @@ export async function flushPinnedComments(
     140
   );
 
-  const busArgs: string[] = [
-    "send",
-    `--to=${to}`,
-    "--state=info",
-    `--summary=${summary}`,
-    `--from=${fromAgent}`,
-    "--json",
-    `--task-id=${clean.canvas_id}`,
-    `--body=${clampString(jsonBody, 65536)}`,
-  ];
-
-  const res = await sendRexBusCommand(busArgs, to, opts.spawn ?? defaultSpawn);
+  const args = baseBusArgs(to, "info", summary, opts.fromAgent);
+  args.push(`--task-id=${clean.canvas_id}`, `--body=${clampString(jsonBody, 65536)}`);
+  const res = await sendRexBusCommand(args, to, opts.spawn ?? defaultSpawn);
   if (!res.ok) return res;
+  const plural = count === 1 ? "" : "s";
   return {
     ...res,
     message: stripTerminalEscapes(
@@ -429,21 +450,9 @@ export async function executeAction(
     case "open_url": {
       const resolved = interpolateTemplate(action.url, ctx);
       const checked = validateOpenUrl(resolved);
-      if (!checked.ok) {
-        return {
-          ok: false,
-          tone: "danger",
-          message: stripTerminalEscapes(checked.error, { singleLine: true }),
-        };
-      }
-      const rexBin = resolveRexBin();
-      const res = await spawn([rexBin, "open", checked.url]);
-      if (res.exitCode !== 0) {
-        const detail = stripTerminalEscapes(res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`, {
-          singleLine: true,
-        });
-        return { ok: false, tone: "danger", message: `rex open failed: ${detail}` };
-      }
+      if (!checked.ok) return failure(checked.error);
+      const res = await spawn([resolveRexBin(), "open", checked.url]);
+      if (res.exitCode !== 0) return processFailure(commandDetail(res), "rex open");
       return { ok: true, tone: "info", message: `Opened ${checked.url}` };
     }
 
@@ -452,12 +461,7 @@ export async function executeAction(
       try {
         busArgs = buildRexBusArgs(action, ctx);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        return {
-          ok: false,
-          tone: "danger",
-          message: stripTerminalEscapes(msg, { singleLine: true }),
-        };
+        return failure(err);
       }
       const toArg = busArgs.find((a) => a.startsWith("--to="));
       const target = toArg ? toArg.slice("--to=".length) : action.to;
@@ -468,6 +472,7 @@ export async function executeAction(
 
 // These paths come from the launcher, never from watched JSON or a table cell.
 export interface TasksRuntime {
+  disabled?: boolean;
   target?: string;
   cli?: string;
   db?: string;
@@ -475,6 +480,15 @@ export interface TasksRuntime {
 }
 
 export type TaskAction = "complete" | "approve" | "handoff";
+export const TASKS_DISABLED_MESSAGE = "Tasks actions disabled outside rex-canvas tasks";
+
+function resolveTasksCli(runtime: TasksRuntime): string | null {
+  // A launched pane uses exactly the CLI selected by the Python loader, including its absence.
+  if (runtime.cli != null) return runtime.cli;
+  if (runtime.target !== undefined) return null;
+  const preferred = process.env.TASKS_CLI || path.join(process.env.HOME || "", ".local/bin/tasks-cli");
+  return Bun.which(preferred) ?? Bun.which("tasks-cli");
+}
 
 export async function dispatchTask(
   action: TaskAction,
@@ -483,13 +497,13 @@ export async function dispatchTask(
   spawn: SpawnFn = defaultSpawn,
   noBus = false
 ): Promise<ActionFeedback & { changed?: boolean }> {
+  if (runtime.disabled) {
+    return { ok: false, tone: "danger", message: TASKS_DISABLED_MESSAGE };
+  }
   if (!isTaskId(id) || !["complete", "approve", "handoff"].includes(action)) {
     throw new Error("Invalid task ID or action");
   }
-  // A launched pane uses exactly the CLI selected by the Python loader, including its absence.
-  const cli = runtime.cli ?? (runtime.target ? null :
-    Bun.which(process.env.TASKS_CLI || path.join(process.env.HOME || "", ".local/bin/tasks-cli")) ??
-    Bun.which("tasks-cli"));
+  const cli = resolveTasksCli(runtime);
   if (!cli) {
     if (noBus) return { ok: false, tone: "warning", message: "tasks-cli unavailable. Bus disabled." };
     const args = buildRexBusArgs({
@@ -503,7 +517,7 @@ export async function dispatchTask(
   const result = await spawn(argv);
   if (result.exitCode !== 0) {
     const detail = stripTerminalEscapes(result.stderr || result.stdout, { singleLine: true }).trim();
-    return { ok: false, tone: "danger", message: `${action} failed: ${detail || result.exitCode}` };
+    return processFailure(detail || result.exitCode, action);
   }
   return { ok: true, changed: true, tone: "success", message: `#${id} ${action} succeeded` };
 }

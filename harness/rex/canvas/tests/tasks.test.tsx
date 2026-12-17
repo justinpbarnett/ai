@@ -4,8 +4,7 @@ import { act } from "react";
 import { RexCanvasApp } from "../src/App.tsx";
 import { copyTask, dispatchTask, type SpawnFn } from "../src/actions.ts";
 import { parseAndValidateSpec, validateSpec } from "../src/schema.ts";
-
-(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+import { disposeCanvas, pressAndRender, renderCanvas } from "./helpers.ts";
 
 function tasksSpec() {
   const result = Bun.spawnSync([
@@ -32,19 +31,9 @@ test("Board, inspection, scope, secondary tabs and keyboard actions", async () =
     <RexCanvasApp initialSpec={spec} tasks={{ cli: "/test/tasks-cli", db: "/test/todo.db" }} spawnFn={spawn} />,
     { width: 136, height: 30 }
   );
-  async function frame(key?: string) {
-    if (key)
-      await act(async () => {
-        if (key === "tab") setup.mockInput.pressTab();
-        else setup.mockInput.pressKey(key);
-      });
-    await act(async () => {
-      await setup.renderOnce();
-    });
-    return setup.captureCharFrame();
-  }
+  const frame = (key: string) => pressAndRender(setup, key);
   try {
-    const board = await frame();
+    const board = await renderCanvas(setup);
     for (const text of [
       "REX-CANVAS // TASKS",
       "[ALL]",
@@ -103,26 +92,19 @@ test("Board, inspection, scope, secondary tabs and keyboard actions", async () =
     await frame("j");
     expect(await frame("j")).toContain("BLOCKED REASON");
   } finally {
-    await act(async () => {
-      await setup.dispose();
-    });
+    await disposeCanvas(setup);
   }
 });
 
 test("small Rex splits stack the inspector", async () => {
   const setup = await testRender(<RexCanvasApp initialSpec={tasksSpec()} />, { width: 58, height: 30 });
   try {
-    await act(async () => {
-      await setup.renderOnce();
-    });
-    const board = setup.captureCharFrame();
+    const board = await renderCanvas(setup);
     expect(board).toContain("▸ flyctl");
     expect(board).toContain("INSPECT // flyctl");
     expect(board).toContain("[g] gate");
   } finally {
-    await act(async () => {
-      await setup.dispose();
-    });
+    await disposeCanvas(setup);
   }
 });
 
@@ -189,17 +171,12 @@ test("reusing a pane with a different CLI or database disables stale actions", a
     { width: 120, height: 30 }
   );
   try {
-    await act(async () => {
-      await setup.renderOnce();
-    });
-    expect(setup.captureCharFrame()).toContain("Tasks source changed");
+    expect(await renderCanvas(setup)).toContain("Tasks source changed");
     await act(async () => {
       setup.mockInput.pressKey("a");
     });
     expect(calls).toEqual([]);
   } finally {
-    await act(async () => {
-      await setup.dispose();
-    });
+    await disposeCanvas(setup);
   }
 });

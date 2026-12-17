@@ -1,5 +1,3 @@
-"""Exercise the launchers and bridge against a shared multi-session Rex topology."""
-
 import json
 from types import SimpleNamespace
 

@@ -10,15 +10,19 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
 import sys
 import time
 import uuid
 from collections.abc import Callable
+from functools import wraps
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rex_runtime  # noqa: E402
+import rex_safety  # noqa: E402
 
 VALID_STATES: tuple[str, ...] = (
     "working", "done", "blocked", "error", "info", "steer", "stopped", "aborted", "ping", "handoff",
@@ -29,13 +33,14 @@ VALID_POLICIES: tuple[str, ...] = ("steer", "enqueue")
 VALID_POLICY_SET: frozenset[str] = frozenset(VALID_POLICIES)
 SUMMARY_MAX = 140
 DOORBELL_SUMMARY_MAX = 120
+MAX_QUERY_LIMIT = 2000
 BUS_ID_RE = re.compile(r"(?:\brex-bus\s*#|\bbus#)(\d+)\b", re.IGNORECASE)
 
 VALID_ROLES = ("chief", "neon", "worker", "interactive")
 ROLE_PLURALS = {"chiefs": "chief", "neons": "neon", "workers": "worker", "interactives": "interactive"}
 RESERVED_HANDLES = frozenset({*VALID_ROLES, *ROLE_PLURALS, "everyone", "all", "broadcast", "me", "system"})
-HANDLE_RE = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
-FENCED_CODE_RE = re.compile(r"^[ \t]*(```|~~~).*?(?:^[ \t]*\1[ \t]*$|\Z)", re.M | re.S)
+HANDLE_RE = re.compile(r"^[a-z][a-z0-9-]{1,31}\Z")
+FENCED_CODE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
 MENTION_RE = re.compile(r"(?:^|[\s(\[])@([a-zA-Z0-9][a-zA-Z0-9._-]*)")
 TRANSIENT_SHELL_RE = re.compile(r"^(?:\S*/)?-?(?:ba|z)?sh\s+-[a-zA-Z]*c(?:\s|$)")
 CHIEF_AGENT_RE = re.compile(r"(?:^|\s)--agent(?:=|\s+)chief(?:-native)?(?:\s|$)")
@@ -65,6 +70,7 @@ CREATE TABLE IF NOT EXISTS messages (
     channel TEXT NOT NULL DEFAULT 'main'
 );
 CREATE INDEX IF NOT EXISTS idx_messages_to_read ON messages (to_agent, read_at, id);
+CREATE INDEX IF NOT EXISTS idx_messages_to_lower ON messages(LOWER(to_agent));
 CREATE INDEX IF NOT EXISTS idx_messages_reply ON messages (reply_to);
 CREATE INDEX IF NOT EXISTS idx_messages_task ON messages (task_id);
 CREATE TABLE IF NOT EXISTS doorbell_requests (
@@ -203,6 +209,11 @@ def extract_bus_id(text: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _wake_summary(summary, limit):
+    clean = rex_safety.sanitize_pty_line(summary, max_len=limit + 1)
+    return clamp_summary(clean, limit=limit) or "-"
+
+
 def format_doorbell(
     msg_id: int,
     from_agent: str,
@@ -212,9 +223,9 @@ def format_doorbell(
     max_summary: int = DOORBELL_SUMMARY_MAX,
 ) -> str:
     """Format a guaranteed single-line doorbell pointer for PTY injection."""
-    clean_from = _norm_line(from_agent) or "track"
-    clean_state = _norm_line(state) or "info"
-    short = clamp_summary(summary, limit=max_summary) or "-"
+    clean_from = rex_safety.sanitize_pty_line(from_agent, max_len=80) or "track"
+    clean_state = rex_safety.sanitize_pty_line(state, max_len=32) or "info"
+    short = _wake_summary(summary, max_summary)
     return f"[rex-bus #{int(msg_id)} {clean_from}:{clean_state}] {short} (run: rex-bus read {int(msg_id)})"
 
 
@@ -227,38 +238,30 @@ def default_db_path() -> Path:
     return Path(base) / "rex" / "bus.db"
 
 
-def _rex_bin() -> str:
-    found = shutil.which("rex")
-    if found:
-        return found
-    mac_bundled = (
-        Path.home()
-        / "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
-    )
-    return str(mac_bundled) if mac_bundled.exists() else "rex"
-
-
 def _inspect_block(block_id):
-    with contextlib.suppress(Exception):
-        proc = subprocess.run([_rex_bin(), "session", "inspect", "--json"],
+    key = rex_runtime.block_key(block_id)
+    with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError):
+        proc = subprocess.run([rex_safety.rex_bin(), "session", "inspect", "--json"],
                               env={**os.environ, "REX_BLOCK": block_id}, capture_output=True,
                               text=True, timeout=2, check=True)
-        view = json.loads(proc.stdout)
+        view = rex_safety.safe_json_loads(proc.stdout, expected_type=dict, default={})
         for win in view.get("windows") or []:
             for layer in win.get("layers") or []:
-                if any(b.get("block_id") == block_id for b in layer.get("blocks") or []):
+                if key and any(rex_runtime.block_key(str(b.get("block_id") or "")) == key
+                               for b in layer.get("blocks") or []):
                     return {"window_id": win.get("window_id"), "window_label": win.get("label"),
                             "rex_session": view.get("session_id")}
     return {}
 
 
-def detect_agent_name(*, cwd_hint: str | None = None) -> str:
+def detect_agent_name(*, cwd_hint: str | None = None, use_env: bool = True) -> str:
     """Auto-detect sender/recipient label from `$REX_TRACK_NAME`, active Rex tab, or cwd."""
+    env = os.environ if use_env else {}
     for env_key in ("REX_TRACK_NAME", "REX_PING_FROM"):
-        val = os.environ.get(env_key, "").strip()
+        val = env.get(env_key, "").strip()
         if val:
             return val
-    caller_block = os.environ.get("REX_BLOCK", "").strip()
+    caller_block = env.get("REX_BLOCK", "").strip()
     if caller_block:
         label = str(_inspect_block(caller_block).get("window_label") or "").strip()
         if label:
@@ -270,63 +273,73 @@ def detect_agent_name(*, cwd_hint: str | None = None) -> str:
     return Path.cwd().name or "agent"
 
 
+_SCHEMA_ADDITIONS = {
+    "messages": (
+        "delivery_policy TEXT NOT NULL DEFAULT 'steer'",
+        "delivered_at TEXT",
+        "idempotency_key TEXT",
+        "artifact_hashes_json TEXT NOT NULL DEFAULT '{}'",
+        "run_id TEXT NOT NULL DEFAULT ''",
+        "status TEXT NOT NULL DEFAULT ''",
+        "from_session_id TEXT",
+        "mentions_json TEXT NOT NULL DEFAULT '[]'",
+        "channel TEXT NOT NULL DEFAULT 'main'",
+    ),
+    "sessions": (
+        "auto_close INTEGER NOT NULL DEFAULT 0",
+        "last_human_input_at REAL NOT NULL DEFAULT 0.0",
+    ),
+    "claims": (
+        "lease_epoch INTEGER NOT NULL DEFAULT 1",
+        "block_id TEXT NOT NULL DEFAULT ''",
+    ),
+    "control": (
+        "paused_at TEXT",
+        "paused_after_id INTEGER NOT NULL DEFAULT 0",
+        "resumed_at TEXT",
+        "skip_through_id INTEGER NOT NULL DEFAULT 0",
+    ),
+    "tracks": (
+        "auto_close INTEGER NOT NULL DEFAULT 0",
+        "run_id TEXT NOT NULL DEFAULT ''",
+        "turn_epoch INTEGER NOT NULL DEFAULT 0",
+        "stopped_epoch INTEGER NOT NULL DEFAULT 0",
+        "stop_origin TEXT NOT NULL DEFAULT ''",
+        "paused_reason TEXT NOT NULL DEFAULT ''",
+        "working_ms INTEGER NOT NULL DEFAULT 0",
+        "blocked_ms INTEGER NOT NULL DEFAULT 0",
+        "state_entered_at REAL NOT NULL DEFAULT 0.0",
+        "last_heartbeat_at REAL NOT NULL DEFAULT 0.0",
+        "tail_hash TEXT NOT NULL DEFAULT ''",
+        "track_state TEXT NOT NULL DEFAULT ''",
+        "stop_reason TEXT NOT NULL DEFAULT ''",
+        "unresponsive INTEGER NOT NULL DEFAULT 0",
+        "stale_working_timeout REAL NOT NULL DEFAULT 600",
+        "parent_session_id TEXT",
+        "parent_handle TEXT",
+    ),
+}
+
+
+def _add_missing_columns(conn: sqlite3.Connection, table: str, fields: tuple[str, ...]) -> None:
+    def columns() -> set[str]:
+        return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+    existing = columns()
+    if all(field.split()[0] in existing for field in fields):
+        return
+    # Recheck after serializing migrations. Routine readers stay lock-free under WAL.
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = columns()
+    for field in fields:
+        if field.split()[0] not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {field}")
+
+
 def _migrate(conn: sqlite3.Connection) -> None:
-    additions = {
-        "messages": (
-            "delivery_policy TEXT NOT NULL DEFAULT 'steer'",
-            "delivered_at TEXT",
-            "idempotency_key TEXT",
-            "artifact_hashes_json TEXT NOT NULL DEFAULT '{}'",
-            "run_id TEXT NOT NULL DEFAULT ''",
-            "status TEXT NOT NULL DEFAULT ''",
-            "from_session_id TEXT",
-            "mentions_json TEXT NOT NULL DEFAULT '[]'",
-            "channel TEXT NOT NULL DEFAULT 'main'",
-        ),
-        "sessions": (
-            "auto_close INTEGER NOT NULL DEFAULT 0",
-            "last_human_input_at REAL NOT NULL DEFAULT 0.0",
-        ),
-        "claims": (
-            "lease_epoch INTEGER NOT NULL DEFAULT 1",
-            "block_id TEXT NOT NULL DEFAULT ''",
-        ),
-        "control": (
-            "paused_at TEXT",
-            "paused_after_id INTEGER NOT NULL DEFAULT 0",
-            "resumed_at TEXT",
-            "skip_through_id INTEGER NOT NULL DEFAULT 0",
-        ),
-        "tracks": (
-            "auto_close INTEGER NOT NULL DEFAULT 0",
-            "run_id TEXT NOT NULL DEFAULT ''",
-            "turn_epoch INTEGER NOT NULL DEFAULT 0",
-            "stopped_epoch INTEGER NOT NULL DEFAULT 0",
-            "stop_origin TEXT NOT NULL DEFAULT ''",
-            "paused_reason TEXT NOT NULL DEFAULT ''",
-            "working_ms INTEGER NOT NULL DEFAULT 0",
-            "blocked_ms INTEGER NOT NULL DEFAULT 0",
-            "state_entered_at REAL NOT NULL DEFAULT 0.0",
-            "last_heartbeat_at REAL NOT NULL DEFAULT 0.0",
-            "tail_hash TEXT NOT NULL DEFAULT ''",
-            "track_state TEXT NOT NULL DEFAULT ''",
-            "stop_reason TEXT NOT NULL DEFAULT ''",
-            "unresponsive INTEGER NOT NULL DEFAULT 0",
-            "stale_working_timeout REAL NOT NULL DEFAULT 600",
-            "parent_session_id TEXT",
-            "parent_handle TEXT",
-        ),
-    }
-    for table, fields in additions.items():
-        cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
-        if any(field.split()[0] not in cols for field in fields):
-            # Recheck after serializing migrations. Routine readers stay lock-free under WAL.
-            if not conn.in_transaction:
-                conn.execute("BEGIN IMMEDIATE")
-            cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
-            for field in fields:
-                if field.split()[0] not in cols:
-                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {field}")
+    for table, fields in _SCHEMA_ADDITIONS.items():
+        _add_missing_columns(conn, table, fields)
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_messages_queue ON messages (to_agent, delivery_policy, delivered_at, read_at, id)"
     )
@@ -343,30 +356,85 @@ def _migrate(conn: sqlite3.Connection) -> None:
     """)
 
 
-def _connect(db_path: Path | None = None, *, autocommit: bool = False) -> sqlite3.Connection:
+def _retry_busy(operation):
+    @wraps(operation)
+    def retry(*args, **kwargs):
+        for attempt in range(5):
+            try:
+                return operation(*args, **kwargs)
+            except sqlite3.OperationalError as exc:
+                if attempt == 4 or not any(word in str(exc).lower() for word in ("locked", "busy")):
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    return retry
+
+
+_SchemaKey = tuple[str, int, int]
+_SCHEMA_VERSIONS: dict[_SchemaKey, int] = {}
+_SCHEMA_CACHE_LIMIT = 128
+
+
+def _schema_key(path: Path) -> _SchemaKey | None:
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    return str(path), st.st_dev, st.st_ino
+
+
+def _ensure_schema(conn: sqlite3.Connection, path: Path, key: _SchemaKey | None) -> None:
+    # SQLite bumps schema_version on DDL, including in-place schema changes by other processes.
+    if key is not None and key in _SCHEMA_VERSIONS:
+        try:
+            if conn.execute("PRAGMA schema_version").fetchone()[0] == _SCHEMA_VERSIONS.get(key):
+                return
+        except sqlite3.OperationalError:
+            _SCHEMA_VERSIONS.pop(key, None)
+    conn.executescript(SCHEMA_SQL)
+    with conn:
+        _migrate(conn)
+    # Publish only committed migrations. Concurrent cold starts may repeat
+    # idempotent DDL, but never wait on a process-wide Python lock.
+    if key is not None and _schema_key(path) == key:
+        if len(_SCHEMA_VERSIONS) >= _SCHEMA_CACHE_LIMIT:
+            _SCHEMA_VERSIONS.clear()
+        _SCHEMA_VERSIONS[key] = conn.execute("PRAGMA schema_version").fetchone()[0]
+
+
+def _connect_once(db_path: Path | None = None, *, autocommit: bool = False) -> sqlite3.Connection:
     path = Path(db_path) if db_path is not None else default_db_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    memory = str(path) == ":memory:"
+    key = None
+    if not memory:
+        path = path.resolve(strict=False)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        key = _schema_key(path)
     kwargs: dict[str, Any] = {"timeout": 5.0}
     if autocommit:
         kwargs["isolation_level"] = None
     conn = sqlite3.connect(str(path), **kwargs)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=5000")
-    for attempt in range(5):
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.executescript(SCHEMA_SQL)
-            with conn:
-                _migrate(conn)
-            break
-        except sqlite3.OperationalError as exc:
-            if "locked" in str(exc).lower() and attempt < 4:
-                time.sleep(0.05 * (attempt + 1))
-                continue
-            conn.close()
-            raise
+    try:
+        if not memory:
+            opened = _schema_key(path)
+            if opened is None or (key is not None and key != opened):
+                # A concurrent replacement invalidated the open. Share the caller's busy retry budget.
+                raise sqlite3.OperationalError("database busy: file changed while opening")
+            key = opened
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        _ensure_schema(conn, path, key)
+    except (sqlite3.Error, OSError):
+        if key is not None:
+            _SCHEMA_VERSIONS.pop(key, None)
+        conn.close()
+        raise
     return conn
+
+
+# Operations that retry their whole transaction use _connect_once to share one retry budget.
+_connect = _retry_busy(_connect_once)
 
 
 def init_db(db_path: Path | None = None) -> Path:
@@ -377,12 +445,18 @@ def init_db(db_path: Path | None = None) -> Path:
     return path
 
 
+def _handle_input(raw: str) -> str:
+    if not isinstance(raw, str) or not raw.isprintable():
+        raise ValueError("Invalid handle")
+    return raw.strip().removeprefix("@").lower()
+
+
 def validate_handle(raw: str) -> str:
-    handle = raw.strip().removeprefix("@").lower()
+    handle = _handle_input(raw)
     if handle in RESERVED_HANDLES:
         raise ValueError(f"Reserved handle: {handle}")
     if not HANDLE_RE.fullmatch(handle):
-        raise ValueError("Invalid handle. Use 2–32 letters, digits or hyphens, starting with a letter.")
+        raise ValueError("Invalid handle. Use 2-32 letters, digits or hyphens, starting with a letter.")
     return handle
 
 
@@ -390,13 +464,16 @@ def normalize_provisional_handle(raw: str, *, fallback_prefix: str = "agent") ->
     def slug(value: str) -> str:
         return re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
 
-    name = slug(raw.strip().removeprefix("@"))
+    name = slug(_handle_input(raw))
     prefix = slug(fallback_prefix)
     if not re.match("^[a-z]", prefix) or len(prefix) < 2:
         prefix = "agent"
     if not name or not name[0].isalpha() or len(name) < 2:
         name = f"{prefix}-{name}" if name else prefix
-    return name[:32].rstrip("-")
+    candidate = name[:32].rstrip("-")
+    if not HANDLE_RE.fullmatch(candidate):
+        raise ValueError("Invalid provisional handle")
+    return candidate
 
 
 def _by_handle(conn, handle):
@@ -411,7 +488,7 @@ def _by_handle(conn, handle):
 
 
 def _available_handle(conn, raw, session_id, auto_suffix):
-    base = raw.strip().removeprefix("@").lower()
+    base = _handle_input(raw)
     if not (auto_suffix and base in RESERVED_HANDLES):
         base = validate_handle(raw)
     candidate = base
@@ -497,14 +574,7 @@ def leave_session(*, session_id=None, block_id=None, status="left", db_path=None
         return {"left": True, "session_id": row["session_id"], "handle": row["handle"], "status": status}
 
 
-def _pid_alive(pid):
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        pass
-    return True
+_pid_alive = rex_safety.is_pid_alive
 
 
 def _parents(pid):
@@ -582,8 +652,8 @@ def rename_session(new_handle, *, session_id=None, block_id=None, auto_suffix=Fa
         _change_handle(conn, row, name, time.time() if now_ts is None else now_ts)
         result = _session_dict(conn, _active_session(conn, sid))
     if window_rename and (row["window_id"] or row["block_id"].startswith("block:")):
-        with contextlib.suppress(Exception):
-            cmd = [_rex_bin(), "window", "rename"]
+        with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError):
+            cmd = [rex_safety.rex_bin(), "window", "rename"]
             if row["rex_session"]:
                 cmd.extend(["-s", row["rex_session"]])
             if row["window_id"]:
@@ -593,15 +663,15 @@ def rename_session(new_handle, *, session_id=None, block_id=None, auto_suffix=Fa
     return result
 
 
-def _infer_role(window_label, *, pid=None):
-    role = os.getenv("REX_AGENT_ROLE", "").strip().lower()
+def _infer_role(window_label, *, env, pid=None):
+    role = env.get("REX_AGENT_ROLE", "").strip().lower()
     if role:
         if role not in VALID_ROLES:
             raise ValueError(f"Invalid role: {role}")
         return role
-    if os.getenv("REX_TRACK_NAME", "").strip():
-        return "neon" if os.getenv("REX_TRACK_TIER", "").strip().lower() == "neon" else "worker"
-    chief_window = os.getenv("REX_CHIEF_WINDOW", "").strip().lower() or "chief"
+    if env.get("REX_TRACK_NAME", "").strip():
+        return "neon" if env.get("REX_TRACK_TIER", "").strip().lower() == "neon" else "worker"
+    chief_window = env.get("REX_CHIEF_WINDOW", "").strip().lower() or "chief"
     if (window_label or "").strip().lower() == chief_window:
         return "chief"
     for _, args in _parents(pid):
@@ -613,45 +683,56 @@ def _infer_role(window_label, *, pid=None):
     return "interactive"
 
 
+def _resolve_block_owner(conn, session_id, block_id, pid, now):
+    current = _active_session(conn, session_id) if session_id else None
+    if not block_id and current:
+        block_id = current["block_id"]
+    block_id = block_id or (f"pid:{pid}" if pid else f"local:{uuid.uuid4().hex[:12]}")
+    owners = """
+        SELECT * FROM sessions WHERE block_id=? AND status='active' ORDER BY last_active_at DESC, rowid DESC
+    """
+    rows = conn.execute(owners, (block_id,)).fetchall()
+    ancestors = set()
+    if pid and not session_id and any(r["pid"] and r["pid"] != pid for r in rows):
+        # Release the writer for ps, then resolve ownership from a fresh locked snapshot.
+        conn.rollback()
+        ancestors = {parent for parent, _ in _parents(pid)}
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute(owners, (block_id,)).fetchall()
+    for row in rows:
+        if row["session_id"] == session_id:
+            continue
+        old_pid = row["pid"]
+        if old_pid is not None and old_pid != pid and not _pid_alive(old_pid):
+            _depart(conn, row["session_id"], "dead", now)
+        elif not session_id and not current:
+            if old_pid is None or old_pid == pid or old_pid in ancestors:
+                current = row
+    return block_id, current
+
+
+@_retry_busy
 def join_session(*, handle=None, role=None, harness=None, block_id=None, window_id=None, window_label=None,
                  rex_session=None, pid=None, cwd=None, session_id=None, parent_session_id=None, parent_handle=None,
-                 auto_close=None, auto_suffix=False, db_path=None, now_ts=None) -> dict[str, Any]:
+                 auto_close=None, auto_suffix=False, db_path=None, now_ts=None, use_env: bool = True) -> dict[str, Any]:
     if role is not None and role not in VALID_ROLES:
         raise ValueError(f"Invalid role: {role}")
-    if pid is not None and not 0 < pid <= 2**31 - 1:
+    if pid is not None and (type(pid) is not int or not 0 < pid <= 2**31 - 1):
         raise ValueError("Invalid PID")
-    block_id = block_id or os.environ.get("REX_BLOCK", "").strip()
-    if not block_id and session_id:
-        block_id = (get_session(session_id, db_path=db_path) or {}).get("block_id")
-    block_id = block_id or (f"pid:{pid}" if pid else f"local:{uuid.uuid4().hex[:12]}")
-    if block_id.startswith("block:") and not (window_id and window_label and rex_session):
+    env = os.environ if use_env else {}
+    block_id = block_id or env.get("REX_BLOCK", "").strip()
+    # A named worker can register before Rex has published its window and session IDs.
+    named_worker = session_id and role in {"worker", "neon"} and window_label
+    if use_env and block_id.startswith("block:") and not named_worker and not (window_id and window_label and rex_session):
         info = _inspect_block(block_id)
         window_id = window_id or info.get("window_id")
         window_label = window_label or info.get("window_label")
         rex_session = rex_session or info.get("rex_session")
-    inferred_role = role or _infer_role(window_label, pid=pid)
+    inferred_role = role or _infer_role(window_label, env=env, pid=pid)
     now = time.time() if now_ts is None else now_ts
-    with contextlib.closing(_connect(db_path)) as conn, conn:
-        # Never run ps under the WAL writer lock. Check ownership again after taking it.
-        ancestors = set()
-        if pid and not session_id and conn.execute("""
-            SELECT 1 FROM sessions WHERE block_id=? AND status='active' AND pid!=?
-        """, (block_id, pid)).fetchone():
-            ancestors = {parent for parent, _ in _parents(pid)}
+    with contextlib.closing(_connect_once(db_path)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
-        current = _active_session(conn, session_id) if session_id else None
-        rows = conn.execute("""
-            SELECT * FROM sessions WHERE block_id=? AND status='active' ORDER BY last_active_at DESC, rowid DESC
-        """, (block_id,)).fetchall()
-        for row in rows:
-            if row["session_id"] == session_id:
-                continue
-            old_pid = row["pid"]
-            if old_pid and old_pid != pid and not _pid_alive(old_pid):
-                _depart(conn, row["session_id"], "dead", now)
-            elif not session_id and not current:
-                if old_pid is None or old_pid == pid or old_pid in ancestors:
-                    current = row
+        block_id, current = _resolve_block_owner(conn, session_id, block_id, pid, now)
         previous = dict(current) if current else {}
         sid = session_id or previous.get("session_id") or uuid.uuid4().hex
         if session_id and not current and conn.execute("SELECT 1 FROM sessions WHERE session_id=?", (sid,)).fetchone():
@@ -662,19 +743,19 @@ def join_session(*, handle=None, role=None, harness=None, block_id=None, window_
         if not window_label:
             window_label = previous.get("window_label") or track.get("window_label")
             if window_label and inferred_role == "interactive" and not role:
-                inferred_role = _infer_role(window_label)
+                inferred_role = _infer_role(window_label, env=env)
         if not role:
             role = previous.get("role", inferred_role) if inferred_role == "interactive" else inferred_role
         if auto_close is None:
-            auto_close = os.getenv("REX_AUTO_CLOSE") == "1" or track.get("auto_close", previous.get("auto_close", 0))
-        parent_session_id = (parent_session_id or os.getenv("REX_PARENT_SESSION_ID")
+            auto_close = env.get("REX_AUTO_CLOSE") == "1" or track.get("auto_close", previous.get("auto_close", 0))
+        parent_session_id = (parent_session_id or env.get("REX_PARENT_SESSION_ID")
                              or track.get("parent_session_id") or previous.get("parent_session_id"))
-        parent_handle = (parent_handle or os.getenv("REX_PARENT_HANDLE")
+        parent_handle = (parent_handle or env.get("REX_PARENT_HANDLE")
                          or track.get("parent_handle") or previous.get("parent_handle"))
         if handle is None and current:
             name = current["handle"]
         else:
-            base = os.getenv("REX_TRACK_NAME") or window_label or (Path(cwd).name if cwd and role != "chief" else None) or role
+            base = env.get("REX_TRACK_NAME") or window_label or (Path(cwd).name if cwd and role != "chief" else None) or role
             raw = normalize_provisional_handle(base) if handle is None else handle
             name = _available_handle(conn, raw, sid, auto_suffix or handle is None)
         if current and name != current["handle"]:
@@ -693,22 +774,22 @@ def join_session(*, handle=None, role=None, harness=None, block_id=None, window_
         return _session_dict(conn, _active_session(conn, sid))
 
 
+def _mention_entries(raw):
+    entries = rex_safety.safe_json_loads(raw, expected_type=list, default=[])
+    return [e for e in entries if isinstance(e, dict) and isinstance(e.get("token"), str)]
+
+
 def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
-    raw_artifacts = str(row["artifacts_json"] or "[]")
-    try:
-        parsed_artifacts = json.loads(raw_artifacts)
-        if not isinstance(parsed_artifacts, list):
-            parsed_artifacts = []
-    except json.JSONDecodeError:
-        parsed_artifacts = []
+    raw_artifacts = row["artifacts_json"]
+    parsed_artifacts = rex_safety.safe_json_loads(raw_artifacts, expected_type=list, default=[])
     keys = set(row.keys())
     return {
         "id": int(row["id"]),
         "ts": str(row["ts"]),
         "from_agent": str(row["from_agent"]),
         "from_session_id": row["from_session_id"],
-        "mentions": json.loads(row["mentions_json"]),
-        "mentions_json": row["mentions_json"],
+        "mentions": _mention_entries(row["mentions_json"]),
+        "mentions_json": row["mentions_json"] if isinstance(row["mentions_json"], str) else "[]",
         "channel": row["channel"],
         "to_agent": str(row["to_agent"]),
         "task_id": str(row["task_id"] or ""),
@@ -716,9 +797,9 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "summary": str(row["summary"]),
         "body": str(row["body"] or ""),
         "artifacts": parsed_artifacts,
-        "artifacts_json": raw_artifacts,
-        "artifact_hashes_json": row["artifact_hashes_json"],
-        "artifact_hashes": json.loads(row["artifact_hashes_json"]),
+        "artifacts_json": raw_artifacts if isinstance(raw_artifacts, str) else "[]",
+        "artifact_hashes_json": row["artifact_hashes_json"] if isinstance(row["artifact_hashes_json"], str) else "{}",
+        "artifact_hashes": rex_safety.safe_json_loads(row["artifact_hashes_json"], expected_type=dict, default={}),
         "idempotency_key": row["idempotency_key"],
         "run_id": row["run_id"],
         "status": row["status"],
@@ -761,9 +842,9 @@ def write_message_mirror(msg: dict[str, Any], *, db_path: Path | None = None) ->
     if body:
         lines.append(body)
         lines.append("")
-    tmp_path = dest.with_suffix(f".md.tmp.{uuid.uuid4().hex}")
-    tmp_path.write_text("\n".join(lines), encoding="utf-8")
-    os.replace(tmp_path, dest)
+    content = "\n".join(lines)
+    # A committed envelope can exceed the helper's default size limit.
+    rex_safety.atomic_write_text(dest, content, max_bytes=len(content.encode("utf-8")))
     return dest
 
 
@@ -798,19 +879,26 @@ def record_completion_once(run_id: str, **kwargs: Any) -> dict[str, Any]:
     return send_message(run_id=run_id, **kwargs)
 
 
-def _chief(conn, focused_block_ids=None, exclude_session_id=None):
-    chiefs = conn.execute("""
-        SELECT * FROM sessions WHERE status='active' AND role='chief' AND session_id IS NOT ?
+def _chief(conn, focused_block_ids=None, exclude_session_id=None, exclude_session_ids=None):
+    excluded = set(exclude_session_ids or ())
+    excluded.add(exclude_session_id)
+    rows = conn.execute("""
+        SELECT * FROM sessions WHERE status='active' AND role='chief'
         ORDER BY last_active_at DESC, rowid DESC
-    """, (exclude_session_id,)).fetchall()
-    if not chiefs:
-        return None
-    return next((row for row in chiefs if row["block_id"] in (focused_block_ids or ())), chiefs[0])
+    """)
+    first = None
+    for row in rows:
+        if row["session_id"] in excluded:
+            continue
+        if not focused_block_ids or row["block_id"] in focused_block_ids:
+            return row
+        first = first or row
+    return first
 
 
-def resolve_chief_session(*, focused_block_ids=None, exclude_session_id=None, db_path=None):
+def resolve_chief_session(*, focused_block_ids=None, exclude_session_id=None, exclude_session_ids=None, db_path=None):
     with contextlib.closing(_connect(db_path)) as conn:
-        return _session_dict(conn, _chief(conn, focused_block_ids, exclude_session_id))
+        return _session_dict(conn, _chief(conn, focused_block_ids, exclude_session_id, exclude_session_ids))
 
 
 def _departed(conn, name):
@@ -854,8 +942,19 @@ def resolve_session_or_fallback(target, *, focused_block_ids=None, db_path=None)
 
 def extract_mentions(text: str) -> list[str]:
     """Return unique tokens in source order, before checking dotted names against the registry."""
-    matches = MENTION_RE.findall(FENCED_CODE_RE.sub(" ", text))
-    return list(dict.fromkeys("@" + name.lower().rstrip(".") for name in matches))
+    mentions = {}
+    fence = None
+    for line in text.splitlines():
+        marker = FENCED_CODE_RE.match(line)
+        if fence:
+            if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not line[marker.end():].strip():
+                fence = None
+        elif marker:
+            fence = marker[1]
+        else:
+            for name in MENTION_RE.findall(line):
+                mentions["@" + name.lower().rstrip(".")] = None
+    return list(mentions)
 
 
 def _mention_targets(conn, token, focus, sender):
@@ -905,11 +1004,11 @@ def _route_mentions(conn, recipient, summary, body, sender, target_session_id, f
 
     mentions = []
     deliveries = {}
-    for token in tokens:
-        if "." in token and not _by_handle(conn, token[1:]) and not _departed(conn, token[1:]):
+    for mention in tokens:
+        if "." in mention and not _by_handle(conn, mention[1:]) and not _departed(conn, mention[1:]):
             continue
-        targets, note = _mention_targets(conn, token, focus, sender)
-        entry = {"token": token}
+        targets, note = _mention_targets(conn, mention, focus, sender)
+        entry = {"token": mention}
         if note:
             entry["fallback_note"] = note
         if force_wake:
@@ -917,22 +1016,116 @@ def _route_mentions(conn, recipient, summary, body, sender, target_session_id, f
         mentions.append(entry)
         if doorbell is not None:
             wake = doorbell
-        elif token in explicit:
+        elif mention in explicit:
             wake = not bridge
         else:
-            wake = token == "@chief" and want_doorbell and not legacy
+            wake = mention == "@chief" and want_doorbell and not legacy
         for target in targets:
             sid = target["session_id"]
             if sid != sender and (sid not in deliveries or (wake and not deliveries[sid][1])):
-                deliveries[sid] = (token, wake)
+                deliveries[sid] = (mention, wake)
 
     # An explicit mention owns delivery for this envelope, including an alertable bare Chief target.
     if legacy and doorbell is None and any(wake for _, wake in deliveries.values()):
         legacy = False
-        for sid, (token, wake) in deliveries.items():
-            if token == "@chief":
-                deliveries[sid] = (token, True)
+        for sid, (mention, _) in deliveries.items():
+            if mention == "@chief":
+                deliveries[sid] = (mention, True)
     return json.dumps(mentions), deliveries, legacy
+
+
+def _validate_message(to_agent: str, state: str, delivery_policy: str, summary: str) -> tuple[str, str]:
+    clean_to = _norm_line(to_agent)
+    if not clean_to:
+        raise ValueError("--to must not be empty.")
+    if state not in VALID_STATE_SET:
+        raise ValueError(f"Unsupported state: {state!r} (expected one of {', '.join(VALID_STATES)})")
+    if delivery_policy not in VALID_POLICY_SET:
+        raise ValueError(f"Unsupported policy: {delivery_policy!r} (expected one of {', '.join(VALID_POLICIES)})")
+    clean_summary = clamp_summary(summary, limit=SUMMARY_MAX)
+    if not clean_summary:
+        raise ValueError("--summary must not be empty.")
+    return clean_to, clean_summary
+
+
+def _message_sender(from_agent, from_session_id, use_env, db_path):
+    env = os.environ if use_env else {}
+    from_session_id = from_session_id or env.get("REX_SESSION_ID", "").strip() or None
+    sender = None
+    if from_session_id or env.get("REX_BLOCK"):
+        sender = resolve_current_session(session_id=from_session_id, db_path=db_path)
+    clean_from = _norm_line(from_agent) if from_agent else (sender["handle"] if sender else detect_agent_name(use_env=use_env))
+    clean_from = clean_from or "agent"
+    if clean_from.lower() == "rex-bridge":
+        from_session_id = None
+    elif sender and not from_session_id:
+        # Block-only lookups may identify the bridge's pane instead of the posting agent.
+        sender_names = {sender["handle"], *sender["aliases"]}
+        if sender.get("window_label"):
+            sender_names.add(normalize_provisional_handle(sender["window_label"]))
+            sender_names.add(sender["window_label"].strip().lower())
+        if clean_from.lower().removeprefix("@") in sender_names:
+            from_session_id = sender["session_id"]
+    return clean_from, from_session_id
+
+
+def _message_artifacts(artifacts: list[str] | None) -> tuple[str, str]:
+    clean_artifacts = [str(ref).strip() for ref in (artifacts or []) if str(ref).strip()]
+    hashes = {}
+    for ref in clean_artifacts:
+        try:
+            path = Path(ref).expanduser()
+            local = path.is_file()
+        except (OSError, RuntimeError):
+            continue
+        if local:
+            hashes[str(path.absolute())] = _digest(path)
+    return json.dumps(clean_artifacts), json.dumps(hashes)
+
+
+def _existing_message(conn, completion_id, idempotency_key, db_path):
+    existing = None
+    if completion_id:
+        existing = conn.execute(
+            "SELECT m.* FROM messages m JOIN run_completions c ON m.id=c.message_id WHERE c.run_id=?",
+            (completion_id,),
+        ).fetchone()
+    if existing is None and idempotency_key:
+        existing = conn.execute("SELECT * FROM messages WHERE idempotency_key=?", (idempotency_key,)).fetchone()
+    if existing is None:
+        return None
+    out = _row_to_dict(existing)
+    out["doorbell"] = conn.execute(
+        "SELECT 1 FROM doorbell_requests WHERE message_id = ?", (out["id"],)
+    ).fetchone() is not None
+    out["mirror_path"] = str(message_mirror_path(out["id"], db_path=db_path))
+    return out
+
+
+def _insert_message(conn, deliveries, **fields) -> int:
+    cur = conn.execute("""
+        INSERT INTO messages (
+            ts, from_agent, to_agent, task_id, state, summary, body, artifacts_json, needs_decision, reply_to,
+            delivery_policy, idempotency_key, artifact_hashes_json, run_id, from_session_id, mentions_json, channel
+        ) VALUES (
+            :ts, :from_agent, :to_agent, :task_id, :state, :summary, :body, :artifacts_json, :needs_decision, :reply_to,
+            :delivery_policy, :idempotency_key, :artifact_hashes_json, :run_id, :from_session_id, :mentions_json, :channel
+        )
+    """, fields)
+    msg_id = int(cur.lastrowid or 0)
+    conn.executemany("""
+        INSERT INTO message_mentions(message_id,target_token,session_id,wake_requested) VALUES(?,?,?,?)
+    """, [(msg_id, token, sid, wake) for sid, (token, wake) in deliveries.items()])
+    return msg_id
+
+
+def _published_message(conn, msg_id, legacy, db_path):
+    row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
+    assert row is not None
+    out = _row_to_dict(row)
+    out["doorbell"] = legacy
+    out["mirror_path"] = str(write_message_mirror(out, db_path=db_path))
+    return out
 
 
 def send_message(
@@ -958,130 +1151,57 @@ def send_message(
     channel: str = "main",
     focused_block_ids: set[str] | None = None,
     force_wake: bool = False,
+    use_env: bool = True,
     db_path: Path | None = None,
 ) -> dict[str, Any]:
     """Insert a structured A2A-shaped envelope into the SQLite WAL bus."""
-    clean_to = _norm_line(to_agent)
-    if not clean_to:
-        raise ValueError("--to must not be empty.")
-    if state not in VALID_STATE_SET:
-        raise ValueError(f"Unsupported state: {state!r} (expected one of {', '.join(VALID_STATES)})")
-    if delivery_policy not in VALID_POLICY_SET:
-        raise ValueError(f"Unsupported policy: {delivery_policy!r} (expected one of {', '.join(VALID_POLICIES)})")
-    clean_summary = clamp_summary(summary, limit=SUMMARY_MAX)
-    if not clean_summary:
-        raise ValueError("--summary must not be empty.")
-    explicit_sender_sid = bool(from_session_id)
-    sender = None
-    if from_session_id or os.getenv("REX_SESSION_ID") or os.getenv("REX_BLOCK"):
-        sender = resolve_current_session(session_id=from_session_id, db_path=db_path)
-    clean_from = _norm_line(from_agent) if from_agent else (sender["handle"] if sender else detect_agent_name())
-    clean_from = clean_from or "agent"
-    from_session_id = None
-    if sender and clean_from.lower() != "rex-bridge":
-        sender_names = {sender["handle"], *sender["aliases"]}
-        if sender.get("window_label"):
-            sender_names.add(normalize_provisional_handle(sender["window_label"]))
-            sender_names.add(sender["window_label"].strip().lower())
-        if explicit_sender_sid or clean_from.lower().removeprefix("@") in sender_names:
-            from_session_id = sender["session_id"]
+    clean_to, clean_summary = _validate_message(to_agent, state, delivery_policy, summary)
+    clean_from, from_session_id = _message_sender(from_agent, from_session_id, use_env, db_path)
     if clean_from.lower() == clean_to.lower() and state in {"blocked", "error"}:
         raise ValueError(f"Refusing self-alert message ({clean_from} -> {clean_to}, state={state}).")
-    clean_task = _norm_line(task_id)
     clean_decision = str(needs_decision or "").strip()
     want_doorbell = bool(doorbell) if doorbell is not None else (
         clean_to.lower() == "chief"
         and clean_from.lower() not in {"chief", "rex-bridge"}
         and (state in ALERTABLE_CHIEF_STATES or bool(clean_decision))
     )
-    clean_artifacts = [str(ref).strip() for ref in (artifacts or []) if str(ref).strip()]
-    artifacts_json = json.dumps(clean_artifacts)
-    hashes = {}
-    for ref in clean_artifacts:
-        try:
-            path = Path(ref).expanduser()
-            local = path.is_file()
-        except (OSError, RuntimeError):
-            continue
-        if local:
-            hashes[str(path.absolute())] = _digest(path)
+    artifacts_json, hashes_json = _message_artifacts(artifacts)
     run_id = run_id or ""
-    completion = run_id and state in {"done", "error", "stopped", "aborted"}
+    completion_id = run_id if state in {"done", "error", "stopped", "aborted"} else None
     if (resource is None) != (lease_epoch is None) or (owner and resource is None):
         raise ValueError("--resource and --lease-epoch must be supplied together")
     ts = _utc_now()
-
     with contextlib.closing(_connect(db_path)) as conn:
         with conn:
             conn.execute("BEGIN IMMEDIATE")
             if resource is not None and not _lease_valid(conn, resource, owner or clean_from, lease_epoch):
                 raise ValueError("stale_lease_epoch")
-            existing = None
-            if completion:
-                existing = conn.execute(
-                    "SELECT m.* FROM messages m JOIN run_completions c ON m.id=c.message_id WHERE c.run_id=?",
-                    (run_id,),
-                ).fetchone()
-            if existing is None and idempotency_key:
-                existing = conn.execute("SELECT * FROM messages WHERE idempotency_key=?", (idempotency_key,)).fetchone()
+            existing = _existing_message(conn, completion_id, idempotency_key, db_path)
             if existing is not None:
-                out = _row_to_dict(existing)
-                out["doorbell"] = conn.execute(
-                    "SELECT 1 FROM doorbell_requests WHERE message_id = ?", (out["id"],)
-                ).fetchone() is not None
-                out["mirror_path"] = str(message_mirror_path(out["id"], db_path=db_path))
-                return out
+                return existing
             mentions_json, deliveries, legacy = _route_mentions(
                 conn, clean_to.lower(), summary, body, from_session_id, target_session_id, focused_block_ids,
                 doorbell, want_doorbell, clean_from.lower() == "rex-bridge", force_wake,
             )
-            cur = conn.execute(
-                """
-                INSERT INTO messages (
-                    ts, from_agent, to_agent, task_id, state, summary,
-                    body, artifacts_json, needs_decision, reply_to, read_at,
-                    delivery_policy, delivered_at, idempotency_key, artifact_hashes_json, run_id,
-                    from_session_id, mentions_json, channel
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    ts,
-                    clean_from,
-                    clean_to,
-                    clean_task,
-                    state,
-                    clean_summary,
-                    str(body or ""),
-                    artifacts_json,
-                    clean_decision,
-                    int(reply_to) if reply_to is not None else None,
-                    delivery_policy,
-                    idempotency_key or None,
-                    json.dumps(hashes),
-                    run_id, from_session_id, mentions_json, channel.strip() or "main",
-                ),
+            msg_id = _insert_message(
+                conn, deliveries, ts=ts, from_agent=clean_from, to_agent=clean_to, task_id=_norm_line(task_id),
+                state=state, summary=clean_summary, body=str(body or ""), artifacts_json=artifacts_json,
+                needs_decision=clean_decision, reply_to=int(reply_to) if reply_to is not None else None,
+                delivery_policy=delivery_policy, idempotency_key=idempotency_key or None,
+                artifact_hashes_json=hashes_json, run_id=run_id, from_session_id=from_session_id,
+                mentions_json=mentions_json, channel=channel.strip() or "main",
             )
-            msg_id = int(cur.lastrowid or 0)
-            conn.executemany("""
-                INSERT INTO message_mentions(message_id,target_token,session_id,wake_requested) VALUES(?,?,?,?)
-            """, [(msg_id, token, sid, wake) for sid, (token, wake) in deliveries.items()])
             if legacy:
                 conn.execute(
                     "INSERT OR IGNORE INTO doorbell_requests(message_id, requested_at) VALUES (?, ?)",
                     (msg_id, ts),
                 )
-            if completion:
+            if completion_id:
                 conn.execute(
                     "INSERT INTO run_completions(run_id, agent, message_id, state, logged_at) VALUES(?,?,?,?,?)",
-                    (run_id, clean_from, msg_id, state, ts),
+                    (completion_id, clean_from, msg_id, state, ts),
                 )
-        row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
-        assert row is not None
-        out = _row_to_dict(row)
-        out["doorbell"] = legacy
-        mirror = write_message_mirror(out, db_path=db_path)
-        out["mirror_path"] = str(mirror)
-        return out
+        return _published_message(conn, msg_id, legacy, db_path)
 
 
 def _inbox_target(conn, session_id, for_agent, *, cwd_hint=None, fallback_label=None):
@@ -1109,19 +1229,33 @@ def _mark_read(conn, messages, sid):
         """, [(now, mid, sid) for mid in ids])
         conn.execute("UPDATE sessions SET last_seen_msg_id=MAX(last_seen_msg_id,?) WHERE session_id=?",
                      (max(ids), sid))
-    conn.executemany("""
-        UPDATE messages SET read_at=? WHERE id=? AND read_at IS NULL AND
-            (? IS NULL OR NOT EXISTS (
-                SELECT 1 FROM message_mentions WHERE message_id=messages.id AND read_at IS NULL
-            ))
-    """, [(stamp, mid, sid) for mid in ids])
     for msg in messages:
-        if msg["read_at"] is None:
-            msg["read_at"] = now if msg["_mentioned"] else stamp
+        if msg["read_at"] is not None:
+            continue
+        updated = conn.execute("""
+            UPDATE messages SET read_at=? WHERE id=? AND read_at IS NULL AND NOT EXISTS (
+                SELECT 1 FROM message_mentions WHERE message_id=messages.id AND read_at IS NULL
+            )
+        """, (stamp, msg["id"])).rowcount
+        if msg["_mentioned"]:
+            msg["read_at"] = now
+        elif updated:
+            msg["read_at"] = stamp
+
+
+def _query_limit(limit: int) -> int:
+    if type(limit) is not int or limit < 0:
+        raise ValueError("limit must be a non-negative integer")
+    return min(MAX_QUERY_LIMIT, max(1, limit))
+
+
+def _mentions_chief(raw):
+    return any(e["token"] in {"@chief", "@chiefs", "@everyone", "@all", "@broadcast"} for e in _mention_entries(raw))
 
 
 def _messages(conn, *, for_agent=None, session_id=None, unread=False, mark_read=False, limit=50,
               msg_id=None, channel=None, mentions_only=False, after_id=None):
+    limit = _query_limit(limit)
     if msg_id is not None and not session_id and not for_agent:
         row, label = _active_session(conn), ""
     else:
@@ -1146,12 +1280,8 @@ def _messages(conn, *, for_agent=None, session_id=None, unread=False, mark_read=
     elif session_id or label.startswith("@"):
         return []
     elif label == "chief":
-        clauses.append("""
-            (LOWER(m.to_agent) IN ('chief','broadcast') OR EXISTS (
-                SELECT 1 FROM json_each(m.mentions_json)
-                WHERE json_extract(value,'$.token') IN ('@chief','@chiefs','@everyone','@all','@broadcast')
-            ))
-        """)
+        conn.create_function("mentions_chief", 1, _mentions_chief)
+        clauses.append("(LOWER(m.to_agent) IN ('chief','broadcast') OR mentions_chief(m.mentions_json))")
     elif label:
         clauses.append("LOWER(m.to_agent) IN (?, 'broadcast')")
         params.append(label)
@@ -1167,12 +1297,13 @@ def _messages(conn, *, for_agent=None, session_id=None, unread=False, mark_read=
         params.append(after_id)
     where = "WHERE " + " AND ".join(clauses) if clauses else ""
     order = "DESC" if after_id is None else "ASC"
+    # Only fixed SQL clauses and ordering are interpolated. All user values are bound.
     rows = conn.execute(f"""
         SELECT m.*, mm.session_id AS recipient_sid,
             CASE WHEN mm.session_id IS NULL THEN m.read_at ELSE mm.read_at END AS effective_read_at
         FROM messages m LEFT JOIN message_mentions mm ON mm.message_id=m.id AND mm.session_id=?
         {where} ORDER BY m.id {order} LIMIT ?
-    """, (*params, max(1, limit)))
+    """, (*params, limit))  # noqa: S608
     messages = [{**_row_to_dict(r), "read_at": r["effective_read_at"], "_mentioned": bool(r["recipient_sid"])}
                 for r in rows]
     if after_id is None:
@@ -1212,44 +1343,31 @@ def list_inbox(
                          mark_read=mark_read, limit=limit)
 
 
-def get_thread(msg_id: int, *, db_path: Path | None = None) -> list[dict[str, Any]]:
-    """Return the full root-to-leaves reply chain containing `msg_id` in chronological order."""
+def get_thread(msg_id: int, *, limit: int = MAX_QUERY_LIMIT, db_path: Path | None = None) -> list[dict[str, Any]]:
+    """Return the earliest messages in a reply thread, bounding both walks and ignoring cycles."""
+    limit = _query_limit(limit)
     with contextlib.closing(_connect(db_path)) as conn:
-        start = conn.execute("SELECT * FROM messages WHERE id = ?", (int(msg_id),)).fetchone()
-        if start is None:
+        root = conn.execute("""
+            WITH RECURSIVE ancestors(id, reply_to) AS (
+                SELECT id, reply_to FROM messages WHERE id=?
+                UNION
+                SELECT m.id, m.reply_to FROM messages m JOIN ancestors a ON m.id=a.reply_to
+                LIMIT ?
+            )
+            SELECT id FROM ancestors
+        """, (int(msg_id), MAX_QUERY_LIMIT)).fetchall()
+        if not root:
             return []
-
-        # Walk up reply_to pointers to find the thread root (cycle-safe).
-        root_row = start
-        visited_up: set[int] = {int(root_row["id"])}
-        while root_row["reply_to"] is not None:
-            parent_id = int(root_row["reply_to"])
-            if parent_id in visited_up:
-                break
-            parent = conn.execute("SELECT * FROM messages WHERE id = ?", (parent_id,)).fetchone()
-            if parent is None:
-                break
-            visited_up.add(parent_id)
-            root_row = parent
-
-        # BFS downward from root_row to collect all messages in the thread.
-        collected: dict[int, sqlite3.Row] = {int(root_row["id"]): root_row}
-        frontier: list[int] = [int(root_row["id"])]
-        while frontier:
-            placeholders = ",".join("?" for _ in frontier)
-            children = conn.execute(
-                f"SELECT * FROM messages WHERE reply_to IN ({placeholders}) ORDER BY id ASC",
-                frontier,
-            ).fetchall()
-            next_frontier: list[int] = []
-            for child in children:
-                cid = int(child["id"])
-                if cid not in collected:
-                    collected[cid] = child
-                    next_frontier.append(cid)
-            frontier = next_frontier
-
-        return [_row_to_dict(collected[mid]) for mid in sorted(collected)]
+        rows = conn.execute("""
+            WITH RECURSIVE replies(id) AS (
+                SELECT ?
+                UNION
+                SELECT m.id FROM messages m JOIN replies r ON m.reply_to=r.id
+                ORDER BY 1 LIMIT ?
+            )
+            SELECT m.* FROM messages m JOIN replies r ON m.id=r.id ORDER BY m.id
+        """, (root[-1][0], limit))
+        return [_row_to_dict(row) for row in rows]
 
 
 def get_stats(*, db_path: Path | None = None) -> dict[str, Any]:
@@ -1444,11 +1562,15 @@ def list_claims(
         return [_claim_to_dict(r, now_iso=now_iso) for r in rows]
 
 
+def _pause_scope(scope):
+    return _norm_line(scope or "").lower().removeprefix("@")
+
+
 def set_pause(
     scope: str = "all", *, paused: bool, reason: str = "", skip_missed: bool = False,
     db_path: Path | None = None,
 ) -> dict[str, Any]:
-    scope = _norm_line(scope).lower() or "all"
+    scope = _pause_scope(scope) or "all"
     reason = reason.strip() if paused else ""
     skipped = 0
     with contextlib.closing(_connect(db_path)) as conn, conn:
@@ -1504,16 +1626,12 @@ def _track_paused(conn: sqlite3.Connection, scope: str) -> sqlite3.Row | None:
 
 def is_paused(scope: str | None = None, *, include_stops=True, db_path: Path | None = None) -> tuple[bool, str]:
     """Return `(True, reason)` if global `all` or specific `scope` is currently paused."""
-    scopes = ["all"]
-    clean = _norm_line(scope).lower() if scope else ""
-    if clean and clean != "all":
-        scopes.append(clean)
-    placeholders = ",".join("?" for _ in scopes)
+    clean = _pause_scope(scope)
     with contextlib.closing(_connect(db_path)) as conn:
         row = conn.execute(
-            f"SELECT scope, reason FROM control WHERE paused = 1 AND LOWER(scope) IN ({placeholders}) "
+            "SELECT scope, reason FROM control WHERE paused = 1 AND LOWER(scope) IN ('all', ?) "
             "ORDER BY CASE WHEN LOWER(scope) = 'all' THEN 0 ELSE 1 END LIMIT 1",
-            scopes,
+            (clean,),
         ).fetchone()
         if row is None:
             held = _track_paused(conn, clean) if clean and include_stops else None
@@ -1648,6 +1766,7 @@ def mark_doorbell_sent(msg_id: int, *, db_path: Path | None = None) -> bool:
 
 def list_pending_chief_doorbells(*, limit: int = 50, db_path: Path | None = None) -> list[dict[str, Any]]:
     """Only explicit requests can wake Chief, including after a bridge restart."""
+    limit = _query_limit(limit)
     path = Path(db_path) if db_path is not None else default_db_path()
     if not path.exists():
         return []
@@ -1664,7 +1783,7 @@ def list_pending_chief_doorbells(*, limit: int = 50, db_path: Path | None = None
                     AND (c.paused = 1 OR c.skip_through_id >= m.id)
               )
             ORDER BY m.id ASC LIMIT ?
-        """, (max(1, int(limit)),))
+        """, (limit,))
         return [_row_to_dict(row) for row in rows]
 
 
@@ -1703,6 +1822,7 @@ def has_pending_mention_wake(msg_id, *, db_path=None) -> bool:
 
 def list_pending_session_mentions(*, limit=100, db_path=None) -> list[dict[str, Any]]:
     """Keep departed targets visible so the bridge can reroute or suppress their wakes."""
+    limit = _query_limit(limit)
     path = Path(db_path or default_db_path())
     if not path.exists():
         return []
@@ -1716,12 +1836,12 @@ def list_pending_session_mentions(*, limit=100, db_path=None) -> list[dict[str, 
             AND NOT EXISTS (
                 SELECT 1 FROM control c
                 WHERE c.scope IN (
-                    'all', s.handle, s.role, 'session:' || LOWER(s.handle), 'role:' || LOWER(s.role), LOWER(m.from_agent)
+                    'all', LOWER(s.handle), LOWER(s.role), 'session:' || LOWER(s.handle), 'role:' || LOWER(s.role), LOWER(m.from_agent)
                 )
                 AND (c.paused=1 OR (c.skip_through_id>=m.id AND m.id>c.paused_after_id))
             )
             ORDER BY mm.message_id, mm.session_id LIMIT ?
-        """, (max(1, limit),))
+        """, (limit,))
         pending = []
         for row in rows:
             msg = {**row, **_row_to_dict(row), "message_id": row["id"], "read_at": None, "delivered_at": None}
@@ -1741,24 +1861,37 @@ def mark_mention_delivered(msg_ids, session_id, *, now_ts=None, db_path=None) ->
         """, [(now, now, mid, session_id) for mid in msg_ids]).rowcount
 
 
-def reroute_departed_mention(msg_id, old_session_id, new_session_id, *, fallback_token, db_path=None) -> bool:
+def reroute_departed_mention(msg_id, old_session_id, new_session_id=None, *, fallback_token, db_path=None) -> bool:
     with contextlib.closing(_connect(db_path)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("""
-            SELECT m.mentions_json, mm.target_token FROM message_mentions mm
+            SELECT m.mentions_json, m.from_session_id, mm.target_token FROM message_mentions mm
             JOIN sessions s USING(session_id) JOIN messages m ON m.id=mm.message_id
-            WHERE mm.message_id=? AND mm.session_id=? AND s.status!='active' AND m.from_session_id IS NOT ?
+            WHERE mm.message_id=? AND mm.session_id=? AND s.status!='active' AND s.role='chief'
               AND mm.read_at IS NULL AND mm.delivered_at IS NULL AND mm.wake_requested=1
-        """, (msg_id, old_session_id, new_session_id)).fetchone()
-        if not row or not _active_session(conn, new_session_id):
+        """, (msg_id, old_session_id)).fetchone()
+        if not row:
             return False
+        # The bridge's focused candidate may be the sender or may have left since its lookup.
+        excluded = {old_session_id, row["from_session_id"]}
+        candidate = _active_session(conn, new_session_id) if new_session_id and new_session_id not in excluded else None
+        if not candidate or candidate["role"] != "chief":
+            candidate = _chief(conn, exclude_session_ids=excluded)
+        if not candidate:
+            conn.execute("UPDATE message_mentions SET wake_requested=0 WHERE message_id=? AND session_id=?",
+                         (msg_id, old_session_id))
+            conn.execute("DELETE FROM doorbell_requests WHERE message_id=?", (msg_id,))
+            return False
+        new_session_id = candidate["session_id"]
         # If both Chiefs were already addressed, retain the successor's read/delivery state.
         conn.execute("DELETE FROM message_mentions WHERE message_id=? AND session_id=?", (msg_id, old_session_id))
         conn.execute("""
             INSERT INTO message_mentions(message_id,session_id,target_token) VALUES(?,?,?)
             ON CONFLICT(message_id,session_id) DO UPDATE SET wake_requested=1
         """, (msg_id, new_session_id, row["target_token"]))
-        entries = json.loads(row["mentions_json"])
+        entries = _mention_entries(row["mentions_json"])
+        if not any(entry["token"] == row["target_token"] for entry in entries):
+            entries.append({"token": row["target_token"]})
         for entry in entries:
             if entry["token"] == row["target_token"]:
                 entry["fallback_note"] = f"[fallback from departed @{fallback_token.lstrip('@')}]"
@@ -1781,15 +1914,19 @@ def last_everyone_delivered_at(session_id, *, db_path=None) -> float | None:
 
 
 def format_mention_wake(messages, *, target_handle, fallback_note="") -> str:
-    target = "@" + _norm_line(target_handle).lstrip("@")
-    senders = ",".join(dict.fromkeys("@" + _norm_line(m["from_agent"]).lstrip("@") for m in messages))
+    def handle(raw):
+        return "@" + rex_safety.sanitize_pty_line(raw, max_len=80).lstrip("@")
+
+    target = handle(target_handle)
+    senders = ",".join(dict.fromkeys(handle(m["from_agent"]) for m in messages))
     ids = ",".join(f"#{int(m['id'])}" for m in messages)
-    note = _norm_line(fallback_note)
+    note = rex_safety.sanitize_pty_line(fallback_note, max_len=160)
     prefix = f"[rex-bus {ids} {senders} -> {target}"
     if len(messages) == 1:
         msg = messages[0]
-        summary = clamp_summary(msg["summary"], DOORBELL_SUMMARY_MAX)
-        return _norm_line(f"{prefix} | {msg['state']}] {note} {summary} (run: rex-bus read {msg['id']})")
+        summary = _wake_summary(msg["summary"], DOORBELL_SUMMARY_MAX)
+        state = rex_safety.sanitize_pty_line(msg["state"], max_len=32) or "info"
+        return _norm_line(f"{prefix} | {state}] {note} {summary} (run: rex-bus read {int(msg['id'])})")
     return _norm_line(f"{prefix}] {note} {len(messages)} mentions (run: rex-bus inbox --for me --unread)")
 
 
@@ -1801,6 +1938,31 @@ def is_doorbell_sent(msg_id: int, *, db_path: Path | None = None) -> bool:
             (int(msg_id),),
         ).fetchone()
         return row is not None
+
+
+def _upsert_track(conn: sqlite3.Connection, track: dict[str, Any]) -> None:
+    if track["window_label"]:
+        conn.execute("""
+            UPDATE tracks SET paused_reason='' WHERE track_state='closed' AND block_id!=:block_id
+              AND LOWER(window_label)=LOWER(:window_label) AND paused_reason!=''
+              AND NOT EXISTS (SELECT 1 FROM tracks WHERE block_id=:block_id AND track_state='closed')
+        """, track)
+    conn.execute("""
+        INSERT INTO tracks (block_id, anchor, window_label, tier, notify_chief, auto_close, updated_at,
+                            run_id, parent_session_id, parent_handle)
+        VALUES (:block_id, :anchor, :window_label, :tier, :notify_chief, :auto_close, :updated_at,
+                :run_id, :parent_session_id, :parent_handle)
+        ON CONFLICT(block_id) DO UPDATE SET
+            anchor = excluded.anchor,
+            window_label = excluded.window_label,
+            tier = excluded.tier,
+            notify_chief = excluded.notify_chief,
+            auto_close = excluded.auto_close,
+            run_id = COALESCE(NULLIF(excluded.run_id,''), tracks.run_id),
+            parent_session_id = COALESCE(NULLIF(excluded.parent_session_id,''), tracks.parent_session_id),
+            parent_handle = COALESCE(NULLIF(excluded.parent_handle,''), tracks.parent_handle),
+            updated_at = excluded.updated_at
+    """, track)
 
 
 def set_track_meta(
@@ -1821,66 +1983,27 @@ def set_track_meta(
     if not clean_bid:
         raise ValueError("block_id must not be empty.")
     clean_anchor = _norm_line(anchor)
-    clean_window = _norm_line(window_label) or clean_anchor
-    clean_tier = _norm_line(tier)
-    now_iso = _utc_now()
-    path = Path(db_path) if db_path is not None else default_db_path()
-    should_persist = bool(notify_chief or auto_close or run_id or parent_session_id or parent_handle)
-    if not should_persist and not path.exists():
-        return {
-            "run_id": run_id,
-            "block_id": clean_bid,
-            "anchor": clean_anchor,
-            "window_label": clean_window,
-            "tier": clean_tier,
-            "parent_session_id": parent_session_id,
-            "parent_handle": parent_handle,
-            "notify_chief": False,
-            "auto_close": False,
-            "updated_at": now_iso,
-        }
-    with contextlib.closing(_connect(path)) as conn, conn:
-        conn.execute(
-            """
-            INSERT INTO tracks (block_id, anchor, window_label, tier, notify_chief, auto_close, updated_at,
-                                run_id, parent_session_id, parent_handle)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(block_id) DO UPDATE SET
-                anchor = excluded.anchor,
-                window_label = excluded.window_label,
-                tier = excluded.tier,
-                notify_chief = excluded.notify_chief,
-                auto_close = excluded.auto_close,
-                run_id = COALESCE(NULLIF(excluded.run_id,''), tracks.run_id),
-                parent_session_id = COALESCE(NULLIF(excluded.parent_session_id,''), tracks.parent_session_id),
-                parent_handle = COALESCE(NULLIF(excluded.parent_handle,''), tracks.parent_handle),
-                updated_at = excluded.updated_at
-            """,
-            (
-                clean_bid,
-                clean_anchor,
-                clean_window,
-                clean_tier,
-                1 if notify_chief else 0,
-                1 if auto_close else 0,
-                now_iso, run_id, parent_session_id, parent_handle,
-            ),
-        )
-        parent_session_id, parent_handle = conn.execute(
-            "SELECT parent_session_id, parent_handle FROM tracks WHERE block_id=?", (clean_bid,)
-        ).fetchone()
-    return {
-        "parent_session_id": parent_session_id,
-        "parent_handle": parent_handle,
+    track = {
         "run_id": run_id,
         "block_id": clean_bid,
         "anchor": clean_anchor,
-        "window_label": clean_window,
-        "tier": clean_tier,
+        "window_label": _norm_line(window_label) or clean_anchor,
+        "tier": _norm_line(tier),
+        "parent_session_id": parent_session_id,
+        "parent_handle": parent_handle,
         "notify_chief": bool(notify_chief),
         "auto_close": bool(auto_close),
-        "updated_at": now_iso,
+        "updated_at": _utc_now(),
     }
+    path = Path(db_path) if db_path is not None else default_db_path()
+    if not (notify_chief or auto_close or run_id or parent_session_id or parent_handle) and not path.exists():
+        return track
+    with contextlib.closing(_connect(path)) as conn, conn:
+        _upsert_track(conn, track)
+        track.update(conn.execute(
+            "SELECT parent_session_id, parent_handle FROM tracks WHERE block_id=?", (clean_bid,)
+        ).fetchone())
+    return track
 
 
 def get_track_meta(block_id: str, *, db_path: Path | None = None) -> dict[str, Any] | None:
@@ -1928,15 +2051,25 @@ def transition_track(
 ) -> dict[str, Any]:
     """Serialize turn changes and stop checks. Duplicate working events are heartbeats."""
     with contextlib.closing(_connect(db_path)) as conn, conn:
+        lookup = "SELECT * FROM tracks WHERE block_id=?"
+        if interrupt:
+            # The caller serializes PTY sends. Recheck the turn after IPC before recording a stop.
+            before = conn.execute(lookup, (block_id,)).fetchone()
+            if expected_epoch is not None and (not before or before["turn_epoch"] != expected_epoch):
+                return {"stopped": False, "reason": "stale_turn_epoch"}
+            if before and before["track_state"] not in {"", "working", "blocked"}:
+                return {"stopped": False, "reason": "not_working"}
+            expected_epoch = before["turn_epoch"] if before else None
+            interrupt()
         conn.execute("BEGIN IMMEDIATE")
         now = time.time() if now is None else now
-        row = conn.execute("SELECT * FROM tracks WHERE block_id=?", (block_id,)).fetchone()
+        row = conn.execute(lookup, (block_id,)).fetchone()
+        if interrupt and not before and row:
+            return {"stopped": False, "reason": "stale_turn_epoch"}
         if expected_epoch is not None and (not row or row["turn_epoch"] != expected_epoch):
             return {"stopped": False, "reason": "stale_turn_epoch"}
-        if interrupt:
-            if row and row["track_state"] not in {"", "working", "blocked"}:
-                return {"stopped": False, "reason": "not_working"}
-            interrupt()
+        if interrupt and row and row["track_state"] not in {"", "working", "blocked"}:
+            return {"stopped": False, "reason": "not_working"}
         if not row:
             conn.execute("INSERT INTO tracks(block_id,window_label,updated_at) VALUES(?,?,?)",
                          (block_id, label, _utc_now()))
@@ -2000,11 +2133,12 @@ def check_heartbeat(block_id: str, tail_hash: str, now: float, timeout: float,
             heartbeat = row["state_entered_at"] or now
         if tail_hash and tail_hash != row["tail_hash"]:
             heartbeat = now
-        stalled = timeout > 0 and now - heartbeat >= timeout
+        elapsed = max(0.0, now - heartbeat)
+        stalled = timeout > 0 and elapsed >= timeout
         conn.execute("""
             UPDATE tracks SET last_heartbeat_at=?, tail_hash=?, unresponsive=? WHERE block_id=?
         """, (heartbeat, tail_hash or row["tail_hash"], stalled, block_id))
-        return now - heartbeat if stalled and not row["unresponsive"] else None
+        return elapsed if stalled and not row["unresponsive"] else None
 
 
 def reset_heartbeats(now: float, *, db_path: Path | None = None) -> None:
@@ -2043,6 +2177,7 @@ def is_track_auto_close(block_id: str, *, db_path: Path | None = None) -> bool:
     return bool(meta and meta["auto_close"])
 
 
+@_retry_busy
 def enrich_message_tail(
     msg_id: int,
     tail_lines: list[str],
@@ -2056,8 +2191,10 @@ def enrich_message_tail(
     path = Path(db_path) if db_path is not None else default_db_path()
     if not path.exists():
         return None
-    tail_block = json.dumps(counts) + "\nCaptured pane tail:\n```\n" + "\n".join(cleaned_tail) + "\n```"
-    with contextlib.closing(_connect(path)) as conn:
+    fence, lines = rex_safety.safe_fence_block(cleaned_tail)
+    tail_block = "\n".join([json.dumps(counts), "Captured pane tail:", fence, *lines, fence])
+    with contextlib.closing(_connect_once(path)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM messages WHERE id = ?", (int(msg_id),)).fetchone()
         if row is None:
             return None
@@ -2067,14 +2204,11 @@ def enrich_message_tail(
             out["mirror_path"] = str(message_mirror_path(int(out["id"]), db_path=db_path))
             return out
         new_body = f"{old_body}\n\n{tail_block}" if old_body else tail_block
-        with conn:
-            conn.execute("UPDATE messages SET body = ? WHERE id = ?", (new_body, int(msg_id)))
-        updated = conn.execute("SELECT * FROM messages WHERE id = ?", (int(msg_id),)).fetchone()
-        assert updated is not None
-        out = _row_to_dict(updated)
-        mirror = write_message_mirror(out, db_path=db_path)
-        out["mirror_path"] = str(mirror)
-        return out
+        conn.execute("UPDATE messages SET body = ? WHERE id = ?", (new_body, int(msg_id)))
+        out = _row_to_dict(row)
+        out["body"] = new_body
+    out["mirror_path"] = str(write_message_mirror(out, db_path=db_path))
+    return out
 
 
 def find_recent_message(
@@ -2120,13 +2254,7 @@ def handle_hook_stdin(
     db_path: Path | None = None,
 ) -> dict[str, Any] | None:
     """Claude Code `UserPromptSubmit` hook helper: check unread messages, mark read, emit compact context."""
-    payload: dict[str, Any] = {}
-    stripped = raw_stdin.strip()
-    if stripped:
-        with contextlib.suppress(json.JSONDecodeError):
-            loaded = json.loads(stripped)
-            if isinstance(loaded, dict):
-                payload = loaded
+    payload = rex_safety.safe_json_loads(raw_stdin, expected_type=dict, default={})
 
     event_name = str(payload.get("hook_event_name") or payload.get("hookEventName") or "UserPromptSubmit")
     cwd_hint = str(payload.get("cwd") or "").strip() or None
@@ -2197,12 +2325,13 @@ def _format_inbox_row(msg: dict[str, Any]) -> str:
 
 
 def _tail(args):
+    limit = _query_limit(args.limit)
     after_id = None
     with contextlib.closing(_connect()) as conn:
         while True:
             # A filtered poll can skip unrelated posts through this ID, even on an empty batch.
             high_water = conn.execute("SELECT COALESCE(MAX(id),0) FROM messages").fetchone()[0]
-            items = _messages(conn, channel=args.channel, limit=args.limit, mentions_only=args.mentions_only,
+            items = _messages(conn, channel=args.channel, limit=limit, mentions_only=args.mentions_only,
                               for_agent=args.for_agent, after_id=after_id)
             if args.json and not args.follow:
                 print(json.dumps(items))
@@ -2211,7 +2340,7 @@ def _tail(args):
                 print(json.dumps(item) if args.json else _format_inbox_row(item), flush=True)
             if not args.follow:
                 return
-            if after_id is not None and len(items) >= max(1, args.limit):
+            if after_id is not None and len(items) >= limit:
                 after_id = items[-1]["id"]
                 continue
             after_id = max(high_water, items[-1]["id"] if items else 0)
@@ -2248,10 +2377,11 @@ def _presence_command(args):
         print(f"@{result['handle']} {result['role']} {result['session_id']}")
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Local SQLite WAL mailbox for Glass-Box Rex agents.")
-    sub = parser.add_subparsers(dest="cmd", required=True)
+def _cli_limit(raw: str) -> int:
+    return _query_limit(int(raw))
 
+
+def _add_presence_commands(sub) -> None:
     join = sub.add_parser("join", help="Register a session on this block.")
     join.add_argument("--handle")
     join.add_argument("--role", choices=VALID_ROLES)
@@ -2282,7 +2412,11 @@ def main(argv: list[str] | None = None) -> int:
     who = sub.add_parser("who", help="List active sessions.")
     who.add_argument("--role", choices=VALID_ROLES)
     who.add_argument("--all", dest="include_inactive", action="store_true")
+    for command in (join, rename, leave, who):
+        command.add_argument("--json", action="store_true")
 
+
+def _add_message_commands(sub) -> None:
     say = sub.add_parser("say", help="Post chat text, waking mentioned sessions.")
     say.add_argument("text")
     say.add_argument("--to", dest="to_agent", default="main")
@@ -2294,12 +2428,12 @@ def main(argv: list[str] | None = None) -> int:
     say.add_argument("--force", action="store_true")
 
     tail = sub.add_parser("tail", help="Show recent chat in chronological order.")
-    tail.add_argument("--limit", type=int, default=25)
+    tail.add_argument("--limit", type=_cli_limit, default=25)
     tail.add_argument("--channel")
     tail.add_argument("--follow", action="store_true")
     tail.add_argument("--mentions-only", action="store_true")
     tail.add_argument("--for", dest="for_agent")
-    for command in (join, rename, leave, who, say, tail):
+    for command in (say, tail):
         command.add_argument("--json", action="store_true")
 
     p_send = sub.add_parser("send", help="Send a structured message to an agent or broadcast.")
@@ -2337,11 +2471,12 @@ def main(argv: list[str] | None = None) -> int:
     p_inbox.add_argument("--session-id")
     p_inbox.add_argument("--unread", action="store_true", help="Only unread messages.")
     p_inbox.add_argument("--mark-read", action="store_true", help="Mark returned messages as read.")
-    p_inbox.add_argument("--limit", type=int, default=50, help="Max messages to return (default 50).")
+    p_inbox.add_argument("--limit", type=_cli_limit, default=50, help="Max messages to return (default 50).")
     p_inbox.add_argument("--json", action="store_true", help="Emit JSON array.")
 
     p_thread = sub.add_parser("thread", help="Show full parent + reply thread containing ID.")
     p_thread.add_argument("id", type=int, help="Any message ID in the thread.")
+    p_thread.add_argument("--limit", type=_cli_limit, default=MAX_QUERY_LIMIT)
     p_thread.add_argument("--json", action="store_true", help="Emit JSON array.")
 
     p_hook = sub.add_parser("hook-stdin", help="Claude Code UserPromptSubmit hook helper.")
@@ -2350,6 +2485,8 @@ def main(argv: list[str] | None = None) -> int:
     p_stats = sub.add_parser("stats", help="Show unread/total counts by recipient and state.")
     p_stats.add_argument("--json", action="store_true", help="Emit JSON stats.")
 
+
+def _add_control_commands(sub) -> None:
     p_claim = sub.add_parser("claim", help="Atomically acquire or renew a resource TTL lease.")
     p_claim.add_argument("resource", help="Resource identifier (branch, file, ticket, host).")
     p_claim.add_argument("--owner", default=None, help="Owner label (auto-detected if omitted).")
@@ -2393,194 +2530,197 @@ def main(argv: list[str] | None = None) -> int:
     p_status = sub.add_parser("status", help="Show pause/control state, active claims, and unread totals.")
     p_status.add_argument("--json", action="store_true", help="Emit JSON status.")
 
-    args = parser.parse_args(argv)
 
-    if args.cmd == "tail":
-        with contextlib.suppress(KeyboardInterrupt, BrokenPipeError):
-            _tail(args)
-        return 0
+def _cmd_tail(args) -> int:
+    with contextlib.suppress(KeyboardInterrupt, BrokenPipeError):
+        _tail(args)
+    return 0
 
-    if args.cmd in {"join", "leave", "rename", "who"}:
-        try:
-            _presence_command(args)
-        except (ValueError, OSError) as exc:
-            print(json.dumps({"reason": str(exc)}) if args.json else str(exc), file=sys.stdout if args.json else sys.stderr)
-            return 1
-        return 0
 
-    if args.cmd in {"verify-claim", "verify-artifacts"}:
-        if args.cmd == "verify-claim":
-            valid = verify_claim(args.resource, owner=args.owner, lease_epoch=args.lease_epoch)
-            result = {"valid": valid, "reason": "" if valid else "stale_lease_epoch"}
-        else:
-            result = verify_artifacts(args.id)
-        print(json.dumps(result))
-        return 0 if result["valid"] else 1
+def _cmd_presence(args) -> int:
+    _presence_command(args)
+    return 0
 
-    if args.cmd in {"send", "say"}:
-        if args.cmd == "say":
-            options = {"summary": args.text, "channel": args.channel, "force_wake": args.force,
-                       "body": args.text if args.text != clamp_summary(args.text) else ""}
-        else:
-            body = args.body
-            if args.body_file is not None:
-                body = args.body_file.read_text(encoding="utf-8")
-            elif args.stdin:
-                body = sys.stdin.read()
-            options = dict(summary=args.summary, task_id=args.task_id, body=body, artifacts=args.artifact,
-                           needs_decision=args.needs_decision, delivery_policy=args.policy, resource=args.resource,
-                           lease_epoch=args.lease_epoch, owner=args.owner, run_id=args.run_id,
-                           idempotency_key=args.idempotency_key)
-        try:
-            msg = send_message(
-                to_agent=args.to_agent, state=args.state, from_agent=args.from_agent,
-                doorbell=args.doorbell, reply_to=args.reply_to, **options,
-            )
-        except (ValueError, OSError) as exc:
-            print(json.dumps({"reason": str(exc)}) if args.json else str(exc), file=sys.stdout if args.json else sys.stderr)
-            return 1
-        if args.json:
-            print(json.dumps(msg, indent=2))
-        else:
-            pol = f" policy={msg['delivery_policy']}" if msg["delivery_policy"] != "steer" else ""
-            print(f"sent #{msg['id']} [{msg['state']}{pol}] {msg['from_agent']} -> {msg['to_agent']}: {msg['summary']}")
-        return 0
 
-    if args.cmd == "read":
-        msg = read_message(args.id, mark_read=args.mark_read, session_id=args.session_id, for_agent=args.for_agent)
-        if msg is None:
-            print(f"Message #{args.id} not found.", file=sys.stderr)
-            return 1
-        if args.json:
-            print(json.dumps(msg, indent=2))
-        else:
-            print(_format_message_human(msg))
-        return 0
+def _cmd_verify(args) -> int:
+    if args.cmd == "verify-claim":
+        valid = verify_claim(args.resource, owner=args.owner, lease_epoch=args.lease_epoch)
+        result = {"valid": valid, "reason": "" if valid else "stale_lease_epoch"}
+    else:
+        result = verify_artifacts(args.id)
+    print(json.dumps(result))
+    return 0 if result["valid"] else 1
 
-    if args.cmd == "inbox":
-        items = list_inbox(
-            session_id=args.session_id, for_agent=args.for_agent,
-            unread=args.unread,
-            mark_read=args.mark_read,
-            limit=args.limit,
-        )
-        if args.json:
-            print(json.dumps(items, indent=2))
-        elif not items:
-            print("No unread messages." if args.unread else "Inbox empty.")
-        else:
-            for item in items:
-                print(_format_inbox_row(item))
-        return 0
 
-    if args.cmd == "thread":
-        items = get_thread(args.id)
-        if not items:
-            print(f"Message #{args.id} not found.", file=sys.stderr)
-            return 1
-        if args.json:
-            print(json.dumps(items, indent=2))
-        else:
-            for idx, item in enumerate(items):
-                if idx:
-                    print()
-                print(_format_message_human(item))
-        return 0
+def _cmd_send(args) -> int:
+    if args.cmd == "say":
+        options = {"summary": args.text, "channel": args.channel, "force_wake": args.force,
+                   "body": args.text if args.text != clamp_summary(args.text) else ""}
+    else:
+        body = args.body
+        if args.body_file is not None:
+            body = args.body_file.read_text(encoding="utf-8")
+        elif args.stdin:
+            body = sys.stdin.read()
+        options = dict(summary=args.summary, task_id=args.task_id, body=body, artifacts=args.artifact,
+                       needs_decision=args.needs_decision, delivery_policy=args.policy, resource=args.resource,
+                       lease_epoch=args.lease_epoch, owner=args.owner, run_id=args.run_id,
+                       idempotency_key=args.idempotency_key)
+    msg = send_message(
+        to_agent=args.to_agent, state=args.state, from_agent=args.from_agent,
+        doorbell=args.doorbell, reply_to=args.reply_to, **options,
+    )
+    if args.json:
+        print(json.dumps(msg, indent=2))
+    else:
+        pol = f" policy={msg['delivery_policy']}" if msg["delivery_policy"] != "steer" else ""
+        print(f"sent #{msg['id']} [{msg['state']}{pol}] {msg['from_agent']} -> {msg['to_agent']}: {msg['summary']}")
+    return 0
 
-    if args.cmd == "hook-stdin":
-        raw = "" if sys.stdin.isatty() else sys.stdin.read()
-        out = handle_hook_stdin(for_agent=args.for_agent, raw_stdin=raw)
-        if out is not None:
-            print(json.dumps(out))
-        return 0
 
-    if args.cmd == "claim":
-        ok, info = claim_resource(args.resource, owner=args.owner, ttl=args.ttl, note=args.note, block_id=args.block_id)
-        if args.json:
-            print(json.dumps(info, indent=2))
-        elif ok:
-            print(f"claimed {info['resource']} owner={info['owner']} expires={info['expires_at']} epoch={info['lease_epoch']}")
-        else:
-            print(f"held: {info['resource']} owned by {info['owner']} until {info['expires_at']}", file=sys.stderr)
-        return 0 if ok else 1
+def _cmd_read(args) -> int:
+    msg = read_message(args.id, mark_read=args.mark_read, session_id=args.session_id, for_agent=args.for_agent)
+    if msg is None:
+        print(f"Message #{args.id} not found.", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(msg, indent=2))
+    else:
+        print(_format_message_human(msg))
+    return 0
 
-    if args.cmd == "release":
-        if not (args.resource or args.named_resource) or (
-            args.resource and args.named_resource and args.resource != args.named_resource
-        ):
-            parser.error("Specify one resource to release.")
-        ok, info = release_resource(args.resource or args.named_resource, owner=args.owner,
-                                    force=args.force, lease_epoch=args.lease_epoch)
-        if args.json:
-            print(json.dumps(info, indent=2))
-        elif ok:
-            print(f"released {info['resource']}" if info.get("released") else f"not held: {info['resource']}")
-        elif info["reason"] == "stale_lease_epoch":
-            print(info["reason"], file=sys.stderr)
-        else:
-            print(f"refused: {info['resource']} owned by {info['owner']} (pass --force)", file=sys.stderr)
-        return 0 if ok else 1
 
-    if args.cmd == "claims":
-        items = list_claims(include_expired=args.include_expired)
-        if args.json:
-            print(json.dumps(items, indent=2))
-        elif not items:
-            print("No active claims." if not args.include_expired else "No claims.")
-        else:
-            for item in items:
-                tag = "ACTIVE" if item["active"] else "EXPIRED"
-                note_part = f" — {item['note']}" if item["note"] else ""
-                print(f"[{tag}] {item['resource']} owner={item['owner']} expires={item['expires_at']}{note_part}")
-        return 0
+def _cmd_inbox(args) -> int:
+    items = list_inbox(
+        session_id=args.session_id, for_agent=args.for_agent,
+        unread=args.unread,
+        mark_read=args.mark_read,
+        limit=args.limit,
+    )
+    if args.json:
+        print(json.dumps(items, indent=2))
+    elif not items:
+        print("No unread messages." if args.unread else "Inbox empty.")
+    else:
+        for item in items:
+            print(_format_inbox_row(item))
+    return 0
 
-    if args.cmd == "pause":
-        res = set_pause(args.scope, paused=True, reason=args.reason)
-        if args.json:
-            print(json.dumps(res, indent=2))
-        else:
-            reason_part = f" ({res['reason']})" if res["reason"] else ""
-            print(f"paused scope={res['scope']}{reason_part}")
-        return 0
 
-    if args.cmd == "resume":
-        res = set_pause(args.scope, paused=False, skip_missed=args.skip_missed)
-        if args.json:
-            print(json.dumps(res, indent=2))
-        else:
-            print(f"resumed scope={res['scope']}")
-        return 0
+def _cmd_thread(args) -> int:
+    items = get_thread(args.id, limit=args.limit)
+    if not items:
+        print(f"Message #{args.id} not found.", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(items, indent=2))
+    else:
+        for idx, item in enumerate(items):
+            if idx:
+                print()
+            print(_format_message_human(item))
+    return 0
 
-    if args.cmd == "status":
-        stats = get_stats()
-        payload = {
-            "db_path": stats["db_path"],
-            "tracks": list_tracks(),
-            "control": stats["control"],
-            "active_claims": stats["active_claims"],
-            "total": stats["total"],
-            "unread": stats["unread"],
-        }
-        if args.json:
-            print(json.dumps(payload, indent=2))
-        else:
-            ctrl = stats["control"]
-            state_lbl = "PAUSED(all)" if ctrl["global_paused"] else (
-                "PAUSED(" + ",".join(s["scope"] for s in ctrl["paused_scopes"]) + ")" if ctrl["paused_scopes"] else "active"
-            )
-            print(f"rex-bus status={state_lbl} claims={stats['active_claims']} unread={stats['unread']}/{stats['total']}")
-            for track in payload["tracks"]:
-                print(f"{track['block_id']} agent_runtime_ms={track['agent_runtime_ms']} human_wait_ms={track['human_wait_ms']}")
-        return 0
 
+def _cmd_hook_stdin(args) -> int:
+    raw = "" if sys.stdin.isatty() else sys.stdin.read()
+    out = handle_hook_stdin(for_agent=args.for_agent, raw_stdin=raw)
+    if out is not None:
+        print(json.dumps(out))
+    return 0
+
+
+def _cmd_claim(args) -> int:
+    ok, info = claim_resource(args.resource, owner=args.owner, ttl=args.ttl, note=args.note, block_id=args.block_id)
+    if args.json:
+        print(json.dumps(info, indent=2))
+    elif ok:
+        print(f"claimed {info['resource']} owner={info['owner']} expires={info['expires_at']} epoch={info['lease_epoch']}")
+    else:
+        print(f"held: {info['resource']} owned by {info['owner']} until {info['expires_at']}", file=sys.stderr)
+    return 0 if ok else 1
+
+
+def _cmd_release(args) -> int:
+    ok, info = release_resource(args.resource or args.named_resource, owner=args.owner,
+                                force=args.force, lease_epoch=args.lease_epoch)
+    if args.json:
+        print(json.dumps(info, indent=2))
+    elif ok:
+        print(f"released {info['resource']}" if info.get("released") else f"not held: {info['resource']}")
+    elif info["reason"] == "stale_lease_epoch":
+        print(info["reason"], file=sys.stderr)
+    else:
+        print(f"refused: {info['resource']} owned by {info['owner']} (pass --force)", file=sys.stderr)
+    return 0 if ok else 1
+
+
+def _cmd_claims(args) -> int:
+    items = list_claims(include_expired=args.include_expired)
+    if args.json:
+        print(json.dumps(items, indent=2))
+    elif not items:
+        print("No active claims." if not args.include_expired else "No claims.")
+    else:
+        for item in items:
+            tag = "ACTIVE" if item["active"] else "EXPIRED"
+            note_part = f" — {item['note']}" if item["note"] else ""
+            print(f"[{tag}] {item['resource']} owner={item['owner']} expires={item['expires_at']}{note_part}")
+    return 0
+
+
+def _cmd_pause(args) -> int:
+    res = set_pause(args.scope, paused=True, reason=args.reason)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        reason_part = f" ({res['reason']})" if res["reason"] else ""
+        print(f"paused scope={res['scope']}{reason_part}")
+    return 0
+
+
+def _cmd_resume(args) -> int:
+    res = set_pause(args.scope, paused=False, skip_missed=args.skip_missed)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"resumed scope={res['scope']}")
+    return 0
+
+
+def _control_label(control) -> str:
+    if control["global_paused"]:
+        return "PAUSED(all)"
+    scopes = ",".join(item["scope"] for item in control["paused_scopes"])
+    return f"PAUSED({scopes})" if scopes else "active"
+
+
+def _cmd_status(args) -> int:
+    stats = get_stats()
+    payload = {
+        "db_path": stats["db_path"],
+        "tracks": list_tracks(),
+        "control": stats["control"],
+        "active_claims": stats["active_claims"],
+        "total": stats["total"],
+        "unread": stats["unread"],
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        state_lbl = _control_label(stats["control"])
+        print(f"rex-bus status={state_lbl} claims={stats['active_claims']} unread={stats['unread']}/{stats['total']}")
+        for track in payload["tracks"]:
+            print(f"{track['block_id']} agent_runtime_ms={track['agent_runtime_ms']} human_wait_ms={track['human_wait_ms']}")
+    return 0
+
+
+def _cmd_stats(args) -> int:
     stats = get_stats()
     if args.json:
         print(json.dumps(stats, indent=2))
     else:
-        ctrl = stats["control"]
-        paused_str = "PAUSED(all)" if ctrl["global_paused"] else (
-            "PAUSED(" + ",".join(s["scope"] for s in ctrl["paused_scopes"]) + ")" if ctrl["paused_scopes"] else "active"
-        )
+        paused_str = _control_label(stats["control"])
         print(
             f"rex-bus ({stats['db_path']}): total={stats['total']} unread={stats['unread']} "
             f"claims={stats['active_claims']} control={paused_str}"
@@ -2594,6 +2734,52 @@ def main(argv: list[str] | None = None) -> int:
             for st, counts in stats["by_state"].items():
                 print(f"  {st}: total={counts['total']} unread={counts['unread']}")
     return 0
+
+
+_COMMANDS = {
+    "join": _cmd_presence,
+    "rename": _cmd_presence,
+    "leave": _cmd_presence,
+    "who": _cmd_presence,
+    "say": _cmd_send,
+    "send": _cmd_send,
+    "tail": _cmd_tail,
+    "read": _cmd_read,
+    "inbox": _cmd_inbox,
+    "thread": _cmd_thread,
+    "hook-stdin": _cmd_hook_stdin,
+    "stats": _cmd_stats,
+    "claim": _cmd_claim,
+    "release": _cmd_release,
+    "verify-claim": _cmd_verify,
+    "verify-artifacts": _cmd_verify,
+    "claims": _cmd_claims,
+    "pause": _cmd_pause,
+    "resume": _cmd_resume,
+    "status": _cmd_status,
+}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Local SQLite WAL mailbox for Glass-Box Rex agents.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    _add_presence_commands(sub)
+    _add_message_commands(sub)
+    _add_control_commands(sub)
+    args = parser.parse_args(argv)
+    if args.cmd == "release":
+        if not (args.resource or args.named_resource) or (
+            args.resource and args.named_resource and args.resource != args.named_resource
+        ):
+            parser.error("Specify one resource to release.")
+    try:
+        return _COMMANDS[args.cmd](args)
+    except (ValueError, OSError) as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"reason": str(exc)}))
+        else:
+            print(str(exc), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

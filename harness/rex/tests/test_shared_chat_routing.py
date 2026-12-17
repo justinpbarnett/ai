@@ -1,5 +1,3 @@
-"""Parent routing across Rex tabs, using a real bus and simulated pane I/O."""
-
 import json
 import os
 import re
@@ -11,7 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from test_rex_bus import BUS_SCRIPT, _FakeRexClient, bus_mod as bus, ping_mod as ping, spawn_mod as spawn
+from rex_fixtures import BusClient
+from test_rex_bus import BUS_SCRIPT, bus_mod as bus, ping_mod as ping, spawn_mod as spawn
 
 REX_SESSION = "session:shared"
 FIRST, PARENT, CHILD = "block:first", "block:parent", "block:child"
@@ -22,7 +21,7 @@ def tabs(monkeypatch):
     for name, block in (("first", FIRST), ("parent", PARENT)):
         bus.join_session(session_id=name, handle="chief", role="chief", auto_suffix=True,
                          block_id=block, window_id=f"window:{name}", window_label="chief", rex_session=REX_SESSION)
-    client = _FakeRexClient({FIRST: "idle", PARENT: "working"})
+    client = BusClient({FIRST: "idle", PARENT: "working"})
     sends = []
     monkeypatch.setattr(ping, "_chief_state", client.get_program_state)
     monkeypatch.setattr(ping, "_capture_prompt_lines", client.capture_prompt_lines)
@@ -78,7 +77,7 @@ def test_spawn_then_ping_renamed_parent(tabs, monkeypatch, tmp_path):
         assert row["parent_session_id"] == "parent"
         assert row["parent_handle"] == "chief-2"
         assert row["auto_close"] is True
-    assert session["handle"] == "worker-1"  # The role name is reserved.
+    assert session["handle"] == "worker-1"
     assert session["role"] == "worker" and session["harness"] == "true"
     assert session["rex_session"] == REX_SESSION and session["block_id"] == CHILD
     assert session["window_id"] == "window:child" and session["cwd"] == str(tmp_path)

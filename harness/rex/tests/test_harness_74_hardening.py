@@ -1,5 +1,3 @@
-"""Regression coverage for Rex lifecycle, delivery, and lease hardening."""
-
 import ast
 import base64
 import hashlib
@@ -13,13 +11,14 @@ from types import SimpleNamespace
 
 import pytest
 
+from rex_fixtures import BusClient, ast_class_methods, bus_status_ev, exit_ev, load_rex_script
 from test_rex_bus import (
-    REX_DIR, _FakeRexClient, _load_script, _status_ev,
+    REX_DIR,
     bridge_mod as bridge, bus_mod as bus, ping_mod as ping, spawn_mod as spawn,
 )
 
-osc = _load_script("rex_osc_status", REX_DIR / "rex-osc-status")
-views = _load_script("rex_canvas_views", REX_DIR / "rex_canvas_views.py")
+osc = load_rex_script("rex_osc_status", REX_DIR / "rex-osc-status")
+views = load_rex_script("rex_canvas_views", REX_DIR / "rex_canvas_views.py")
 BID, LABEL, SID = "block:w1", "track-api", "session:1"
 
 
@@ -35,7 +34,7 @@ def engine(tmp_path):
     now = [10.0]
     bus.init_db()
     bus.set_track_meta(BID, anchor=LABEL)
-    client = _FakeRexClient({"block:chief": "idle", BID: "working"})
+    client = BusClient({"block:chief": "idle", BID: "working"})
     eng = bridge.BridgeEngine(chief_target="chief", client=client, inbox_path=tmp_path / "chief_inbox.jsonl",
                               clock=lambda: now[0], stale_working_timeout=6)
     eng.refresh_topology(seed_states=True)
@@ -46,7 +45,7 @@ def engine(tmp_path):
 
     def status(state, msg=""):
         client.states[BID] = state
-        eng.handle_ndjson_line(_status_ev(SID, BID, state, msg=msg))
+        eng.handle_ndjson_line(bus_status_ev(SID, BID, state, msg=msg))
 
     return SimpleNamespace(eng=eng, client=client, tick=tick, status=status, now=now)
 
@@ -71,6 +70,78 @@ def mock_target(monkeypatch, prompt="❯ ", state="idle"):
 
     monkeypatch.setattr(spawn, "_run_text", run)
     return calls
+
+
+def test_osc_fallback_quotes_values_and_clamps_utf8(tmp_path):
+    app = "worker's %s"
+    title = "it's ready"
+    msg = "don't " + "x" * 2041 + "🦊"
+    snippet = spawn._osc_snippet("working", app, title, msg)
+    proc = subprocess.run(["/bin/sh", "-c", snippet], env={"PATH": str(tmp_path)},
+                          capture_output=True, check=True, timeout=5)
+    expected = (f"\033]7501;state=working:app={app}:title=".encode()
+                + base64.b64encode(title.encode()) + b":msg=" + base64.b64encode(msg[:-1].encode()) + b"\033\\")
+    assert proc.stdout == expected
+
+
+@pytest.mark.parametrize("signal,code", [("HUP", 129), ("INT", 130), ("TERM", 143), (None, 0)])
+def test_wrapper_leaves_once_without_slot(tmp_path, signal, code):
+    for name, body in (("rex-bus", 'echo "$*" >> events'), ("rex-ping-chief", "echo ping >> events")):
+        script = tmp_path / name
+        script.write_text(f"#!/bin/sh\n{body}\n")
+        script.chmod(0o700)
+    cmd = ["/bin/sh", "-c", f'kill -{signal} "$PPID"'] if signal else ["true"]
+    wrapper = spawn.build_wrapped_shell(cmd, anchor="worker", app="sh", notify_chief=True,
+                                        bus_session_id="child", local_slot=None)
+    leave = "rex-bus leave --session-id child"
+    assert wrapper.rindex("rex-ping-chief --from worker") < wrapper.index(leave) < wrapper.index('exit "$rc"')
+    proc = subprocess.run(["/bin/sh", "-c", wrapper], env={"PATH": str(tmp_path)}, cwd=tmp_path,
+                          capture_output=True, timeout=5)
+    assert proc.returncode == code, proc.stderr
+    assert (tmp_path / "events").read_text().splitlines() == ([] if signal else ["ping"]) + ["leave --session-id child"]
+
+
+def test_registration_failure_reports_live_worker_and_preserves_lease(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("REX_LOCAL_PROVIDER", "gpu")
+    monkeypatch.setattr(spawn, "_run_json", lambda *a, **kw: {"window_id": "w", "block_ids": [BID]})
+
+    def fail_join(**kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(spawn._bus(), "join_session", fail_join)
+    result = spawn.spawn_track(SimpleNamespace(anchor=LABEL, repo=str(tmp_path), tier="local", session=SID), [])
+    assert "bus_session_id" not in result
+    assert result["registration_error"] in capsys.readouterr().err
+    assert "database is locked" in result["registration_error"]
+    assert bus.list_claims()[0]["block_id"] == result["block_id"] == BID
+
+
+def test_tracked_worker_with_chief_in_label_is_eligible_for_cleanup():
+    block = {"block_id": BID, "creator_name": "com.superlogical.terminal"}
+    win = {"window_id": "w", "label": "fix-chief-bug", "layers": [{"blocks": [block]}]}
+    kwargs = dict(sess_label="main", active_wid="", chief_name="chief", caller_block="")
+    assert spawn._base_window_skip_reason(win, **kwargs)[0] == "chief"
+    bus.set_track_meta(BID, anchor=win["label"], run_id="run-1")
+    assert spawn._base_window_skip_reason(win, **kwargs) == (None, [block])
+    assert spawn._base_window_skip_reason(win, host="devbox", **kwargs)[0] == "chief"
+
+
+def test_steer_sanitizes_pty_and_routes_to_explicit_bus_session(monkeypatch):
+    calls = mock_target(monkeypatch)
+    msg = "\x1b[31mreview\x1b[0m\t\x1b]0;title\x07this"
+    inline = spawn.steer_target(LABEL, msg, host=None, enter=False)
+    assert calls[0][-1] == inline["text"] == "[chief-steer] review this"
+    with pytest.raises(ValueError, match="empty"):
+        spawn.steer_target(LABEL, "\x1b]0;title\x07", host=None)
+
+    for name in ("original", "newer"):
+        bus.join_session(session_id=name, handle=name, role="worker", block_id=BID,
+                         window_id="w", window_label=LABEL, rex_session=SID)
+    routed = spawn.steer_target(LABEL, msg, host=None, via_bus=True, target_session_id="original")
+    assert routed["target_session_id"] == "original"
+    assert bus.list_inbox(session_id="original")[0]["body"] == "review this"
+    assert not bus.list_inbox(session_id="newer")
+    assert not bus.has_pending_mention_wake(routed["bus_id"])
 
 
 @pytest.mark.parametrize("agent,cmd,trusted", [
@@ -143,7 +214,7 @@ def test_legacy_migration_and_close(tmp_path):
     bus.init_db()
     assert bus.list_claims()[0]["lease_epoch"] == 1 and bus.is_paused("chief")[0]
     bus.claim_resource("bound", owner=LABEL, block_id=BID)
-    bridge.BridgeEngine(chief_target="chief", client=_FakeRexClient({}),
+    bridge.BridgeEngine(chief_target="chief", client=BusClient({}),
                         inbox_path=tmp_path / "inbox")._mark_block_closed(BID)
     assert [c["resource"] for c in bus.list_claims()] == ["old"]
     assert bus.claim_resource("bound", owner=LABEL)[1]["lease_epoch"] == 2
@@ -224,9 +295,7 @@ def test_retry_after_timeout_survives_restart(monkeypatch, engine, failed):
 ])
 def test_exit_hold_and_explicit_resume(engine, code, state, origin, reason):
     mid = steer("hold")
-    ev = json.loads(_status_ev(SID, BID, "idle"))
-    ev["payload"]["event"]["payload"].update(name="child_exited", payload={"exit_code": code})
-    engine.eng.handle_ndjson_line(json.dumps(ev))
+    engine.eng.handle_ndjson_line(exit_ev(SID, BID, code))
     track = bus.get_track_meta(BID)
     assert track["track_state"] == state and track["stop_origin"] == origin
     assert track["stopped_epoch"] == track["turn_epoch"] == 1
@@ -351,7 +420,7 @@ def test_agy_draft_defers_both_doorbells(engine, monkeypatch, state, footer):
     chief = "block:chief"
     engine.client.states[chief] = state
     engine.client.prompts[chief] = AGY_DRAFT + footer
-    engine.eng.handle_ndjson_line(_status_ev(SID, chief, state))
+    engine.eng.handle_ndjson_line(bus_status_ev(SID, chief, state))
     monkeypatch.setattr(ping, "_resolve_chief", lambda _: (SID, chief))
     monkeypatch.setattr(ping, "_chief_state", engine.client.get_program_state)
     monkeypatch.setattr(ping, "_capture_prompt_lines", engine.client.capture_prompt_lines)
@@ -390,8 +459,8 @@ def test_rapid_fifo_with_delivery_failure(engine, monkeypatch):
 def test_stale_exit_event_cannot_stop_a_later_turn(engine):
     engine.status("idle")
     engine.status("working")
-    ev = json.loads(_status_ev(SID, BID, "idle"))
-    ev["payload"]["event"]["payload"].update(name="child_exited", payload={"exit_code": 130, "turn_epoch": 1})
+    ev = json.loads(exit_ev(SID, BID, 130))
+    ev["payload"]["event"]["payload"]["payload"]["turn_epoch"] = 1
     engine.eng.handle_ndjson_line(json.dumps(ev))
     assert engine.eng.last_state[BID] == "working"
     assert not bus.is_paused(LABEL)[0]
@@ -462,7 +531,6 @@ def test_watchdog_reconciles_stale_working_without_error_alert(engine, live_stat
     assert engine.eng.last_state[BID] == "working"
     assert bus.get_track_meta(BID)["track_state"] == "working"
 
-    # Simulate missed OSC/stream transition: live state moved on while caches stayed "working".
     engine.client.states[BID] = live_state
     engine.tick(12)
     engine.tick(2)
@@ -480,7 +548,6 @@ def test_watchdog_reconciles_bus_only_desync_missing_block_and_removed_event(eng
     engine.client.tails[BID] = ["> "]
     engine.tick()
 
-    # 1. Even if last_state was cleared/idle while bus.db track_state stayed "working", probe reconciles DB.
     engine.eng.last_state[BID] = "idle"
     engine.client.states[BID] = "idle"
     engine.tick(12)
@@ -488,23 +555,20 @@ def test_watchdog_reconciles_bus_only_desync_missing_block_and_removed_event(eng
     assert not bus.get_track_meta(BID)["unresponsive"]
     assert [m for m in bus.list_inbox(for_agent="chief") if m["state"] == "error"] == []
 
-    # 2. program_status_removed / owner_exited events immediately reconcile working -> idle.
     engine.status("working")
     assert bus.get_track_meta(BID)["track_state"] == "working"
     engine.client.states[BID] = "idle"
-    removed_ev = json.loads(_status_ev(SID, BID, "idle"))
+    removed_ev = json.loads(bus_status_ev(SID, BID, "idle"))
     removed_ev["payload"]["event"]["payload"]["name"] = "program_status_removed"
     engine.eng.handle_ndjson_line(json.dumps(removed_ev))
     assert engine.eng.last_state[BID] == "idle"
     assert bus.get_track_meta(BID)["track_state"] == "idle"
 
-    # 3. Direct bus.check_heartbeat defense-in-depth rejects stale alert when live_state != working.
     engine.status("working")
     assert bus.check_heartbeat(BID, "abc", engine.now[0] + 1000, 6, live_state="done") is None
     assert bus.get_track_meta(BID)["track_state"] == "done"
     assert not bus.get_track_meta(BID)["unresponsive"]
 
-    # 4. Missing/closed block during probe marks closed and emits 0 error alerts.
     engine.status("working")
     monkeypatch.setattr(
         engine.client,
@@ -535,9 +599,7 @@ def test_watchdog_still_alerts_genuine_hung_working_worker(engine):
 
 def test_watchdog_class_invariants():
     """AST guard blocking unverified cached-state watchdog alerts across BridgeEngine and rex-bus."""
-    bridge_tree = ast.parse((REX_DIR / "rex-chief-bridge").read_text(), filename="rex-chief-bridge")
-    bridge_cls = next(n for n in bridge_tree.body if isinstance(n, ast.ClassDef) and n.name == "BridgeEngine")
-    methods = {n.name: n for n in bridge_cls.body if isinstance(n, ast.FunctionDef)}
+    methods = ast_class_methods(REX_DIR / "rex-chief-bridge", "BridgeEngine")
 
     def calls_in(fn):
         return [
@@ -622,4 +684,32 @@ def test_category_guards():
                    and ast.unparse(n.args[1]) == "fcntl.LOCK_EX" for n in ast.walk(func))
     assert "rex_canvas_views.py" in subprocess.check_output(
         ["ruff", "check", "--show-files", str(REX_DIR)], text=True)
+
+
+def test_bridge_ndjson_explicit_null_fields(engine):
+    assert bridge._string_fields({"a": None, "b": "ok"}, "a", "b") is True
+    assert bridge._string_fields({"a": 1}, "a") is False
+    assert bridge._string_fields({"a": "\ud800"}, "a") is False
+    ev = json.loads(bus_status_ev(SID, BID, "done"))
+    ip = ev["payload"]["event"]["payload"]
+    ip["window_id"] = None
+    bp = ip["payload"]
+    bp["id"] = bp["error"] = None
+    bp["record"].update({"app": None, "effective_app": None, "msg": None, "updated_at": None, "kind": None})
+    engine.eng.handle_ndjson_line(json.dumps(ev))
+    assert engine.eng.last_state[BID] == "done"
+
+    engine.client.states[BID] = "idle"
+    clear_ev = json.loads(bus_status_ev(SID, BID, "working"))
+    clear_ev["payload"]["event"]["payload"]["payload"] = {"reason": "clear", "record": None}
+    engine.eng.handle_ndjson_line(json.dumps(clear_ev))
+    assert engine.eng.last_state[BID] == "idle"
+
+    spool = engine.eng.ping_queue_path
+    spool.write_text(json.dumps({
+        "bus_id": None, "idempotency_key": None, "label": None, "text": None, "summary": "Spooled null check",
+    }) + "\n", encoding="utf-8")
+    engine.eng._drain_ping_spool()
+    assert any(m["summary"] == "Spooled null check" and m["from_agent"] == "track"
+               for m in bus.list_inbox(for_agent="chief", db_path=engine.eng.bus_db_path))
 

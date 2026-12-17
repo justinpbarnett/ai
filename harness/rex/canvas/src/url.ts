@@ -1,7 +1,3 @@
-/**
- * Strict URL validation and safe template checks for open_url actions.
- */
-
 import { FORBIDDEN_KEYS } from "./sanitize.ts";
 
 export const MAX_URL_LENGTH = 4096;
@@ -26,10 +22,6 @@ function isSafeTemplatePath(pathSpec: string): boolean {
   return !pathSpec.split(".").some((part) => FORBIDDEN_KEYS.has(part));
 }
 
-/**
- * Validate a fully-resolved URL for `rex open`.
- * Permits ONLY http:// and https:// with a non-empty hostname and no shell/flag smuggling.
- */
 export function validateOpenUrl(raw: string): { ok: true; url: string } | { ok: false; error: string } {
   if (typeof raw !== "string") {
     return { ok: false, error: "URL must be a string" };
@@ -80,11 +72,28 @@ export function validateOpenUrl(raw: string): { ok: true; url: string } | { ok: 
   return { ok: true, url: normalized };
 }
 
-/**
- * Validate an `open_url` string at schema validation time.
- * Allows `{{form.*}}` / `{{selected.*.*}}` templates while rejecting unsafe schemes,
- * leading-hyphen flag smuggling, and shell metacharacters.
- */
+function checkTemplate(raw: string) {
+  let hasTemplate = false;
+  let stripped = "";
+  let lastIndex = 0;
+  for (const match of raw.matchAll(TEMPLATE_TOKEN_RE)) {
+    const start = match.index ?? 0;
+    const refPath = match[1]?.trim() ?? "";
+    if (!isSafeTemplatePath(refPath)) {
+      return {
+        ok: false as const,
+        error: `Invalid template reference '{{${refPath}}}' in open_url.url`,
+      };
+    }
+    hasTemplate = true;
+    stripped += raw.slice(lastIndex, start);
+    lastIndex = start + match[0].length;
+  }
+  stripped += raw.slice(lastIndex);
+
+  return { ok: true as const, stripped, hasTemplate };
+}
+
 export function validateOpenUrlSpec(raw: string): { ok: true } | { ok: false; error: string } {
   if (typeof raw !== "string" || !raw.trim()) {
     return { ok: false, error: "open_url.url must be a non-empty string" };
@@ -102,34 +111,18 @@ export function validateOpenUrlSpec(raw: string): { ok: true } | { ok: false; er
     };
   }
 
-  const tokens: string[] = [];
-  let stripped = "";
-  let lastIndex = 0;
-  for (const match of raw.matchAll(TEMPLATE_TOKEN_RE)) {
-    const start = match.index ?? 0;
-    const refPath = match[1]?.trim() ?? "";
-    if (!isSafeTemplatePath(refPath)) {
-      return {
-        ok: false,
-        error: `Invalid template reference '{{${refPath}}}' in open_url.url`,
-      };
-    }
-    tokens.push(refPath);
-    stripped += raw.slice(lastIndex, start);
-    lastIndex = start + match[0].length;
-  }
-  stripped += raw.slice(lastIndex);
-
+  const template = checkTemplate(raw);
+  if (!template.ok) return template;
+  const { stripped, hasTemplate } = template;
   if (SHELL_META_RE.test(stripped)) {
     return { ok: false, error: "open_url.url contains disallowed shell metacharacters" };
   }
 
-  if (tokens.length === 0) {
+  if (!hasTemplate) {
     const res = validateOpenUrl(raw);
     return res.ok ? { ok: true } : { ok: false, error: res.error };
   }
 
-  // Literal prefix before any template must begin with http:// or https://
   if (!raw.startsWith("{{") && !/^https?:\/\//i.test(raw)) {
     return {
       ok: false,

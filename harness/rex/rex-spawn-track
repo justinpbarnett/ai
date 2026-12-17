@@ -4,23 +4,26 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import concurrent.futures
 import contextlib
-import importlib.machinery
-import importlib.util
 import json
 import os
 import re
 import shlex
+import sqlite3
 import subprocess
 import sys
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, NamedTuple
 
-STATE_PRIORITY = {"blocked": 0, "error": 1, "done": 2, "working": 3, "idle": 4, "": 5}
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rex_runtime  # noqa: E402
+import rex_safety  # noqa: E402
+
+OPERATION_ERRORS = (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError)
 SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 STEER_INLINE_MAX = 180
 DRAFT_REASONS = {"prompt_has_text", "prompt_multiline_draft"}
@@ -62,15 +65,7 @@ AGENT_ALIASES: dict[str, list[str]] = {
 
 
 def _sibling(script: str) -> ModuleType:
-    name = script.replace("-", "_")
-    if name not in sys.modules:
-        loader = importlib.machinery.SourceFileLoader(name, str(Path(__file__).resolve().with_name(script)))
-        spec = importlib.util.spec_from_loader(name, loader)
-        assert spec is not None
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules[name] = mod
-        loader.exec_module(mod)
-    return sys.modules[name]
+    return rex_runtime.load_sibling(script.replace("-", "_"), script)
 
 
 def _bus() -> ModuleType:
@@ -97,11 +92,20 @@ def _session_env(bus_session_id: str | None, parent_session_id: str | None, pare
     return env
 
 
-def _has_flag(tokens: list[str], flags: frozenset[str]) -> bool:
-    return any(
-        tok in flags or any(tok.startswith(f"{flag}=") for flag in flags if flag.startswith("--"))
-        for tok in tokens
-    )
+def _has_flag(tokens: list[str], flags: frozenset[str] | str) -> bool:
+    if isinstance(flags, str):
+        flags = frozenset({flags})
+    for tok in tokens:
+        if tok == "--":
+            break
+        if tok in flags or (tok.startswith("--") and tok.partition("=")[0] in flags):
+            return True
+    return False
+
+
+def _handoff_args(tokens: list[str], prompt: str) -> list[str]:
+    """Keep option-like handoffs positional without adding a second terminator."""
+    return ["--", prompt] if prompt.startswith("-") and "--" not in tokens else [prompt]
 
 
 def _guard_handoff_size(text: str, *, label: str, force: bool = False) -> str | None:
@@ -152,8 +156,8 @@ def resolve_astra_model(*, models_cache_path: Path | None = None) -> str:
         cache_path = codex_home / "models_cache.json"
 
     if cache_path.is_file():
-        with contextlib.suppress(OSError, json.JSONDecodeError, ValueError, TypeError):
-            data = json.loads(cache_path.read_text(encoding="utf-8"))
+        with contextlib.suppress(OSError, ValueError, TypeError):
+            data = rex_safety.parse_strict_json(cache_path.read_text(encoding="utf-8"))
             raw_models = data.get("models") if isinstance(data, dict) else None
             if isinstance(raw_models, list):
                 candidates: list[tuple[tuple[int, ...], str]] = []
@@ -183,7 +187,7 @@ def _extract_flag_values(tokens: list[str], short_flag: str | None, long_flag: s
         if tok == "--":
             break
         if tok == long_flag or (short_flag and tok == short_flag):
-            if idx + 1 < len(tokens):
+            if idx + 1 < len(tokens) and tokens[idx + 1] != "--":
                 values.append(tokens[idx + 1])
                 idx += 2
                 continue
@@ -203,8 +207,9 @@ def _resolve_external_git_common_dir(target_dir: str) -> str | None:
     proc = subprocess.run(
         ["git", "-C", str(base), "rev-parse", "--git-common-dir"],
         text=True,
+        errors="replace",
         capture_output=True,
-        timeout=5,
+        timeout=30,
         check=False,
     )
     if proc.returncode != 0:
@@ -289,7 +294,8 @@ def _build_codex_tier_command(
     )
 
     if handoff_text is not None:
-        return ["codex", "exec", *base_opts, *cd_opts, *sandbox_opts, *add_dir_opts, *extra, handoff_text]
+        return ["codex", "exec", *base_opts, *cd_opts, *sandbox_opts, *add_dir_opts, *extra,
+                *_handoff_args(extra, handoff_text)]
 
     if not extra:
         return ["codex", *base_opts, *cd_opts, *sandbox_opts, *add_dir_opts]
@@ -318,7 +324,7 @@ def _build_opus_tier_command(
 
     if handoff_text is not None:
         print_opts = [] if has_print else ["-p"]
-        return ["claude", *print_opts, *model_opts, *add_dir_opts, *extra, handoff_text]
+        return ["claude", *print_opts, *model_opts, *add_dir_opts, *extra, *_handoff_args(extra, handoff_text)]
 
     if extra and auto_print and not has_print:
         return ["claude", "-p", *model_opts, *add_dir_opts, *extra]
@@ -408,8 +414,6 @@ def is_oneshot_command(resolved_cmd: list[str], *, handoff_text: str | None = No
         return _has_flag(rest, frozenset({"-p", "--print"}))
     if cli in INTERACTIVE_SHELL_CLIS:
         return _is_shell_oneshot(rest)
-    if handoff_text is not None:
-        return True
     return True
 
 
@@ -469,8 +473,8 @@ def _resolve_local_target() -> tuple[str, str]:
     agent_dir = Path(os.environ.get("PI_CODING_AGENT_DIR") or "~/.pi/agent").expanduser()
     models_path = agent_dir / "models.json"
     if models_path.is_file():
-        with contextlib.suppress(OSError, json.JSONDecodeError, ValueError):
-            data = json.loads(models_path.read_text(encoding="utf-8"))
+        with contextlib.suppress(OSError, ValueError):
+            data = rex_safety.parse_strict_json(models_path.read_text(encoding="utf-8"))
             providers = data.get("providers") if isinstance(data, dict) else None
             if isinstance(providers, dict):
                 for prov_name, prov_cfg in providers.items():
@@ -487,8 +491,8 @@ def _resolve_local_target() -> tuple[str, str]:
 
     settings_path = agent_dir / "settings.json"
     if settings_path.is_file():
-        with contextlib.suppress(OSError, json.JSONDecodeError, ValueError):
-            settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        with contextlib.suppress(OSError, ValueError):
+            settings = rex_safety.parse_strict_json(settings_path.read_text(encoding="utf-8"))
             if isinstance(settings, dict):
                 default_prov = str(settings.get("defaultProvider") or "").strip()
                 if default_prov:
@@ -566,34 +570,40 @@ def _slug(text: str) -> str:
     return SAFE_RE.sub("-", text).strip("-._") or "track"
 
 
-def _b64(text: str) -> str:
-    chars = [" " if ch in "\r\n\t" else ("" if (ord(ch) < 0x20 or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F) else ch) for ch in text]
-    clean = " ".join("".join(chars).split())
-    return base64.b64encode(clean.encode("utf-8")[:2048]).decode("ascii")
+def _validate_host(host: str | None) -> None:
+    if host is not None:
+        rex_safety.validate_cli_token(host, "--host")
+        target = host.removeprefix("ssh://")
+        rex_safety.validate_cli_token(target, "SSH target")
+        if "@" in target:
+            rex_safety.validate_cli_token(target.rsplit("@", 1)[1], "SSH host")
 
 
 def _rex_cmd(host: str | None, *args: str) -> list[str]:
+    _validate_host(host)
     return ["rex", *(["-S", host] if host else []), *args]
 
 
 def _run_json(cmd: list[str], *, timeout: int = 12) -> Any:
-    proc = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout, check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"Command failed: {' '.join(cmd)}")
-    return json.loads(proc.stdout) if proc.stdout.strip() else {}
+    if cmd[0] == "rex":
+        return rex_runtime.rex_json(cmd[1:], timeout=timeout, rex_bin_fn=rex_safety.rex_bin)
+    raw = _run_text(cmd, timeout=timeout)
+    return rex_safety.parse_strict_json(raw) if raw.strip() else {}
 
 
 def _run_text(cmd: list[str], *, timeout: int = 12) -> str:
-    proc = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout, check=False)
+    if cmd[0] == "rex":
+        return rex_runtime.rex_run(cmd[1:], timeout=timeout, rex_bin_fn=rex_safety.rex_bin)
+    proc = subprocess.run(cmd, text=True, errors="replace", capture_output=True, timeout=timeout, check=False)
     if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or f"Command failed: {' '.join(cmd)}")
+        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"Command failed: {' '.join(cmd)}")
     return proc.stdout
 
 
 def _local_worktree_paths(repo: str, anchor: str, *, preview: bool = False) -> tuple[Path, Path]:
     root = Path(repo).expanduser()
     try:
-        root = Path(_run_text(["git", "-C", str(root), "rev-parse", "--show-toplevel"]).strip())
+        root = Path(_run_text(["git", "-C", str(root), "rev-parse", "--show-toplevel"], timeout=30).strip())
     except RuntimeError:
         if not preview:
             raise
@@ -601,26 +611,30 @@ def _local_worktree_paths(repo: str, anchor: str, *, preview: bool = False) -> t
 
 
 def _ensure_local_worktree(repo: str, anchor: str, branch: str | None) -> str:
+    target_branch = rex_safety.validate_git_ref(branch if branch is not None else f"track/{_slug(anchor)}", "--branch")
     repo_root, wt_path = _local_worktree_paths(repo, anchor)
-    target_branch = branch or f"track/{_slug(anchor)}"
     if wt_path.exists():
-        check = subprocess.run(["git", "-C", str(wt_path), "rev-parse", "--is-inside-work-tree"], text=True, capture_output=True, check=False)
+        check = subprocess.run(["git", "-C", str(wt_path), "rev-parse", "--is-inside-work-tree"],
+                               capture_output=True, timeout=30, check=False)
         if check.returncode == 0:
             return str(wt_path)
     wt_path.parent.mkdir(parents=True, exist_ok=True)
-    has_branch = subprocess.run(["git", "-C", str(repo_root), "show-ref", "--verify", "--quiet", f"refs/heads/{target_branch}"], check=False).returncode == 0
-    cmd = ["git", "-C", str(repo_root), "worktree", "add"] + ([str(wt_path), target_branch] if has_branch else ["-b", target_branch, str(wt_path)])
-    proc = subprocess.run(cmd, text=True, capture_output=True, check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or "git worktree add failed")
+    git = ["git", "-C", str(repo_root)]
+    has_branch = subprocess.run(
+        [*git, "show-ref", "--verify", "--quiet", "--", f"refs/heads/{target_branch}"], timeout=30, check=False
+    ).returncode == 0
+    args = ["--", str(wt_path), target_branch] if has_branch else ["-b", target_branch, "--", str(wt_path)]
+    _run_text([*git, "worktree", "add", *args], timeout=30)
     return str(wt_path)
 
 
 def _osc_snippet(state: str, app: str, title: str, msg: str, *, shell_msg_expr: str | None = None) -> str:
     msg_arg = shell_msg_expr if shell_msg_expr else shlex.quote(msg)
-    args = f"--state {shlex.quote(state)} --app {shlex.quote(app)} --title {shlex.quote(title)} --msg {msg_arg}"
-    raw = f"\\033]7501;state={state}:app={app}:title={_b64(title)}:msg={_b64(msg)}\\033\\\\"
-    return f"if command -v rex-osc-status >/dev/null 2>&1; then rex-osc-status {args}; else printf '{raw}'; fi"
+    args = f"--state {shlex.quote(state)} --app={shlex.quote(app)} --title={shlex.quote(title)} --msg={msg_arg}"
+    raw = (f"state={rex_safety.sanitize_pty_line(state)}:app={rex_safety.sanitize_pty_line(app)}"
+           f":title={rex_safety.b64_utf8_clamped(title, 192)}:msg={rex_safety.b64_utf8_clamped(msg, 2048)}")
+    return (f"if command -v rex-osc-status >/dev/null 2>&1; then rex-osc-status {args}; "
+            f"else printf '\\033]7501;%s\\033\\\\' {shlex.quote(raw)}; fi")
 
 
 def _remote_shell_path(raw: str) -> str:
@@ -643,7 +657,7 @@ def _ping_snippet(
     dedup_flag = " --dedup-recent" if dedup_recent else ""
     return (
         f"if command -v rex-ping-chief >/dev/null 2>&1; then "
-        f"rex-ping-chief --from {shlex.quote(anchor)} --state {shlex.quote(state)}{dedup_flag} {arg} >/dev/null 2>&1 || true; fi"
+        f"rex-ping-chief --from {shlex.quote(anchor)} --state {shlex.quote(state)}{dedup_flag} -- {arg} >/dev/null 2>&1 || true; fi"
     )
 
 
@@ -660,7 +674,9 @@ def _rewrite_interactive_prompt(
     )
     out = list(cmd)
     for i, tok in enumerate(out):
-        if tok in {"-i", "--prompt-interactive"} and i + 1 < len(out):
+        if tok == "--":
+            break
+        if tok in {"-i", "--prompt-interactive"} and i + 1 < len(out) and out[i + 1] != "--":
             out[i + 1] = f"{directive}\n\n{out[i + 1]}"
             return out
         if tok.startswith("--prompt-interactive="):
@@ -673,12 +689,44 @@ def _rewrite_interactive_prompt(
             return out
     if _has_flag(out, frozenset({"-p", "--print", "--prompt"})):
         for idx in range(1, len(out)):
+            if out[idx] == "--":
+                break
             if out[idx] in {"-p", "--print", "--prompt"} and idx + 1 < len(out) and not out[idx + 1].startswith("-"):
                 out[idx + 1] = f"{directive}\n\n{out[idx + 1]}"
                 return out
         if len(out) > 1 and not out[-1].startswith("-"):
             out[-1] = f"{directive}\n\n{out[-1]}"
     return out
+
+
+def _remote_worktree_snippet(
+    remote_worktree: tuple[str, str, str], spawn_cwd: str | None, target_dir: str | None,
+) -> str:
+    repo, wt, wt_branch = remote_worktree
+    rex_safety.validate_git_ref(wt_branch, "--branch")
+    q_repo, q_wt, q_br = _remote_shell_path(repo), _remote_shell_path(wt), shlex.quote(wt_branch)
+    cd_tail = "" if (spawn_cwd and target_dir and os.path.normpath(spawn_cwd) != os.path.normpath(target_dir)) else f" && cd -- {q_wt}"
+    return (
+        f"root=$(git -C {q_repo} rev-parse --show-toplevel) && mkdir -p -- \"$(dirname -- {q_wt})\" && "
+        f"if [ ! -e {q_wt}/.git ]; then "
+        f'if git -C "$root" show-ref --verify --quiet -- refs/heads/{q_br}; then '
+        f'git -C "$root" worktree add -- {q_wt} {q_br}; else '
+        f'git -C "$root" worktree add -b {q_br} -- {q_wt}; fi; fi{cd_tail} || exit $?'
+    )
+
+
+def _completion_snippet(
+    anchor: str, app: str, *, notify_chief: bool, remote: bool, should_hold: bool,
+) -> str:
+    done_cmd = _osc_snippet("done", app, anchor, "Completed (exit 0)")
+    err_cmd = _osc_snippet("error", app, anchor, "Command failed", shell_msg_expr='"Failed (exit $rc)"')
+    if notify_chief:
+        done_cmd += "; " + _ping_snippet(
+            anchor, "Completed (exit 0)", state="done", dedup_recent=not remote
+        )
+        err_cmd += "; " + _ping_snippet(anchor, "Failed", state="error", shell_msg_expr='"Failed (exit $rc)"')
+    hold = ' && printf "\\n[glassbox] Failed (exit %s) — press Enter to close\\n" "$rc" && { read -r _ </dev/tty 2>/dev/null || sleep 86400; }' if should_hold else ""
+    return f'if [ "$rc" -eq 0 ]; then {done_cmd}; else {err_cmd}{hold}; fi'
 
 
 def build_wrapped_shell(
@@ -704,6 +752,9 @@ def build_wrapped_shell(
     parent_handle: str | None = None,
 ) -> str:
     """Build POSIX wrapper script that emits working/done/error OSC 7501 around CMD."""
+    rex_safety.validate_cli_token(anchor, "--anchor")
+    if branch:
+        rex_safety.validate_git_ref(branch, "--branch")
     run_id = run_id or uuid.uuid4().hex
     parts = [f"export REX_RUN_ID={shlex.quote(run_id)}"]
     if clear_track_session:
@@ -712,9 +763,8 @@ def build_wrapped_shell(
         parts.append(f"export REX_TRACK_SESSION={shlex.quote(session)}")
     for key, value in _session_env(bus_session_id, parent_session_id, parent_handle).items():
         parts.append(f"export {key}={shlex.quote(value)}")
-    leave = ""
-    if bus_session_id and cmd:
-        leave = f"rex-bus leave --session-id {shlex.quote(bus_session_id)} >/dev/null 2>&1 || true"
+    cleanup = []
+    release = trap_leave = ""
     if local_slot:
         parts.append(f"export REX_LOCAL_SLOT={shlex.quote(local_slot)}")
         fence = ""
@@ -723,19 +773,15 @@ def build_wrapped_shell(
             fence = f" --lease-epoch {int(lease_epoch)}"
         release = (f"rex-bus release {shlex.quote(local_slot)} --owner {shlex.quote(local_slot_owner or anchor)}"
                    f"{fence} >/dev/null 2>&1 || true")
-        cleanup = f"{release}; {leave}" if leave else release
-        parts.extend([f"trap {shlex.quote(cleanup)} EXIT", "trap 'exit 129' HUP",
+        cleanup.append(release)
+    if bus_session_id:
+        trap_leave = 'rex-bus leave --session-id "$REX_SESSION_ID" >/dev/null 2>&1 || true'
+        cleanup.append(trap_leave)
+    if cleanup:
+        parts.extend([f"trap {shlex.quote('; '.join(cleanup))} EXIT", "trap 'exit 129' HUP",
                       "trap 'exit 130' INT", "trap 'exit 143' TERM"])
     if remote_worktree:
-        repo, wt, wt_branch = remote_worktree
-        q_repo, q_wt, q_br = _remote_shell_path(repo), _remote_shell_path(wt), shlex.quote(wt_branch)
-        cd_tail = "" if (spawn_cwd and target_dir and os.path.normpath(spawn_cwd) != os.path.normpath(target_dir)) else f" && cd {q_wt}"
-        parts.append(
-            f"root=$(git -C {q_repo} rev-parse --show-toplevel) && mkdir -p \"$(dirname {q_wt})\" && "
-            f"if [ ! -d {q_wt} ]; then "
-            f"(git -C \"$root\" show-ref --verify --quiet refs/heads/{q_br} && git -C \"$root\" worktree add {q_wt} {q_br} || "
-            f"git -C \"$root\" worktree add -b {q_br} {q_wt}); fi{cd_tail}"
-        )
+        parts.append(_remote_worktree_snippet(remote_worktree, spawn_cwd, target_dir))
     if target_dir:
         parts.append(f"export REX_TRACK_DIR={_remote_shell_path(target_dir) if remote_worktree else shlex.quote(target_dir)}")
     if branch:
@@ -754,22 +800,15 @@ def build_wrapped_shell(
         preview = " ".join(cmd)[:80]
         parts.append(_osc_snippet("working", app, anchor, preview))
         parts.append(f"{shlex.join(cmd)}; rc=$?")
-        if local_slot:
-            parts.extend([release, f"trap {shlex.quote(leave)} EXIT" if leave else "trap - EXIT"])
-        done_cmd = _osc_snippet("done", app, anchor, "Completed (exit 0)")
-        err_cmd = _osc_snippet("error", app, anchor, "Command failed", shell_msg_expr='"Failed (exit $rc)"')
-        if notify_chief:
-            done_cmd += "; " + _ping_snippet(
-                anchor, "Completed (exit 0)", state="done", dedup_recent=not bool(remote_worktree)
-            )
-            err_cmd += "; " + _ping_snippet(anchor, "Failed", state="error", shell_msg_expr='"Failed (exit $rc)"')
-        should_hold = bool(auto_close) if hold_on_error is None else bool(hold_on_error)
-        hold = ' && printf "\\n[glassbox] Failed (exit %s) — press Enter to close\\n" "$rc" && { read -r _ </dev/tty 2>/dev/null || sleep 86400; }' if should_hold else ""
-        parts.append(f'if [ "$rc" -eq 0 ]; then {done_cmd}; else {err_cmd}{hold}; fi')
-        if leave:
-            parts.append(leave)
-            if local_slot:
-                parts.append("trap - EXIT")
+        if release:
+            parts.extend([release, f"trap {shlex.quote(trap_leave)} EXIT" if trap_leave else "trap - EXIT"])
+        parts.append(_completion_snippet(
+            anchor, app, notify_chief=notify_chief, remote=bool(remote_worktree),
+            should_hold=auto_close if hold_on_error is None else hold_on_error,
+        ))
+        if bus_session_id:
+            parts.append(f"rex-bus leave --session-id {shlex.quote(bus_session_id)} >/dev/null 2>&1 || true")
+            parts.append("trap - EXIT")
         parts.append('exit "$rc"')
     return "; ".join(parts)
 
@@ -825,373 +864,350 @@ def _resolve_session(host: str | None, anchor: str, *, explicit: str | None,
     return str(sid or label), label, bool(sid)
 
 
-def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
-    """Create optional worktree, open named Rex window, and return structured metadata."""
-    explicit_session, explicit_new, same_session = _session_options(args)
-    env_track_session = os.environ.get("REX_TRACK_SESSION", "").strip() or None
-    anchor = args.anchor
-    run_id = uuid.uuid4().hex
-    host = getattr(args, "host", None)
-    repo_arg = getattr(args, "repo", None) or os.environ.get("REX_DEFAULT_WORKDIR", ".")
-    use_worktree = bool(getattr(args, "worktree", False))
-    slug = _slug(anchor)
+def _validate_tier_options(args: argparse.Namespace, *, spawning: bool = True) -> tuple[str | None, str | None]:
     tier = getattr(args, "tier", None)
-    effort_raw = getattr(args, "effort", None)
-    thinking_raw = getattr(args, "thinking", None)
-    handoff_raw = getattr(args, "handoff_file", None)
-    force = bool(getattr(args, "force", False))
-    slot_ttl = int(getattr(args, "slot_ttl", DEFAULT_LOCAL_SLOT_TTL) or DEFAULT_LOCAL_SLOT_TTL)
-    bus_db_path = getattr(args, "bus_db_path", None)
-    explicit_auto = getattr(args, "auto_close", None)
-    explicit_keep = bool(getattr(args, "keep_open", False))
-    if explicit_auto is True and explicit_keep:
-        raise ValueError("--auto-close and --keep-open cannot be combined.")
-    no_keep_open = bool(getattr(args, "no_keep_open", False))
-    notify_chief = bool(getattr(args, "notify_chief", False))
-    force_oneshot_mode = bool(notify_chief or (explicit_auto is True))
-
+    effort = getattr(args, "effort", None)
+    thinking = getattr(args, "thinking", None)
     if tier is not None and tier not in SUPPORTED_TIERS:
         raise ValueError(f"Unsupported --tier {tier!r} (expected one of: {', '.join(SUPPORTED_TIERS)}).")
-    if tier != "local" and thinking_raw is not None:
-        raise ValueError("--thinking requires --tier local.")
-    effort = None
     if tier in {"astra-fast", "astra"}:
-        effort = _validate_astra_effort(effort_raw, tier=tier)
-    elif effort_raw is not None:
+        effort = _validate_astra_effort(effort, tier=tier)
+    elif effort is not None:
         raise ValueError("--effort requires --tier astra or --tier astra-fast.")
+    if not spawning:
+        return effort, None
+    if tier != "local" and thinking is not None:
+        raise ValueError("--thinking requires --tier local.")
     if tier is not None and getattr(args, "agent", None):
         raise ValueError(f"--tier {tier} cannot be combined with --agent.")
-
-    handoff_path: Path | None = None
-    handoff_text: str | None = None
-    handoff_bytes: int | None = None
-    handoff_warning: str | None = None
-    if handoff_raw:
-        handoff_path, handoff_text, handoff_bytes, handoff_warning = _read_handoff_file(
-            handoff_raw, force=force
-        )
-    elif tier is not None and cmd:
-        handoff_warning = _guard_handoff_size(" ".join(cmd), label=f"--tier {tier} brief", force=force)
-
-    local_provider: str | None = None
-    local_model: str | None = None
-    local_thinking: str | None = None
-    claimed_slot: str | None = None
-    slot_owner: str | None = None
-    slot_info: dict[str, Any] | None = None
-    astra_model: str | None = None
     if tier == "local":
-        local_thinking = _validate_local_thinking(thinking_raw)
-        local_provider, local_model = _resolve_local_target()
-        note = f"model={local_model} thinking={local_thinking} repo={repo_arg}"
-        claimed_slot, slot_owner, slot_info = _claim_local_slot(
-            local_provider,
-            anchor=anchor,
-            ttl=slot_ttl,
-            force=force,
-            note=note,
-            bus_db_path=bus_db_path,
+        thinking = _validate_local_thinking(thinking)
+    return effort, thinking
+
+
+def _prepare_handoff(args: argparse.Namespace, cmd: list[str]) -> tuple[str | None, dict[str, Any]]:
+    handoff = getattr(args, "handoff_file", None)
+    tier = getattr(args, "tier", None)
+    force = bool(getattr(args, "force", False))
+    metadata: dict[str, Any] = {}
+    text = warning = None
+    if handoff:
+        path, text, size, warning = _read_handoff_file(handoff, force=force)
+        metadata.update(handoff_file=str(path), handoff_bytes=size)
+    elif tier is not None and cmd:
+        warning = _guard_handoff_size(" ".join(cmd), label=f"--tier {tier} brief", force=force)
+    if warning:
+        metadata["handoff_warning"] = warning
+    return text, metadata
+
+
+class _LocalTier(NamedTuple):
+    provider: str
+    model: str
+    thinking: str
+    slot: str | None
+    owner: str
+    lease: dict[str, Any] | None
+
+
+def _prepare_local_tier(args: argparse.Namespace, anchor: str, repo: str, thinking: str) -> _LocalTier:
+    provider, model = _resolve_local_target()
+    slot, owner, lease = _claim_local_slot(
+        provider, anchor=anchor,
+        ttl=int(getattr(args, "slot_ttl", DEFAULT_LOCAL_SLOT_TTL) or DEFAULT_LOCAL_SLOT_TTL),
+        force=bool(getattr(args, "force", False)),
+        note=f"model={model} thinking={thinking} repo={repo}",
+        bus_db_path=getattr(args, "bus_db_path", None),
+    )
+    return _LocalTier(provider, model, thinking, slot, owner, lease)
+
+
+def _build_local_tier_command(cmd: list[str], *, local: _LocalTier, handoff_text: str | None) -> list[str]:
+    opts = [
+        "pi", "-ns", "-ne", "--no-mcp", "--provider", local.provider,
+        "--model", local.model, "--thinking", local.thinking,
+    ]
+    if handoff_text is None:
+        return [*opts, *cmd]
+    if not _has_flag(cmd, frozenset({"-p", "--print"})):
+        opts.append("-p")
+    return [*opts, *cmd, *_handoff_args(cmd, handoff_text)]
+
+
+def _append_handoff(cmd: list[str], text: str) -> None:
+    cli = Path(cmd[0]).name
+    if cli in {"agy", "agyy", "claude"} and not _has_flag(
+        cmd[1:], frozenset({"-p", "--print", "--prompt", "-i", "--prompt-interactive"})
+    ):
+        cmd.insert(cmd.index("--") if "--" in cmd else len(cmd), "-p")
+    elif cli == "codex" and (len(cmd) == 1 or cmd[1] != "exec"):
+        cmd.insert(1, "exec")
+    cmd.extend(_handoff_args(cmd, text) if cli in {"codex", "claude", "pi"} else [text])
+
+
+class _Launch(NamedTuple):
+    anchor: str
+    run_id: str
+    host: str | None
+    tier: str | None
+    branch: str
+    worktree: str | None
+    remote_wt: tuple[str, str, str] | None
+    target_dir: str
+    cwd: str
+    cmd: list[str]
+    app: str
+    auto_close: bool
+    notify_chief: bool
+    local: _LocalTier | None
+    tier_metadata: dict[str, Any]
+
+
+def _spawn_cwd(explicit: str | None, host: str | None, target: str, cmd: list[str]) -> str:
+    if explicit:
+        return explicit if host else str(Path(explicit).expanduser())
+    trusted = os.environ.get("REX_TRUSTED_CWD", "").strip()
+    if not host and trusted and cmd and Path(cmd[0]).name in {"agy", "agyy"} and Path(trusted).expanduser().is_dir():
+        return str(Path(trusted).expanduser())
+    return target
+
+
+def _prepare_launch(
+    args: argparse.Namespace, cmd: list[str], *, anchor: str, host: str | None, repo: str, branch: str,
+    handoff_text: str | None, effort: str | None, local: _LocalTier | None,
+) -> _Launch:
+    tier = getattr(args, "tier", None)
+    notify_chief = bool(getattr(args, "notify_chief", False))
+    oneshot = notify_chief or getattr(args, "auto_close", None) is True
+    worktree = remote_wt = None
+    if getattr(args, "worktree", False):
+        if host:
+            worktree = f"{repo.rstrip('/') or '.'}.worktrees/{_slug(anchor)}"
+            remote_wt = (repo, worktree, branch)
+        else:
+            worktree = _ensure_local_worktree(repo, anchor, branch)
+    target_dir = worktree or (repo if host else str(Path(repo).expanduser()))
+
+    metadata: dict[str, Any] = {}
+    resolved = []
+    if tier is None:
+        resolved = _resolve_command(list(cmd), agent=getattr(args, "agent", None))
+        if handoff_text is not None and resolved:
+            _append_handoff(resolved, handoff_text)
+    elif tier == "neon":
+        resolved = _build_neon_tier_command(cmd, handoff_text=handoff_text, auto_print=oneshot)
+        metadata.update(tier=tier, cli="agy", model=NEON_MODEL)
+    cwd = _spawn_cwd(getattr(args, "cwd", None), host, target_dir, resolved)
+    if local:
+        resolved = _build_local_tier_command(cmd, local=local, handoff_text=handoff_text)
+        metadata.update(tier=tier, provider=local.provider, model=local.model, thinking=local.thinking, slot=local.slot)
+        if local.lease:
+            metadata.update(lease_epoch=local.lease["lease_epoch"], slot_owner=local.owner,
+                            slot_expires_at=local.lease["expires_at"])
+        elif getattr(args, "force", False):
+            metadata["slot_forced"] = True
+    elif effort is not None:
+        model = resolve_astra_model()
+        resolved = _build_codex_tier_command(
+            cmd, effort=effort, handoff_text=handoff_text, target_dir=target_dir, spawn_cwd=cwd,
+            auto_exec=oneshot, model=model, allow_git_probe=not host,
         )
+        metadata.update(tier=tier, cli="codex", model=model, reasoning_effort=effort)
+    elif tier == "opus":
+        resolved = _build_opus_tier_command(
+            cmd, handoff_text=handoff_text, target_dir=target_dir, spawn_cwd=cwd, auto_print=oneshot,
+        )
+        metadata.update(tier=tier, cli="claude", model=OPUS_MODEL)
 
-    app_override = getattr(args, "app", None)
-    worktree: str | None = None
-    remote_wt: tuple[str, str, str] | None = None
-    branch = str(getattr(args, "branch", None) or "")
-    target_dir = repo_arg
-    raw_cmd = list(cmd)
-    isolate = tier == "neon" and not same_session and not explicit_session
-    inherited = None if host or same_session else env_track_session
-    created_session = False
+    resolved = _rewrite_interactive_prompt(resolved, target_dir=target_dir, spawn_cwd=cwd, branch=branch)
+    auto_close = _resolve_auto_close(args, resolved_cmd=resolved, handoff_text=handoff_text)
+    app = getattr(args, "app", None) or (Path(resolved[0]).name if resolved else "shell")
+    app = re.sub(r"[^A-Za-z0-9_.+-]+", "-", app).strip("-.")[:32] or "track"
+    return _Launch(
+        anchor=anchor, run_id=uuid.uuid4().hex, host=host, tier=tier, branch=branch, worktree=worktree,
+        remote_wt=remote_wt, target_dir=target_dir, cwd=cwd, cmd=resolved, app=app, auto_close=auto_close,
+        notify_chief=notify_chief, local=local, tier_metadata=metadata,
+    )
 
+
+class _BusSession(NamedTuple):
+    child_id: str | None = None
+    parent_id: str | None = None
+    parent_handle: str | None = None
+
+
+def _new_bus_session(bus_db_path: Path | None) -> _BusSession:
+    parent_id = parent_handle = None
+    with contextlib.suppress(*OPERATION_ERRORS):
+        parent_id, parent_handle = _resolve_caller_session(bus_db_path)
+    return _BusSession(f"sess-{uuid.uuid4().hex[:12]}", parent_id, parent_handle)
+
+
+def _window_command(
+    args: argparse.Namespace, launch: _Launch, session_id: str | None, bus_session: _BusSession,
+    *, clear_track_session: bool,
+) -> list[str]:
+    host, local = launch.host, launch.local
+    rex_args = _rex_cmd(host, "window", "new", launch.anchor)
+    if session_id:
+        rex_args += ["-s", session_id, "--env", f"REX_TRACK_SESSION={session_id}"]
+    if not launch.remote_wt or getattr(args, "cwd", None):
+        rex_args += ["-c", launch.cwd]
+    env = {"REX_TRACK_NAME": launch.anchor, "REX_RUN_ID": launch.run_id, **_session_env(*bus_session)}
+    if not host or local:
+        db = str(getattr(args, "bus_db_path", None) or "") or os.environ.get("REX_BUS_DB", "").strip()
+        if db:
+            env["REX_BUS_DB"] = db
+    if not host and launch.auto_close:
+        env["REX_AUTO_CLOSE"] = "1"
+    if launch.notify_chief:
+        env["REX_NOTIFY_CHIEF"] = "1"
+    if not launch.remote_wt:
+        env["REX_TRACK_DIR"] = launch.target_dir
+        if launch.branch:
+            env["REX_TRACK_BRANCH"] = launch.branch
+    if launch.tier:
+        env["REX_TRACK_TIER"] = launch.tier
+    if local:
+        env.update(REX_LOCAL_PROVIDER=local.provider, REX_LOCAL_MODEL=local.model, REX_LOCAL_THINKING=local.thinking)
+        if local.slot:
+            env["REX_LOCAL_SLOT"] = local.slot
+    for key, value in env.items():
+        rex_args += ["--env", f"{key}={value}"]
+
+    if not getattr(args, "focus", False):
+        rex_args.append("--focus=false")
+    no_keep_open = getattr(args, "no_keep_open", False)
+    remote_auto = bool(host and getattr(args, "auto_close", None) is True)
+    if launch.cmd and not no_keep_open and not remote_auto:
+        rex_args.append("--keep-open")
+    rex_args.append("--json")
+    if launch.cmd or launch.remote_wt or clear_track_session:
+        wrapper = build_wrapped_shell(
+            launch.cmd, anchor=launch.anchor, app=launch.app, remote_worktree=launch.remote_wt,
+            target_dir=launch.target_dir, spawn_cwd=launch.cwd, branch=launch.branch,
+            auto_close=launch.auto_close, hold_on_error=remote_auto and not no_keep_open,
+            notify_chief=launch.notify_chief, local_slot=local.slot if local else None,
+            local_slot_owner=local.owner if local else None,
+            lease_epoch=local.lease["lease_epoch"] if local and local.lease else None,
+            run_id=launch.run_id, session=session_id, clear_track_session=clear_track_session,
+            bus_session_id=bus_session.child_id, parent_session_id=bus_session.parent_id,
+            parent_handle=bus_session.parent_handle,
+        )
+        if clear_track_session and not launch.cmd:
+            wrapper += '; exec "${SHELL:-/bin/sh}" -l'
+        rex_args += ["--", "/bin/sh", "-c", wrapper]
+    return rex_args
+
+
+def _register_spawned_track(
+    launch: _Launch, created: dict[str, Any], block_id: str | None, session_id: str | None,
+    bus_session: _BusSession, bus_db_path: Path | None,
+) -> str | None:
     try:
-        if use_worktree:
-            branch = branch or f"track/{slug}"
-            if host:
-                base = repo_arg.rstrip("/") or "."
-                worktree = f"{base}.worktrees/{slug}"
-                target_dir = worktree
-                remote_wt = (repo_arg, worktree, branch)
-            else:
-                worktree = _ensure_local_worktree(repo_arg, anchor, getattr(args, "branch", None))
-                target_dir = worktree
-        elif not host:
-            target_dir = str(Path(repo_arg).expanduser())
-
-        explicit_cwd = getattr(args, "cwd", None)
-        env_trusted = os.environ.get("REX_TRUSTED_CWD", "").strip()
-        base_cmd = _resolve_command(raw_cmd, agent=getattr(args, "agent", None)) if tier is None else []
-        if tier == "neon":
-            base_cmd = _build_neon_tier_command(raw_cmd, handoff_text=handoff_text, auto_print=force_oneshot_mode)
-        uses_trusted_cwd = bool(base_cmd and Path(base_cmd[0]).name in {"agy", "agyy"})
-        if explicit_cwd:
-            spawn_cwd = explicit_cwd if host else str(Path(explicit_cwd).expanduser())
-        elif uses_trusted_cwd and not host and env_trusted and Path(env_trusted).expanduser().is_dir():
-            spawn_cwd = str(Path(env_trusted).expanduser())
-        else:
-            spawn_cwd = target_dir
-
-        if tier == "local":
-            assert local_provider is not None and local_model is not None and local_thinking is not None
-            if handoff_text is not None:
-                print_opts = [] if _has_flag(raw_cmd, frozenset({"-p", "--print"})) else ["-p"]
-                resolved_cmd = [
-                    "pi",
-                    "-ns",
-                    "-ne",
-                    "--no-mcp",
-                    "--provider",
-                    local_provider,
-                    "--model",
-                    local_model,
-                    "--thinking",
-                    local_thinking,
-                    *print_opts,
-                    *raw_cmd,
-                    handoff_text,
-                ]
-            else:
-                resolved_cmd = [
-                    "pi",
-                    "-ns",
-                    "-ne",
-                    "--no-mcp",
-                    "--provider",
-                    local_provider,
-                    "--model",
-                    local_model,
-                    "--thinking",
-                    local_thinking,
-                    *raw_cmd,
-                ]
-        elif effort is not None:
-            astra_model = resolve_astra_model()
-            resolved_cmd = _build_codex_tier_command(
-                raw_cmd,
-                effort=effort,
-                handoff_text=handoff_text,
-                target_dir=target_dir,
-                spawn_cwd=spawn_cwd,
-                auto_exec=force_oneshot_mode,
-                model=astra_model,
-                allow_git_probe=not bool(host),
-            )
-        elif tier == "opus":
-            resolved_cmd = _build_opus_tier_command(
-                raw_cmd,
-                handoff_text=handoff_text,
-                target_dir=target_dir,
-                spawn_cwd=spawn_cwd,
-                auto_print=force_oneshot_mode,
-            )
-        elif tier == "neon":
-            resolved_cmd = base_cmd
-        else:
-            resolved_cmd = base_cmd
-            if handoff_text is not None and resolved_cmd:
-                cli_name = Path(resolved_cmd[0]).name
-                if cli_name in {"agy", "agyy", "claude"} and not _has_flag(
-                    resolved_cmd[1:], frozenset({"-p", "--print", "--prompt", "-i", "--prompt-interactive"})
-                ):
-                    resolved_cmd = [*resolved_cmd, "-p", handoff_text]
-                elif cli_name == "codex" and (len(resolved_cmd) == 1 or resolved_cmd[1] != "exec"):
-                    resolved_cmd = [resolved_cmd[0], "exec", *resolved_cmd[1:], handoff_text]
-                else:
-                    resolved_cmd = [*resolved_cmd, handoff_text]
-
-        resolved_cmd = _rewrite_interactive_prompt(
-            resolved_cmd, target_dir=target_dir, spawn_cwd=spawn_cwd, branch=branch
+        if not block_id:
+            raise RuntimeError("Rex returned no block ID")
+        bus = _bus()
+        local = launch.local
+        if local and local.lease:
+            bus.bind_claim(local.slot, local.owner, local.lease["lease_epoch"], block_id, db_path=bus_db_path)
+        bus.set_track_meta(
+            block_id, run_id=launch.run_id, anchor=launch.anchor, window_label=launch.anchor,
+            tier=launch.tier or "", notify_chief=launch.notify_chief, auto_close=launch.auto_close,
+            parent_session_id=bus_session.parent_id or "", parent_handle=bus_session.parent_handle or "",
+            db_path=bus_db_path,
         )
-        auto_close = _resolve_auto_close(args, resolved_cmd=resolved_cmd, handoff_text=handoff_text)
-        app = (
-            re.sub(
-                r"[^A-Za-z0-9_.+-]+",
-                "-",
-                app_override or (Path(resolved_cmd[0]).name if resolved_cmd else "shell"),
-            ).strip("-.")[:32]
-            or "track"
+        bus.join_session(
+            session_id=bus_session.child_id, handle=bus.normalize_provisional_handle(launch.anchor),
+            role="neon" if launch.tier == "neon" else "worker", harness=launch.app, block_id=block_id,
+            window_id=str(created.get("window_id") or ""), window_label=launch.anchor,
+            rex_session=session_id or "", cwd=launch.target_dir, parent_session_id=bus_session.parent_id,
+            parent_handle=bus_session.parent_handle, auto_close=launch.auto_close, auto_suffix=True,
+            db_path=bus_db_path,
         )
+    except OPERATION_ERRORS as exc:
+        # The worker is live. Keep its lease until the wrapper exits.
+        error = f"Spawned {launch.anchor} ({block_id or created.get('window_id')}) but rex-bus registration failed: {exc}"
+        print(f"Warning: {error}", file=sys.stderr)
+        return error
+    return None
 
+
+def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
+    """Create optional worktree, open named Rex window, and return structured metadata."""
+    explicit, new, same = _session_options(args)
+    anchor = rex_safety.validate_cli_token(args.anchor, "--anchor")
+    host = getattr(args, "host", None)
+    _validate_host(host)
+    repo = getattr(args, "repo", None) or os.environ.get("REX_DEFAULT_WORKDIR", ".")
+    branch = getattr(args, "branch", None)
+    if branch is None and getattr(args, "worktree", False):
+        branch = f"track/{_slug(anchor)}"
+    if branch is not None:
+        rex_safety.validate_git_ref(branch, "--branch")
+    explicit_auto = getattr(args, "auto_close", None) is True
+    if explicit_auto and getattr(args, "keep_open", False):
+        raise ValueError("--auto-close and --keep-open cannot be combined.")
+    effort, thinking = _validate_tier_options(args)
+    handoff_text, handoff_metadata = _prepare_handoff(args, cmd)
+    bus_db_path = getattr(args, "bus_db_path", None)
+    isolate = getattr(args, "tier", None) == "neon" and not same and not explicit
+    inherited = None if host or same else os.environ.get("REX_TRACK_SESSION", "").strip() or None
+    created_session = False
+    local = _prepare_local_tier(args, anchor, repo, thinking) if thinking else None
+    try:
+        launch = _prepare_launch(
+            args, cmd, anchor=anchor, host=host, repo=repo, branch=branch or "",
+            handoff_text=handoff_text, effort=effort, local=local,
+        )
         session_id, session_label, created_session = _resolve_session(
-            host, anchor, explicit=explicit_session, new=explicit_new, isolate=isolate, inherited=inherited,
+            host, anchor, explicit=explicit, new=new, isolate=isolate, inherited=inherited,
         )
-        rex_args = _rex_cmd(host, "window", "new", anchor)
-        if session_id:
-            rex_args += ["-s", session_id, "--env", f"REX_TRACK_SESSION={session_id}"]
-        if not host or not use_worktree or explicit_cwd:
-            rex_args += ["-c", spawn_cwd]
-        rex_args += ["--env", f"REX_TRACK_NAME={anchor}", "--env", f"REX_RUN_ID={run_id}"]
-        child_bus_session_id = parent_session_id = parent_handle = None
-        if not host:
-            child_bus_session_id = f"sess-{uuid.uuid4().hex[:12]}"
-            with contextlib.suppress(Exception):
-                parent_session_id, parent_handle = _resolve_caller_session(bus_db_path)
-            for key, value in _session_env(child_bus_session_id, parent_session_id, parent_handle).items():
-                rex_args += ["--env", f"{key}={value}"]
-        if not host or tier == "local":
-            env_bus_db = str(bus_db_path or "") or os.environ.get("REX_BUS_DB", "").strip()
-            if env_bus_db:
-                rex_args += ["--env", f"REX_BUS_DB={env_bus_db}"]
-        if not host and auto_close:
-            rex_args += ["--env", "REX_AUTO_CLOSE=1"]
-        if notify_chief:
-            rex_args += ["--env", "REX_NOTIFY_CHIEF=1"]
-        if not remote_wt:
-            rex_args += ["--env", f"REX_TRACK_DIR={target_dir}"]
-            if branch:
-                rex_args += ["--env", f"REX_TRACK_BRANCH={branch}"]
-        if tier is not None:
-            rex_args += ["--env", f"REX_TRACK_TIER={tier}"]
-
-        if tier == "local":
-            assert local_provider is not None and local_model is not None and local_thinking is not None
-            rex_args += ["--env", f"REX_LOCAL_PROVIDER={local_provider}"]
-            rex_args += ["--env", f"REX_LOCAL_MODEL={local_model}"]
-            rex_args += ["--env", f"REX_LOCAL_THINKING={local_thinking}"]
-            if claimed_slot:
-                rex_args += ["--env", f"REX_LOCAL_SLOT={claimed_slot}"]
-
-        if not getattr(args, "focus", False):
-            rex_args += ["--focus=false"]
-        keep_rex_open = bool(resolved_cmd and not no_keep_open and (not host or explicit_auto is not True))
-        if keep_rex_open:
-            rex_args += ["--keep-open"]
-        rex_args += ["--json"]
-        clear_track_session = same_session and session_id is None
-        if resolved_cmd or remote_wt or clear_track_session:
-            wrapper = build_wrapped_shell(
-                resolved_cmd,
-                anchor=anchor,
-                app=app,
-                remote_worktree=remote_wt,
-                target_dir=target_dir,
-                spawn_cwd=spawn_cwd,
-                branch=branch,
-                auto_close=auto_close,
-                hold_on_error=bool(host and explicit_auto is True and not no_keep_open),
-                notify_chief=notify_chief,
-                local_slot=claimed_slot,
-                local_slot_owner=slot_owner,
-                lease_epoch=slot_info["lease_epoch"] if slot_info else None,
-                run_id=run_id,
-                session=session_id,
-                clear_track_session=clear_track_session,
-                bus_session_id=child_bus_session_id,
-                parent_session_id=parent_session_id,
-                parent_handle=parent_handle,
-            )
-            if clear_track_session and not resolved_cmd:
-                wrapper += '; exec "${SHELL:-/bin/sh}" -l'
-            rex_args += ["--", "/bin/sh", "-c", wrapper]
-
+        bus_session = _BusSession() if host else _new_bus_session(bus_db_path)
+        rex_args = _window_command(args, launch, session_id, bus_session, clear_track_session=same and session_id is None)
         created = _run_json(rex_args, timeout=20)
     except Exception:
         if created_session:
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(*OPERATION_ERRORS):
                 _run_text(_rex_cmd(host, "session", "kill", session_id))
-        if claimed_slot:
-            with contextlib.suppress(Exception):
-                _bus().release_resource(claimed_slot, owner=slot_owner, db_path=bus_db_path,
-                                        lease_epoch=slot_info["lease_epoch"])
+        if local and local.slot and local.lease:
+            with contextlib.suppress(*OPERATION_ERRORS):
+                _bus().release_resource(local.slot, owner=local.owner, db_path=bus_db_path,
+                                        lease_epoch=local.lease["lease_epoch"])
         raise
 
     block_ids = created.get("block_ids") or []
-    primary_block_id = str(block_ids[0]) if block_ids else None
-    if not host and primary_block_id:
-        with contextlib.suppress(Exception):
-            bus = _bus()
-            if slot_info:
-                bus.bind_claim(claimed_slot, slot_owner, slot_info["lease_epoch"], primary_block_id, db_path=bus_db_path)
-            bus.set_track_meta(
-                primary_block_id,
-                run_id=run_id,
-                anchor=anchor,
-                window_label=anchor,
-                tier=tier or "",
-                notify_chief=notify_chief,
-                auto_close=auto_close,
-                parent_session_id=parent_session_id or "",
-                parent_handle=parent_handle or "",
-                db_path=bus_db_path,
-            )
-            bus.join_session(
-                session_id=child_bus_session_id,
-                handle=bus.normalize_provisional_handle(anchor),
-                role="neon" if tier == "neon" else "worker",
-                harness=app,
-                block_id=primary_block_id,
-                window_id=str(created.get("window_id") or ""),
-                window_label=anchor,
-                rex_session=session_id or "",
-                cwd=target_dir,
-                parent_session_id=parent_session_id,
-                parent_handle=parent_handle,
-                auto_close=auto_close,
-                auto_suffix=True,
-                db_path=bus_db_path,
-            )
+    block_id = str(block_ids[0]) if block_ids else None
     result: dict[str, Any] = {
-        "anchor": anchor,
-        "run_id": run_id,
-        "worktree": worktree,
-        "cwd": spawn_cwd,
-        "target_dir": target_dir,
-        "window_id": created.get("window_id"),
-        "block_id": primary_block_id,
+        "anchor": anchor, "run_id": launch.run_id, "worktree": launch.worktree, "cwd": launch.cwd,
+        "target_dir": launch.target_dir, "window_id": created.get("window_id"), "block_id": block_id,
         "host": host or "local",
     }
-    if child_bus_session_id and primary_block_id:
-        result["bus_session_id"] = child_bus_session_id
-    if parent_session_id:
-        result["parent_session_id"] = parent_session_id
-    if parent_handle:
-        result["parent_handle"] = parent_handle
-    if session_id and (explicit_new or isolate or explicit_session or inherited):
+    if not host:
+        error = _register_spawned_track(launch, created, block_id, session_id, bus_session, bus_db_path)
+        if error:
+            result["registration_error"] = error
+        else:
+            result["bus_session_id"] = bus_session.child_id
+    if bus_session.parent_id:
+        result["parent_session_id"] = bus_session.parent_id
+    if bus_session.parent_handle:
+        result["parent_handle"] = bus_session.parent_handle
+    if session_id and (new or isolate or explicit or inherited):
         result["session_id"] = session_id
         if session_label:
             result["session"] = session_label
-    if not host or explicit_auto is True:
-        result["auto_close"] = auto_close
-    if notify_chief:
+    if not host or explicit_auto:
+        result["auto_close"] = launch.auto_close
+    if launch.notify_chief:
         result["notify_chief"] = True
-    if tier == "local":
-        result["tier"] = "local"
-        result["provider"] = local_provider
-        result["model"] = local_model
-        result["thinking"] = local_thinking
-        result["slot"] = claimed_slot
-        if slot_info is not None:
-            result["lease_epoch"] = slot_info["lease_epoch"]
-            result["slot_owner"] = slot_owner
-            result["slot_expires_at"] = slot_info["expires_at"]
-        elif force:
-            result["slot_forced"] = True
-    elif effort is not None:
-        assert astra_model is not None
-        result["tier"] = tier
-        result["cli"] = "codex"
-        result["model"] = astra_model
-        result["reasoning_effort"] = effort
-    elif tier == "opus":
-        result["tier"] = "opus"
-        result["cli"] = "claude"
-        result["model"] = OPUS_MODEL
-    elif tier == "neon":
-        result["tier"] = "neon"
-        result["cli"] = "agy"
-        result["model"] = NEON_MODEL
-
-    if handoff_path is not None:
-        result["handoff_file"] = str(handoff_path)
-        result["handoff_bytes"] = handoff_bytes
-    if handoff_warning:
-        result["handoff_warning"] = handoff_warning
-    return result
+    return {**result, **launch.tier_metadata, **handoff_metadata}
 
 
 def _pick_record(records: list[dict[str, Any]]) -> dict[str, Any]:
     if not records:
         return {}
-    return min(records, key=lambda r: (STATE_PRIORITY.get(r.get("state", ""), 5), r.get("updated_at", "")))
+    return min(records, key=lambda r: (rex_runtime.STATE_PRIORITY.get(r.get("state", ""), 5), r.get("updated_at", "")))
 
 
 def _collect_host_panes(host: str | None) -> list[dict[str, Any]]:
@@ -1221,7 +1237,7 @@ def _collect_host_panes(host: str | None) -> list[dict[str, Any]]:
         rec = _pick_record(ps.get("records") or [])
         state = str(rec.get("state") or "")
         last_exit = proc.get("last_exit")
-        exit_code = last_exit.get("exit_code") if isinstance(last_exit, dict) else last_exit
+        exit_code = _extract_exit_code(last_exit)
         if not state and isinstance(exit_code, int) and exit_code != 0:
             state = "error"
         fg = (proc.get("foreground") or {}).get("name") or ""
@@ -1266,10 +1282,10 @@ def collect_status(hosts: list[str | None]) -> list[dict[str, Any]]:
     for host in hosts:
         try:
             panes.extend(_collect_host_panes(host))
-        except Exception as exc:
+        except OPERATION_ERRORS as exc:
             panes.append({"host": host or "local", "session": "-", "window": "-", "block_id": "-",
                           "state": "error", "kind": "", "app": "rex", "title": "", "msg": str(exc), "updated_at": ""})
-    panes.sort(key=lambda p: (STATE_PRIORITY.get(p["state"], 5), p.get("updated_at") or "9", p["host"], p["window"], p["block_id"]))
+    panes.sort(key=lambda p: (rex_runtime.STATE_PRIORITY.get(p["state"], 5), p.get("updated_at") or "9", p["host"], p["window"], p["block_id"]))
     return panes
 
 
@@ -1376,12 +1392,68 @@ def stop_target(
     return {"block_id": bid, **result}
 
 
+def _analyze_prompt(lines: list[str]) -> tuple[bool, str, str]:
+    analyzer = sys.modules.get("rex_chief_bridge") or rex_runtime
+    return analyzer.analyze_prompt_lines(lines)
+
+
+def _steer_reason(
+    bus: ModuleType, recipient: str, host: str | None, sid: str, bid: str, *,
+    busy: bool, force: bool, enqueue: bool, bus_db_path: Path | None,
+) -> str:
+    # Bus reads initialize SQLite. Avoid creating a mailbox for a refused steer.
+    reason = ""
+    if (bus_db_path or bus.default_db_path()).exists():
+        if bus.peek_next_queued_for_agent(recipient, db_path=bus_db_path):
+            reason = "older_queued"
+        if bus.is_paused(recipient, db_path=bus_db_path)[0]:
+            reason = "paused"
+    if busy:
+        return "queued_for_done" if enqueue else reason or "target_working"
+    if reason:
+        return reason
+    try:
+        raw = _run_text(_rex_cmd(host, "capture", "-s", sid, "-b", bid, "--trim", "--unwrap"))
+        safe, why, _ = _analyze_prompt(raw.splitlines())
+    except (RuntimeError, OSError, subprocess.TimeoutExpired):
+        return "capture_failed"
+    if force and not enqueue:
+        return why if why in DRAFT_REASONS else ""
+    return "" if safe else why
+
+
+def _send_bus_steer(
+    bus: ModuleType, recipient: str, message: str, *, sender: str, task_id: str, host: str | None,
+    block_id: str, target_session_id: str | None, enqueue: bool, bus_db_path: Path | None,
+) -> tuple[int, str | None]:
+    # Rex session IDs identify a group of panes. Bus IDs identify an individual worker.
+    if not target_session_id and not host:
+        worker = bus.get_active_session_by_block(block_id, db_path=bus_db_path)
+        if worker:
+            target_session_id = worker["session_id"]
+    first_line = rex_safety.sanitize_pty_line(message.split("\n", 1)[0])
+    env = bus.send_message(
+        to_agent=recipient,
+        target_session_id=target_session_id,
+        doorbell=False,  # Steer delivery already rings the pane or queues it for the bridge.
+        summary=bus.clamp_summary(first_line, limit=120),
+        state="steer",
+        from_agent=sender,
+        task_id=task_id,
+        body=message,
+        delivery_policy="enqueue" if enqueue else "steer",
+        db_path=bus_db_path,
+    )
+    return int(env["id"]), target_session_id
+
+
 def steer_target(
     target: str,
     message: str,
     *,
     host: str | None,
     session: str | None = None,
+    target_session_id: str | None = None,
     sender: str = "chief",
     force: bool = False,
     enter: bool = True,
@@ -1390,11 +1462,13 @@ def steer_target(
     bus_db_path: Path | None = None,
 ) -> dict[str, Any]:
     """Send attributed steering text to a pane, offloading long/multiline or --enqueue prompts via rex-bus."""
-    clean_msg = message.strip()
+    handoff_warning = _guard_handoff_size(message.strip(), label="Steer brief", force=force)
+    clean_msg = rex_safety.strip_terminal_escapes(message, keep_tabs=True).strip()
+    if "\n" not in clean_msg:
+        clean_msg = rex_safety.sanitize_pty_line(clean_msg)
     if not clean_msg:
         raise ValueError("Steer message must not be empty.")
-    handoff_warning = _guard_handoff_size(clean_msg, label="Steer brief", force=force)
-    clean_sender = re.sub(r"[^A-Za-z0-9_.-]+", "-", sender.strip()).strip("-") or "chief"
+    clean_sender = re.sub(r"[^A-Za-z0-9_.-]+", "-", rex_safety.sanitize_pty_line(sender)).strip("-") or "chief"
     sid, slabel, wid, wlabel, bid = _resolve_target(target, host=host, session=session)
     ps = _run_json(_rex_cmd(host, "block", "call", "-s", sid, "-b", bid, "program_status"))
     records = ps.get("records") or []
@@ -1403,88 +1477,61 @@ def steer_target(
     bus = _bus()
     recipient = wlabel or target
     busy = bool(states & {"working", "running"}) and "blocked" not in states and not force
+    result: dict[str, Any] = {
+        "host": host or "local", "session_id": sid, "session": slabel, "window_id": wid,
+        "window": wlabel, "block_id": bid, "state": state,
+    }
     with bus.delivery_lock(recipient, db_path=bus_db_path):
-        reason = ""
-        # Bus reads initialize SQLite. Avoid creating a mailbox for a refused steer.
-        if (bus_db_path or bus.default_db_path()).exists():
-            if bus.peek_next_queued_for_agent(recipient, db_path=bus_db_path):
-                reason = "older_queued"
-            if bus.is_paused(recipient, db_path=bus_db_path)[0]:
-                reason = "paused"
-        if busy and enqueue:
-            reason = "queued_for_done"
-        if not reason and not busy:
-            try:
-                raw = _run_text(_rex_cmd(host, "capture", "-s", sid, "-b", bid, "--trim", "--unwrap"))
-                safe, why, _ = _sibling("rex-chief-bridge").analyze_prompt_lines(raw.splitlines())
-                if why in DRAFT_REASONS and force and not enqueue:
-                    return {
-                        "steered": False, "reason": why, "host": host or "local",
-                        "session_id": sid, "session": slabel, "window_id": wid,
-                        "window": wlabel, "block_id": bid, "state": state, "hint": DRAFT_HINT,
-                    }
-                if not safe and (not force or enqueue):
-                    reason = why
-            except (RuntimeError, OSError, subprocess.TimeoutExpired):
-                reason = "capture_failed"
-        if busy and not reason:
+        reason = _steer_reason(
+            bus, recipient, host, sid, bid, busy=busy, force=force, enqueue=enqueue, bus_db_path=bus_db_path,
+        )
+        if reason == "target_working":
             return {
-                "steered": False,
-                "reason": "target_working",
-                "host": host or "local",
-                "session_id": sid,
-                "session": slabel,
-                "window_id": wid,
-                "window": wlabel,
-                "block_id": bid,
-                "state": "working",
+                **result, "steered": False, "reason": reason, "state": "working",
                 "hint": "Target is actively generating; pass --enqueue to auto-deliver on done or --force to interrupt.",
             }
-        use_bus = bool(reason or via_bus or ("\n" in clean_msg) or ("\r" in clean_msg) or (len(clean_msg) > STEER_INLINE_MAX))
-        bus_id: int | None = None
+        if reason in DRAFT_REASONS and force and not enqueue:
+            return {**result, "steered": False, "reason": reason, "hint": DRAFT_HINT}
+
+        use_bus = bool(reason or via_bus or target_session_id or "\n" in clean_msg or len(clean_msg) > STEER_INLINE_MAX)
+        bus_id = None
         if use_bus:
-            first_line = next((ln.strip() for ln in clean_msg.splitlines() if ln.strip()), clean_msg)
-            env = bus.send_message(
-                to_agent=wlabel or target,
-                summary=bus.clamp_summary(first_line, limit=120),
-                state="steer",
-                from_agent=clean_sender,
-                task_id=wlabel or "",
-                body=clean_msg,
-                delivery_policy="enqueue" if reason or enqueue else "steer",
-                db_path=bus_db_path,
+            bus_id, target_session_id = _send_bus_steer(
+                bus, recipient, clean_msg, sender=clean_sender, task_id=wlabel or "", host=host, block_id=bid,
+                target_session_id=target_session_id, enqueue=bool(reason or enqueue), bus_db_path=bus_db_path,
             )
-            bus_id = int(env["id"])
+            result["bus_id"] = bus_id
+            if target_session_id:
+                result["target_session_id"] = target_session_id
             formatted = f"[{clean_sender}-steer rex-bus #{bus_id}] Run: rex-bus read {bus_id} --mark-read"
         else:
             formatted = f"[{clean_sender}-steer] {clean_msg}"
-        if not reason:
+        if reason:
+            result.update(queued=True, reason=reason, delivery_policy="enqueue")
+        else:
+            formatted = rex_safety.sanitize_pty_line(formatted)
             _run_text(_rex_cmd(host, "send", "-s", sid, "-b", bid, formatted))
             if enter:
                 _run_text(_rex_cmd(host, "send-key", "-s", sid, "-b", bid, "enter"))
             if bus_id is not None:
                 bus.mark_delivered(bus_id, db_path=bus_db_path)
-        result: dict[str, Any] = {
-            "steered": not reason,
-            "host": host or "local",
-            "session_id": sid,
-            "session": slabel,
-            "window_id": wid,
-            "window": wlabel,
-            "block_id": bid,
-            "state": state,
-            "forced": bool(force and "working" in states and "blocked" not in states),
-            "enter": enter,
-            "via_bus": use_bus,
-            "text": formatted,
-        }
-        if reason:
-            result.update(queued=True, reason=reason, delivery_policy="enqueue")
-        if bus_id is not None:
-            result["bus_id"] = bus_id
-        if handoff_warning:
-            result["handoff_warning"] = handoff_warning
-        return result
+    if handoff_warning:
+        result["handoff_warning"] = handoff_warning
+    return {
+        **result, "steered": not reason, "forced": bool(force and "working" in states and "blocked" not in states),
+        "enter": enter, "via_bus": use_bus, "text": formatted,
+    }
+
+
+def _is_tracked_worker(block_id: str, *, bus_db_path: Path | None = None) -> bool:
+    bus = _bus()
+    if not block_id or not (bus_db_path or bus.default_db_path()).exists():
+        return False
+    session = bus.get_active_session_by_block(block_id, db_path=bus_db_path)
+    if session and session["role"] in {"chief", "worker", "neon"}:
+        return session["role"] != "chief"
+    track = bus.get_track_meta(block_id, db_path=bus_db_path)
+    return track is not None and track.get("track_state") != "closed"
 
 
 def _base_window_skip_reason(
@@ -1494,15 +1541,20 @@ def _base_window_skip_reason(
     active_wid: str,
     chief_name: str,
     caller_block: str,
+    bus_db_path: Path | None = None,
+    host: str | None = None,
 ) -> tuple[str | None, list[dict[str, Any]]]:
     wid = str(win.get("window_id") or "")
     wlabel = str(win.get("label") or "").strip().lower()
     slabel = sess_label.strip().lower()
-    if wlabel == chief_name or chief_name in wlabel or (slabel == chief_name and wid == active_wid):
-        return ("chief", [])
     blocks = [b for layer in (win.get("layers") or []) for b in (layer.get("blocks") or [])]
     if not blocks:
         return ("no_blocks", [])
+    tracked = not host and all(
+        _is_tracked_worker(str(b.get("block_id") or ""), bus_db_path=bus_db_path) for b in blocks
+    )
+    if wlabel == chief_name or (not tracked and (chief_name in wlabel or (slabel == chief_name and wid == active_wid))):
+        return ("chief", [])
     if any(str(b.get("block_id") or "") == caller_block for b in blocks if caller_block):
         return ("caller_window", blocks)
     if any(b.get("creator_name") != "com.superlogical.terminal" for b in blocks):
@@ -1517,31 +1569,27 @@ def _extract_exit_code(last_exit: Any) -> int | None:
     return last_exit if isinstance(last_exit, int) else None
 
 
+def _window_processes(
+    blocks: list[dict[str, Any]], host: str | None, session_id: str, *, include_status: bool = False,
+) -> Iterator[tuple[list[dict[str, Any]], dict[str, Any]]]:
+    for block in blocks:
+        cmd = _rex_cmd(host, "block", "call", "-s", session_id, "-b", str(block["block_id"]))
+        status = _run_json([*cmd, "program_status"]) if include_status else {}
+        yield status.get("records") or [], _run_json([*cmd, "process"])
+
+
 def _cleanup_skip_reason(
-    win: dict[str, Any],
-    *,
-    session_id: str,
-    sess_label: str,
-    active_wid: str,
-    chief_name: str,
-    caller_block: str,
-    host: str | None,
+    win: dict[str, Any], *, session_id: str, sess_label: str, active_wid: str,
+    chief_name: str, caller_block: str, bus_db_path: Path | None = None, host: str | None,
 ) -> tuple[str | None, dict[str, Any]]:
     base_reason, blocks = _base_window_skip_reason(
-        win,
-        sess_label=sess_label,
-        active_wid=active_wid,
-        chief_name=chief_name,
-        caller_block=caller_block,
+        win, sess_label=sess_label, active_wid=active_wid,
+        chief_name=chief_name, caller_block=caller_block, bus_db_path=bus_db_path, host=host,
     )
     if base_reason:
         return (base_reason, {})
 
-    for blk in blocks:
-        bid = str(blk["block_id"])
-        ps = _run_json(_rex_cmd(host, "block", "call", "-s", session_id, "-b", bid, "program_status"))
-        proc = _run_json(_rex_cmd(host, "block", "call", "-s", session_id, "-b", bid, "process"))
-        records = ps.get("records") or []
+    for records, proc in _window_processes(blocks, host, session_id, include_status=True):
         if not records:
             return ("no_status", {})
         states = {str(r.get("state") or "") for r in records}
@@ -1559,29 +1607,18 @@ def _cleanup_skip_reason(
 
 
 def _prune_skip_reason(
-    win: dict[str, Any],
-    *,
-    session_id: str,
-    sess_label: str,
-    active_wid: str,
-    chief_name: str,
-    caller_block: str,
-    host: str | None,
+    win: dict[str, Any], *, session_id: str, sess_label: str, active_wid: str,
+    chief_name: str, caller_block: str, bus_db_path: Path | None = None, host: str | None,
 ) -> tuple[str | None, dict[str, Any]]:
     base_reason, blocks = _base_window_skip_reason(
-        win,
-        sess_label=sess_label,
-        active_wid=active_wid,
-        chief_name=chief_name,
-        caller_block=caller_block,
+        win, sess_label=sess_label, active_wid=active_wid,
+        chief_name=chief_name, caller_block=caller_block, bus_db_path=bus_db_path, host=host,
     )
     if base_reason:
         return (base_reason, {})
 
     exit_code: int | None = None
-    for blk in blocks:
-        bid = str(blk["block_id"])
-        proc = _run_json(_rex_cmd(host, "block", "call", "-s", session_id, "-b", bid, "process"))
+    for _, proc in _window_processes(blocks, host, session_id):
         fg = proc.get("foreground")
         child = proc.get("child")
         if (isinstance(fg, dict) and (fg.get("name") or fg.get("pid"))) or (
@@ -1613,6 +1650,7 @@ def _sweep_windows(
     *,
     check_fn: Any,
     dry_run: bool = False,
+    bus_db_path: Path | None = None,
 ) -> dict[str, Any]:
     chief_name = (os.environ.get("REX_CHIEF_WINDOW") or "chief").strip().lower() or "chief"
     caller_block = os.environ.get("REX_BLOCK", "")
@@ -1623,7 +1661,7 @@ def _sweep_windows(
         hlabel = host or "local"
         try:
             sessions = _run_json(_rex_cmd(host, "ls", "--json")).get("sessions") or []
-        except Exception as exc:
+        except OPERATION_ERRORS as exc:
             skipped.append({"host": hlabel, "session": "-", "window": "-", "window_id": "-", "reason": str(exc)})
             continue
         remaining_sessions = len(sessions)
@@ -1644,6 +1682,7 @@ def _sweep_windows(
                     active_wid=active_wid,
                     chief_name=chief_name,
                     caller_block=caller_block,
+                    bus_db_path=bus_db_path,
                     host=host,
                 )
                 entry: dict[str, Any] = {"host": hlabel, "session": slabel, "window": wlabel, "window_id": wid, **extra}
@@ -1662,23 +1701,17 @@ def _sweep_windows(
     return {"dry_run": dry_run, "closed": closed, "skipped": skipped}
 
 
-def cleanup_done(hosts: list[str | None], *, dry_run: bool = False) -> dict[str, Any]:
+def cleanup_done(hosts: list[str | None], *, dry_run: bool = False, bus_db_path: Path | None = None) -> dict[str, Any]:
     """Close only finished, non-chief Rex windows whose blocks report OSC 7501 done."""
-    return _sweep_windows(hosts, check_fn=_cleanup_skip_reason, dry_run=dry_run)
+    return _sweep_windows(hosts, check_fn=_cleanup_skip_reason, dry_run=dry_run, bus_db_path=bus_db_path)
 
 
-def prune_dead(hosts: list[str | None], *, dry_run: bool = False) -> dict[str, Any]:
+def prune_dead(hosts: list[str | None], *, dry_run: bool = False, bus_db_path: Path | None = None) -> dict[str, Any]:
     """Sweep and close any dead/'Shell exited' non-chief Rex windows whose processes exited."""
-    return _sweep_windows(hosts, check_fn=_prune_skip_reason, dry_run=dry_run)
+    return _sweep_windows(hosts, check_fn=_prune_skip_reason, dry_run=dry_run, bus_db_path=bus_db_path)
 
 
-def main(argv: list[str] | None = None) -> int:
-    raw_argv = list(sys.argv[1:] if argv is None else argv)
-    cmd: list[str] = []
-    if "--" in raw_argv:
-        idx = raw_argv.index("--")
-        raw_argv, cmd = raw_argv[:idx], raw_argv[idx + 1 :]
-
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Spawn, peek, check, and clean up Glass-Box Rex tracks.")
     parser.add_argument("--anchor", help="Window/worktree anchor label (e.g. PROJ-123).")
     parser.add_argument("--repo", default=os.environ.get("REX_DEFAULT_WORKDIR", "."), help="Repository or working directory.")
@@ -1732,6 +1765,117 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--prune", action="store_true", help="Sweep and close any dead/'Shell exited' non-chief windows safely.")
     parser.add_argument("--dry-run", action="store_true", help="Preview --cleanup / --prune actions without closing windows.")
     parser.add_argument("--json", action="store_true", help="Emit JSON for --status, --peek, --steer, --cleanup, or --prune.")
+    return parser
+
+
+def _steer_command(args: argparse.Namespace) -> int:
+    res = steer_target(
+        args.steer[0],
+        args.steer[1],
+        host=args.host,
+        session=args.session,
+        sender=args.from_label,
+        force=args.force,
+        enter=not args.no_enter,
+        via_bus=args.via_bus,
+        enqueue=args.enqueue,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif res["steered"]:
+        print(f"[STEERED] {res['host']} {res['session']}/{res['window']} ({res['block_id']}) state={res['state']}: {res['text']}")
+    elif res.get("queued"):
+        print(f"[QUEUED] {res['host']} {res['session']}/{res['window']} ({res['block_id']}) bus#{res['bus_id']} (auto-deliver on done)")
+    if not res["steered"] and not res.get("queued"):
+        if res.get("reason") in DRAFT_REASONS:
+            print(f"Refused: {DRAFT_HINT}", file=sys.stderr)
+        elif not args.json:
+            print(f"Refused: {res['window']} ({res['block_id']}) is actively {res['state']}; {res['hint']}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _sweep_command(args: argparse.Namespace, hosts: list[str | None]) -> int:
+    result = prune_dead(hosts, dry_run=args.dry_run) if args.prune else cleanup_done(hosts, dry_run=args.dry_run)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        if args.prune:
+            verb = "WOULD PRUNE" if args.dry_run else "PRUNED"
+        else:
+            verb = "WOULD CLOSE" if args.dry_run else "CLOSED"
+        for item in result["closed"]:
+            exit_part = f" exit={item['exit_code']}" if item.get("exit_code") is not None else ""
+            print(f"[{verb}] {item['host']} {item['session']}/{item['window']} ({item['window_id']}){exit_part}")
+        for item in result["skipped"]:
+            print(f"[SKIP:{item['reason']}] {item['host']} {item['session']}/{item['window']} ({item['window_id']})")
+        action_lbl = verb.lower()
+        print(f"Summary: {len(result['closed'])} {action_lbl}, {len(result['skipped'])} skipped")
+    return 0
+
+
+def _status_command(args: argparse.Namespace, hosts: list[str | None]) -> int:
+    panes = collect_status(hosts)
+    if args.json:
+        print(json.dumps(panes, indent=2))
+    else:
+        for p in panes:
+            tag = p["state"].upper() + (f"/{p['kind']}" if p.get("kind") else "")
+            msg = f" - {p['msg']}" if p.get("msg") else ""
+            msg += (f" stale_seconds={p.get('stale_seconds', 0):.1f} unresponsive={p.get('unresponsive', False)}"
+                    f" agent_runtime_ms={p.get('agent_runtime_ms', 0)} human_wait_ms={p.get('human_wait_ms', 0)}"
+                    f" turn_epoch={p.get('turn_epoch', 0)} exit_code_lost={p.get('exit_code_lost', False)}")
+            if p.get("paused_reason"):
+                msg += f" paused={p['paused_reason']} reason={p.get('stop_reason') or '-'}"
+            print(f"[{tag}] {p['host']} {p['session']}/{p['window']} {p['block_id']} ({p.get('app') or '-'}){msg}")
+    return 0
+
+
+def _peek_command(args: argparse.Namespace) -> int:
+    info = peek_target(args.peek, host=args.host, session=args.session, lines=args.lines)
+    if args.json:
+        print(json.dumps(info, indent=2))
+    else:
+        rec = _pick_record(info["program_status"])
+        st = rec.get("state") or "idle"
+        exit_val = _extract_exit_code(info["process"]["last_exit"])
+        print(f"TARGET: {info['host']} {info['session']}/{info['window']} ({info['block_id']})")
+        print(f"STATUS: {st}" + (f" ({rec.get('kind')})" if rec.get("kind") else "") + (f" - {rec.get('msg')}" if rec.get("msg") else ""))
+        print(f"PROCESS: fg={info['process']['foreground'] or '-'} last_exit={exit_val}")
+        if info["tail"]:
+            print("---\n" + info["tail"])
+    return 0
+
+
+def _dispatch(args: argparse.Namespace, cmd: list[str], parser: argparse.ArgumentParser) -> int:
+    if args.stop:
+        res = stop_target(args.stop, host=args.host, session=args.session, turn_epoch=args.turn_epoch)
+        print(json.dumps(res) if args.json else res.get("reason", "stopped"))
+        return 0 if res["stopped"] else 1
+    if args.steer:
+        return _steer_command(args)
+    if args.cleanup or args.prune or args.status:
+        extra = [h for h in re.split(r"[\s,]+", os.environ.get("REX_REMOTE_HOSTS", "")) if h]
+        hosts: list[str | None] = [args.host] if args.host else [None, *dict.fromkeys(extra)]
+        if args.cleanup or args.prune:
+            return _sweep_command(args, hosts)
+        return _status_command(args, hosts)
+    if args.peek:
+        return _peek_command(args)
+    if not args.anchor:
+        parser.error("Specify --anchor (to spawn), --peek, or --status.")
+    print(json.dumps(spawn_track(args, cmd), indent=2))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    cmd: list[str] = []
+    if "--" in raw_argv:
+        idx = raw_argv.index("--")
+        raw_argv, cmd = raw_argv[:idx], raw_argv[idx + 1 :]
+
+    parser = _build_parser()
     # argparse requires the two --steer operands to be adjacent.
     if "--steer" in raw_argv:
         start = raw_argv.index("--steer")
@@ -1739,126 +1883,20 @@ def main(argv: list[str] | None = None) -> int:
             raw_argv.insert(start, raw_argv.pop(start + 2))
             start += 1
     args = parser.parse_args(raw_argv)
-    session = getattr(args, "session", None)
     try:
         _session_options(args)
+        _validate_host(args.host)
+        spawning = not (args.stop or args.steer or args.cleanup or args.prune or args.status or args.peek)
+        _validate_tier_options(args, spawning=spawning)
     except ValueError as exc:
         parser.error(str(exc))
-    if args.effort is not None and args.tier not in {"astra-fast", "astra"}:
-        parser.error("--effort requires --tier astra or --tier astra-fast.")
-
-    extra = [h for h in re.split(r"[\s,]+", os.environ.get("REX_REMOTE_HOSTS", "")) if h]
-    hosts: list[str | None] = [args.host] if args.host else [None, *dict.fromkeys(extra)]
-
     if args.turn_epoch is not None and not args.stop:
         parser.error("--turn-epoch requires --stop")
-    if args.stop:
-        try:
-            res = stop_target(args.stop, host=args.host, session=session, turn_epoch=args.turn_epoch)
-        except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
-            print(str(exc), file=sys.stderr)
-            return 1
-        print(json.dumps(res) if args.json else res.get("reason", "stopped"))
-        return 0 if res["stopped"] else 1
-
-    if args.steer:
-        try:
-            res = steer_target(
-                args.steer[0],
-                args.steer[1],
-                host=args.host,
-                session=session,
-                sender=args.from_label,
-                force=args.force,
-                enter=not args.no_enter,
-                via_bus=args.via_bus,
-                enqueue=args.enqueue,
-            )
-        except (ValueError, RuntimeError) as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return 1
-        if args.json:
-            print(json.dumps(res, indent=2))
-        elif res["steered"]:
-            print(f"[STEERED] {res['host']} {res['session']}/{res['window']} ({res['block_id']}) state={res['state']}: {res['text']}")
-        elif res.get("queued"):
-            print(f"[QUEUED] {res['host']} {res['session']}/{res['window']} ({res['block_id']}) bus#{res['bus_id']} (auto-deliver on done)")
-        if not res["steered"] and not res.get("queued"):
-            if res.get("reason") in DRAFT_REASONS:
-                print(f"Refused: {DRAFT_HINT}", file=sys.stderr)
-            elif not args.json:
-                print(f"Refused: {res['window']} ({res['block_id']}) is actively {res['state']}; {res['hint']}", file=sys.stderr)
-            return 1
-        return 0
-
-    if args.cleanup or args.prune:
-        result = prune_dead(hosts, dry_run=args.dry_run) if args.prune else cleanup_done(hosts, dry_run=args.dry_run)
-        if args.json:
-            print(json.dumps(result, indent=2))
-        else:
-            if args.prune:
-                verb = "WOULD PRUNE" if args.dry_run else "PRUNED"
-            else:
-                verb = "WOULD CLOSE" if args.dry_run else "CLOSED"
-            for item in result["closed"]:
-                exit_part = f" exit={item['exit_code']}" if item.get("exit_code") is not None else ""
-                print(f"[{verb}] {item['host']} {item['session']}/{item['window']} ({item['window_id']}){exit_part}")
-            for item in result["skipped"]:
-                print(f"[SKIP:{item['reason']}] {item['host']} {item['session']}/{item['window']} ({item['window_id']})")
-            action_lbl = "would prune" if (args.prune and args.dry_run) else ("pruned" if args.prune else ("would close" if args.dry_run else "closed"))
-            print(f"Summary: {len(result['closed'])} {action_lbl}, {len(result['skipped'])} skipped")
-        return 0
-
-    if args.status:
-        panes = collect_status(hosts)
-        if args.json:
-            print(json.dumps(panes, indent=2))
-        else:
-            for p in panes:
-                tag = p["state"].upper() + (f"/{p['kind']}" if p.get("kind") else "")
-                msg = f" - {p['msg']}" if p.get("msg") else ""
-                msg += (f" stale_seconds={p.get('stale_seconds', 0):.1f} unresponsive={p.get('unresponsive', False)}"
-                        f" agent_runtime_ms={p.get('agent_runtime_ms', 0)} human_wait_ms={p.get('human_wait_ms', 0)}"
-                        f" turn_epoch={p.get('turn_epoch', 0)} exit_code_lost={p.get('exit_code_lost', False)}")
-                if p.get("paused_reason"):
-                    msg += f" paused={p['paused_reason']} reason={p.get('stop_reason') or '-'}"
-                print(f"[{tag}] {p['host']} {p['session']}/{p['window']} {p['block_id']} ({p.get('app') or '-'}){msg}")
-        return 0
-
-    if args.peek:
-        info = peek_target(args.peek, host=args.host, session=session, lines=args.lines)
-        if args.json:
-            print(json.dumps(info, indent=2))
-        else:
-            rec = _pick_record(info["program_status"])
-            st = rec.get("state") or "idle"
-            le = info["process"]["last_exit"]
-            exit_val = le.get("exit_code") if isinstance(le, dict) else le
-            print(f"TARGET: {info['host']} {info['session']}/{info['window']} ({info['block_id']})")
-            print(f"STATUS: {st}" + (f" ({rec.get('kind')})" if rec.get("kind") else "") + (f" - {rec.get('msg')}" if rec.get("msg") else ""))
-            print(f"PROCESS: fg={info['process']['foreground'] or '-'} last_exit={exit_val}")
-            if info["tail"]:
-                print("---\n" + info["tail"])
-        return 0
-
-    if args.thinking is not None and args.tier != "local":
-        parser.error("--thinking requires --tier local.")
-    if args.tier is not None and args.agent:
-        parser.error(f"--tier {args.tier} cannot be combined with --agent.")
-    if args.tier == "local":
-        try:
-            _validate_local_thinking(args.thinking)
-        except ValueError as exc:
-            parser.error(str(exc))
-
-    if not args.anchor:
-        parser.error("Specify --anchor (to spawn), --peek, or --status.")
     try:
-        print(json.dumps(spawn_track(args, cmd), indent=2))
-    except (ValueError, RuntimeError) as exc:
+        return _dispatch(args, cmd, parser)
+    except OPERATION_ERRORS as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
-    return 0
 
 
 if __name__ == "__main__":

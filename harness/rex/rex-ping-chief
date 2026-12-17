@@ -6,55 +6,38 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
-import importlib.machinery
-import importlib.util
 import json
 import os
-import shutil
+import re
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import Any
+
+_REX_DIR = Path(__file__).resolve().parent
+if str(_REX_DIR) not in sys.path:
+    sys.path.insert(0, str(_REX_DIR))
+
+import rex_runtime  # noqa: E402
+import rex_safety  # noqa: E402
 
 SEND_ENTER_DELAY = 0.15
 VALID_STATES = ("working", "done", "blocked", "error", "info", "steer", "ping", "handoff")
 _SIBLING_CACHE: dict[str, ModuleType] = {}
 
 
-def _load_sibling(module_name: str, script_name: str) -> ModuleType:
-    cached = _SIBLING_CACHE.get(module_name)
-    if cached is not None:
-        return cached
-    existing = sys.modules.get(module_name)
-    if existing is not None:
-        _SIBLING_CACHE[module_name] = existing
-        return existing
-    script_path = Path(__file__).resolve().parent / script_name
-    loader = importlib.machinery.SourceFileLoader(module_name, str(script_path))
-    spec = importlib.util.spec_from_loader(module_name, loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = mod
-    loader.exec_module(mod)
-    _SIBLING_CACHE[module_name] = mod
-    return mod
-
-
 def _bus() -> ModuleType:
-    return _load_sibling("rex_bus", "rex-bus")
+    return rex_runtime.load_sibling("rex_bus", "rex-bus", cache=_SIBLING_CACHE)
 
 
 def _osc() -> ModuleType:
-    return _load_sibling("rex_osc_status", "rex-osc-status")
+    return rex_runtime.load_sibling("rex_osc_status", "rex-osc-status", cache=_SIBLING_CACHE)
 
 
-def _bridge() -> ModuleType:
-    return _load_sibling("rex_chief_bridge", "rex-chief-bridge")
-
-
-def _capture_prompt_lines(session_id: str, block_id: str, lines: int = 40) -> list[str] | None:
+def _capture_prompt_lines(session_id: str, block_id: str, lines: int = rex_runtime.PROMPT_CAPTURE_LINES) -> list[str] | None:
     try:
         proc = subprocess.run(
             [_rex_bin(), "capture", "-s", session_id, "-b", block_id, "--trim", "--unwrap"],
@@ -63,7 +46,7 @@ def _capture_prompt_lines(session_id: str, block_id: str, lines: int = 40) -> li
             timeout=8,
             check=False,
         )
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
     if proc.returncode != 0:
         return None
@@ -72,16 +55,18 @@ def _capture_prompt_lines(session_id: str, block_id: str, lines: int = 40) -> li
 
 def _chief_prompt_safe(session_id: str, block_id: str) -> tuple[bool, str]:
     """Fail-closed check: Chief prompt must be empty and unchanged across 2 captures."""
-    bridge = _bridge()
-    cap1 = _capture_prompt_lines(session_id, block_id, bridge.PROMPT_CAPTURE_LINES)
-    ok1, reason1, fp1 = bridge.analyze_prompt_lines(cap1)
+    prompt_mod = sys.modules.get("rex_chief_bridge") or rex_runtime
+    lines = getattr(prompt_mod, "PROMPT_CAPTURE_LINES", rex_runtime.PROMPT_CAPTURE_LINES)
+    settle = getattr(prompt_mod, "PROMPT_SETTLE_SECONDS", rex_runtime.PROMPT_SETTLE_SECONDS)
+    cap1 = _capture_prompt_lines(session_id, block_id, lines)
+    ok1, reason1, fp1 = prompt_mod.analyze_prompt_lines(cap1)
     if not ok1:
         return (False, reason1)
-    time.sleep(bridge.PROMPT_SETTLE_SECONDS)
+    time.sleep(settle)
     if _chief_state(session_id, block_id) == "blocked":
         return (False, "chief_busy")
-    cap2 = _capture_prompt_lines(session_id, block_id, bridge.PROMPT_CAPTURE_LINES)
-    ok2, reason2, fp2 = bridge.analyze_prompt_lines(cap2)
+    cap2 = _capture_prompt_lines(session_id, block_id, lines)
+    ok2, reason2, fp2 = prompt_mod.analyze_prompt_lines(cap2)
     if not ok2:
         return (False, reason2)
     if fp2 != fp1:
@@ -90,39 +75,31 @@ def _chief_prompt_safe(session_id: str, block_id: str) -> tuple[bool, str]:
 
 
 def _state_dir() -> Path:
-    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
-    path = Path(base) / "rex"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return rex_runtime.state_dir()
 
 
 def _rex_bin() -> str:
-    found = shutil.which("rex")
-    if found:
-        return found
-    mac_bundled = (
-        Path.home()
-        / "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
-    )
-    return str(mac_bundled) if mac_bundled.exists() else "rex"
+    return rex_safety.rex_bin()
 
 
 def _rex_json(args: list[str], *, timeout: int = 10) -> Any:
-    proc = subprocess.run([_rex_bin(), *args], text=True, capture_output=True, timeout=timeout, check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"rex {' '.join(args)} failed")
-    return json.loads(proc.stdout) if proc.stdout.strip() else {}
+    return rex_runtime.rex_json(args, timeout=timeout, rex_bin_fn=_rex_bin)
 
 
 def _rex_run(args: list[str], *, timeout: int = 10) -> None:
-    proc = subprocess.run([_rex_bin(), *args], text=True, capture_output=True, timeout=timeout, check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"rex {' '.join(args)} failed")
+    rex_runtime.rex_run(args, timeout=timeout, rex_bin_fn=_rex_bin)
+
+
+def _block_key(value: str) -> str:
+    return rex_runtime.block_key(value)
 
 
 def _resolve_chief(chief_target: str) -> tuple[str, str]:
     want = chief_target.strip().lower() or "chief"
     sessions = _rex_json(["ls", "--json"]).get("sessions") or []
+    block_target = want.startswith("block:") or re.fullmatch(
+        r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", want,
+    )
     partial: tuple[str, str] | None = None
     for sess in sessions:
         sid = str(sess["session_id"])
@@ -133,8 +110,12 @@ def _resolve_chief(chief_target: str) -> tuple[str, str]:
             bid = str(win.get("focused_block_id") or (blocks[0]["block_id"] if blocks else ""))
             if not bid:
                 continue
-            if want.startswith("block:") and any(str(b.get("block_id")) == chief_target for b in blocks):
-                return (sid, chief_target)
+            if block_target:
+                for block in blocks:
+                    actual = str(block.get("block_id") or "")
+                    if actual and _block_key(actual) == _block_key(want):
+                        return sid, actual
+                continue
             if wl == want:
                 return (sid, bid)
             if want in wl and partial is None:
@@ -149,7 +130,7 @@ def _chief_state(session_id: str, block_id: str) -> str:
     records = ps.get("records") or []
     if not records:
         return "unset"
-    rank = {"blocked": 0, "error": 1, "done": 2, "working": 3, "idle": 4}
+    rank = rex_runtime.STATE_PRIORITY
     return str(min(records, key=lambda r: rank.get(str(r.get("state") or ""), 5)).get("state") or "idle")
 
 
@@ -160,16 +141,15 @@ def _default_from_label() -> str:
             return val
     caller = os.environ.get("REX_BLOCK", "")
     if caller:
-        try:
+        with contextlib.suppress(OSError, subprocess.SubprocessError, RuntimeError, ValueError, LookupError):
             sessions = _rex_json(["ls", "--json"]).get("sessions") or []
             for sess in sessions:
                 view = _rex_json(["session", "inspect", str(sess["session_id"]), "--json"])
                 for win in view.get("windows") or []:
                     for layer in win.get("layers") or []:
-                        if any(str(b.get("block_id")) == caller for b in (layer.get("blocks") or [])):
+                        if any(_block_key(str(b.get("block_id") or "")) == _block_key(caller)
+                               for b in layer.get("blocks") or []):
                             return str(win.get("label") or Path.cwd().name or "track")
-        except Exception:
-            pass
     return Path.cwd().name or "track"
 
 
@@ -215,8 +195,7 @@ def _bridge_is_running() -> bool:
     with contextlib.suppress(OSError, ValueError):
         raw = pid_file.read_text(encoding="utf-8").strip()
         if raw.isdigit():
-            os.kill(int(raw), 0)
-            return True
+            return rex_safety.is_pid_alive(int(raw))
     return False
 
 
@@ -268,6 +247,173 @@ def _live_chief_state(sid: str, bid: str) -> str:
         return "unknown"
 
 
+@dataclass(frozen=True)
+class _PingRoute:
+    db_path: Path
+    caller_session_id: str | None
+    caller_block: str
+    rex_session: str
+    block_id: str
+    session_id: str | None
+    handle: str | None
+    role: str
+    fallback_note: str
+
+    @property
+    def to_agent(self) -> str:
+        return f"@{self.handle}" if self.handle else "chief"
+
+    @property
+    def target_fields(self) -> dict[str, Any]:
+        if not self.session_id:
+            return {}
+        return {"target_session_id": self.session_id, "target_handle": self.handle}
+
+    def pause_scopes(self, label: str) -> list[str]:
+        scopes = [self.handle or "chief"]
+        if self.handle:
+            scopes.append(f"session:{self.handle}")
+        return [*scopes, f"role:{self.role}", label]
+
+
+def _resolve_ping_route(chief_target: str | None, db_path: Path) -> _PingRoute:
+    caller_session_id = os.environ.get("REX_SESSION_ID", "").strip() or None
+    caller_block = os.environ.get("REX_BLOCK", "").strip()
+    chief_target = (chief_target or "").strip()
+    target = chief_target or os.environ.get("REX_CHIEF_WINDOW", "").strip() or "chief"
+    resolved = _resolve_target_session(chief_target, caller_block, caller_session_id, db_path)
+    sid, bid = _target_pane(target, resolved)
+    target_session_id = resolved["session_id"] if resolved else None
+    if caller_block and bid and _block_key(caller_block) == _block_key(bid):
+        raise ValueError(f"Refusing self-ping from Chief block {bid}.")
+    if caller_session_id and caller_session_id == target_session_id:
+        raise ValueError(f"Refusing self-ping from session {caller_session_id}.")
+    return _PingRoute(
+        db_path=db_path, caller_session_id=caller_session_id, caller_block=caller_block,
+        rex_session=sid, block_id=bid, session_id=target_session_id,
+        handle=resolved["handle"] if resolved else None, role=resolved["role"] if resolved else "chief",
+        fallback_note=(resolved or {}).get("fallback_note") or "",
+    )
+
+
+@dataclass(frozen=True)
+class _PingMessage:
+    label: str
+    state: str
+    summary: str
+    body: str
+    task_id: str = ""
+    artifacts: list[str] | None = None
+    needs_decision: str = ""
+    reply_to: int | None = None
+
+
+def _prepare_ping(
+    summary: str, body: str, sender: str | None, state: str, **meta: Any,
+) -> _PingMessage:
+    raw = rex_safety.strip_terminal_escapes(summary).strip()
+    if not raw:
+        raise ValueError("Summary must not be empty.")
+    short = _bus().clamp_summary(rex_safety.sanitize_pty_line(raw), limit=120)
+    if not body and ("\n" in raw or len(" ".join(raw.split())) > 120):
+        body = raw
+    label = rex_safety.sanitize_pty_line(sender or _default_from_label()) or "track"
+    return _PingMessage(label=label, state=state, summary=short, body=body, **meta)
+
+
+def _recent_ping(
+    route: _PingRoute, ping: _PingMessage, run_id: str, bridge_active: bool | None,
+) -> dict[str, Any] | None:
+    bus = _bus()
+    db_path = route.db_path
+    for recipient in (route.to_agent, "chief") if route.session_id else ("chief",):
+        existing = bus.find_recent_message(
+            to_agent=recipient, from_agent=ping.label, state=ping.state, summary=ping.summary,
+            max_age_seconds=5.0, db_path=db_path,
+        )
+        if existing is None or (run_id and existing["run_id"] != run_id):
+            continue
+        active = bridge_active
+        if active is None:
+            active = db_path == bus.default_db_path() and not os.environ.get("REX_BUS_DB") and _bridge_is_running()
+        notify = os.environ.get("REX_NOTIFY_CHIEF") == "1" or (
+            bool(route.caller_block) and bus.is_track_notify_chief(route.caller_block, db_path=db_path)
+        )
+        if bus.is_doorbell_sent(existing["id"], db_path=db_path) or (active and notify):
+            return existing
+    return None
+
+
+def _ping_envelope(
+    route: _PingRoute, ping: _PingMessage, *, dedup_recent: bool, bridge_active: bool | None,
+) -> tuple[dict[str, Any], bool]:
+    run_id = os.environ.get("REX_RUN_ID", "") if dedup_recent and ping.state == "done" else ""
+    if dedup_recent:
+        existing = _recent_ping(route, ping, run_id, bridge_active)
+        if existing is not None:
+            return existing, True
+    envelope = _bus().send_message(
+        to_agent=route.to_agent, from_session_id=route.caller_session_id, target_session_id=route.session_id,
+        doorbell=False, summary=ping.summary, state=ping.state, from_agent=ping.label, task_id=ping.task_id or ping.label,
+        body=ping.body, artifacts=ping.artifacts, needs_decision=ping.needs_decision, reply_to=ping.reply_to,
+        run_id=run_id, idempotency_key=f"completion:{run_id}" if run_id else None, db_path=route.db_path,
+    )
+    return envelope, False
+
+
+def _ping_result(route: _PingRoute, ping: _PingMessage, envelope: dict[str, Any]) -> dict[str, Any]:
+    if route.session_id:
+        line = _bus().format_mention_wake(
+            [envelope], target_handle=route.handle or route.to_agent, fallback_note=route.fallback_note,
+        )
+    else:
+        line = _bus().format_doorbell(envelope["id"], ping.label, ping.state, ping.summary)
+    return {
+        **route.target_fields,
+        "bus_id": int(envelope["id"]),
+        "chief_block_id": route.block_id,
+        "chief_state": _live_chief_state(route.rex_session, route.block_id),
+        "text": rex_safety.sanitize_pty_line(line),
+        "db_path": str(route.db_path),
+    }
+
+
+def _deliver_direct(route: _PingRoute, bus_id: int, doorbell: str) -> str:
+    bus = _bus()
+    with bus.delivery_lock(route.session_id or "chief", db_path=route.db_path):
+        if bus.is_doorbell_sent(bus_id, db_path=route.db_path):
+            return "deduped"
+        try:
+            _rex_run(["send", "-s", route.rex_session, "-b", route.block_id, doorbell])
+            time.sleep(SEND_ENTER_DELAY)
+            _rex_run(["send-key", "-s", route.rex_session, "-b", route.block_id, "enter"])
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            return "send_failed"
+        if route.session_id:
+            # Only requested wakes can be marked delivered. Keep the mention
+            # silent until the direct send succeeds under the session lock.
+            bus.request_mention_wake(bus_id, route.session_id, db_path=route.db_path)
+            bus.mark_mention_delivered([bus_id], route.session_id, db_path=route.db_path)
+        bus.mark_doorbell_sent(bus_id, db_path=route.db_path)
+        return "delivered"
+
+
+def _prepare_deferred_ping(
+    route: _PingRoute, ping: _PingMessage, envelope: dict[str, Any], doorbell: str,
+) -> dict[str, Any]:
+    bus_id = int(envelope["id"])
+    if route.session_id:
+        _bus().request_mention_wake(bus_id, route.session_id, db_path=route.db_path)
+    return {
+        **route.target_fields,
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "bus_id": bus_id,
+        "idempotency_key": envelope["idempotency_key"] or f"doorbell:{bus_id}",
+        "label": ping.label, "state": ping.state, "summary": ping.summary,
+        "text": doorbell, "block_id": route.caller_block,
+    }
+
+
 def send_or_queue_ping(
     summary: str,
     *,
@@ -288,174 +434,63 @@ def send_or_queue_ping(
     osc_stdout: bool = False,
 ) -> dict[str, Any]:
     """Store full ping in rex-bus, emit OSC 7501 bus#<id> ping, and send/queue 1-line doorbell."""
-    raw_summary = summary.strip()
-    if not raw_summary:
-        raise ValueError("Summary must not be empty.")
-    bus = _bus()
-    short_summary = bus.clamp_summary(raw_summary, limit=120)
-    full_body = body
-    if not full_body and ("\n" in raw_summary or len(" ".join(raw_summary.split())) > 120):
-        full_body = raw_summary
-    label = " ".join((sender or _default_from_label()).split()) or "track"
-    db_path = _resolve_db_path(bus_db_path, queue_path)
-    caller_session_id = os.environ.get("REX_SESSION_ID", "").strip() or None
-    caller_block = os.environ.get("REX_BLOCK", "").strip()
-    chief_target = (chief_target or "").strip()
-    target = chief_target or os.environ.get("REX_CHIEF_WINDOW", "").strip() or "chief"
-    resolved = _resolve_target_session(chief_target, caller_block, caller_session_id, db_path)
-    sid, bid = _target_pane(target, resolved)
-    target_session_id = resolved["session_id"] if resolved else None
-    target_handle = resolved["handle"] if resolved else None
-    target_role = resolved["role"] if resolved else "chief"
-    fallback_note = (resolved or {}).get("fallback_note") or ""
-    to_agent = f"@{target_handle}" if target_handle else "chief"
-    if caller_block and bid and caller_block == bid:
-        raise ValueError(f"Refusing self-ping from Chief block {bid}.")
-    if caller_session_id and caller_session_id == target_session_id:
-        raise ValueError(f"Refusing self-ping from session {caller_session_id}.")
-
-    target_fields = {}
-    if target_session_id:
-        target_fields = {"target_session_id": target_session_id, "target_handle": target_handle}
-
-    def format_wake(message: dict[str, Any]) -> str:
-        if target_session_id:
-            return bus.format_mention_wake([message], target_handle=target_handle or to_agent, fallback_note=fallback_note)
-        return bus.format_doorbell(message["id"], label, state, short_summary)
-
-    run_id = os.environ.get("REX_RUN_ID", "") if dedup_recent and state == "done" else ""
-    if dedup_recent:
-        for recipient in (to_agent, "chief") if target_session_id else ("chief",):
-            existing = bus.find_recent_message(
-                to_agent=recipient,
-                from_agent=label,
-                state=state,
-                summary=short_summary,
-                max_age_seconds=5.0,
-                db_path=db_path,
-            )
-            if existing is None or (run_id and existing["run_id"] != run_id):
-                continue
-            active_bridge = (
-                bridge_active
-                if bridge_active is not None
-                else (db_path == bus.default_db_path() and not os.environ.get("REX_BUS_DB") and _bridge_is_running())
-            )
-            notify_enabled = os.environ.get("REX_NOTIFY_CHIEF") == "1" or (
-                bool(caller_block) and bus.is_track_notify_chief(caller_block, db_path=db_path)
-            )
-            if bus.is_doorbell_sent(existing["id"], db_path=db_path) or (active_bridge and notify_enabled):
-                return {
-                    **target_fields,
-                    "status": "deduped",
-                    "bus_id": existing["id"],
-                    "chief_block_id": bid,
-                    "chief_state": _live_chief_state(sid, bid),
-                    "text": format_wake(existing),
-                    "db_path": str(db_path),
-                }
-
-    envelope = bus.send_message(
-        to_agent=to_agent,
-        from_session_id=caller_session_id,
-        target_session_id=target_session_id,
-        doorbell=False,
-        summary=short_summary,
-        state=state,
-        from_agent=label,
-        task_id=task_id or label,
-        body=full_body,
-        artifacts=artifacts,
-        needs_decision=needs_decision,
-        reply_to=reply_to,
-        run_id=run_id,
-        idempotency_key=f"completion:{run_id}" if run_id else None,
-        db_path=db_path,
+    route = _resolve_ping_route(chief_target, _resolve_db_path(bus_db_path, queue_path))
+    ping = _prepare_ping(
+        summary, body, sender, state,
+        task_id=task_id, artifacts=artifacts, needs_decision=needs_decision, reply_to=reply_to,
     )
-    bus_id = int(envelope["id"])
-    doorbell = format_wake(envelope)
+    envelope, deduped = _ping_envelope(route, ping, dedup_recent=dedup_recent, bridge_active=bridge_active)
+    result = _ping_result(route, ping, envelope)
+    if deduped:
+        return {**result, "status": "deduped"}
+
+    bus = _bus()
+    bus_id, doorbell = result["bus_id"], result["text"]
 
     def paused() -> bool:
-        scopes = (
-            target_handle or "chief",
-            *((f"session:{target_handle}",) if target_handle else ()),
-            f"role:{target_role}",
-            label,
-        )
-        return any(bus.is_paused(scope, db_path=db_path)[0] for scope in scopes)
+        return any(bus.is_paused(scope, db_path=route.db_path)[0] for scope in route.pause_scopes(ping.label))
 
-    chief_st = _live_chief_state(sid, bid)
-    defer_reason = "chief_unavailable" if not bid or chief_st == "unknown" else ""
-    if not force and not defer_reason:
-        if chief_st == "blocked":
-            defer_reason = f"state_{chief_st}"
-        elif paused():
+    defer_reason = ""
+    if not route.block_id or result["chief_state"] == "unknown":
+        defer_reason = "chief_unavailable"
+    elif not force and result["chief_state"] == "blocked":
+        defer_reason = "state_blocked"
+    elif not force and paused():
+        defer_reason = "paused"
+    elif not force:
+        safe, prompt_reason = _chief_prompt_safe(route.rex_session, route.block_id)
+        if not safe:
+            defer_reason = prompt_reason
+        elif bus.alert_suppressed(bus_id, db_path=route.db_path) or paused():
+            # A pause or resume can arrive between the two prompt captures.
             defer_reason = "paused"
-        else:
-            safe, prompt_reason = _chief_prompt_safe(sid, bid)
-            if not safe:
-                defer_reason = prompt_reason
-            elif bus.alert_suppressed(bus_id, db_path=db_path) or paused():
-                # A pause or resume can arrive between the two prompt captures.
-                defer_reason = "paused"
 
-    result = {
-        **target_fields,
-        "bus_id": bus_id,
-        "chief_block_id": bid,
-        "chief_state": chief_st,
-        "text": doorbell,
-        "db_path": str(db_path),
-    }
     if not defer_reason:
-        lock_key = target_session_id or "chief"
-        with bus.delivery_lock(lock_key, db_path=db_path):
-            if bus.is_doorbell_sent(bus_id, db_path=db_path):
-                return {**result, "status": "deduped"}
-            try:
-                _rex_run(["send", "-s", sid, "-b", bid, doorbell])
-                time.sleep(SEND_ENTER_DELAY)
-                _rex_run(["send-key", "-s", sid, "-b", bid, "enter"])
-            except (RuntimeError, OSError, subprocess.SubprocessError):
-                defer_reason = "send_failed"
-            else:
-                if target_session_id:
-                    # Only requested wakes can be marked delivered. Keep the mention
-                    # silent until the direct send succeeds under the session lock.
-                    bus.request_mention_wake(bus_id, target_session_id, db_path=db_path)
-                    bus.mark_mention_delivered([bus_id], target_session_id, db_path=db_path)
-                bus.mark_doorbell_sent(bus_id, db_path=db_path)
+        status = _deliver_direct(route, bus_id, doorbell)
+        if status == "deduped":
+            return {**result, "status": status}
+        if status == "send_failed":
+            defer_reason = status
 
     if defer_reason:
-        if target_session_id:
-            bus.request_mention_wake(bus_id, target_session_id, db_path=db_path)
+        entry = _prepare_deferred_ping(route, ping, envelope, doorbell)
         spool = queue_path or (_state_dir() / "ping_queue.jsonl")
         spool.parent.mkdir(parents=True, exist_ok=True)
-        entry = {
-            **target_fields,
-            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "bus_id": bus_id,
-            "idempotency_key": envelope["idempotency_key"] or f"doorbell:{bus_id}",
-            "label": label,
-            "state": state,
-            "summary": short_summary,
-            "text": doorbell,
-            "block_id": caller_block,
-        }
-        with spool.open("a", encoding="utf-8") as fh:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            fh.write(json.dumps(entry) + "\n")
+        while True:
+            with spool.open("a", encoding="utf-8") as fh:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                # The bridge can atomically replace the spool while we wait.
+                if not os.path.samefile(fh.fileno(), spool):
+                    continue
+                fh.write(json.dumps(entry) + "\n")
+                break
         result.update(status="queued", defer_reason=defer_reason, queue_path=str(spool))
     else:
         result["status"] = "delivered"
 
     result["osc_msg"] = _emit_osc_ping(
-        bus_id=bus_id,
-        label=label,
-        state=state,
-        short_summary=short_summary,
-        osc_tty=osc_tty,
-        osc_stdout=osc_stdout,
+        bus_id=bus_id, label=ping.label, state=ping.state, short_summary=ping.summary,
+        osc_tty=osc_tty, osc_stdout=osc_stdout,
     )
     return result
 

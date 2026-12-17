@@ -1,4 +1,3 @@
--- tmux, prefix ctrl+b
 rex.bind("ctrl+b>ctrl+b", "pane.send_key", { key = "ctrl+b" })
 rex.bind("ctrl+b>g", "pane.split", { direction = "right" })
 rex.bind("ctrl+b>shift+g", "pane.split", { direction = "right" })
@@ -6,7 +5,11 @@ rex.bind("ctrl+b>shift+g", "pane.split", { direction = "right" })
 -- Alacritty sent ESC CR on shift+enter, which is the alt+enter key.
 rex.bind("shift+enter", "pane.send_key", { key = "alt+enter" })
 
--- Fuzzy-pick an open session or project directory, creating/naming or switching to its session.
+local function list_sessions()
+  local list = rex.call("session.list")
+  return (list and list.sessions) or {}
+end
+
 rex.action{
   name        = "sessionizer",
   title       = "Open Project Session…",
@@ -21,13 +24,9 @@ rex.action{
     }
 
     local existing_by_label = {}
-    local all_sessions = {}
-    local list = rex.call("session.list")
-    if list and list.sessions then
-      all_sessions = list.sessions
-      for _, s in ipairs(all_sessions) do
-        existing_by_label[s.label] = s.session_id
-      end
+    local all_sessions = list_sessions()
+    for _, s in ipairs(all_sessions) do
+      existing_by_label[s.label] = s.session_id
     end
 
     local args = { "find" }
@@ -144,9 +143,24 @@ rex.bind("cmd+k", "sessionizer")
 rex.bind("cmd+n", "sessionizer")
 rex.bind("cmd+shift+r", "client.tab.rename")
 
--- =============================================================================
--- Glass-Box Orchestration (actions, keybinds, JSONL attention log)
--- =============================================================================
+local function each_window(fn)
+  for _, s in ipairs(list_sessions()) do
+    local view = rex.call("session.view", { session_id = s.session_id })
+    for _, w in ipairs((view and view.windows) or {}) do
+      if fn(s, w, view.active_window_id) then return end
+    end
+  end
+end
+
+local function window_blocks(w, creator)
+  local blocks = {}
+  for _, layer in ipairs(w.layers or {}) do
+    for _, b in ipairs(layer.blocks or {}) do
+      if not creator or b.creator_name == creator then table.insert(blocks, b) end
+    end
+  end
+  return blocks
+end
 
 local GB_RANK = { blocked = 1, error = 2, done = 3, working = 4, idle = 5 }
 local GB_STATE_TAG = { blocked = "BLOCKED", error = "ERROR", done = "DONE", working = "WORK", idle = "IDLE" }
@@ -284,73 +298,62 @@ end
 
 local function gb_collect_panes(opts)
   local with_context = opts and opts.with_context
-  local sl = rex.call("session.list")
   local panes = {}
-  for _, s in ipairs((sl and sl.sessions) or {}) do
-    local view = rex.call("session.view", { session_id = s.session_id })
-    for _, w in ipairs((view and view.windows) or {}) do
-      local win_blocks = {}
-      for _, layer in ipairs(w.layers or {}) do
-        for _, b in ipairs(layer.blocks or {}) do
-          if b.creator_name == "com.superlogical.terminal" then
-            table.insert(win_blocks, b)
-          end
-        end
-      end
-      for _, b in ipairs(win_blocks) do
-        local ps = rex.call("block.method", {
-          session_id = s.session_id, block_id = b.block_id, method = "program_status", args = {},
+  each_window(function(s, w)
+    local win_blocks = window_blocks(w, "com.superlogical.terminal")
+    for _, b in ipairs(win_blocks) do
+      local ps = rex.call("block.method", {
+        session_id = s.session_id, block_id = b.block_id, method = "program_status", args = {},
+      })
+      local rec, rank = gb_best_record(ps and ps.records)
+      local msg = (rec and rec.msg) or ""
+      local status_title = (rec and rec.title) or ""
+      local app = (rec and (rec.effective_app or rec.app)) or ""
+      local tab = gb_trim(w.label) ~= "" and gb_trim(w.label) or gb_trim(b.label)
+      local term_title, cwd, home = "", "", ""
+      if with_context and gb_is_generic(gb_clean_text(msg), tab, app) then
+        local tit = rex.call("block.method", {
+          session_id = s.session_id, block_id = b.block_id, method = "title", args = {},
         })
-        local rec, rank = gb_best_record(ps and ps.records)
-        local msg = (rec and rec.msg) or ""
-        local status_title = (rec and rec.title) or ""
-        local app = (rec and (rec.effective_app or rec.app)) or ""
-        local tab = gb_trim(w.label) ~= "" and gb_trim(w.label) or gb_trim(b.label)
-        local term_title, cwd, home = "", "", ""
-        if with_context and gb_is_generic(gb_clean_text(msg), tab, app) then
-          local tit = rex.call("block.method", {
-            session_id = s.session_id, block_id = b.block_id, method = "title", args = {},
+        term_title = (type(tit) == "table" and tit.title) or ""
+        if gb_is_generic(gb_clean_text(status_title), tab, app) and gb_is_generic(gb_clean_text(term_title), tab, app) then
+          local pwd = rex.call("block.method", {
+            session_id = s.session_id, block_id = b.block_id, method = "pwd", args = {},
           })
-          term_title = (type(tit) == "table" and tit.title) or ""
-          if gb_is_generic(gb_clean_text(status_title), tab, app) and gb_is_generic(gb_clean_text(term_title), tab, app) then
-            local pwd = rex.call("block.method", {
-              session_id = s.session_id, block_id = b.block_id, method = "pwd", args = {},
-            })
-            cwd = (type(pwd) == "table" and pwd.pwd) or ""
-            local proc = rex.call("block.method", {
-              session_id = s.session_id, block_id = b.block_id, method = "process", args = {},
-            })
-            if type(proc) == "table" then
-              home = proc.home or ""
-              if cwd == "" then
-                cwd = (type(proc.foreground) == "table" and proc.foreground.cwd)
-                  or (type(proc.child) == "table" and proc.child.cwd) or ""
-              end
+          cwd = (type(pwd) == "table" and pwd.pwd) or ""
+          local proc = rex.call("block.method", {
+            session_id = s.session_id, block_id = b.block_id, method = "process", args = {},
+          })
+          if type(proc) == "table" then
+            home = proc.home or ""
+            if cwd == "" then
+              cwd = (type(proc.foreground) == "table" and proc.foreground.cwd)
+                or (type(proc.child) == "table" and proc.child.cwd) or ""
             end
           end
         end
-        table.insert(panes, {
-          session_id = s.session_id,
-          session_label = s.label or "",
-          window_id = w.window_id,
-          window_label = w.label or "",
-          window_block_count = #win_blocks,
-          block_id = b.block_id,
-          block_label = b.label or "",
-          state = (rec and rec.state) or "idle",
-          kind = (rec and rec.kind) or "",
-          app = app,
-          msg = msg,
-          status_title = status_title,
-          term_title = term_title,
-          cwd = cwd,
-          home = home,
-          updated_at = (rec and rec.updated_at) or "",
-          rank = rank,
-        })
       end
+      table.insert(panes, {
+        session_id = s.session_id,
+        session_label = s.label or "",
+        window_id = w.window_id,
+        window_label = w.label or "",
+        window_block_count = #win_blocks,
+        block_id = b.block_id,
+        block_label = b.label or "",
+        state = (rec and rec.state) or "idle",
+        kind = (rec and rec.kind) or "",
+        app = app,
+        msg = msg,
+        status_title = status_title,
+        term_title = term_title,
+        cwd = cwd,
+        home = home,
+        updated_at = (rec and rec.updated_at) or "",
+        rank = rank,
+      })
     end
-  end
+  end)
   table.sort(panes, function(a, b)
     if a.rank ~= b.rank then return a.rank < b.rank end
     local ta, tb = a.updated_at ~= "" and a.updated_at or "9", b.updated_at ~= "" and b.updated_at or "9"
@@ -435,18 +438,13 @@ rex.action{
   keywords = "glassbox chief orchestrator home return focus",
   run = function(ctx)
     local want = (os.getenv("REX_CHIEF_WINDOW") or "chief"):lower()
-    local sl = rex.call("session.list")
     local exact, fallback = nil, nil
-    for _, s in ipairs((sl and sl.sessions) or {}) do
-      local view = rex.call("session.view", { session_id = s.session_id })
-      for _, w in ipairs((view and view.windows) or {}) do
-        local wl = (w.label or ""):lower()
-        local item = { sid = s.session_id, wid = w.window_id, bid = w.focused_block_id }
-        if wl == want then exact = item; break end
-        if not fallback and (wl:find(want, 1, true) or (s.label or ""):lower() == want) then fallback = item end
-      end
-      if exact then break end
-    end
+    each_window(function(s, w)
+      local wl = (w.label or ""):lower()
+      local item = { sid = s.session_id, wid = w.window_id, bid = w.focused_block_id }
+      if wl == want then exact = item; return true end
+      if not fallback and (wl:find(want, 1, true) or (s.label or ""):lower() == want) then fallback = item end
+    end)
     local target = exact or fallback
     if not target then return { jumped = false, target = want } end
     gb_focus(ctx, target.sid, target.wid, target.bid)
@@ -526,36 +524,28 @@ rex.action{
   run = function(ctx)
     local chief_name = (os.getenv("REX_CHIEF_WINDOW") or "chief"):lower()
     if chief_name == "" then chief_name = "chief" end
-    local sl = rex.call("session.list")
     local closed, skipped = {}, {}
-    for _, s in ipairs((sl and sl.sessions) or {}) do
-      local view = rex.call("session.view", { session_id = s.session_id })
-      local active_wid = view and view.active_window_id
-      for _, w in ipairs((view and view.windows) or {}) do
-        local blocks = {}
-        local has_caller = false
-        for _, layer in ipairs(w.layers or {}) do
-          for _, b in ipairs(layer.blocks or {}) do
-            table.insert(blocks, b)
-            if ctx and ctx.block_id and b.block_id == ctx.block_id then has_caller = true end
-          end
-        end
-        local ok, reason = false, "caller_window"
-        if not has_caller then
-          ok, reason = gb_window_done(s.session_id, w.window_id, w.label, s.label, active_wid, chief_name, blocks)
-        end
-        if ok then
-          local _, cerr = rex.call("session.close_window", { session_id = s.session_id, window_id = w.window_id, undoable = true })
-          if cerr then
-            table.insert(skipped, { window = w.label, window_id = w.window_id, reason = cerr })
-          else
-            table.insert(closed, { window = w.label, window_id = w.window_id })
-          end
-        else
-          table.insert(skipped, { window = w.label, window_id = w.window_id, reason = reason })
-        end
+    each_window(function(s, w, active_wid)
+      local blocks = window_blocks(w)
+      local has_caller = false
+      for _, b in ipairs(blocks) do
+        if ctx and ctx.block_id and b.block_id == ctx.block_id then has_caller = true; break end
       end
-    end
+      local ok, reason = false, "caller_window"
+      if not has_caller then
+        ok, reason = gb_window_done(s.session_id, w.window_id, w.label, s.label, active_wid, chief_name, blocks)
+      end
+      if ok then
+        local _, cerr = rex.call("session.close_window", { session_id = s.session_id, window_id = w.window_id, undoable = true })
+        if cerr then
+          table.insert(skipped, { window = w.label, window_id = w.window_id, reason = cerr })
+        else
+          table.insert(closed, { window = w.label, window_id = w.window_id })
+        end
+      else
+        table.insert(skipped, { window = w.label, window_id = w.window_id, reason = reason })
+      end
+    end)
     return { closed = closed, skipped = skipped }
   end,
 }

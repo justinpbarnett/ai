@@ -1,5 +1,3 @@
-"""Chief can accept explicit doorbells while background subagents keep OSC working."""
-
 import ast
 import json
 import sqlite3
@@ -9,8 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from rex_fixtures import BusClient, bus_status_ev
 from test_rex_bus import (
-    BRIDGE_SCRIPT, BUS_SCRIPT, PING_SCRIPT, _FakeRexClient, _status_ev,
+    BRIDGE_SCRIPT, BUS_SCRIPT, PING_SCRIPT,
     bridge_mod as bridge, bus_mod as bus, ping_mod as ping,
 )
 
@@ -32,7 +31,7 @@ def scene(tmp_path):
     now = 100.0
     bus.init_db()
     bus.set_track_meta(WORKER, anchor=LABEL)
-    client = _FakeRexClient({CHIEF: "working", WORKER: "working"}, prompts={CHIEF: PROMPT})
+    client = BusClient({CHIEF: "working", WORKER: "working"}, prompts={CHIEF: PROMPT})
 
     def restart():
         scene.engine = bridge.BridgeEngine(chief_target="chief", client=client, inbox_path=tmp_path / "inbox.jsonl",
@@ -61,7 +60,7 @@ def test_send_while_both_panes_keep_working(scene, state, flags):
     assert engine._pending_bus_ids == {message["id"]}
     assert scene.client.deliveries == []
     assert engine.chief_state == engine.last_state[WORKER] == "working"
-    engine.handle_ndjson_line(_status_ev(SID, CHIEF, "working"))
+    engine.handle_ndjson_line(bus_status_ev(SID, CHIEF, "working"))
     scene.poll(bridge.PROMPT_SETTLE_SECONDS / 2)
     assert scene.client.deliveries == []
     scene.poll(bridge.PROMPT_SETTLE_SECONDS / 2)
@@ -99,7 +98,7 @@ def test_direct_ping_while_working(scene, direct):
 
 def test_silent_inbox_and_opt_out(scene):
     scene.client.states[WORKER] = "done"
-    scene.engine.handle_ndjson_line(_status_ev(SID, WORKER, "done", msg="Routine completion"))
+    scene.engine.handle_ndjson_line(bus_status_ev(SID, WORKER, "done", msg="Routine completion"))
     assert scene.engine.inbox_logged_count == 1
     assert send("info")["doorbell"] is False
     assert send("done", "--no-doorbell")["doorbell"] is False
@@ -205,8 +204,7 @@ def test_unsafe_chief_defers_both_paths_and_resets_settle(scene, direct, state, 
 def test_worker_steer_rechecks_live_state_even_after_ready_event(scene, ready):
     msg = bus.send_message(from_agent="chief", to_agent=LABEL, state="steer",
                            delivery_policy="enqueue", summary="Next task")
-    # A stale ready event must not override the live worker state.
-    scene.engine.handle_ndjson_line(_status_ev(SID, WORKER, ready))
+    scene.engine.handle_ndjson_line(bus_status_ev(SID, WORKER, ready))
     assert WORKER in scene.engine.pending_worker_steers
     scene.poll()
     scene.poll()
@@ -220,7 +218,7 @@ def test_worker_steer_rechecks_live_state_even_after_ready_event(scene, ready):
 
 
 def osc(engine, msg):
-    engine.handle_ndjson_line(_status_ev(SID, WORKER, "done", app="rex-ping", record_id="ping", msg=msg))
+    engine.handle_ndjson_line(bus_status_ev(SID, WORKER, "done", app="rex-ping", record_id="ping", msg=msg))
 
 
 def test_spool_osc_bus_and_restart_deduplicate_by_message_id(scene, direct):
@@ -299,13 +297,13 @@ def test_chief_state_events_preserve_settle_until_blocked(scene):
     assert deadline is not None
     scene.poll(0.5)
     for state in ("working", "idle"):
-        engine.handle_ndjson_line(_status_ev(SID, CHIEF, state))
+        engine.handle_ndjson_line(bus_status_ev(SID, CHIEF, state))
         assert engine.flush_due_at == deadline
         assert CHIEF in engine._prompt_stable
-    engine.handle_ndjson_line(_status_ev(SID, CHIEF, "blocked"))
+    engine.handle_ndjson_line(bus_status_ev(SID, CHIEF, "blocked"))
     assert engine.flush_due_at is None
     assert CHIEF not in engine._prompt_stable
-    engine.handle_ndjson_line(_status_ev(SID, CHIEF, "done"))
+    engine.handle_ndjson_line(bus_status_ev(SID, CHIEF, "done"))
     assert engine.flush_due_at == engine.clock() + bridge.SETTLE_SECONDS
 
 
@@ -337,7 +335,7 @@ def test_chief_and_worker_prompt_guard_invariants():
     pane = methods["pane_prompt_is_safe_to_inject"]
     assert {"get_program_state", "analyze_prompt_lines"} <= set(calls(pane))
     assert "live_state == 'blocked'" in ast.unparse(pane)
-    defaults = dict(zip((a.arg for a in pane.args.kwonlyargs), pane.args.kw_defaults))
+    defaults = dict(zip((a.arg for a in pane.args.kwonlyargs), pane.args.kw_defaults, strict=True))
     assert ast.literal_eval(defaults["allow_working"]) is False
     assert "pane_prompt_is_safe_to_inject" in calls(methods["_try_deliver_worker_steer"])
     overrides = [(name, ast.literal_eval(n.value)) for name, fn in methods.items()
@@ -366,3 +364,153 @@ def test_doorbell_poll_and_ownership_invariants():
     query = ast.unparse(mailbox["list_pending_chief_doorbells"])
     for token in ("doorbell_requests", "doorbell_deliveries", "read_at", "paused", "skip_through_id"):
         assert token in query
+
+
+@pytest.mark.parametrize("bad", [["bad"], "bad", 7, None])
+def test_malformed_ndjson_is_ignored(scene, bad):
+    engine = scene.engine
+    engine.handle_ndjson_line(json.dumps(bad))
+    engine.handle_ndjson_line(json.dumps({"type": "session_destroyed", "payload": bad}))
+    for path in ("type", "payload", "payload.event", "payload.event.type", "payload.event.payload",
+                 "payload.event.payload.payload", "payload.event.payload.payload.record"):
+        event = json.loads(bus_status_ev(SID, WORKER, "blocked"))
+        *parents, name = path.split(".")
+        obj = event
+        for key in parents:
+            obj = obj[key]
+        obj[name] = bad
+        engine.handle_ndjson_line(json.dumps(event))
+    for field in ("state", "msg", "kind", "app"):
+        event = json.loads(bus_status_ev(SID, WORKER, "blocked"))
+        event["payload"]["event"]["payload"]["payload"]["record"][field] = ["wrong type"]
+        engine.handle_ndjson_line(json.dumps(event))
+    assert not engine.escalations and engine.last_state[WORKER] == "working"
+
+
+def test_spool_preserves_failed_legacy_ping_and_rejects_bad_types(scene, monkeypatch):
+    spool = scene.engine.ping_queue_path
+    legacy = {"label": LABEL, "text": "[rex-ping] Try again @alice", "bus_id": None}
+    spool.write_text("".join(json.dumps(row) + "\n" for row in (
+        dict(legacy, bus_id=True), dict(legacy, label=["bad"]), legacy,
+    )))
+
+    def unavailable(**kwargs):
+        raise sqlite3.OperationalError("busy")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bridge._bus(), "send_message", unavailable)
+        scene.engine._drain_ping_spool()
+    retry = json.loads(spool.read_text())
+    assert retry.pop("idempotency_key").startswith("spool:") and retry == legacy
+    assert bus.get_stats()["total"] == 0
+    scene.poll()
+    scene.poll(0)
+    assert json.loads(spool.read_text())["bus_id"] == 1
+    scene.restart()
+    scene.poll()
+    scene.poll()
+    assert not spool.read_text() and bus.get_stats()["total"] == 1
+    assert len(scene.client.deliveries) == 1 and "Try again" in scene.client.deliveries[0][2]
+
+
+def test_spool_atomic_write_failure_preserves_original(scene, monkeypatch):
+    spool = scene.engine.ping_queue_path
+    original = '{"bus_id":true}\n{"bus_id":null,"label":"worker","text":"Update"}\n'
+    spool.write_text(original)
+
+    write = bridge.rex_safety.atomic_write_text
+
+    def disk_full(path, content, **kwargs):
+        if json.loads(content)["bus_id"] is not None:
+            raise OSError("disk full")
+        write(path, content, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bridge.rex_safety, "atomic_write_text", disk_full)
+        scene.engine._drain_ping_spool()
+    assert json.loads(spool.read_text())["bus_id"] is None
+    assert bus.get_stats()["total"] == 1
+    scene.restart()
+    scene.poll()
+    scene.poll()
+    assert bus.get_stats()["total"] == len(scene.client.deliveries) == 1
+    assert not spool.read_text()
+
+
+CONTROLS = "\x1b[31m\x1b]52;c;hidden\x07\x9b0m\x00\x08\x07\u202e\u2066\u2028\u2029"
+
+
+def test_terminal_controls_stripped_from_ping_bus_and_bridge(scene, direct):
+    result = ping.send_or_queue_ping(
+        f"Test{CONTROLS}passed", sender=f"worker{CONTROLS}one",
+        queue_path=scene.engine.ping_queue_path, osc_tty="/nonexistent/tty",
+    )
+    stored = bus.read_message(result["bus_id"])
+    assert (stored["from_agent"], stored["summary"]) == ("worker one", "Test passed")
+    assert direct.calls[1][-1] == "[rex-bus #1 worker one:info] Test passed (run: rex-bus read 1)"
+    assert result["osc_msg"] == "[rex-ping] bus#1 Test passed"
+    scene.engine._queue_alert_text(f"Check{CONTROLS}deploy")
+    scene.poll()
+    scene.poll()
+    assert scene.client.deliveries == [(SID, CHIEF, "Check deploy")]
+
+
+def test_pane_tail_cannot_close_fence_or_add_mentions():
+    event = bridge.WakeupEvent(SID, "work", LABEL, WORKER, "working", "error", "app", "Failed", "")
+    tail = ["```", "@alice", "```", "``````"]
+    body = bridge.format_alert_body(event, tail)
+    assert body.splitlines()[-6:] == ["`" * 7, *tail, "`" * 7]
+    assert not bus.extract_mentions(body)
+
+
+def test_normalized_block_match_and_self_ping(scene, monkeypatch):
+    uuid = "c62805a0-7163-4519-b53c-a7b8b0100857"
+    monkeypatch.setenv("REX_BLOCK", uuid.upper())
+    windows = [
+        {"label": label, "layers": [{"blocks": [{"block_id": "block:" + key}]}]}
+        for label, key in (("wrong", uuid + "0"), ("right", uuid))
+    ]
+    monkeypatch.setattr(ping, "_rex_json", lambda args: {"sessions": [{"session_id": SID}], "windows": windows})
+    assert ping._default_from_label() == "right"
+    assert ping._resolve_chief(uuid) == (SID, "block:" + uuid)
+    with pytest.raises(ValueError, match="self-ping"):
+        ping.send_or_queue_ping("Update", chief_target=uuid, queue_path=scene.engine.ping_queue_path)
+
+
+def test_status_and_stop_reject_bad_pid_and_wrong_process(scene, monkeypatch, capsys):
+    assert not bridge.rex_safety.is_pid_alive(0)
+    path = bridge._state_dir()
+    pid = path / "chief-bridge.pid"
+    status = path / "chief-bridge.status.json"
+    bridge._write_status(status, scene.engine, running=True)
+    assert status.stat().st_mode & 0o777 == 0o600
+    pid.write_text("0")
+    assert not ping._bridge_is_running()
+    for corrupt in (b"[]", b"{", b"\xff"):
+        status.write_bytes(corrupt)
+        assert bridge.cmd_status(as_json=True) == 0
+        assert not json.loads(capsys.readouterr().out)["running"]
+    pid.write_text("42")
+    monkeypatch.setattr(bridge, "_pid_alive", lambda _: True)
+    monkeypatch.setattr(bridge.os, "kill", lambda *args: pytest.fail("Signalled unrelated PID"))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout="echo rex-chief-bridge run"))
+    assert bridge.cmd_stop() != 0
+
+
+def test_failed_chief_delivery_schedules_capped_backoff(scene, monkeypatch):
+    attempts = []
+
+    def fail(*args):
+        attempts.append(args)
+        raise RuntimeError("pane unavailable")
+
+    monkeypatch.setattr(scene.client, "deliver", fail)
+    engine = scene.engine
+    engine._queue_alert_text("Check deployment")
+    scene.poll()
+    scene.poll()
+    assert 0.5 <= engine.flush_due_at - engine.clock() <= 1
+    scene.poll(0.1)
+    assert len(attempts) == 1 and engine.pending_alerts
+    for _ in range(40):
+        assert 0 < engine._delivery_retry_at(CHIEF) - engine.clock() <= 30

@@ -1,22 +1,18 @@
-"""Tests for the Glass-Box Rex orchestration system."""
-
 from __future__ import annotations
 
 import base64
-import importlib.machinery
-import importlib.util
 import json
 import re
 import shutil
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
 import pytest
 
-from rex_fixtures import snapshot_index
+from rex_fixtures import BusClient, EMPTY_PROMPT, exit_ev, init_git_repo, load_rex_script, status_ev
 
 REX_DIR = Path(__file__).resolve().parents[1]
 OSC_SCRIPT = REX_DIR / "rex-osc-status"
@@ -27,22 +23,11 @@ BRIDGE_SCRIPT = REX_DIR / "rex-chief-bridge"
 INIT_LUA = REX_DIR / "init.lua"
 CHIEF_MD = REX_DIR.parent / "agents" / "chief" / "agent.md"
 
-
-def _load_script(name: str, path: Path) -> ModuleType:
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    spec = importlib.util.spec_from_loader(name, loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    loader.exec_module(mod)
-    return mod
-
-
-osc_mod = _load_script("rex_osc_status", OSC_SCRIPT)
-bus_mod = _load_script("rex_bus", BUS_SCRIPT)
-spawn_mod = _load_script("rex_spawn_track", SPAWN_SCRIPT)
-ping_mod = _load_script("rex_ping_chief", PING_SCRIPT)
-bridge_mod = _load_script("rex_chief_bridge", BRIDGE_SCRIPT)
+osc_mod = load_rex_script("rex_osc_status", OSC_SCRIPT)
+bus_mod = load_rex_script("rex_bus", BUS_SCRIPT)
+spawn_mod = load_rex_script("rex_spawn_track", SPAWN_SCRIPT)
+ping_mod = load_rex_script("rex_ping_chief", PING_SCRIPT)
+bridge_mod = load_rex_script("rex_chief_bridge", BRIDGE_SCRIPT)
 
 
 def _decode_osc(seq: str) -> dict[str, str]:
@@ -135,12 +120,8 @@ def test_osc7501_nontty_noop_and_bad_hook_json() -> None:
 def test_spawn_track_worktree_lifecycle(tmp_path: Path) -> None:
     repo = tmp_path / "demo-repo"
     repo.mkdir()
-    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Tester"], check=True)
     (repo / "README.md").write_text("hi\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
-    snapshot_index(repo)
+    init_git_repo(repo)
 
     wt1 = spawn_mod._ensure_local_worktree(str(repo), "PROJ-123/fix auth", None)
     wt_path = Path(wt1)
@@ -297,7 +278,6 @@ def test_spawn_track_auto_close_flag(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     assert "export REX_AUTO_CLOSE=1" in wrapper
     assert "sleep 86400" not in wrapper
 
-    # Remote --host with explicit --auto-close omits --keep-open and holds on failure
     res_remote = spawn_mod.spawn_track(
         type("Args", (), {
             "anchor": "PROJ-101",
@@ -511,12 +491,8 @@ def test_spawn_track_trusted_cwd_and_interactive_directive(monkeypatch: pytest.M
     trusted = tmp_path / "trusted-ws"
     repo.mkdir()
     trusted.mkdir()
-    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Tester"], check=True)
     (repo / "README.md").write_text("hi\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
-    snapshot_index(repo)
+    init_git_repo(repo)
 
     calls: list[list[str]] = []
     monkeypatch.setenv("REX_BUS_DB", str(tmp_path / "bus.db"))
@@ -524,7 +500,6 @@ def test_spawn_track_trusted_cwd_and_interactive_directive(monkeypatch: pytest.M
     monkeypatch.setenv("REX_TRUSTED_CWD", str(trusted))
     monkeypatch.delenv("REX_DEFAULT_AGENT", raising=False)
 
-    # 1. $REX_TRUSTED_CWD differs from created worktree -> -c trusted, REX_TRACK_DIR/BRANCH exported, agyy -i prepended
     res = spawn_mod.spawn_track(
         type("Args", (), {
             "anchor": "PROJ-300",
@@ -558,7 +533,6 @@ def test_spawn_track_trusted_cwd_and_interactive_directive(monkeypatch: pytest.M
     assert f"Your starting cwd is {trusted} for shared KB context." in wrapper
     assert "Fix failing tests" in wrapper
 
-    # 2. Explicit --cwd overrides $REX_TRUSTED_CWD
     explicit = tmp_path / "custom-trusted"
     explicit.mkdir()
     res2 = spawn_mod.spawn_track(
@@ -583,87 +557,22 @@ def test_spawn_track_trusted_cwd_and_interactive_directive(monkeypatch: pytest.M
     assert res2["target_dir"] == str(repo)
     assert calls[-1][calls[-1].index("-c") + 1] == str(explicit)
 
-    # 3. Non-agent command with -i (e.g. git rebase -i) is NEVER rewritten
     assert spawn_mod._rewrite_interactive_prompt(
         ["git", "rebase", "-i", "HEAD~2"], target_dir=expected_wt, spawn_cwd=str(trusted), branch="feat/300"
     ) == ["git", "rebase", "-i", "HEAD~2"]
 
 
-def _status_ev(sid: str, bid: str, state: str, *, app: str = "agyy", msg: str = "") -> str:
-    return json.dumps({
-        "type": "session_event",
-        "payload": {
-            "session_id": sid,
-            "event": {
-                "type": "block_event",
-                "payload": {
-                    "block_id": bid,
-                    "creator_name": "com.superlogical.terminal",
-                    "name": "program_status_changed",
-                    "payload": {
-                        "id": "",
-                        "record": {"state": state, "app": app, "effective_app": app, "msg": msg, "updated_at": "2026-12-08T09:00:00Z"},
-                        "reason": "report",
-                    },
-                },
-            },
-        },
-    })
+_status_ev = partial(status_ev, app="agyy", extra={"updated_at": "2026-12-08T09:00:00Z"})
 
 
-def _exit_ev(sid: str, bid: str, exit_code: int, error: str = "") -> str:
-    payload: dict[str, Any] = {"exit_code": exit_code}
-    if error:
-        payload["error"] = error
-    return json.dumps({
-        "type": "session_event",
-        "payload": {
-            "session_id": sid,
-            "event": {
-                "type": "block_event",
-                "payload": {
-                    "block_id": bid,
-                    "creator_name": "com.superlogical.terminal",
-                    "name": "child_exited",
-                    "payload": payload,
-                },
-            },
-        },
-    })
-
-
-_EMPTY_AGY_PROMPT = [
-    "────────────────────────────────────────────────────",
-    ">",
-    "────────────────────────────────────────────────────",
-    "? for shortcuts                                      auto · chief",
-]
-
-
-class _FakeRexClient:
-    def __init__(
-        self,
-        states: dict[str, str],
-        msgs: dict[str, str] | None = None,
-        *,
-        active_wids: set[str] | None = None,
-        focused_bids: set[str] | None = None,
-        tails: dict[str, list[str]] | None = None,
-        prompts: dict[str, list[str] | None] | None = None,
-    ) -> None:
-        self.states = dict(states)
-        self.msgs = dict(msgs or {})
+class _GlassBoxClient(BusClient):
+    def __init__(self, states: dict[str, str], **opts: Any) -> None:
+        super().__init__(states, **opts)
         bus_mod.init_db()
         for bid in {"block:w1", "block:w2"}.intersection(states):
             bus_mod.set_track_meta(bid)
-        self.active_wids = set(active_wids or {"window:c"})
-        self.focused_bids = set(focused_bids or {"block:chief"})
-        self.tails = dict(tails or {})
-        self.prompts: dict[str, list[str] | None] = dict(prompts or {})
-        self.deliveries: list[tuple[str, str, str]] = []
-        self.defer_notices: list[tuple[str, str]] = []
 
-    def fetch_topology(self) -> dict[str, Any]:
+    def _default_topology(self) -> dict[str, Any]:
         return {
             "block:chief": bridge_mod.BlockMeta("session:1", "work", "window:c", "chief", "block:chief"),
             "block:chief2": bridge_mod.BlockMeta("session:1", "work", "window:c", "chief", "block:chief2"),
@@ -671,50 +580,26 @@ class _FakeRexClient:
             "block:w2": bridge_mod.BlockMeta("session:1", "work", "window:w2", "PROJ-2", "block:w2"),
         }
 
-    def fetch_focus(self) -> tuple[set[str], set[str]]:
-        return (set(self.active_wids), set(self.focused_bids))
-
-    def get_program_record(self, session_id: str, block_id: str) -> tuple[str, str]:
-        return (self.states.get(block_id, "unset"), self.msgs.get(block_id, ""))
-
-    def get_program_state(self, session_id: str, block_id: str) -> str:
-        return self.states.get(block_id, "unset")
-
     def capture_tail(self, session_id: str, block_id: str, lines: int = 8) -> list[str]:
-        return list(self.tails.get(block_id, []))[-lines:]
-
-    def capture_prompt_lines(self, session_id: str, block_id: str, lines: int = 15) -> list[str] | None:
-        if block_id in self.prompts:
-            val = self.prompts[block_id]
-            return None if val is None else list(val)[-lines:]
-        return list(_EMPTY_AGY_PROMPT)
-
-    def deliver(self, session_id: str, block_id: str, text: str) -> None:
-        self.deliveries.append((session_id, block_id, text))
-
-    def notify_deferred(self, title: str, message: str) -> None:
-        self.defer_notices.append((title, message))
+        return super().capture_tail(session_id, block_id, lines)
 
 
 def test_mode_b_silent_inbox_and_drain(tmp_path: Path) -> None:
     now = [100.0]
     inbox = tmp_path / "inbox.jsonl"
-    client = _FakeRexClient({"block:chief": "idle", "block:w1": "working", "block:w2": "done"}, msgs={"block:w2": "Old"})
+    client = _GlassBoxClient({"block:chief": "idle", "block:w1": "working", "block:w2": "done"}, msgs={"block:w2": "Old"})
     eng = bridge_mod.BridgeEngine(chief_target="chief", client=client, inbox_path=inbox, clock=lambda: now[0])
     eng.refresh_topology(seed_states=True)
 
-    # Routine working -> done goes ONLY to silent inbox, zero deliveries to Chief
     eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="Build green"))
     assert client.deliveries == []
     assert eng.inbox_logged_count == 1
 
-    # Flicker done->working->done with identical msg within 600s does not even clutter inbox
     now[0] += 90.0
     eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working"))
     eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="  Build  green "))
     assert eng.inbox_logged_count == 1
 
-    # Genuinely new completion adds unread entry
     now[0] += 5.0
     eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "working"))
     eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="Lint clean"))
@@ -731,7 +616,7 @@ def test_mode_b_silent_inbox_and_drain(tmp_path: Path) -> None:
 def test_mode_b_focused_tab_suppression_and_10s_escalation(tmp_path: Path) -> None:
     now = [100.0]
     inbox = tmp_path / "inbox.jsonl"
-    client = _FakeRexClient(
+    client = _GlassBoxClient(
         {"block:chief": "idle", "block:w1": "working", "block:w2": "working"},
         active_wids={"window:w1"},
         focused_bids={"block:w1"},
@@ -742,14 +627,12 @@ def test_mode_b_focused_tab_suppression_and_10s_escalation(tmp_path: Path) -> No
     )
     eng.refresh_topology(seed_states=True)
 
-    # Focused tab w1 blocked -> suppressed immediately (no timer armed)
     eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "blocked", msg="Approve?"))
     assert eng.escalations == {}
     now[0] += 15.0
     eng.maybe_flush()
     assert client.deliveries == []
 
-    # Unfocused w2 blocked, then user focuses w2 at +5s -> timer cancels cleanly
     client.states["block:w2"] = "blocked"
     eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "blocked", msg="Allow Bash?"))
     assert "block:w2" in eng.escalations
@@ -762,7 +645,6 @@ def test_mode_b_focused_tab_suppression_and_10s_escalation(tmp_path: Path) -> No
     eng.maybe_flush()
     assert client.deliveries == []
 
-    # Unfocused w2 blocked, then recovers to working before 10s -> cancelled cleanly
     client.active_wids = {"window:c"}
     client.focused_bids = {"block:chief"}
     eng._refresh_focus()
@@ -777,7 +659,6 @@ def test_mode_b_focused_tab_suppression_and_10s_escalation(tmp_path: Path) -> No
     eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "working"))
     assert "block:w2" not in eng.escalations
 
-    # Unfocused w2 stuck blocked >= 10s -> stores tail in bus.db and injects ONLY 1-line doorbell!
     now[0] += 20.0
     client.states["block:w2"] = "blocked"
     client.msgs["block:w2"] = "Allow Bash?"
@@ -787,7 +668,7 @@ def test_mode_b_focused_tab_suppression_and_10s_escalation(tmp_path: Path) -> No
     assert client.deliveries == []
     now[0] += 1.0
     eng.maybe_flush()
-    assert client.deliveries == []  # 1st clean prompt capture starts 1.5s typing-idle settle
+    assert client.deliveries == []
     now[0] += 1.6
     eng.maybe_flush()
     assert len(client.deliveries) == 1
@@ -808,9 +689,8 @@ def test_mode_b_ping_chief_and_busy_spool(monkeypatch: pytest.MonkeyPatch, tmp_p
     monkeypatch.setattr(ping_mod, "_rex_run", lambda args, timeout=10: sent.append(args))
     monkeypatch.setattr(ping_mod.time, "sleep", lambda _s: None)
 
-    # Chief idle + clean empty prompt -> writes to bus.db and delivers 1-line doorbell directly
     monkeypatch.setattr(ping_mod, "_chief_state", lambda _s, _b: "idle")
-    monkeypatch.setattr(ping_mod, "_capture_prompt_lines", lambda _s, _b, lines=15: list(_EMPTY_AGY_PROMPT))
+    monkeypatch.setattr(ping_mod, "_capture_prompt_lines", lambda _s, _b, lines=15: list(EMPTY_PROMPT))
     spool = tmp_path / "ping.jsonl"
     res_ok = ping_mod.send_or_queue_ping("Deploy passed\nready", sender="PROJ-7", queue_path=spool, osc_tty="/nonexistent/tty")
     assert res_ok["status"] == "delivered"
@@ -824,10 +704,9 @@ def test_mode_b_ping_chief_and_busy_spool(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert saved_ok is not None
     assert saved_ok["body"] == "Deploy passed\nready"
 
-    # Chief's main turn is active. The bridge reuses bus#2 once the prompt settles.
     sent.clear()
     monkeypatch.setattr(ping_mod, "_chief_state", lambda _s, _b: "working")
-    busy_prompt = [*_EMPTY_AGY_PROMPT[:-1], "esc to cancel"]
+    busy_prompt = [*EMPTY_PROMPT[:-1], "esc to cancel"]
     monkeypatch.setattr(ping_mod, "_capture_prompt_lines", lambda *_: busy_prompt)
     res_q = ping_mod.send_or_queue_ping("DB migrated", sender="PROJ-8", state="done", queue_path=spool, osc_tty="/nonexistent/tty")
     assert res_q["status"] == "queued"
@@ -835,7 +714,7 @@ def test_mode_b_ping_chief_and_busy_spool(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert sent == []
 
     now = [300.0]
-    client = _FakeRexClient({"block:chief": "working"}, prompts={"block:chief": busy_prompt})
+    client = _GlassBoxClient({"block:chief": "working"}, prompts={"block:chief": busy_prompt})
     eng = bridge_mod.BridgeEngine(
         chief_target="chief",
         client=client,
@@ -846,7 +725,7 @@ def test_mode_b_ping_chief_and_busy_spool(monkeypatch: pytest.MonkeyPatch, tmp_p
     )
     eng.refresh_topology(seed_states=True)
     eng.maybe_flush()
-    assert client.deliveries == []  # main turn still active
+    assert client.deliveries == []
 
     client.prompts.clear()
     client.states["block:chief"] = "done"
@@ -860,7 +739,6 @@ def test_mode_b_ping_chief_and_busy_spool(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert spool.read_text(encoding="utf-8") == ""
     assert bus_mod.get_stats(db_path=tmp_path / "bus.db")["total"] == 2
 
-    # Verify rex-spawn-track --notify-chief wires REX_NOTIFY_CHIEF=1 + rex-ping-chief in wrapper
     monkeypatch.setenv("REX_BUS_DB", str(tmp_path / "bus.db"))
     calls: list[list[str]] = []
     monkeypatch.setattr(spawn_mod, "_run_json", lambda cmd, timeout=12: calls.append(cmd) or {"window_id": "w1", "block_ids": ["b1"]})
@@ -880,7 +758,7 @@ def test_mode_b_ping_chief_and_busy_spool(monkeypatch: pytest.MonkeyPatch, tmp_p
 def test_mode_b_self_loop_child_exit_and_alert_busy_batch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     now = [100.0]
     inbox = tmp_path / "rex" / "chief_inbox.jsonl"
-    client = _FakeRexClient(
+    client = _GlassBoxClient(
         {"block:chief": "working", "block:chief2": "idle", "block:w1": "working", "block:w2": "idle"},
         tails={"block:w1": ["AssertionError: expected 1"], "block:w2": ["Password required"]},
     )
@@ -889,21 +767,19 @@ def test_mode_b_self_loop_child_exit_and_alert_busy_batch(monkeypatch: pytest.Mo
     )
     eng.refresh_topology(seed_states=True)
 
-    # Chief & sibling chief-window pane never escalate
     eng.handle_ndjson_line(_status_ev("session:1", "block:chief", "error", msg="self"))
     eng.handle_ndjson_line(_status_ev("session:1", "block:chief2", "blocked", msg="self2"))
     assert eng.escalations == {}
 
-    # Non-OSC child_exited non-zero + unfocused blocked while Chief working -> buffered after 10s, flushed on settle
     client.states["block:w1"] = "unset"
     client.states["block:w2"] = "blocked"
-    eng.handle_ndjson_line(_exit_ev("session:1", "block:w1", 2, "exit status 2"))
+    eng.handle_ndjson_line(exit_ev("session:1", "block:w1", 2, "exit status 2"))
     eng.handle_ndjson_line(_status_ev("session:1", "block:w2", "blocked", msg="Auth needed"))
     assert len(eng.escalations) == 2
 
     now[0] += 11.0
     eng.maybe_flush()
-    assert client.deliveries == []  # Chief is still working
+    assert client.deliveries == []
     assert len(eng.pending_alerts) == 2
 
     client.states["block:chief"] = "done"
@@ -921,7 +797,6 @@ def test_mode_b_self_loop_child_exit_and_alert_busy_batch(monkeypatch: pytest.Mo
     assert "AssertionError: expected 1" in (bus_mod.read_message(1, db_path=eng.bus_db_path) or {})["body"]
     assert "Password required" in (bus_mod.read_message(2, db_path=eng.bus_db_path) or {})["body"]
 
-    # CLI inbox subcommand smoke check
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     eng._record_silent_inbox(bridge_mod.WakeupEvent("session:1", "work", "PROJ-1", "block:w1", "working", "done", "pytest", "ok", ""))
     assert bridge_mod.main(["inbox", "--unread", "--mark-read", "--json"]) == 0

@@ -1,43 +1,28 @@
-"""Unit tests for the `rex-canvas` CLI launcher and atomic spec manager."""
-
 from __future__ import annotations
 
 import ast
-import importlib.machinery
-import importlib.util
+import base64
 import json
 import re
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
-from types import ModuleType
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
-from rex_fixtures import snapshot_index
+from rex_fixtures import init_git_repo, load_rex_script, snapshot_index
 
 REX_DIR = Path(__file__).resolve().parents[1]
 CANVAS_SCRIPT = REX_DIR / "rex-canvas"
 VIEWS_SCRIPT = REX_DIR / "rex_canvas_views.py"
 
-
-def _load_mod(name: str, path: Path) -> ModuleType:
-    existing = sys.modules.get(name)
-    if existing is not None:
-        return existing
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    spec = importlib.util.spec_from_loader(name, loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    loader.exec_module(mod)
-    return mod
-
-
-views_mod = _load_mod("rex_canvas_views", VIEWS_SCRIPT)
-canvas_mod = _load_mod("rex_canvas", CANVAS_SCRIPT)
+views_mod = load_rex_script("rex_canvas_views", VIEWS_SCRIPT)
+canvas_mod = load_rex_script("rex_canvas", CANVAS_SCRIPT)
+safety = load_rex_script("rex_safety", REX_DIR / "rex_safety.py")
 
 
 def _assert_spec_validates_cleanly(raw_json: str) -> dict[str, Any]:
@@ -86,7 +71,6 @@ def test_validate_and_update_atomic_preserve_on_error(
     assert out["spec_path"] == str(target)
     assert json.loads(target.read_text(encoding="utf-8"))["title"] == "V1"
 
-    # Invalid spec must fail and must NOT clobber existing live spec
     bad_file = tmp_path / "bad.json"
     bad_file.write_text(
         json.dumps(
@@ -149,7 +133,6 @@ def test_open_spawns_once_reuses_live_pane_and_supports_float(
 
     monkeypatch.setattr(canvas_mod, "_run_json", fake_run_json)
 
-    # First open spawns beside Chief with --ratio 42 and --shell=none
     rc1 = canvas_mod.main(["open", "--beside", "block:chief", "--ratio", "42", "--spec", str(spec_file)])
     assert rc1 == 0
     out1 = json.loads(capsys.readouterr().out)
@@ -164,7 +147,6 @@ def test_open_spawns_once_reuses_live_pane_and_supports_float(
     assert "--focus=false" in sc
     assert "--shell=none" in sc
 
-    # Second open with updated spec reuses live canvas block via hot-reload (no duplicate split)
     spec_file.write_text(json.dumps(_valid_spec("Fleet Updated")), encoding="utf-8")
     rc2 = canvas_mod.main(["open", "--beside", "block:chief", "--spec", str(spec_file)])
     assert rc2 == 0
@@ -175,7 +157,6 @@ def test_open_spawns_once_reuses_live_pane_and_supports_float(
     assert len([c for c in calls if len(c) > 1 and c[1] == "split"]) == 1
     assert json.loads((state_dir / "default.json").read_text(encoding="utf-8"))["title"] == "Fleet Updated"
 
-    # --float spawns floating layer when no live block exists
     live_canvas = False
     rc3 = canvas_mod.main(["open", "--beside", "block:chief", "--float", "--spec", str(spec_file)])
     assert rc3 == 0
@@ -302,7 +283,6 @@ def test_pr_primitive_from_mocked_github_and_validate(
     assert "Request Changes -> Chief" in act_buttons
     assert "Open in Browser" in act_buttons
 
-    # URL input form also works
     assert canvas_mod.main(["pr", "https://github.com/example/cli/pull/84"]) == 0
     _assert_spec_validates_cleanly(capsys.readouterr().out)
 
@@ -312,19 +292,15 @@ def test_pr_primitive_from_local_git_repo_and_contrib_workdir(
 ) -> None:
     repo = tmp_path / "sample-repo"
     repo.mkdir()
-    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.name", "Dev"], cwd=repo, check=True, capture_output=True)
 
     app_py = repo / "app.py"
     app_py.write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
-    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
-    snapshot_index(repo, "init")
+    init_git_repo(repo)
 
-    subprocess.run(["git", "checkout", "-b", "feat/hello"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "-b", "feat/hello"], cwd=repo, check=True, capture_output=True, timeout=30)
     app_py.write_text("def greet(name='world'):\n    return f'hi {name}'\n", encoding="utf-8")
     (repo / "test_app.py").write_text("def test_greet():\n    assert True\n", encoding="utf-8")
-    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True, timeout=30)
     snapshot_index(repo, "feat: add name arg")
 
     assert canvas_mod.main(["pr", "--dir", str(repo)]) == 0
@@ -333,7 +309,6 @@ def test_pr_primitive_from_local_git_repo_and_contrib_workdir(
     diff_files = local_spec["tabs"][1]["body"][0]["files"]
     assert len(diff_files) == 2
 
-    # /contribute workdir mode
     contrib = tmp_path / "contrib-wd"
     contrib.mkdir()
     (contrib / "draft.md").write_text("# Fix flag handling\n\nPasses tool filter cleanly.\n", encoding="utf-8")
@@ -369,6 +344,52 @@ def test_pr_primitive_from_local_git_repo_and_contrib_workdir(
     contrib_spec = _assert_spec_validates_cleanly(capsys.readouterr().out)
     assert contrib_spec["badge"]["text"] == "VERIFIED"
     assert contrib_spec["tabs"][1]["body"][0]["files"][0]["path"] == "pkg/foo.py"
+
+
+def test_fleet_table_limits_and_untrusted_cells() -> None:
+    payload = "{{form.secret}} {{{nested}}}"
+    pane = dict.fromkeys(("window", "state", "app", "block_id", "host", "session", "msg"), payload)
+    message = dict.fromkeys(("id", "from_agent", "state", "summary", "ts", "needs_decision"), payload)
+    data = {
+        "panes": [pane] * 2000 + [{"state": "blocked"}, {"state": "working"}],
+        "inbox": [message] * 2001,
+        "sessions": [{"role": "worker"}] * 2000 + [{"role": "chief"}],
+        "chat": [{"id": i} for i in range(2001)],
+    }
+    spec = _assert_spec_validates_cleanly(json.dumps(views_mod.build_fleet_spec(data)))
+    assert [tab["badge"] for tab in spec["tabs"]] == ["2002", "2001", "2001", "2001"]
+    assert [kpi["value"] for kpi in spec["tabs"][0]["body"][0]["children"]] == [2002, 1, 1, 2001]
+    tables = {
+        block["id"]: block["rows"]
+        for tab in spec["tabs"] for block in tab["body"] if block["type"] == "table"
+    }
+    assert {key: len(rows) for key, rows in tables.items()} == {
+        "panes": 2000, "inbox": 2000, "roster": 2000, "chat": 2000,
+    }
+    assert tables["panes"][0]["state"] == "blocked"
+    assert tables["roster"][0]["role"] == "chief"
+    assert tables["chat"][-1]["id"] == "1999"
+    for row in (tables["panes"][-1], tables["inbox"][0]):
+        for value in row.values():
+            assert "{ {form.secret} }" in value
+            assert "{{" not in value and "}}" not in value
+
+
+def test_fleet_stdout_byte_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The extra character takes valid JSON over the UTF-8 limit while len(str) still fits.
+    limit = 4 * 1024 * 1024
+    raw = '[{"msg":"é"}]'
+    at_limit = raw + " " * (limit - len(raw.encode("utf-8")))
+
+    def fake_run(cmd: list[str], *, timeout: int) -> tuple[int, str, str]:
+        return 0, {"--status": at_limit, "inbox": at_limit + " "}.get(cmd[1], "[{}]"), ""
+
+    monkeypatch.setattr(views_mod, "_run_cmd", fake_run)
+    data = views_mod.load_fleet_data(REX_DIR)
+    assert data["panes"] == [{"msg": "é"}]
+    assert data["inbox"] == []
+    assert "rex-bus inbox" in data["warning"] and str(limit) in data["warning"]
+    assert data["sessions"] == data["chat"] == [{}]
 
 
 def test_fleet_roster_and_chat_rows() -> None:
@@ -446,7 +467,6 @@ def test_approve_fleet_decide_audit_primitives_and_open_update(
     state_dir = tmp_path / "state"
     monkeypatch.setenv("REX_CANVAS_STATE_DIR", str(state_dir))
 
-    # 1. approve
     approve_in = tmp_path / "approve.json"
     approve_in.write_text(
         json.dumps(
@@ -473,13 +493,11 @@ def test_approve_fleet_decide_audit_primitives_and_open_update(
         for n in approve_body
     )
 
-    # Test --update on approve writes atomically to default_spec_path
     assert canvas_mod.main(["approve", "--input", str(approve_in), "--update", "--name", "batch"]) == 0
     upd = json.loads(capsys.readouterr().out)
     assert upd["action"] == "updated"
     assert (state_dir / "batch.json").is_file()
 
-    # 2. fleet (read-only pane status and bus queries)
     fleet_cmds: list[list[str]] = []
 
     def fake_fleet_run(cmd: list[str], *, cwd: Path | None = None, timeout: int = 20) -> tuple[int, str, str]:
@@ -550,7 +568,6 @@ def test_approve_fleet_decide_audit_primitives_and_open_update(
     assert fleet_spec["tabs"][2]["body"][0]["rows"][0]["handle"] == "api-fix"
     assert fleet_spec["tabs"][3]["body"][0]["rows"][0]["summary"] == "Tests passed"
 
-    # 3. decide
     decide_in = tmp_path / "decide.json"
     decide_in.write_text(
         json.dumps(
@@ -581,7 +598,6 @@ def test_approve_fleet_decide_audit_primitives_and_open_update(
         for n in decide_spec["body"]
     )
 
-    # 4. audit (severity sorting + proof tab + 3 chief callbacks)
     audit_in = tmp_path / "audit.json"
     audit_in.write_text(
         json.dumps(
@@ -611,7 +627,6 @@ def test_approve_fleet_decide_audit_primitives_and_open_update(
     audit_btns = [b["label"] for b in audit_spec["tabs"][0]["body"][-1]["children"]]
     assert audit_btns == ["Submit Private -> Chief", "Fix Locally -> Chief", "Mark FP -> Chief"]
 
-    # Test --open on primitive reuses live pane cleanly
     monkeypatch.setattr(
         canvas_mod,
         "_find_blocks_by_label",
@@ -624,7 +639,6 @@ def test_approve_fleet_decide_audit_primitives_and_open_update(
     assert open_out["action"] == "reused"
     assert open_out["block_id"] == "block:c9"
 
-    # Optional --theme flag attaches validated theme override (pattern26 | slate)
     assert canvas_mod.main(["decide", "--input", str(decide_in), "--theme", "slate"]) == 0
     slate_spec = _assert_spec_validates_cleanly(capsys.readouterr().out)
     assert slate_spec["theme"] == "slate"
@@ -650,12 +664,10 @@ def _scan_python_ast_violations(source: str, *, is_cli: bool) -> list[str]:
         if not isinstance(node, ast.Call):
             continue
         fn_name = parent_func.get(id(node), "<module>")
-        # 1. Ban shell=True
         for kw in node.keywords:
             if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
                 violations.append(f"{fn_name}: shell=True disallowed")
 
-        # 2. Ban eval/exec/os.system/os.popen/pickle.loads/yaml.load
         if isinstance(node.func, ast.Name) and node.func.id in {"eval", "exec"}:
             violations.append(f"{fn_name}: {node.func.id}() disallowed")
         if isinstance(node.func, ast.Attribute):
@@ -663,20 +675,103 @@ def _scan_python_ast_violations(source: str, *, is_cli: bool) -> list[str]:
             attr = node.func.attr
             if (mod, attr) in {("os", "system"), ("os", "popen"), ("pickle", "loads"), ("yaml", "load")}:
                 violations.append(f"{fn_name}: {mod}.{attr}() disallowed")
-            # 3. Ban bare json.loads outside parse_strict_json
             if mod == "json" and attr == "loads" and fn_name != "parse_strict_json":
                 violations.append(f"{fn_name}: bare json.loads() outside parse_strict_json")
-            # 4. In rex-canvas CLI, ban direct write_text outside atomic_write_text
             if is_cli and attr == "write_text" and fn_name != "atomic_write_text":
                 violations.append(f"{fn_name}: non-atomic write_text() disallowed")
     return violations
+
+
+def test_terminal_escape_time_and_line_separators() -> None:
+    raw = "\x1b[" + "#" * 50_000 + "!"
+    start = time.perf_counter()
+    cleaned = views_mod.strip_terminal_escapes(raw, single_line=True)
+    assert time.perf_counter() - start < 0.05
+    assert "\x1b" not in cleaned
+    assert safety.strip_terminal_escapes("a\u2028b\u2029c", single_line=True) == "a b c"
+    assert safety.strip_terminal_escapes("a\u2028b\u2029c") == "a\nb\nc"
+    assert safety.sanitize_pty_line("\x1b[31m red\x1b[0m \t text", max_len=5) == "red t"
+    assert base64.b64decode(safety.b64_utf8_clamped("a\0\té中", 6)).decode() == "a é"
+
+
+def test_canvas_forbidden_identifier_keys() -> None:
+    assert views_mod.FORBIDDEN_IDENT_KEYS is safety.FORBIDDEN_IDENT_KEYS
+    assert {"__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__"} <= safety.FORBIDDEN_IDENT_KEYS
+
+
+def test_pid_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    kill = Mock(side_effect=PermissionError)
+    monkeypatch.setattr(safety.os, "kill", kill)
+    for pid in (0, -1, True, "12", None):
+        assert safety.is_pid_alive(pid) is False
+    kill.assert_not_called()
+    assert safety.is_pid_alive(123) is False
+    kill.assert_called_once_with(123, 0)
+    kill.side_effect = None
+    assert safety.is_pid_alive(123) is True
+
+
+def test_safe_json_loads() -> None:
+    fallback = object()
+    for raw in ("{", b"\xff", None, "NaN", "Infinity", "[-Infinity]"):
+        assert safety.safe_json_loads(raw, default=fallback) is fallback
+    assert safety.safe_json_loads("[]", expected_type=dict, default=fallback) is fallback
+    assert safety.safe_json_loads("true", expected_type=int, default=fallback) is fallback
+    assert safety.safe_json_loads(b"42", expected_type=int) == 42
+    assert safety.safe_json_loads("{}", expected_type=(dict, list)) == {}
+
+
+def test_safe_tokens_refs_and_fences() -> None:
+    for bad in ("", "-flag", "a b", "a\0b", "a\x1b[0m", "a\n", "\u202eb"):
+        with pytest.raises(ValueError):
+            safety.validate_cli_token(bad, "--id", pattern=re.compile(".*", re.DOTALL))
+    assert safety.validate_cli_token("host:1", "--id") == "host:1"
+    for bad in ("-flag", "a:b", "a..b", "a\x01", "a b", "a.", "a/", "a@{b", "a\\b"):
+        with pytest.raises(ValueError):
+            safety.validate_git_ref(bad, "--base")
+    assert safety.validate_git_ref("feature/v1.2", "--base") == "feature/v1.2"
+    lines = ["body", "`" * 6]
+    assert safety.safe_fence_block(lines) == ("`" * 7, lines)
+    assert safety.safe_fence_block([]) == ("`" * 4, [])
+
+
+def test_canvas_symlinked_cli(tmp_path: Path) -> None:
+    link = tmp_path / "rex-canvas"
+    link.symlink_to(CANVAS_SCRIPT)
+    result = subprocess.run(
+        [link, "update", "-", "--name", "demo", "--json"],
+        cwd=tmp_path,
+        input=json.dumps(_valid_spec()),
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    dest = Path(json.loads(result.stdout)["spec_path"])
+    assert json.loads(dest.read_text()) == _valid_spec()
+
+
+def test_atomic_write_ancestors_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dest = tmp_path / "state" / "demo.json"
+    safety.atomic_write_text(dest, "old")
+    assert dest.stat().st_mode & 0o777 == 0o600
+    assert dest.parent.stat().st_mode & 0o777 == 0o700
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink"):
+        canvas_mod.atomic_write_text(alias / "state" / dest.name, "new")
+    with pytest.raises(ValueError, match="byte limit"):
+        safety.atomic_write_text(dest, "é", max_bytes=1)
+    monkeypatch.setattr(safety.os, "replace", Mock(side_effect=OSError("replace failed")))
+    with pytest.raises(OSError, match="replace failed"):
+        safety.atomic_write_text(dest, "new")
+    assert dest.read_text() == "old"
+    assert list(dest.parent.iterdir()) == [dest]
 
 
 def test_python_ast_security_and_boundary_guards() -> None:
     assert _scan_python_ast_violations(CANVAS_SCRIPT.read_text(encoding="utf-8"), is_cli=True) == []
     assert _scan_python_ast_violations(VIEWS_SCRIPT.read_text(encoding="utf-8"), is_cli=False) == []
 
-    # Negative self-tests proving every static rule catches bad patterns
     assert _scan_python_ast_violations("subprocess.run('id', shell=True)", is_cli=False)
     assert _scan_python_ast_violations("eval('1+1')", is_cli=False)
     assert _scan_python_ast_violations("def f(s): return json.loads(s)", is_cli=False)
@@ -690,21 +785,18 @@ def test_fuzz_path_traversal_symlinks_and_flag_injection(
     state_dir.mkdir()
     monkeypatch.setenv("REX_CANVAS_STATE_DIR", str(state_dir))
 
-    # Path traversal & invalid --name payloads
     for bad_name in ("../../evil", "../x", "..", ".", "-flag", "a/b", "a\\b", "bad\x00x", "n" * 80):
         with pytest.raises(ValueError):
             canvas_mod.default_spec_path(bad_name)
         assert canvas_mod.main(["open", f"--name={bad_name}"]) == 1
         capsys.readouterr()
 
-    # Symlink file inside state dir rejected
     outside = tmp_path / "outside.json"
     outside.write_text(json.dumps(_valid_spec("Outside")), encoding="utf-8")
     (state_dir / "sym.json").symlink_to(outside)
     with pytest.raises(ValueError, match="symlink"):
         canvas_mod.default_spec_path("sym")
 
-    # Symlink state directory itself rejected
     sym_dir = tmp_path / "sym_state"
     sym_dir.symlink_to(tmp_path)
     monkeypatch.setenv("REX_CANVAS_STATE_DIR", str(sym_dir))
@@ -712,7 +804,6 @@ def test_fuzz_path_traversal_symlinks_and_flag_injection(
         canvas_mod.default_spec_path("clean")
     monkeypatch.setenv("REX_CANVAS_STATE_DIR", str(state_dir))
 
-    # Flag injection on --label, --beside, --session, --host, --base
     spec_file = tmp_path / "ok.json"
     spec_file.write_text(json.dumps(_valid_spec("FlagTest")), encoding="utf-8")
     assert canvas_mod.main(["open", "--label=-flag", "--spec", str(spec_file)]) == 1
@@ -727,7 +818,6 @@ def test_fuzz_path_traversal_symlinks_and_flag_injection(
     with pytest.raises(ValueError):
         views_mod.load_pr_from_local_git(tmp_path, base="--output=/tmp/pwn")
 
-    # Malicious PR refs & URLs rejected
     for bad_ref in ("../../#1", "-evil/repo#1", "owner/..#1", "owner/repo#0", "https://github.com/../../pull/1"):
         with pytest.raises(ValueError):
             views_mod.load_pr_data(bad_ref)
@@ -785,34 +875,25 @@ def test_fuzz_untrusted_pr_escapes_templates_and_non_utf8(
     raw_out = capsys.readouterr().out
     spec = _assert_spec_validates_cleanly(raw_out)
 
-    # Zero raw ESC, C1, NUL, or BiDi characters anywhere in generated spec
     assert not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202e\u2066-\u2069]", json.dumps(spec))
     assert "ZXZpbA==" not in raw_out
     assert "7501" not in raw_out
-    # Literal ${{ github.sha }} preserved with interpolate: False
     summary_md = spec["tabs"][0]["body"][1]["children"][1]
     assert summary_md["interpolate"] is False
     assert "${{ github.sha }}" in summary_md["content"]
-    # Untrusted PR title {{form.review_note}} neutralized inside rex_bus action
     approve_body = spec["tabs"][2]["body"][-1]["children"][0]["action"]["body"]
     assert "{ {form.review_note} }" in approve_body
 
-    # SQL --- comment inside hunk stays a single file
     parsed_sql = views_mod.parse_unified_diff_files(gh_diff)
     assert len(parsed_sql) == 1
     assert parsed_sql[0]["path"] == "q.sql"
     assert parsed_sql[0]["removed"] == 1
 
-    # Non-UTF8 diff from local git does not crash _run_cmd
     monkeypatch.undo()
     repo = tmp_path / "bin-repo"
     repo.mkdir()
-    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.name", "Dev"], cwd=repo, check=True, capture_output=True)
     (repo / "latin.txt").write_bytes(b"hello\n")
-    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
-    snapshot_index(repo, "init")
+    init_git_repo(repo)
     (repo / "latin.txt").write_bytes(b"hello \xff\xfe\xfd world\n")
     data = views_mod.load_pr_from_local_git(repo)
     assert len(data["files"]) == 1
@@ -821,7 +902,6 @@ def test_fuzz_untrusted_pr_escapes_templates_and_non_utf8(
 def test_fuzz_oversized_nan_and_malformed_inputs(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # Oversized spec & invalid UTF-8 rejected cleanly
     big_file = tmp_path / "huge.json"
     big_file.write_text('{"title":"Big","body":[{"type":"text","content":"' + ("a" * (4 * 1024 * 1024 + 32)) + '"}]}')
     assert canvas_mod.main(["validate", str(big_file)]) == 1
@@ -834,7 +914,6 @@ def test_fuzz_oversized_nan_and_malformed_inputs(
         views_mod.load_json_input_arg(str(bad_utf8), True, lambda: "")
     capsys.readouterr()
 
-    # NaN / Infinity rejected at JSON ingress & neutralized in decide builder
     nan_file = tmp_path / "nan.json"
     nan_file.write_text('{"options":[{"label":"A","score":NaN}]}', encoding="utf-8")
     with pytest.raises(ValueError, match="NaN"):
@@ -848,7 +927,6 @@ def test_fuzz_oversized_nan_and_malformed_inputs(
     )
     _assert_spec_validates_cleanly(json.dumps(decide_spec, allow_nan=False))
 
-    # audit & approve reject flag-shaped recipients and strip escapes
     with pytest.raises(ValueError):
         views_mod.build_audit_spec({"to": "-evil", "findings": [{"title": "X"}]})
     with pytest.raises(ValueError):
@@ -862,7 +940,6 @@ def test_fuzz_oversized_nan_and_malformed_inputs(
     assert "\\u202e" not in audit_json
     _assert_spec_validates_cleanly(audit_json)
 
-    # Malformed contrib_receipt.json fails closed with ValueError
     bad_contrib = tmp_path / "bad-contrib"
     bad_contrib.mkdir()
     (bad_contrib / "contrib_receipt.json").write_text("[1, 2, 3]", encoding="utf-8")
@@ -932,7 +1009,6 @@ def test_open_watch_no_bus_comments_out_and_view_metadata(
     assert "--no-bus" in sc
     assert "--comments-out" in sc and sc[sc.index("--comments-out") + 1] == str(comments_out.resolve())
 
-    # Reject symlink --comments-out
     real_out = tmp_path / "real_comments.json"
     real_out.write_text("{}", encoding="utf-8")
     sym_out = tmp_path / "sym_comments.json"
@@ -940,7 +1016,6 @@ def test_open_watch_no_bus_comments_out_and_view_metadata(
     assert canvas_mod.main(["open", "--spec", str(spec_file), "--comments-out", str(sym_out)]) == 1
     assert "symlink" in capsys.readouterr().err.lower()
 
-    # Built-in views stamp view & canvas_id metadata
     pr_spec = views_mod.build_pr_spec({"ref": "owner/repo#7", "title": "Fix", "files": []})
     assert pr_spec["view"] == "pr" and pr_spec["canvas_id"]
     audit_spec = views_mod.build_audit_spec({"target": "api", "findings": [{"title": "XSS", "severity": "high"}]})
@@ -950,6 +1025,20 @@ def test_open_watch_no_bus_comments_out_and_view_metadata(
 
 
 TASKS_FIXTURE = REX_DIR / "canvas/tests/tasks-board.json"
+
+
+def test_tasks_table_limits() -> None:
+    rows = [{"id": i, "count": 1} for i in range(1, 2002)]
+    data = {key: rows for key in ("my_hands", "approve_review", "blocked", "projects")}
+    data["blocked"] = [*rows[:2000], {"id": None}]
+    data["gate"] = {"connectors": rows, "promoted_today": rows, "noise_categories": rows}
+    spec = views_mod.build_tasks_spec(data)
+    tables = [table for tab in spec["tabs"] for table in tab["body"]]
+    assert len(tables) == 7
+    assert all(len(table["rows"]) == 2000 for table in tables)
+    assert tables[2]["title"] == "BLOCKED (2001)"
+    assert tables[5]["title"] == "PROMOTED TODAY (2001)"
+    assert "NOISE (2001)" in tables[6]["title"]
 
 
 def test_tasks_board_spec_and_ascii_contract() -> None:

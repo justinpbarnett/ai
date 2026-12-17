@@ -4,12 +4,26 @@
 from __future__ import annotations
 
 import argparse
-import base64
-import json
 import re
 import sys
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    import rex_safety
+except ModuleNotFoundError as exc:
+    if exc.name != "rex_safety":
+        raise
+    import base64
+    import json
+
+    rex_safety = None
+
+
+def _reject_constant(value: str) -> None:
+    raise ValueError(f"Invalid JSON constant: {value}")
+
 
 VALID_STATES = frozenset({"idle", "working", "done", "blocked", "error", "clear"})
 VALID_KINDS = frozenset({"permission", "question", "auth"})
@@ -39,11 +53,11 @@ NOTIF_MAP: dict[str, tuple[str, str | None, str]] = {
 
 def _clean_line(text: str, max_bytes: int) -> str:
     """Strip C0/C1 control chars and clamp UTF-8 byte length cleanly."""
-    chars = [
-        " " if ch in "\r\n\t" else ("" if (ord(ch) < 0x20 or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F) else ch)
-        for ch in text
-    ]
-    cleaned = " ".join("".join(chars).split())
+    if rex_safety is not None:
+        cleaned = rex_safety.sanitize_pty_line(text)
+    else:
+        normalized = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+        cleaned = " ".join(re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", "", normalized).split())
     encoded = cleaned.encode("utf-8")
     if len(encoded) <= max_bytes:
         return cleaned
@@ -51,6 +65,8 @@ def _clean_line(text: str, max_bytes: int) -> str:
 
 
 def _b64(text: str, max_bytes: int) -> str:
+    if rex_safety is not None:
+        return rex_safety.b64_utf8_clamped(text, max_bytes)
     cleaned = _clean_line(text, max_bytes)
     return base64.b64encode(cleaned.encode("utf-8")).decode("ascii") if cleaned else ""
 
@@ -94,7 +110,12 @@ def build_osc7501(
         if state == "blocked" and kind in VALID_KINDS:
             pairs.append(f"kind={kind}")
         if state in {"working", "blocked"} and progress is not None:
-            pairs.append(f"progress={max(0, min(100, int(progress)))}")
+            try:
+                percent = max(0, min(100, int(progress)))
+            except (TypeError, ValueError, OverflowError):
+                pass
+            else:
+                pairs.append(f"progress={percent}")
         if app:
             clean_app = _sanitize_app(app)
             if clean_app:
@@ -196,10 +217,13 @@ def main(argv: list[str] | None = None) -> int:
         raw = sys.stdin.read().strip()
         if raw:
             try:
-                loaded = json.loads(raw)
+                if rex_safety is not None:
+                    loaded = rex_safety.parse_strict_json(raw)
+                else:
+                    loaded = json.loads(raw, parse_constant=_reject_constant)
                 if isinstance(loaded, dict):
                     params = parse_hook_payload(loaded)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 return 0
 
     state = "clear" if args.clear else ("idle" if args.set_idle else (args.state or params.get("state")))

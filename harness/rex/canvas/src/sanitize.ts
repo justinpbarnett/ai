@@ -1,12 +1,14 @@
+import { randomUUID } from "node:crypto";
 import {
   constants as fsConstants,
   closeSync,
-  existsSync,
   fstatSync,
+  fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
   readSync,
+  realpathSync,
   renameSync,
   unlinkSync,
   writeFileSync,
@@ -63,8 +65,8 @@ export function isSafeStateName(val: unknown): val is string {
 const OSC_RE = /\x1b\][^\x07\x1b\x9c\r\n]*(?:\x07|\x1b\\|\x9c|(?=[\r\n])|$)/g;
 const C1_OSC_RE = /\x9d[^\x07\x1b\x9c\r\n]*(?:\x07|\x1b\\|\x9c|(?=[\r\n])|$)/g;
 const STRING_ESC_RE = /(?:\x1b[P_^X]|[\x90\x9e\x9f])[\s\S]*?(?:\x07|\x1b\\|\x9c|$)/g;
-// CSI (ESC [ or 8-bit 0x9B)
-const CSI_RE = /(?:\x1b\[|\x9b)[[\]()#;?0-9:]*[ -/]*[@-~]/g;
+// ECMA-48 parameter, intermediate and final bytes must stay disjoint.
+const CSI_RE = /(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]/g;
 // Remaining 2/3-byte ESC sequences and dangling ESC
 const ESC_SHORT_RE = /\x1b[ -/]*[0-~]/g;
 // C0 control chars except \n (0x0A) and \t (0x09), plus DEL (0x7F) and C1 (0x80-0x9F)
@@ -85,7 +87,7 @@ export function stripTerminalEscapes(raw: string, opts: SanitizeTextOptions = {}
   if (typeof raw !== "string" || raw.length === 0) return "";
   let cleaned = raw
     .replace(/\r\n/g, "\n")
-    .replace(/\r/g, "\n")
+    .replace(/[\r\u2028\u2029]/g, "\n")
     .replace(OSC_RE, "")
     .replace(C1_OSC_RE, "")
     .replace(STRING_ESC_RE, "")
@@ -175,6 +177,20 @@ export function readBoundedUtf8Stdin(maxBytes: number = MAX_SPEC_BYTES): string 
   return readBoundedFd(0, maxBytes, "Stdin spec");
 }
 
+function resolveOutputPath(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  // macOS exposes its system temp directories through /var and /tmp.
+  // Use the physical path only for those two known system aliases.
+  if (process.platform === "darwin") {
+    for (const alias of ["/var", "/tmp"]) {
+      if (resolved.startsWith(alias + "/") && realpathSync(alias) === "/private" + alias) {
+        return "/private" + resolved;
+      }
+    }
+  }
+  return resolved;
+}
+
 /**
  * Atomically write a UTF-8 file after checking byte bounds and rejecting symlinks.
  */
@@ -187,13 +203,17 @@ export function writeAtomicUtf8File(
   if (bytes > maxBytes) {
     throw new Error(`Payload exceeds ${maxBytes} byte limit (${bytes} bytes)`);
   }
-  const resolved = path.resolve(filePath);
+  const resolved = resolveOutputPath(filePath);
   const parent = path.dirname(resolved);
-  if (existsSync(parent) && lstatSync(parent).isSymbolicLink()) {
-    throw new Error(`Refusing symlink output directory: ${parent}`);
+  let dir = path.parse(parent).root;
+  for (const part of parent.slice(dir.length).split(path.sep)) {
+    dir = path.join(dir, part);
+    if (lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new Error(`Refusing symlink output directory: ${dir}`);
+    }
   }
-  if (existsSync(resolved)) {
-    const lst = lstatSync(resolved);
+  const lst = lstatSync(resolved, { throwIfNoEntry: false });
+  if (lst) {
     if (lst.isSymbolicLink()) {
       throw new Error(`Refusing symlink output file: ${resolved}`);
     }
@@ -202,13 +222,19 @@ export function writeAtomicUtf8File(
     }
   }
   mkdirSync(parent, { recursive: true });
-  const tmpPath = path.join(parent, `.${path.basename(resolved)}.${process.pid}.${Date.now()}.tmp`);
+  const tmpPath = path.join(parent, `.${randomUUID()}.tmp`);
+  const fd = openSync(tmpPath, "wx", 0o600);
   try {
-    writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600 });
+    try {
+      writeFileSync(fd, content, "utf8");
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
     renameSync(tmpPath, resolved);
   } catch (err) {
     try {
-      if (existsSync(tmpPath)) unlinkSync(tmpPath);
+      unlinkSync(tmpPath);
     } catch {
       // Ignore temp cleanup errors
     }

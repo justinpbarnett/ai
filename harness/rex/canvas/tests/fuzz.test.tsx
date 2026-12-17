@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { testRender } from "@opentui/react/test-utils";
 import { act } from "react";
 import {
   buildRexBusArgs,
+  defaultSpawn,
+  dispatchTask,
   executeAction,
   interpolateTemplate,
 } from "../src/actions.ts";
@@ -23,6 +25,7 @@ import {
   MAX_SPEC_BYTES,
   readBoundedUtf8File,
   stripTerminalEscapes,
+  writeAtomicUtf8File,
 } from "../src/sanitize.ts";
 import {
   MAX_NODE_COUNT,
@@ -59,6 +62,17 @@ afterEach(() => {
 });
 
 describe("Surface 1: Terminal escape / OSC / C1 / BiDi sanitization", () => {
+  test("handles long incomplete CSI sequences in under 50ms and normalizes Unicode separators", () => {
+    const input = "\x1b[" + "#".repeat(50_000) + "!";
+    const start = performance.now();
+    const cleaned = stripTerminalEscapes(input, { singleLine: true });
+    const elapsed = performance.now() - start;
+    expect(elapsed).toBeLessThan(50);
+    expect(cleaned).toBe(input.slice(2));
+    expect(stripTerminalEscapes("a\u2028b\u2029c", { singleLine: true })).toBe("a b c");
+    expect(stripTerminalEscapes("a\u2028b\u2029c")).toBe("a\nb\nc");
+  });
+
   test("strips OSC 52, OSC 7501, C1 CSI/OSC, DCS/APC, NUL, CR, and BiDi overrides", () => {
     const payloads = [
       "PR\x1b]52;c;ZXZpbA==\x07Title",
@@ -164,6 +178,97 @@ describe("Surface 1: Terminal escape / OSC / C1 / BiDi sanitization", () => {
 });
 
 describe("Surface 2: Path traversal, symlink escape, and CLI flag checks", () => {
+  test("atomic writes reject symlink ancestors and dangling output links before creating files", () => {
+    const dir = makeTempDir();
+    const link = path.join(dir, "link");
+    symlinkSync(dir, link);
+    expect(() => writeAtomicUtf8File(path.join(link, "nested", "out"), "unsafe")).toThrow(/symlink/i);
+    const dangling = path.join(dir, "dangling");
+    symlinkSync(path.join(dir, "missing"), dangling);
+    expect(() => writeAtomicUtf8File(dangling, "unsafe")).toThrow(/symlink/i);
+    expect(lstatSync(dangling).isSymbolicLink()).toBe(true);
+    expect(readdirSync(dir).sort()).toEqual(["dangling", "link"]);
+  });
+
+  test("concurrent atomic writers publish one complete private file without temp leftovers", async () => {
+    const dir = path.join(makeTempDir(), "nested");
+    const dest = path.join(dir, "out.json");
+    const tokens = ["a", "b", "c", "d"];
+    const writer = `
+      import { writeAtomicUtf8File } from "./src/sanitize.ts";
+      const [, dest, token] = process.argv;
+      for (let i = 0; i < 4; i++) writeAtomicUtf8File(dest, token.repeat(65536));
+    `;
+    const children = tokens.map((token) => Bun.spawn([process.execPath, "-e", writer, dest, token], {
+      cwd: path.resolve(import.meta.dir, ".."),
+      stderr: "inherit",
+    }));
+    expect(await Promise.all(children.map((child) => child.exited))).toEqual([0, 0, 0, 0]);
+    const stat = lstatSync(dest);
+    expect(stat.isFile()).toBe(true);
+    expect(stat.mode & 0o777).toBe(0o600);
+    expect(tokens.map((token) => token.repeat(65536))).toContain(readBoundedUtf8File(dest).text);
+    expect(readdirSync(dir)).toEqual(["out.json"]);
+  });
+
+  test("a plain spec cannot enable Tasks dispatch, mutation keys, or scope refresh", async () => {
+    const specFile = path.join(makeTempDir(), "tasks.json");
+    const fixture = Bun.spawnSync([
+      path.resolve(import.meta.dir, "../../rex-canvas"), "tasks", "--input",
+      path.join(import.meta.dir, "tasks-board.json"), "--dry-run",
+    ]);
+    expect(fixture.exitCode).toBe(0);
+    writeFileSync(specFile, fixture.stdout);
+    const { tasks, specPath } = parseCliArgs(["--spec", specFile]);
+    expect(tasks.disabled).toBe(true);
+    const calls: string[][] = [];
+    const spawn = async (argv: string[]) => {
+      calls.push(argv);
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+    expect(await dispatchTask("approve", 5, tasks, spawn)).toEqual({
+      ok: false, tone: "danger", message: "Tasks actions disabled outside rex-canvas tasks",
+    });
+    const setup = await testRender(
+      <RexCanvasApp specPath={specPath} watch={false} tasks={tasks} spawnFn={spawn} />,
+      { width: 120, height: 30 }
+    );
+    try {
+      await act(async () => { await setup.renderOnce(); });
+      expect(setup.captureCharFrame()).toContain("Tasks actions disabled outside rex-canvas tasks.");
+      expect(setup.captureCharFrame()).toContain("VERIFICATION RECEIPT");
+      for (const key of ["a", "k", "x", "h", "tab"]) {
+        await act(async () => {
+          if (key === "tab") setup.mockInput.pressTab();
+          else setup.mockInput.pressKey(key);
+        });
+        await act(async () => { await setup.renderOnce(); });
+        if (key === "k") expect(setup.captureCharFrame()).toContain("EXTRACTED MESSAGE");
+      }
+      expect(setup.captureCharFrame()).toContain("[ALL]");
+      expect(calls).toEqual([]);
+    } finally {
+      await act(async () => { await setup.dispose(); });
+    }
+  });
+
+  test("each Tasks flag opts in and an empty target still prevents CLI discovery", async () => {
+    for (const flag of ["--tasks-target=", "--tasks-cli=/test/cli", "--tasks-db=/test/db", "--tasks-live"]) {
+      expect(parseCliArgs(["--spec", "spec.json", flag]).tasks.disabled).not.toBe(true);
+    }
+    const previous = process.env.TASKS_CLI;
+    process.env.TASKS_CLI = process.execPath;
+    try {
+      const result = await dispatchTask("complete", 1, { target: "" }, async () => {
+        throw new Error("unexpected spawn");
+      }, true);
+      expect(result.ok).toBe(false);
+    } finally {
+      if (previous === undefined) delete process.env.TASKS_CLI;
+      else process.env.TASKS_CLI = previous;
+    }
+  });
+
   test("defaultSpecPath rejects traversal names and symlink state dirs/files", () => {
     const dir = makeTempDir();
     const prevEnv = process.env.REX_CANVAS_STATE_DIR;
@@ -232,6 +337,47 @@ describe("Surface 2: Path traversal, symlink escape, and CLI flag checks", () =>
     const big = path.join(dir, "big.json");
     writeFileSync(big, "x".repeat(256), "utf8");
     expect(() => readBoundedUtf8File(big, 128)).toThrow(/limit/i);
+  });
+});
+
+describe("defaultSpawn", () => {
+  test("drains noisy pipes while bounding UTF-8 bytes on both streams", async () => {
+    const child = `
+      process.stdout.write("😀".repeat(262144));
+      process.stderr.write("é".repeat(524288));
+    `;
+    const result = await defaultSpawn([process.execPath, "-e", child], undefined, 11);
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe("😀😀");
+    expect(result.stderr).toBe("é".repeat(8192));
+  });
+
+  test("escalates after SIGTERM when a timed-out child keeps running", async () => {
+    const child = `
+      process.on("SIGTERM", () => console.log("received TERM" + "😀".repeat(3000)));
+      setTimeout(() => console.log("still running"), 3000);
+    `;
+    const start = performance.now();
+    const result = await defaultSpawn([process.execPath, "-e", child], undefined, 16384, 500);
+    expect(performance.now() - start).toBeLessThan(2500);
+    expect(result.exitCode).toBe(124);
+    expect(result.stderr).toBe("Command timed out after 500ms");
+    const prefix = "received TERM";
+    expect(result.stdout).toBe(prefix + "😀".repeat(Math.floor((8192 - prefix.length) / 4)));
+  });
+
+  test("returns after the child exits even if a descendant inherits both pipes", async () => {
+    const child = `
+      Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 2500)"], {
+        stdout: "inherit", stderr: "inherit",
+      }).unref();
+      console.log("done");
+    `;
+    const start = performance.now();
+    const result = await defaultSpawn([process.execPath, "-e", child]);
+    expect(performance.now() - start).toBeLessThan(2000);
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.trim()).toBe("done");
   });
 });
 

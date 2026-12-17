@@ -1,8 +1,3 @@
-/**
- * Safe recursive-descent arithmetic and expression evaluator for rex-canvas.
- * Zero dynamic code evaluation, zero prototype chain traversal, bounded depth/tokens.
- */
-
 import { FORBIDDEN_KEYS } from "./sanitize.ts";
 
 export type CalcScalar = number | string | boolean;
@@ -47,135 +42,91 @@ const TWO_CHAR_OPS = new Set(["==", "!=", "<=", ">=", "&&", "||"]);
 const ONE_CHAR_OPS = new Set(["+", "-", "*", "/", "%", "<", ">", "!", "?", ":"]);
 const PUNCT_CHARS = new Set(["(", ")", ",", "."]);
 
-function tokenize(input: string): Token[] {
-  if (input.length > MAX_CALC_LENGTH) {
-    throw new CalcError(`calc expression exceeds max length (${MAX_CALC_LENGTH})`);
-  }
-  const tokens: Token[] = [];
-  let i = 0;
-  const len = input.length;
+class Scanner {
+  private pos = 0;
 
-  const pushToken = (tok: Token) => {
-    if (tokens.length >= MAX_CALC_TOKENS) {
-      throw new CalcError(`calc expression exceeds max token count (${MAX_CALC_TOKENS})`);
+  constructor(private readonly input: string) {}
+
+  private scanNumber(): Token {
+    const pos = this.pos;
+    while (this.pos < this.input.length && /[0-9]/.test(this.input[this.pos])) this.pos++;
+    if (this.input[this.pos] === ".") {
+      this.pos++;
+      while (this.pos < this.input.length && /[0-9]/.test(this.input[this.pos])) this.pos++;
     }
-    tokens.push(tok);
-  };
-
-  while (i < len) {
-    const ch = input[i]!;
-    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
-      i++;
-      continue;
+    const raw = this.input.slice(pos, this.pos);
+    const value = Number(raw);
+    if (!Number.isFinite(value)) {
+      throw new CalcError(`Invalid number literal '${raw}' at position ${pos}`);
     }
-
-    // Numbers: 123, 123.45, .5
-    if (
-      (ch >= "0" && ch <= "9") ||
-      (ch === "." && i + 1 < len && input[i + 1]! >= "0" && input[i + 1]! <= "9")
-    ) {
-      const start = i;
-      let sawDot = false;
-      while (i < len) {
-        const c = input[i]!;
-        if (c >= "0" && c <= "9") {
-          i++;
-        } else if (c === "." && !sawDot) {
-          sawDot = true;
-          i++;
-        } else {
-          break;
-        }
-      }
-      const raw = input.slice(start, i);
-      const num = Number(raw);
-      if (!Number.isFinite(num)) {
-        throw new CalcError(`Invalid number literal '${raw}' at position ${start}`);
-      }
-      pushToken({ kind: "num", value: num, pos: start });
-      continue;
-    }
-
-    // String literals: '...' or "..."
-    if (ch === "'" || ch === '"') {
-      const quote = ch;
-      const start = i;
-      i++;
-      let out = "";
-      let closed = false;
-      while (i < len) {
-        const c = input[i]!;
-        if (c === "\\") {
-          if (i + 1 >= len) {
-            throw new CalcError(`Unterminated escape in string at position ${start}`);
-          }
-          const next = input[i + 1]!;
-          if (next === "n") out += "\n";
-          else if (next === "t") out += "\t";
-          else out += next;
-          i += 2;
-          continue;
-        }
-        if (c === quote) {
-          closed = true;
-          i++;
-          break;
-        }
-        out += c;
-        i++;
-      }
-      if (!closed) {
-        throw new CalcError(`Unterminated string literal at position ${start}`);
-      }
-      pushToken({ kind: "str", value: out, pos: start });
-      continue;
-    }
-
-    // Identifiers
-    if ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_") {
-      const start = i;
-      i++;
-      while (i < len) {
-        const c = input[i]!;
-        if (
-          (c >= "a" && c <= "z") ||
-          (c >= "A" && c <= "Z") ||
-          (c >= "0" && c <= "9") ||
-          c === "_"
-        ) {
-          i++;
-        } else {
-          break;
-        }
-      }
-      pushToken({ kind: "ident", value: input.slice(start, i), pos: start });
-      continue;
-    }
-
-    const two = input.slice(i, i + 2);
-    if (TWO_CHAR_OPS.has(two)) {
-      pushToken({ kind: "op", value: two, pos: i });
-      i += 2;
-      continue;
-    }
-
-    if (ONE_CHAR_OPS.has(ch)) {
-      pushToken({ kind: "op", value: ch, pos: i });
-      i++;
-      continue;
-    }
-
-    if (PUNCT_CHARS.has(ch)) {
-      pushToken({ kind: "punct", value: ch, pos: i });
-      i++;
-      continue;
-    }
-
-    throw new CalcError(`Unexpected character '${ch}' at position ${i}`);
+    return { kind: "num", value, pos };
   }
 
-  tokens.push({ kind: "eof", pos: len });
-  return tokens;
+  private scanString(): Token {
+    const pos = this.pos;
+    const quote = this.input[this.pos++];
+    let value = "";
+    while (this.pos < this.input.length) {
+      const ch = this.input[this.pos++];
+      if (ch === quote) return { kind: "str", value, pos };
+      if (ch !== "\\") {
+        value += ch;
+        continue;
+      }
+      if (this.pos >= this.input.length) {
+        throw new CalcError(`Unterminated escape in string at position ${pos}`);
+      }
+      const next = this.input[this.pos++];
+      value += next === "n" ? "\n" : next === "t" ? "\t" : next;
+    }
+    throw new CalcError(`Unterminated string literal at position ${pos}`);
+  }
+
+  private scanIdent(): Token {
+    const pos = this.pos++;
+    while (this.pos < this.input.length && /[A-Za-z0-9_]/.test(this.input[this.pos])) this.pos++;
+    return { kind: "ident", value: this.input.slice(pos, this.pos), pos };
+  }
+
+  private scanOperator(): Token {
+    const pos = this.pos;
+    const pair = this.input.slice(pos, pos + 2);
+    const value = TWO_CHAR_OPS.has(pair) ? pair : this.input[pos];
+    this.pos += value.length;
+    if (PUNCT_CHARS.has(value)) return { kind: "punct", value, pos };
+    if (value.length === 2 || ONE_CHAR_OPS.has(value)) return { kind: "op", value, pos };
+    throw new CalcError(`Unexpected character '${value}' at position ${pos}`);
+  }
+
+  private scanToken(ch: string): Token {
+    if (/[0-9]/.test(ch) || (ch === "." && /[0-9]/.test(this.input[this.pos + 1]))) {
+      return this.scanNumber();
+    }
+    if (ch === "'" || ch === '"') return this.scanString();
+    if (/[A-Za-z_]/.test(ch)) return this.scanIdent();
+    return this.scanOperator();
+  }
+
+  tokenize(): Token[] {
+    if (this.input.length > MAX_CALC_LENGTH) {
+      throw new CalcError(`calc expression exceeds max length (${MAX_CALC_LENGTH})`);
+    }
+    const tokens: Token[] = [];
+    while (this.pos < this.input.length) {
+      const ch = this.input[this.pos];
+      if (/[ \t\n\r]/.test(ch)) {
+        this.pos++;
+        continue;
+      }
+      const token = this.scanToken(ch);
+      if (tokens.length >= MAX_CALC_TOKENS) {
+        throw new CalcError(`calc expression exceeds max token count (${MAX_CALC_TOKENS})`);
+      }
+      tokens.push(token);
+    }
+    tokens.push({ kind: "eof", pos: this.pos });
+    return tokens;
+  }
 }
 
 type Expr =
@@ -188,14 +139,15 @@ type Expr =
 
 const ALLOWED_FUNCTIONS = new Set(["min", "max", "round", "floor", "ceil", "abs", "clamp", "fmt_usd"]);
 
+const PRECEDENCE = [
+  ["||"], ["&&"], ["==", "!="], ["<=", ">=", "<", ">"], ["+", "-"], ["*", "/", "%"],
+];
+
 class Parser {
-  private readonly tokens: Token[];
   private idx = 0;
   private depth = 0;
 
-  constructor(tokens: Token[]) {
-    this.tokens = tokens;
-  }
+  constructor(private readonly tokens: Token[]) {}
 
   private withDepth<T>(fn: () => T): T {
     this.depth++;
@@ -249,7 +201,7 @@ class Parser {
   }
 
   private parseTernary(): Expr {
-    const cond = this.parseOr();
+    const cond = this.parseBinary(0);
     if (this.matchOp("?")) {
       return this.withDepth(() => {
         const whenTrue = this.parseTernary();
@@ -263,97 +215,24 @@ class Parser {
     return cond;
   }
 
-  private parseOr(): Expr {
-    let left = this.parseAnd();
-    while (this.matchOp("||")) {
-      const right = this.parseAnd();
-      left = { type: "binary", op: "||", left, right };
-    }
-    return left;
-  }
-
-  private parseAnd(): Expr {
-    let left = this.parseEquality();
-    while (this.matchOp("&&")) {
-      const right = this.parseEquality();
-      left = { type: "binary", op: "&&", left, right };
-    }
-    return left;
-  }
-
-  private parseEquality(): Expr {
-    let left = this.parseRelational();
+  private parseBinary(level: number): Expr {
+    const operators = PRECEDENCE[level];
+    if (!operators) return this.parseUnary();
+    let left = this.parseBinary(level + 1);
     while (true) {
-      if (this.matchOp("==")) {
-        left = { type: "binary", op: "==", left, right: this.parseRelational() };
-      } else if (this.matchOp("!=")) {
-        left = { type: "binary", op: "!=", left, right: this.parseRelational() };
-      } else {
-        break;
-      }
+      const tok = this.peek();
+      if (tok.kind !== "op" || !operators.includes(tok.value)) return left;
+      this.consume();
+      const right = this.parseBinary(level + 1);
+      left = { type: "binary", op: tok.value, left, right };
     }
-    return left;
-  }
-
-  private parseRelational(): Expr {
-    let left = this.parseAdditive();
-    while (true) {
-      if (this.matchOp("<=")) {
-        left = { type: "binary", op: "<=", left, right: this.parseAdditive() };
-      } else if (this.matchOp(">=")) {
-        left = { type: "binary", op: ">=", left, right: this.parseAdditive() };
-      } else if (this.matchOp("<")) {
-        left = { type: "binary", op: "<", left, right: this.parseAdditive() };
-      } else if (this.matchOp(">")) {
-        left = { type: "binary", op: ">", left, right: this.parseAdditive() };
-      } else {
-        break;
-      }
-    }
-    return left;
-  }
-
-  private parseAdditive(): Expr {
-    let left = this.parseMultiplicative();
-    while (true) {
-      if (this.matchOp("+")) {
-        left = { type: "binary", op: "+", left, right: this.parseMultiplicative() };
-      } else if (this.matchOp("-")) {
-        left = { type: "binary", op: "-", left, right: this.parseMultiplicative() };
-      } else {
-        break;
-      }
-    }
-    return left;
-  }
-
-  private parseMultiplicative(): Expr {
-    let left = this.parseUnary();
-    while (true) {
-      if (this.matchOp("*")) {
-        left = { type: "binary", op: "*", left, right: this.parseUnary() };
-      } else if (this.matchOp("/")) {
-        left = { type: "binary", op: "/", left, right: this.parseUnary() };
-      } else if (this.matchOp("%")) {
-        left = { type: "binary", op: "%", left, right: this.parseUnary() };
-      } else {
-        break;
-      }
-    }
-    return left;
   }
 
   private parseUnary(): Expr {
-    if (this.matchOp("-")) {
-      return this.withDepth(() => ({ type: "unary", op: "-", arg: this.parseUnary() }));
-    }
-    if (this.matchOp("+")) {
-      return this.withDepth(() => ({ type: "unary", op: "+", arg: this.parseUnary() }));
-    }
-    if (this.matchOp("!")) {
-      return this.withDepth(() => ({ type: "unary", op: "!", arg: this.parseUnary() }));
-    }
-    return this.parsePrimary();
+    const tok = this.peek();
+    if (tok.kind !== "op" || !["-", "+", "!"].includes(tok.value)) return this.parsePrimary();
+    this.consume();
+    return this.withDepth(() => ({ type: "unary", op: tok.value, arg: this.parseUnary() }));
   }
 
   private parsePrimary(): Expr {
@@ -382,50 +261,54 @@ class Parser {
         if (!ALLOWED_FUNCTIONS.has(tok.value)) {
           throw new CalcError(`Disallowed function '${tok.value}' at position ${tok.pos}`);
         }
-        return this.withDepth(() => {
-          const args: Expr[] = [];
-          if (!this.matchPunct(")")) {
-            do {
-              if (args.length >= MAX_CALL_ARGS) {
-                throw new CalcError(`Too many arguments to '${tok.value}' (max ${MAX_CALL_ARGS})`);
-              }
-              args.push(this.parseTernary());
-            } while (this.matchPunct(","));
-            if (!this.matchPunct(")")) {
-              throw new CalcError(`Expected ')' after arguments to '${tok.value}'`);
-            }
-          }
-          return { type: "call", name: tok.value, args };
-        });
+        return this.withDepth(() => this.parseCall(tok.value));
       }
+      return this.parsePath(tok.value);
+    }
+    throw new CalcError(`Unexpected token at position ${tok.pos}`);
+  }
 
-      const parts = [tok.value];
-      while (this.matchPunct(".")) {
-        const seg = this.peek();
-        if (seg.kind !== "ident") {
-          throw new CalcError(`Expected property identifier after '.' at position ${seg.pos}`);
+  private parseCall(name: string): Expr {
+    const args: Expr[] = [];
+    if (!this.matchPunct(")")) {
+      do {
+        if (args.length >= MAX_CALL_ARGS) {
+          throw new CalcError(`Too many arguments to '${name}' (max ${MAX_CALL_ARGS})`);
         }
-        this.consume();
-        parts.push(seg.value);
+        args.push(this.parseTernary());
+      } while (this.matchPunct(","));
+      if (!this.matchPunct(")")) {
+        throw new CalcError(`Expected ')' after arguments to '${name}'`);
       }
+    }
+    return { type: "call", name, args };
+  }
 
-      for (const part of parts) {
-        if (CALC_FORBIDDEN_IDENTS.has(part)) {
-          throw new CalcError(`Forbidden identifier '${part}'`);
-        }
+  private parsePath(root: string): Expr {
+    const parts = [root];
+    while (this.matchPunct(".")) {
+      const seg = this.peek();
+      if (seg.kind !== "ident") {
+        throw new CalcError(`Expected property identifier after '.' at position ${seg.pos}`);
       }
-      if (!ALLOWED_ROOTS.has(parts[0]!) || parts.length < 2) {
-        throw new CalcError(
-          `Unknown reference '${parts.join(".")}' (expected form.<field> or selected.<tableId>.<field>)`
-        );
-      }
-      if (parts[0] === "selected" && parts.length < 3) {
-        throw new CalcError(`Reference '${parts.join(".")}' must be selected.<tableId>.<field>`);
-      }
-      return { type: "path", parts };
+      this.consume();
+      parts.push(seg.value);
     }
 
-    throw new CalcError(`Unexpected token at position ${tok.pos}`);
+    for (const part of parts) {
+      if (CALC_FORBIDDEN_IDENTS.has(part)) {
+        throw new CalcError(`Forbidden identifier '${part}'`);
+      }
+    }
+    if (!ALLOWED_ROOTS.has(parts[0]!) || parts.length < 2) {
+      throw new CalcError(
+        `Unknown reference '${parts.join(".")}' (expected form.<field> or selected.<tableId>.<field>)`
+      );
+    }
+    if (parts[0] === "selected" && parts.length < 3) {
+      throw new CalcError(`Reference '${parts.join(".")}' must be selected.<tableId>.<field>`);
+    }
+    return { type: "path", parts };
   }
 }
 
@@ -471,25 +354,18 @@ export function fmtUsd(value: CalcScalar, decimals?: number): string {
   return `${neg ? "-" : ""}$${formatted}`;
 }
 
+function ownValue<T>(obj: Record<string, T> | undefined, key: string): T | undefined {
+  if (!obj || typeof obj !== "object" || !Object.hasOwn(obj, key)) return undefined;
+  return obj[key];
+}
+
 export function resolveSafePath(parts: string[], ctx: CalcContext): CalcScalar | undefined {
   for (const part of parts) {
     if (CALC_FORBIDDEN_IDENTS.has(part)) return undefined;
   }
-  const root = parts[0];
-  if (root === "form" && parts.length === 2) {
-    const key = parts[1]!;
-    if (!ctx.form || typeof ctx.form !== "object") return undefined;
-    return Object.hasOwn(ctx.form, key) ? ctx.form[key] : undefined;
-  }
-  if (root === "selected" && parts.length === 3) {
-    const tableId = parts[1]!;
-    const field = parts[2]!;
-    if (!ctx.selected || typeof ctx.selected !== "object") return undefined;
-    if (!Object.hasOwn(ctx.selected, tableId)) return undefined;
-    const row = ctx.selected[tableId];
-    if (!row || typeof row !== "object") return undefined;
-    return Object.hasOwn(row, field) ? row[field] : undefined;
-  }
+  const [root, key, field] = parts;
+  if (root === "form" && parts.length === 2) return ownValue(ctx.form, key);
+  if (root === "selected" && parts.length === 3) return ownValue(ownValue(ctx.selected, key), field);
   return undefined;
 }
 
@@ -503,165 +379,135 @@ function isTruthy(val: CalcScalar | undefined): boolean {
   return false;
 }
 
+function equalScalars(left: CalcScalar, right: CalcScalar): boolean {
+  if (
+    (typeof left === "number" && isNumericScalar(right)) ||
+    (typeof right === "number" && isNumericScalar(left))
+  ) {
+    return toFiniteNumber(left) === toFiniteNumber(right);
+  }
+  return String(left) === String(right);
+}
+
+const OPERATORS: Record<string, (a: number, b: number) => number | boolean> = {
+  "+": (a, b) => a + b,
+  "-": (a, b) => a - b,
+  "*": (a, b) => a * b,
+  "/": (a, b) => b === 0 ? 0 : a / b,
+  "%": (a, b) => b === 0 ? 0 : a % b,
+  "<": (a, b) => a < b,
+  "<=": (a, b) => a <= b,
+  ">": (a, b) => a > b,
+  ">=": (a, b) => a >= b,
+};
+
+function applyBinary(op: string, left: CalcScalar, right: CalcScalar): CalcScalar {
+  if (op === "==" || op === "!=") {
+    const equal = equalScalars(left, right);
+    return op === "==" ? equal : !equal;
+  }
+  if (op === "+" && !(isNumericScalar(left) && isNumericScalar(right))) {
+    return String(left) + String(right);
+  }
+  if (!Object.hasOwn(OPERATORS, op)) throw new CalcError(`Unsupported operator '${op}'`);
+  const result = OPERATORS[op](toFiniteNumber(left), toFiniteNumber(right));
+  return typeof result === "number" ? finiteOrZero(result) : result;
+}
+
+function extreme(name: "min" | "max", vals: CalcScalar[]): number {
+  if (!vals.length) throw new CalcError(`${name}() requires at least 1 argument`);
+  const choose = name === "min" ? Math.min : Math.max;
+  let best = toFiniteNumber(vals[0]);
+  for (let i = 1; i < vals.length; i++) best = choose(best, toFiniteNumber(vals[i]));
+  return finiteOrZero(best);
+}
+
+function roundValue(vals: CalcScalar[]): number {
+  if (vals.length < 1 || vals.length > 2) throw new CalcError("round(x[, decimals]) takes 1 or 2 args");
+  const x = toFiniteNumber(vals[0]);
+  const digits = Math.max(0, Math.min(8, Math.trunc(toFiniteNumber(vals[1]))));
+  const factor = 10 ** digits;
+  const scaled = x * factor;
+  return Number.isFinite(scaled) ? finiteOrZero(Math.round(scaled) / factor) : x;
+}
+
+function applyCall(name: string, vals: CalcScalar[]): CalcScalar {
+  switch (name) {
+    case "min":
+    case "max":
+      return extreme(name, vals);
+    case "round":
+      return roundValue(vals);
+    case "floor":
+    case "ceil":
+    case "abs":
+      if (vals.length !== 1) throw new CalcError(`${name}(x) takes 1 arg`);
+      return finiteOrZero(Math[name](toFiniteNumber(vals[0])));
+    case "clamp": {
+      if (vals.length !== 3) throw new CalcError("clamp(x, lo, hi) takes 3 args");
+      const [x, a, b] = vals.map(toFiniteNumber);
+      const lo = Math.min(a, b);
+      const hi = Math.max(a, b);
+      return finiteOrZero(Math.min(hi, Math.max(lo, x)));
+    }
+    case "fmt_usd":
+      if (vals.length < 1 || vals.length > 2) {
+        throw new CalcError("fmt_usd(x[, decimals]) takes 1 or 2 args");
+      }
+      return fmtUsd(vals[0], vals.length === 2 ? toFiniteNumber(vals[1]) : undefined);
+    default:
+      throw new CalcError(`Disallowed function '${name}'`);
+  }
+}
+
+function scalarValue(value: CalcScalar | undefined): CalcScalar {
+  if (value === undefined) return 0;
+  return typeof value === "number" ? finiteOrZero(value) : value;
+}
+
+function applyUnary(op: string, value: CalcScalar): CalcScalar {
+  if (op === "-") return finiteOrZero(-toFiniteNumber(value));
+  if (op === "+") return toFiniteNumber(value);
+  return !isTruthy(value);
+}
+
 function evalAst(node: Expr, ctx: CalcContext, depth = 0): CalcScalar {
   if (depth > MAX_EVAL_DEPTH) {
     throw new CalcError(`Expression evaluation exceeds max depth (${MAX_EVAL_DEPTH})`);
   }
   switch (node.type) {
     case "lit":
-      return typeof node.value === "number" ? finiteOrZero(node.value) : node.value;
-    case "path": {
-      const resolved = resolveSafePath(node.parts, ctx);
-      if (resolved === undefined) return 0;
-      return typeof resolved === "number" ? finiteOrZero(resolved) : resolved;
+      return scalarValue(node.value);
+    case "path":
+      return scalarValue(resolveSafePath(node.parts, ctx));
+    case "unary":
+      return applyUnary(node.op, evalAst(node.arg, ctx, depth + 1));
+    case "ternary": {
+      const cond = evalAst(node.cond, ctx, depth + 1);
+      return evalAst(isTruthy(cond) ? node.whenTrue : node.whenFalse, ctx, depth + 1);
     }
-    case "unary": {
-      const val = evalAst(node.arg, ctx, depth + 1);
-      if (node.op === "-") return finiteOrZero(-toFiniteNumber(val));
-      if (node.op === "+") return toFiniteNumber(val);
-      return !isTruthy(val);
-    }
-    case "ternary":
-      return isTruthy(evalAst(node.cond, ctx, depth + 1))
-        ? evalAst(node.whenTrue, ctx, depth + 1)
-        : evalAst(node.whenFalse, ctx, depth + 1);
     case "binary": {
-      if (node.op === "&&") {
-        const l = evalAst(node.left, ctx, depth + 1);
-        return isTruthy(l) ? evalAst(node.right, ctx, depth + 1) : l;
-      }
-      if (node.op === "||") {
-        const l = evalAst(node.left, ctx, depth + 1);
-        return isTruthy(l) ? l : evalAst(node.right, ctx, depth + 1);
-      }
       const left = evalAst(node.left, ctx, depth + 1);
-      const right = evalAst(node.right, ctx, depth + 1);
-      switch (node.op) {
-        case "+":
-          if (isNumericScalar(left) && isNumericScalar(right)) {
-            return finiteOrZero(toFiniteNumber(left) + toFiniteNumber(right));
-          }
-          return String(left) + String(right);
-        case "-":
-          return finiteOrZero(toFiniteNumber(left) - toFiniteNumber(right));
-        case "*":
-          return finiteOrZero(toFiniteNumber(left) * toFiniteNumber(right));
-        case "/": {
-          const denom = toFiniteNumber(right);
-          return denom === 0 ? 0 : finiteOrZero(toFiniteNumber(left) / denom);
-        }
-        case "%": {
-          const denom = toFiniteNumber(right);
-          return denom === 0 ? 0 : finiteOrZero(toFiniteNumber(left) % denom);
-        }
-        case "==":
-          if (
-            (typeof left === "number" && isNumericScalar(right)) ||
-            (typeof right === "number" && isNumericScalar(left))
-          ) {
-            return toFiniteNumber(left) === toFiniteNumber(right);
-          }
-          return String(left) === String(right);
-        case "!=":
-          if (
-            (typeof left === "number" && isNumericScalar(right)) ||
-            (typeof right === "number" && isNumericScalar(left))
-          ) {
-            return toFiniteNumber(left) !== toFiniteNumber(right);
-          }
-          return String(left) !== String(right);
-        case "<":
-          return toFiniteNumber(left) < toFiniteNumber(right);
-        case "<=":
-          return toFiniteNumber(left) <= toFiniteNumber(right);
-        case ">":
-          return toFiniteNumber(left) > toFiniteNumber(right);
-        case ">=":
-          return toFiniteNumber(left) >= toFiniteNumber(right);
-        default:
-          throw new CalcError(`Unsupported operator '${node.op}'`);
-      }
+      if (node.op === "&&") return isTruthy(left) ? evalAst(node.right, ctx, depth + 1) : left;
+      if (node.op === "||") return isTruthy(left) ? left : evalAst(node.right, ctx, depth + 1);
+      return applyBinary(node.op, left, evalAst(node.right, ctx, depth + 1));
     }
-    case "call": {
-      const vals = node.args.map((a) => evalAst(a, ctx, depth + 1));
-      switch (node.name) {
-        case "min": {
-          if (vals.length === 0) throw new CalcError("min() requires at least 1 argument");
-          let best = toFiniteNumber(vals[0]);
-          for (let i = 1; i < vals.length; i++) {
-            const candidate = toFiniteNumber(vals[i]);
-            if (candidate < best) best = candidate;
-          }
-          return finiteOrZero(best);
-        }
-        case "max": {
-          if (vals.length === 0) throw new CalcError("max() requires at least 1 argument");
-          let best = toFiniteNumber(vals[0]);
-          for (let i = 1; i < vals.length; i++) {
-            const candidate = toFiniteNumber(vals[i]);
-            if (candidate > best) best = candidate;
-          }
-          return finiteOrZero(best);
-        }
-        case "round": {
-          if (vals.length < 1 || vals.length > 2) {
-            throw new CalcError("round(x[, decimals]) takes 1 or 2 args");
-          }
-          const x = toFiniteNumber(vals[0]);
-          const d = vals.length === 2 ? Math.max(0, Math.min(8, Math.trunc(toFiniteNumber(vals[1])))) : 0;
-          const factor = 10 ** d;
-          const scaled = x * factor;
-          if (!Number.isFinite(scaled)) return x;
-          return finiteOrZero(Math.round(scaled) / factor);
-        }
-        case "floor": {
-          if (vals.length !== 1) throw new CalcError("floor(x) takes 1 arg");
-          return finiteOrZero(Math.floor(toFiniteNumber(vals[0])));
-        }
-        case "ceil": {
-          if (vals.length !== 1) throw new CalcError("ceil(x) takes 1 arg");
-          return finiteOrZero(Math.ceil(toFiniteNumber(vals[0])));
-        }
-        case "abs": {
-          if (vals.length !== 1) throw new CalcError("abs(x) takes 1 arg");
-          return finiteOrZero(Math.abs(toFiniteNumber(vals[0])));
-        }
-        case "clamp": {
-          if (vals.length !== 3) throw new CalcError("clamp(x, lo, hi) takes 3 args");
-          const x = toFiniteNumber(vals[0]);
-          const a = toFiniteNumber(vals[1]);
-          const b = toFiniteNumber(vals[2]);
-          const lo = Math.min(a, b);
-          const hi = Math.max(a, b);
-          return finiteOrZero(Math.min(hi, Math.max(lo, x)));
-        }
-        case "fmt_usd": {
-          if (vals.length < 1 || vals.length > 2) {
-            throw new CalcError("fmt_usd(x[, decimals]) takes 1 or 2 args");
-          }
-          const dec = vals.length === 2 ? toFiniteNumber(vals[1]) : undefined;
-          return fmtUsd(vals[0]!, dec);
-        }
-        default:
-          throw new CalcError(`Disallowed function '${node.name}'`);
-      }
-    }
+    case "call":
+      return applyCall(node.name, node.args.map((arg) => evalAst(arg, ctx, depth + 1)));
   }
+}
+
+function parseCalc(expr: string): Expr {
+  if (typeof expr !== "string" || !expr.trim()) {
+    throw new CalcError("calc expression must be a non-empty string");
+  }
+  return new Parser(new Scanner(expr).tokenize()).parse();
 }
 
 export function validateCalc(expr: string): void {
-  if (typeof expr !== "string" || !expr.trim()) {
-    throw new CalcError("calc expression must be a non-empty string");
-  }
-  const tokens = tokenize(expr);
-  new Parser(tokens).parse();
+  parseCalc(expr);
 }
 
 export function evaluateCalc(expr: string, ctx: CalcContext): CalcScalar {
-  if (typeof expr !== "string" || !expr.trim()) {
-    throw new CalcError("calc expression must be a non-empty string");
-  }
-  const tokens = tokenize(expr);
-  const ast = new Parser(tokens).parse();
-  return evalAst(ast, ctx, 0);
+  return evalAst(parseCalc(expr), ctx);
 }

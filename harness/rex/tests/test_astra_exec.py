@@ -1,5 +1,3 @@
-"""Exercise astra-exec through its CLI without contacting Codex or opening panes."""
-
 import ast
 import json
 import os

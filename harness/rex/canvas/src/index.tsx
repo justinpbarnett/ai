@@ -10,18 +10,12 @@ import { DEFAULT_THEME, getTheme } from "./theme.ts";
 
 export function defaultSpecPath(name = "default"): string {
   if (!isSafeStateName(name)) {
-    throw new Error(
-      `Invalid canvas state name '${name}': expected [A-Za-z0-9][A-Za-z0-9._-]{0,63} without '..'`
-    );
+    throw new Error(`Invalid canvas state name '${name}': expected [A-Za-z0-9][A-Za-z0-9._-]{0,63} without '..'`);
   }
   const explicitDir = process.env.REX_CANVAS_STATE_DIR?.trim();
   const baseDir = explicitDir
     ? path.resolve(explicitDir.startsWith("~/") ? path.join(os.homedir(), explicitDir.slice(2)) : explicitDir)
-    : path.join(
-        process.env.XDG_STATE_HOME?.trim() || path.join(os.homedir(), ".local", "state"),
-        "rex",
-        "canvas"
-      );
+    : path.join(process.env.XDG_STATE_HOME?.trim() || path.join(os.homedir(), ".local", "state"), "rex", "canvas");
 
   if (existsSync(baseDir) && lstatSync(baseDir).isSymbolicLink()) {
     throw new Error(`Refusing symlink canvas state directory: ${baseDir}`);
@@ -49,105 +43,73 @@ function expandHomePath(raw: string): string {
   return path.resolve(raw.startsWith("~/") ? path.join(os.homedir(), raw.slice(2)) : raw);
 }
 
-export function parseCliArgs(argv: string[]): ParsedCliArgs {
-  let specPath = "";
-  let name = "default";
-  let canvasId = "";
+const valueFlags = new Map<string, { field: "specPath" | "name" | "canvasId" | "commentsOutRaw"; label: string }>([
+  ["--spec", { field: "specPath", label: "file path" }],
+  ["--name", { field: "name", label: "state name" }],
+  ["--canvas-id", { field: "canvasId", label: "value" }],
+  ["--comments-out", { field: "commentsOutRaw", label: "file path" }],
+]);
+
+function readFlagValue(argv: string[], index: number) {
+  const arg = argv[index]!;
+  const equals = arg.indexOf("=");
+  const flag = equals < 0 ? arg : arg.slice(0, equals);
+  const value = arg.slice(equals + 1);
+  if (equals >= 0 && flag === "--tasks-target") return { field: "target" as const, value, index };
+  if (equals >= 0 && (flag === "--tasks-cli" || flag === "--tasks-db")) {
+    if (!path.isAbsolute(value)) throw new Error("Tasks paths must be absolute");
+    const field = flag === "--tasks-cli" ? ("cli" as const) : ("db" as const);
+    return { field, value, index };
+  }
+  const option = valueFlags.get(flag);
+  if (!option) throw new Error(`Unknown flag '${arg}'`);
+  const { field, label } = option;
+  if (equals < 0) {
+    if (index + 1 >= argv.length) throw new Error(`${flag} requires a ${label}`);
+    return { field, value: argv[index + 1]!, index: index + 1 };
+  }
+  if (!value && field !== "name") throw new Error(`${flag}= requires a non-empty ${label}`);
+  return { field, value, index };
+}
+
+function parseFlags(argv: string[]) {
+  const values = {
+    specPath: "",
+    name: "default",
+    canvasId: "",
+    commentsOutRaw: process.env.REX_CANVAS_COMMENTS_OUT?.trim() || "",
+  };
   const tasks: TasksRuntime = {};
   let watch = true;
   let noBus = false;
-  let commentsOutRaw = process.env.REX_CANVAS_COMMENTS_OUT?.trim() || "";
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg === "--help" || arg === "-h") {
       console.log(
-        "Usage: bun run src/index.tsx [--spec <FILE> | --name <NAME>] [--watch|--no-watch] [--no-bus] [--comments-out <FILE>] [--canvas-id <ID>]"
+        "Usage: bun run src/index.tsx [--spec <FILE> | --name <NAME>] [--watch|--no-watch] [--no-bus] [--comments-out <FILE>] [--canvas-id <ID>]",
       );
       process.exit(0);
     }
-    if (arg.startsWith("--tasks-target=")) {
-      tasks.target = arg.slice("--tasks-target=".length);
-      continue;
-    }
-    if (arg === "--tasks-live") {
-      tasks.live = true;
-      continue;
-    }
-    if (arg.startsWith("--tasks-cli=") || arg.startsWith("--tasks-db=")) {
-      const value = arg.slice(arg.indexOf("=") + 1);
-      if (!path.isAbsolute(value)) throw new Error("Tasks paths must be absolute");
-      if (arg.startsWith("--tasks-cli=")) tasks.cli = value;
-      else tasks.db = value;
-      continue;
-    }
-    if (arg === "--watch") {
-      watch = true;
-      continue;
-    }
-    if (arg === "--no-watch") {
-      watch = false;
-      continue;
-    }
-    if (arg === "--no-bus") {
-      noBus = true;
-      continue;
-    }
-    if (arg === "--spec") {
-      if (i + 1 >= argv.length) {
-        throw new Error("--spec requires a file path");
-      }
-      specPath = argv[++i]!;
-      continue;
-    }
-    if (arg.startsWith("--spec=")) {
-      specPath = arg.slice("--spec=".length);
-      if (!specPath) throw new Error("--spec= requires a non-empty file path");
-      continue;
-    }
-    if (arg === "--name") {
-      if (i + 1 >= argv.length) {
-        throw new Error("--name requires a state name");
-      }
-      name = argv[++i]!;
-      continue;
-    }
-    if (arg.startsWith("--name=")) {
-      name = arg.slice("--name=".length);
-      continue;
-    }
-    if (arg === "--canvas-id") {
-      if (i + 1 >= argv.length) {
-        throw new Error("--canvas-id requires a value");
-      }
-      canvasId = argv[++i]!;
-      continue;
-    }
-    if (arg.startsWith("--canvas-id=")) {
-      canvasId = arg.slice("--canvas-id=".length);
-      if (!canvasId) throw new Error("--canvas-id= requires a non-empty value");
-      continue;
-    }
-    if (arg === "--comments-out") {
-      if (i + 1 >= argv.length) {
-        throw new Error("--comments-out requires a file path");
-      }
-      commentsOutRaw = argv[++i]!;
-      continue;
-    }
-    if (arg.startsWith("--comments-out=")) {
-      commentsOutRaw = arg.slice("--comments-out=".length);
-      if (!commentsOutRaw) throw new Error("--comments-out= requires a non-empty file path");
-      continue;
-    }
-    if (arg.startsWith("-")) {
-      throw new Error(`Unknown flag '${arg}'`);
-    }
-    if (!specPath) {
-      specPath = arg;
+    if (arg === "--tasks-live") tasks.live = true;
+    else if (arg === "--watch") watch = true;
+    else if (arg === "--no-watch") watch = false;
+    else if (arg === "--no-bus") noBus = true;
+    else if (!arg.startsWith("-")) values.specPath ||= arg;
+    else {
+      const { field, value, index } = readFlagValue(argv, i);
+      i = index;
+      if (field === "target" || field === "cli" || field === "db") tasks[field] = value;
+      else values[field] = value;
     }
   }
+  return { ...values, tasks, watch, noBus };
+}
 
+export function parseCliArgs(argv: string[]): ParsedCliArgs {
+  const { specPath, name, canvasId, tasks, watch, noBus, commentsOutRaw } = parseFlags(argv);
+  // Only explicit Tasks flags authorize actions, even if a watched spec changes views.
+  if (Object.keys(tasks).length === 0) tasks.disabled = true;
   const resolved = specPath ? expandHomePath(specPath) : defaultSpecPath(name);
   let commentsOutPath: string | undefined;
   if (commentsOutRaw) {
@@ -197,17 +159,13 @@ async function main() {
     shuttingDown = true;
     try {
       root.unmount();
-    } catch {
-      // Ignore unmount errors during teardown
-    }
+    } catch {}
     try {
       if (!renderer.isDestroyed) {
         renderer.destroy();
       }
       await renderer.closed;
-    } catch {
-      // Ignore teardown race
-    }
+    } catch {}
     if (cliArgs.noBus && !cliArgs.commentsOutPath && flushedBatches.length > 0) {
       for (const batch of flushedBatches) {
         process.stdout.write(`${JSON.stringify(batch)}\n`);
@@ -235,7 +193,7 @@ async function main() {
           : undefined
       }
       onQuit={() => void shutdown()}
-    />
+    />,
   );
 }
 

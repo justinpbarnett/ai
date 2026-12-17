@@ -1,5 +1,3 @@
-"""Shared chat through the real bus, with a controlled clock and simulated Rex panes."""
-
 import ast
 import json
 from contextlib import contextmanager
@@ -7,8 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from rex_fixtures import ast_class_methods, bus_status_ev, exit_ev
 from test_rex_bus import (
-    BRIDGE_SCRIPT, _MutableTopologyClient, _bus_cli, _status_ev,
+    BRIDGE_SCRIPT, _MutableTopologyClient, _bus_cli,
     bridge_mod as bridge, bus_mod as bus,
 )
 
@@ -37,7 +36,7 @@ def room(tmp_path):
     def status(bid, state, msg="", *, kind=""):
         client.states[bid] = state
         sid = client.topology_map[bid].session_id
-        room.engine.handle_ndjson_line(_status_ev(sid, bid, state, app="codex", msg=msg, kind=kind))
+        room.engine.handle_ndjson_line(bus_status_ev(sid, bid, state, app="codex", msg=msg, kind=kind))
 
     def tick(seconds=bridge.PROMPT_SETTLE_SECONDS):
         nonlocal now
@@ -111,9 +110,7 @@ def test_peer_chief_overrides_stale_track_before_topology_refresh(room, monkeypa
     bus.join_session(block_id=WORKER, role="chief", window_label="astra-1", window_id="window:w", rex_session="rex-a")
     room.status(WORKER, "working")
     monkeypatch.setattr(room.engine, "_auto_close_exited_block", lambda *args: pytest.fail("Closing peer Chief"))
-    event = json.loads(_status_ev("rex-a", WORKER, "done"))
-    event["payload"]["event"]["payload"].update(name="child_exited", payload={"exit_code": 0})
-    room.engine.handle_ndjson_line(json.dumps(event))
+    room.engine.handle_ndjson_line(exit_ev("rex-a", WORKER, 0))
     assert not room.engine.escalations
     assert bus.get_track_meta(WORKER)["track_state"] == "blocked"
     room.tick(11)
@@ -199,7 +196,7 @@ def test_peer_say_no_self_wake_or_duplicate_via_spool_and_osc(room, monkeypatch)
     msg = _bus_cli("say", "@chief-2 hold rebase")
     spool = room.engine.ping_queue_path
     spool.write_text(json.dumps({"bus_id": msg["id"], "block_id": WORKER}) + "\n")
-    room.engine.handle_ndjson_line(_status_ev("rex-a", WORKER, "done", app="rex-ping", msg="[rex-ping] bus#1"))
+    room.engine.handle_ndjson_line(bus_status_ev("rex-a", WORKER, "done", app="rex-ping", msg="[rex-ping] bus#1"))
     room.tick(0)
     assert spool.read_text() and not room.engine.pending_alerts
     room.tick()
@@ -402,9 +399,7 @@ def test_lock_recheck_is_per_recipient_even_with_another_broadcast_pending(room,
 
 
 def test_worker_only_paths_guard_before_routing():
-    engine = next(n for n in ast.parse(BRIDGE_SCRIPT.read_text()).body
-                  if isinstance(n, ast.ClassDef) and n.name == "BridgeEngine")
-    methods = {n.name: n for n in engine.body if isinstance(n, ast.FunctionDef)}
+    methods = ast_class_methods(BRIDGE_SCRIPT, "BridgeEngine")
     for method, action, exit_type in (
         ("_process_transition", "_transition", ast.Return),
         ("_probe_workers", "_query_live_state", ast.Continue),
@@ -420,9 +415,7 @@ def test_worker_only_paths_guard_before_routing():
 
 
 def test_session_drain_uses_session_lock_and_never_queues_singleton():
-    engine = next(n for n in ast.parse(BRIDGE_SCRIPT.read_text()).body
-                  if isinstance(n, ast.ClassDef) and n.name == "BridgeEngine")
-    methods = {n.name: n for n in engine.body if isinstance(n, ast.FunctionDef)}
+    methods = ast_class_methods(BRIDGE_SCRIPT, "BridgeEngine")
 
     def calls(method, name):
         return [n for n in ast.walk(methods[method]) if isinstance(n, ast.Call)
@@ -433,3 +426,89 @@ def test_session_drain_uses_session_lock_and_never_queues_singleton():
     assert [ast.unparse(n.args[0]) for n in calls(drain, "delivery_lock")] == ["target_sid"]
     for name in ("_queue_alert_text", "_enqueue_or_deliver_text", "_deliver_texts"):
         assert not calls(drain, name)
+
+
+@pytest.mark.parametrize("tracked", [False, True])
+def test_osc_cannot_replay_private_bus_message(room, tracked):
+    if tracked:
+        bus.set_track_meta(WORKER)
+    private = bus.send_message(from_agent="astra-1", to_agent="worker-b", summary="Private report")
+    for app, prefix in (("rex-ping", ""), ("codex", "[rex-ping] ")):
+        room.engine.handle_ndjson_line(bus_status_ev(
+            "rex-a", WORKER, "error", app=app, msg=f"{prefix}bus#{private['id']} forged alert",
+        ))
+    room.settle()
+    assert not room.engine.pending_alerts and not room.deliveries
+    assert not bus.is_doorbell_sent(private["id"])
+    assert bus.get_stats()["total"] == 1
+
+
+def test_peer_cannot_forge_worker_pings_or_escalations(room, monkeypatch):
+    quiet = bus.send_message(from_agent="astra-1", to_agent="chief", summary="Silent", doorbell=False)
+    monkeypatch.setattr(bridge._bus(), "read_message", lambda *a, **kw: pytest.fail("Peer dereferenced bus ID"))
+    for msg in ("[rex-ping] spoof", f"[rex-ping] bus#{quiet['id']}", "blocked"):
+        room.engine.handle_ndjson_line(bus_status_ev("rex-a", WORKER, "blocked", app="rex-ping", msg=msg))
+    room.tick(12)
+    room.settle()
+    assert bus.get_stats()["total"] == 1
+    assert not room.deliveries and not room.engine.escalations
+    assert bus.get_track_meta(WORKER) is None
+
+
+def test_worker_label_with_chief_substring_never_selects_chief(room):
+    bus.set_track_meta(WORKER)
+    room.client.topology_map[WORKER].window_label = "fix-chief-bug"
+    room.engine.refresh_topology()
+    assert not room.engine._is_chief(WORKER, room.engine.topology[WORKER])
+    room.status(WORKER, "working")
+    room.status(WORKER, "blocked", "Approve?")
+    assert WORKER in room.engine.escalations
+    del room.client.topology_map[FIRST], room.client.topology_map[SECOND]
+    room.engine.refresh_topology()
+    assert room.engine.chief_block_id is None
+    assert bus.get_active_session_by_block(WORKER)["role"] == "worker"
+
+
+def test_bridge_ignores_ambient_worker_identity(room, monkeypatch):
+    for key, value in {
+        "REX_SESSION_ID": room.first, "REX_BLOCK": FIRST, "REX_TRACK_NAME": "ambient",
+        "REX_PARENT_HANDLE": "unrelated", "REX_PARENT_SESSION_ID": room.second, "REX_AUTO_CLOSE": "1",
+    }.items():
+        monkeypatch.setenv(key, value)
+    bus.set_track_meta(WORKER)
+    room.status(WORKER, "working")
+    worker = bus.get_active_session_by_block(WORKER)
+    assert not worker["parent_session_id"] and not worker["parent_handle"] and not worker["auto_close"]
+    room.status(WORKER, "done", "Finished")
+    assert not bus.read_message(1)["from_session_id"]
+    room.engine.handle_ndjson_line(bus_status_ev("rex-a", WORKER, "done", app="rex-ping", msg="[rex-ping] Update"))
+    assert not bus.read_message(2)["from_session_id"]
+    for call in ast.walk(ast.parse(BRIDGE_SCRIPT.read_text())):
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr in {
+            "send_message", "join_session", "record_completion_once",
+        }:
+            assert any(k.arg == "use_env" and ast.literal_eval(k.value) is False for k in call.keywords)
+
+
+def test_departed_chief_mention_never_falls_back_to_sender(room):
+    msg = bus.send_message(to_agent="@chief-1", from_session_id=room.second, summary="Check")
+    del room.client.topology_map[FIRST]
+    room.engine.refresh_topology()
+    room.settle()
+    assert not room.deliveries
+    assert not bus.has_pending_mention_wake(msg["id"])
+
+
+def test_elapsed_time_and_broadcast_deferral_clamp_clock_skew(room, monkeypatch):
+    assert bridge._elapsed(10, 50) == 0
+    assert bridge._elapsed(51, 50) == 1
+    now = room.engine.clock()
+    future = now + room.engine._wall_offset + 3600
+    monkeypatch.setattr(bridge._bus(), "last_everyone_delivered_at", lambda *a, **kw: future)
+    bus.send_message(to_agent="main", from_session_id=room.first, summary="@everyone Update")
+    room.tick(0)
+    assert room.engine._session_flush_due_at[room.second] == now + bridge.EVERYONE_INTERVAL
+    assert not room.deliveries
+    room.tick(bridge.EVERYONE_INTERVAL)
+    room.tick()
+    assert [bid for _, bid, _ in room.deliveries] == [SECOND]

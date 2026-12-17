@@ -8,8 +8,7 @@ import { act } from "react";
 import type { PinnedCommentBatchPayload } from "../src/actions.ts";
 import { RexCanvasApp } from "../src/App.tsx";
 import { parseAndValidateSpec, type RexCanvasSpec } from "../src/schema.ts";
-
-(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+import { clickAndRender, disposeCanvas, makePrTab, makeSpec, pressAndRender, renderCanvas } from "./helpers.ts";
 
 const tempDirs: string[] = [];
 
@@ -22,10 +21,7 @@ async function waitForRenderedText(
   let lastFrame = "";
   while (Date.now() < deadline) {
     try {
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      lastFrame = setup.captureCharFrame();
+      lastFrame = await renderCanvas(setup);
       if (lastFrame.includes(needle)) {
         return lastFrame;
       }
@@ -33,7 +29,9 @@ async function waitForRenderedText(
       const msg = err instanceof Error ? err.message : String(err);
       if (!msg.includes("OutputBusy")) throw err;
     }
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
   }
   return lastFrame || setup.captureCharFrame();
 }
@@ -44,106 +42,6 @@ afterEach(() => {
     rmSync(d, { recursive: true, force: true });
   }
 });
-
-function makeSpec(): RexCanvasSpec {
-  return {
-    title: "Test Canvas",
-    subtitle: "Interactive verification",
-    badge: { text: "LIVE", tone: "success" },
-    initial_form: {
-      base: 200000,
-      include_bonus: false,
-      mode: "standard",
-    },
-    tabs: [
-      {
-        id: "calc",
-        label: "Comp",
-        body: [
-          {
-            type: "row",
-            children: [
-              {
-                type: "kpi",
-                label: "Total Comp",
-                calc: "fmt_usd(form.base + (form.include_bonus ? 50000 : 0))",
-                tone: "accent",
-              },
-              {
-                type: "kpi",
-                label: "Mode",
-                calc: "form.mode == 'boost' ? '2x' : '1x'",
-                tone: "info",
-              },
-            ],
-          },
-          { type: "toggle", name: "include_bonus", label: "Add $50k Bonus" },
-          {
-            type: "select",
-            name: "mode",
-            label: "Multiplier",
-            options: [
-              { label: "Standard", value: "standard" },
-              { label: "Boost", value: "boost" },
-            ],
-          },
-          {
-            type: "button",
-            label: "High Preset",
-            tone: "success",
-            action: { type: "set_form", values: { base: 300000, include_bonus: true } },
-          },
-          {
-            type: "button",
-            label: "Send Bus",
-            tone: "accent",
-            action: {
-              type: "rex_bus",
-              to: "chief",
-              state: "done",
-              summary: "Base={{form.base}}",
-            },
-          },
-        ],
-      },
-      {
-        id: "oss",
-        label: "OSS",
-        badge: "2",
-        body: [
-          {
-            type: "table",
-            id: "oss",
-            title: "Tracked PRs",
-            columns: [
-              { key: "repo", label: "Repo" },
-              { key: "status", label: "Status" },
-            ],
-            rows: [
-              { repo: "alpha/one", status: "open", url: "https://example.com/1" },
-              { repo: "beta/two", status: "ready", url: "https://example.com/2" },
-            ],
-          },
-          {
-            type: "text",
-            content: "Selected URL: {{selected.oss.url}}",
-          },
-        ],
-      },
-      {
-        id: "diff",
-        label: "Diff",
-        body: [
-          {
-            type: "diff",
-            title: "src/app.ts",
-            diff: "--- a/src/app.ts\n+++ b/src/app.ts\n@@ -10,2 +10,2 @@\n-const x = 1;\n+const x = 2;\n",
-          },
-        ],
-      },
-    ],
-  };
-}
 
 describe("RexCanvasApp OpenTUI rendering & interactions", () => {
   test("switches fleet roster and chat selections in a 58-col split", async () => {
@@ -165,7 +63,6 @@ describe("RexCanvasApp OpenTUI rendering & interactions", () => {
         },
       ],
     };
-    // Exercise the CLI's actual table widths and selected-row bindings.
     const build = `
 import json, sys
 from rex_canvas_views import build_fleet_spec
@@ -202,7 +99,7 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
       expect(frame).toContain("12:00 · channel: room · mentions: @lead");
       expect(frame.split("Selected Chat Entry")[1]).toContain("Tests passed");
     } finally {
-      await act(async () => { await setup.dispose(); });
+      await disposeCanvas(setup);
     }
   });
 
@@ -220,105 +117,48 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
     );
 
     try {
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      let frame = setup.captureCharFrame();
+      let frame = await renderCanvas(setup);
       expect(frame).toContain("Test Canvas");
       expect(frame).toContain("Total Comp");
       expect(frame).toContain("$200,000");
 
-      // Click toggle & preset buttons by locating their coordinates in frame
       const lines = frame.split("\n");
       const toggleRow = lines.findIndex((ln) => ln.includes("Add $50k Bonus"));
       expect(toggleRow).toBeGreaterThan(0);
-      await act(async () => {
-        await setup.mockMouse.click(4, toggleRow);
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      frame = setup.captureCharFrame();
+      frame = await clickAndRender(setup, 4, toggleRow);
       expect(frame).toContain("$250,000");
 
       const presetRow = frame.split("\n").findIndex((ln) => ln.includes("High Preset"));
       expect(presetRow).toBeGreaterThan(0);
-      await act(async () => {
-        await setup.mockMouse.click(4, presetRow);
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      frame = setup.captureCharFrame();
+      frame = await clickAndRender(setup, 4, presetRow);
       expect(frame).toContain("$350,000");
 
-      // Trigger rex-bus callback button
       const busRow = frame.split("\n").findIndex((ln) => ln.includes("Send Bus"));
       expect(busRow).toBeGreaterThan(0);
-      await act(async () => {
-        await setup.mockMouse.click(4, busRow);
-      });
-      await act(async () => {
-        await setup.flush();
-        await setup.renderOnce();
-      });
-      frame = setup.captureCharFrame();
+      frame = await clickAndRender(setup, 4, busRow, { flush: true });
       expect(spawned).toHaveLength(1);
       expect(spawned[0]!).toContain("--summary=Base=300000");
       expect(frame).toContain("sent rex-bus #91 -> chief");
 
-      // Switch to tab 2 (OSS) and move table selection down
-      await act(async () => {
-        setup.mockInput.pressKey("2");
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      frame = setup.captureCharFrame();
+      frame = await pressAndRender(setup, "2");
       expect(frame).toContain("Tracked PRs");
       expect(frame).toContain("Selected URL: https://example.com/1");
 
-      await act(async () => {
-        setup.mockInput.pressArrow("down");
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      frame = setup.captureCharFrame();
+      frame = await pressAndRender(setup, "down");
       expect(frame).toContain("Selected URL: https://example.com/2");
 
-      // Switch to tab 3 (Diff)
-      await act(async () => {
-        setup.mockInput.pressKey("3");
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      frame = setup.captureCharFrame();
+      frame = await pressAndRender(setup, "3");
       expect(frame).toContain("@@ -10,2 +10,2 @@");
       expect(frame).toContain("-const x = 1;");
       expect(frame).toContain("+const x = 2;");
 
-      // Switch back to tab 1 and click Boost select pill -> KPI flips to 2x
-      await act(async () => {
-        setup.mockInput.pressKey("1");
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      frame = setup.captureCharFrame();
+      frame = await pressAndRender(setup, "1");
       const boostRow = frame.split("\n").findIndex((ln) => ln.includes("Boost"));
       const boostCol = frame.split("\n")[boostRow]!.indexOf("Boost");
       expect(boostRow).toBeGreaterThan(0);
-      await act(async () => {
-        await setup.mockMouse.click(boostCol + 1, boostRow);
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      expect(setup.captureCharFrame()).toContain("2x");
+      expect(await clickAndRender(setup, boostCol + 1, boostRow)).toContain("2x");
     } finally {
-      await setup.dispose();
+      await disposeCanvas(setup);
     }
   });
 
@@ -353,80 +193,37 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
     );
 
     try {
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      let frame = setup.captureCharFrame();
+      let frame = await renderCanvas(setup);
       expect(frame).toContain("$200");
 
       const inputRow = frame.split("\n").findIndex((ln) => ln.includes("100"));
       expect(inputRow).toBeGreaterThan(0);
-      await act(async () => {
-        await setup.mockMouse.click(6, inputRow);
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
+      await clickAndRender(setup, 6, inputRow);
       await act(async () => {
         await setup.mockInput.typeText("2");
       });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      frame = setup.captureCharFrame();
+      frame = await renderCanvas(setup);
       expect(frame).toContain("$2,004");
       expect(frame).not.toContain("Second Tab Content");
 
-      // Typing 'q' inside focused input must not quit
       await act(async () => {
         await setup.mockInput.typeText("q");
       });
-      await act(async () => {
-        await setup.renderOnce();
-      });
+      await renderCanvas(setup);
       expect(quitCalled).toBe(false);
 
-      // Escape blurs input (wait briefly for raw-mode ESC disambiguation timer) so '2' switches tab
-      await act(async () => {
-        setup.mockInput.pressEscape();
-        await new Promise((resolve) => setTimeout(resolve, 90));
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      await act(async () => {
-        setup.mockInput.pressKey("2");
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      expect(setup.captureCharFrame()).toContain("Second Tab Content");
+      await pressAndRender(setup, "escape");
+      expect(await pressAndRender(setup, "2")).toContain("Second Tab Content");
 
-      // Switch back to tab 1, click input, press Enter -> blurs immediately and 'q' quits
-      await act(async () => {
-        setup.mockInput.pressKey("1");
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      await act(async () => {
-        await setup.mockMouse.click(6, inputRow);
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      await act(async () => {
-        setup.mockInput.pressEnter();
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
+      await pressAndRender(setup, "1");
+      await clickAndRender(setup, 6, inputRow);
+      await pressAndRender(setup, "enter");
       await act(async () => {
         setup.mockInput.pressKey("q");
       });
       expect(quitCalled).toBe(true);
     } finally {
-      await setup.dispose();
+      await disposeCanvas(setup);
     }
   });
 
@@ -448,12 +245,8 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
     });
 
     try {
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      expect(setup.captureCharFrame()).toContain("Version One");
+      expect(await renderCanvas(setup)).toContain("Version One");
 
-      // Atomic swap to V2
       const v2 = {
         title: "Canvas V2",
         body: [{ type: "text", content: "Version Two Hot" }],
@@ -464,13 +257,11 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
       const frame2 = await waitForRenderedText(setup, "Version Two Hot");
       expect(frame2).toContain("Canvas V2");
 
-      // Write broken JSON -> inline error card instead of crash
       writeFileSync(tmpFile, "{broken json", "utf8");
       renameSync(tmpFile, specFile);
       const errFrame = await waitForRenderedText(setup, "Spec Validation Error");
       expect(errFrame).toContain("Invalid JSON");
 
-      // Recover atomically to V3
       const v3 = {
         title: "Canvas V3",
         body: [{ type: "text", content: "Recovered Cleanly" }],
@@ -480,7 +271,7 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
       const okFrame = await waitForRenderedText(setup, "Recovered Cleanly");
       expect(okFrame).not.toContain("Spec Validation Error");
     } finally {
-      await setup.dispose();
+      await disposeCanvas(setup);
     }
   });
 
@@ -490,19 +281,15 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
       subtitle: "fix/skills-remove-tool-filter -> main · @contributor",
       badge: { text: "OPEN", tone: "accent" },
       initial_form: {},
-      tabs: [
+      tabs: makePrTab([
         {
-          id: "pr",
-          label: "PR",
-          body: [
-            {
-              type: "row",
-              children: [
-                { type: "kpi", label: "Files", value: 3, delta: "+102/-2", tone: "info" },
-                { type: "kpi", label: "CI", value: "2/2 pass", delta: "green", tone: "success" },
-                { type: "kpi", label: "Status", value: "OPEN", tone: "accent" },
-              ],
-            },
+          type: "row",
+          children: [
+            { type: "kpi", label: "Files", value: 3, delta: "+102/-2", tone: "info" },
+            { type: "kpi", label: "CI", value: "2/2 pass", delta: "green", tone: "success" },
+            { type: "kpi", label: "Status", value: "OPEN", tone: "accent" },
+          ],
+        },
             {
               type: "row",
               children: [
@@ -557,7 +344,7 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
               ],
             },
           ],
-        },
+      [
         {
           id: "diff",
           label: "Diff",
@@ -570,18 +357,15 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
           body: [{ type: "text", content: "Act Tab" }],
         },
       ],
+    ),
     };
 
-    // 1. Mobile 44x30 portrait check
     const mobile = await testRender(<RexCanvasApp initialSpec={responsiveSpec} />, {
       width: 44,
       height: 30,
     });
     try {
-      await act(async () => {
-        await mobile.renderOnce();
-      });
-      const mFrame = mobile.captureCharFrame();
+      const mFrame = await renderCanvas(mobile);
       const mLines = mFrame.split("\n");
       for (const ln of mLines) {
         expect(ln.length).toBeLessThanOrEqual(44);
@@ -589,27 +373,21 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
       expect(mFrame).toContain("1:PR");
       expect(mFrame).toContain("2:Diff(3)");
       expect(mFrame).toContain("3:Act");
-      // hide_narrow 'Op' header should be omitted on 44-col mobile
       expect(mFrame).not.toContain("  Op   ");
-      // Left table and Right summary panel must auto-stack vertically (Right Summary below Changed Files)
       const filesRow = mLines.findIndex((ln) => ln.includes("Changed Files"));
       const summaryRow = mLines.findIndex((ln) => ln.includes("Right Summary Panel"));
       expect(filesRow).toBeGreaterThan(0);
       expect(summaryRow).toBeGreaterThan(filesRow);
     } finally {
-      await mobile.dispose();
+      await disposeCanvas(mobile);
     }
 
-    // 2. Desktop 96x30 wide check: side-by-side columns & hide_narrow column visible
     const desktop = await testRender(<RexCanvasApp initialSpec={responsiveSpec} />, {
       width: 96,
       height: 30,
     });
     try {
-      await act(async () => {
-        await desktop.renderOnce();
-      });
-      const dFrame = desktop.captureCharFrame();
+      const dFrame = await renderCanvas(desktop);
       const dLines = dFrame.split("\n");
       for (const ln of dLines) {
         expect(ln.length).toBeLessThanOrEqual(96);
@@ -620,7 +398,7 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
       expect(filesRow).toBeGreaterThan(0);
       expect(summaryRow).toBe(filesRow);
     } finally {
-      await desktop.dispose();
+      await disposeCanvas(desktop);
     }
   });
 
@@ -685,14 +463,10 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
 
     const setup = await testRender(<RexCanvasApp initialSpec={spec} />, { width: 44, height: 30 });
     try {
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      let frame = setup.captureCharFrame();
+      let frame = await renderCanvas(setup);
       for (const ln of frame.split("\n")) {
         expect(ln.length).toBeLessThanOrEqual(44);
       }
-      // Renders Changed Files table (File, +add, -del) instead of pill buttons, with diff underneath
       expect(frame).toContain("Changed Files (1/3)");
       expect(frame).toContain("File");
       expect(frame).toContain("+add");
@@ -703,7 +477,6 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
       expect(frame).not.toContain("+func WithToolFilter()");
       expect(frame).not.toContain("+func TestSkillsRemove_Interactive()");
 
-      // Verify Pattern 26 active row highlight (#262624 bg + #FFD60A indicator/fg)
       const spans = setup.captureSpans();
       const activeLineIdx = frame.split("\n").findIndex((ln) => ln.includes("▸ cmd/skillsremove.go"));
       expect(activeLineIdx).toBeGreaterThan(0);
@@ -718,91 +491,45 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
           .toUpperCase();
       expect(activeSpans.some((sp) => toHex(sp.bg) === "#262624" && toHex(sp.fg) === "#FFD60A")).toBe(true);
 
-      // Click the second row in Changed Files (compacted cleanly to …/views/skillsremove.go on 44-col mobile)
       const lines = frame.split("\n");
       const fileRow = lines.findIndex((ln) => ln.includes("views/skillsremove.go"));
       expect(fileRow).toBeGreaterThan(0);
-      await act(async () => {
-        await setup.mockMouse.click(4, fileRow);
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      frame = setup.captureCharFrame();
+      frame = await clickAndRender(setup, 4, fileRow);
       expect(frame).toContain("Changed Files (2/3)");
       expect(frame).toContain("▸ …/views/skillsremove.go");
       expect(frame).toContain("+func WithToolFilter()");
       expect(frame).not.toContain("+newLineCmdWithFilter()");
 
-      // Press 'n' to advance to file 3
-      await act(async () => {
-        setup.mockInput.pressKey("n");
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      frame = setup.captureCharFrame();
+      frame = await pressAndRender(setup, "n");
       expect(frame).toContain("Changed Files (3/3)");
       expect(frame).toContain("▸ cmd/skillsremove_test.go");
       expect(frame).toContain("+func TestSkillsRemove_Interactive");
       expect(frame).toContain("() {}");
       expect(frame).not.toContain("+func WithToolFilter()");
 
-      // Press 'p' to move back to file 2, then ArrowUp to move back to file 1, then ArrowDown to file 2
-      await act(async () => {
-        setup.mockInput.pressKey("p");
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      frame = setup.captureCharFrame();
+      frame = await pressAndRender(setup, "p");
       expect(frame).toContain("Changed Files (2/3)");
       expect(frame).toContain("+func WithToolFilter()");
 
-      await act(async () => {
-        setup.mockInput.pressArrow("up");
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      frame = setup.captureCharFrame();
+      frame = await pressAndRender(setup, "up");
       expect(frame).toContain("Changed Files (1/3)");
       expect(frame).toContain("+newLineCmdWithFilter()");
 
-      await act(async () => {
-        setup.mockInput.pressArrow("down");
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      frame = setup.captureCharFrame();
+      frame = await pressAndRender(setup, "down");
       expect(frame).toContain("Changed Files (2/3)");
       expect(frame).toContain("+func WithToolFilter()");
 
-      // Switch to tab 2 (Bound diff using filter_file + select pill)
-      await act(async () => {
-        setup.mockInput.pressKey("2");
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      frame = setup.captureCharFrame();
+      frame = await pressAndRender(setup, "2");
       expect(frame).toContain("+newLineCmdWithFilter()");
       expect(frame).not.toContain("+func WithToolFilter()");
 
       const viewRow = frame.split("\n").findIndex((ln) => ln.includes("view"));
       const viewCol = frame.split("\n")[viewRow]!.indexOf("view");
-      await act(async () => {
-        await setup.mockMouse.click(viewCol + 1, viewRow);
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      frame = setup.captureCharFrame();
+      frame = await clickAndRender(setup, viewCol + 1, viewRow);
       expect(frame).toContain("+func WithToolFilter()");
       expect(frame).not.toContain("+newLineCmdWithFilter()");
     } finally {
-      await setup.dispose();
+      await disposeCanvas(setup);
     }
   });
 
@@ -847,16 +574,12 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
     for (const width of [76, 62] as const) {
       const setup = await testRender(<RexCanvasApp initialSpec={spec} />, { width, height: 34 });
       try {
-        await act(async () => {
-          await setup.renderOnce();
-        });
-        let frame = setup.captureCharFrame();
+        let frame = await renderCanvas(setup);
         let lines = frame.split("\n");
         for (const ln of lines) {
           expect(ln.length).toBeLessThanOrEqual(width);
         }
 
-        // Changed Files table renders header, untruncated long path, max_rows window (1-5 of 18), and diff below
         expect(frame).toContain("Changed Files (1/18)");
         expect(frame).toContain("File");
         expect(frame).toContain("+add");
@@ -871,14 +594,8 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
         expect(tableRow).toBeGreaterThan(0);
         expect(diffRow).toBeGreaterThan(tableRow);
 
-        // Navigate down past max_rows=5 -> scrolls window to 2-6 of 18 and selects file 6
         for (let step = 0; step < 5; step++) {
-          await act(async () => {
-            setup.mockInput.pressArrow("down");
-          });
-          await act(async () => {
-            await setup.renderOnce();
-          });
+          await pressAndRender(setup, "down");
         }
         frame = setup.captureCharFrame();
         expect(frame).toContain("Changed Files (6/18)");
@@ -887,21 +604,14 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
         expect(frame).toContain("+const v6 = 6;");
         expect(frame).not.toContain("+const v1 = 1;");
 
-        // Click visible row 4 (src/module_04/handler.ts) -> selects 4/18 and updates diff
         lines = frame.split("\n");
         const row4 = lines.findIndex((ln) => ln.includes("src/module_04/handler.ts"));
         expect(row4).toBeGreaterThan(0);
-        await act(async () => {
-          await setup.mockMouse.click(4, row4);
-        });
-        await act(async () => {
-          await setup.renderOnce();
-        });
-        frame = setup.captureCharFrame();
+        frame = await clickAndRender(setup, 4, row4);
         expect(frame).toContain("Changed Files (4/18)");
         expect(frame).toContain("+const v4 = 4;");
       } finally {
-        await setup.dispose();
+        await disposeCanvas(setup);
       }
     }
   });
@@ -912,20 +622,16 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
       subtitle: "fix/skills-remove-tool-filter -> main · @justinpbarnett",
       badge: { text: "OPEN", tone: "accent" },
       initial_form: { review_note: "" },
-      tabs: [
+      tabs: makePrTab([
         {
-          id: "pr",
-          label: "PR",
-          body: [
-            {
-              type: "row",
-              children: [
-                { type: "kpi", label: "Files", value: 3, delta: "3 diffs", tone: "info" },
-                { type: "kpi", label: "Additions", value: "+102", delta: "1 new", tone: "success" },
-                { type: "kpi", label: "Deletions", value: "-2", delta: "removed", tone: "danger" },
-                { type: "kpi", label: "Checks", value: "2/2 pass", delta: "all green", tone: "success" },
-              ],
-            },
+          type: "row",
+          children: [
+            { type: "kpi", label: "Files", value: 3, delta: "3 diffs", tone: "info" },
+            { type: "kpi", label: "Additions", value: "+102", delta: "1 new", tone: "success" },
+            { type: "kpi", label: "Deletions", value: "-2", delta: "removed", tone: "danger" },
+            { type: "kpi", label: "Checks", value: "2/2 pass", delta: "all green", tone: "success" },
+          ],
+        },
             {
               type: "card",
               title: "Summary",
@@ -960,23 +666,16 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
                 { type: "text", content: "✓ Socket Security: Pull Request Alerts (SUCCESS)", tone: "success" },
               ],
             },
-          ],
-        },
-      ],
+      ]),
     };
 
-    // Half-screen desktop (76 cols) AND narrowest desktop (62 cols):
-    // 4-across KPIs on same line, vertical Summary -> Changed Files -> CI Checks, full filenames untruncated.
     for (const width of [76, 62] as const) {
       const desktop = await testRender(<RexCanvasApp initialSpec={verticalPrSpec} />, {
         width,
         height: 44,
       });
       try {
-        await act(async () => {
-          await desktop.renderOnce();
-        });
-        const frame = desktop.captureCharFrame();
+        const frame = await renderCanvas(desktop);
         const lines = frame.split("\n");
         for (const ln of lines) {
           expect(ln.length).toBeLessThanOrEqual(width);
@@ -997,20 +696,16 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
         expect(frame).toContain("pkg/tui/views/skillsremove_long_path.go");
         expect(frame).toContain("✓ Socket Security: Pull Request Alerts (SUCCESS)");
       } finally {
-        await desktop.dispose();
+        await disposeCanvas(desktop);
       }
     }
 
-    // Narrow mobile (44 cols): 2x2 KPIs and clean vertical cards with zero overflow
     const mobile = await testRender(<RexCanvasApp initialSpec={verticalPrSpec} />, {
       width: 44,
       height: 44,
     });
     try {
-      await act(async () => {
-        await mobile.renderOnce();
-      });
-      const mFrame = mobile.captureCharFrame();
+      const mFrame = await renderCanvas(mobile);
       const mLines = mFrame.split("\n");
       for (const ln of mLines) {
         expect(ln.length).toBeLessThanOrEqual(44);
@@ -1020,7 +715,7 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
       expect(topKpiRow).toBeGreaterThan(0);
       expect(bottomKpiRow).toBeGreaterThan(topKpiRow);
     } finally {
-      await mobile.dispose();
+      await disposeCanvas(mobile);
     }
   });
 
@@ -1093,124 +788,52 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
 
     const setup = await testRender(<RexCanvasApp initialSpec={scrollSpec} />, { width: 68, height: 22 });
     try {
-      await act(async () => {
-        await setup.renderOnce();
-      });
-
-      // 1. Tab 1 (PR with table): j/k scrolls viewport smoothly without switching table row
-      let frame = setup.captureCharFrame();
+      let frame = await renderCanvas(setup);
       expect(frame).toContain("▸ src/first.ts");
       expect(frame).toContain("PR_SUMMARY_LINE_01");
       expect(frame).not.toContain("PR_SUMMARY_LINE_28");
       expect(frame).toContain("j/k scroll · ↑↓ row · 1-3 tabs · q quit");
 
-      for (let step = 0; step < 8; step++) {
-        await act(async () => {
-          setup.mockInput.pressKey("j");
-        });
-      }
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      frame = setup.captureCharFrame();
+      frame = await pressAndRender(setup, "j", { times: 8 });
       expect(frame).not.toContain("▸ src/first.ts");
       expect(frame).toContain("PR_SUMMARY_LINE_28");
 
-      for (let step = 0; step < 8; step++) {
-        await act(async () => {
-          setup.mockInput.pressKey("k");
-        });
-      }
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      frame = setup.captureCharFrame();
+      frame = await pressAndRender(setup, "k", { times: 8 });
       expect(frame).toContain("▸ src/first.ts");
       expect(frame).toContain("PR_SUMMARY_LINE_01");
 
-      // 2. Tab 2 (Diff): footer hint + j/k scroll diff content WITHOUT changing selected file
-      await act(async () => {
-        setup.mockInput.pressKey("2");
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      frame = setup.captureCharFrame();
+      frame = await pressAndRender(setup, "2");
       expect(frame).toContain("Changed Files (1/2)");
       expect(frame).toContain("FIRST_01 = 1;");
       expect(frame).not.toContain("FIRST_25 = 25;");
       expect(frame).toContain("j/k scroll · p/n file · 1-3 tabs · q quit");
 
-      // Press j 6 times -> scrolls down ~18 lines, file stays 1/2
-      for (let step = 0; step < 6; step++) {
-        await act(async () => {
-          setup.mockInput.pressKey("j");
-        });
-      }
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      frame = setup.captureCharFrame();
+      frame = await pressAndRender(setup, "j", { times: 6 });
       expect(frame).not.toContain("Changed Files (1/2)");
       expect(frame).not.toContain("FIRST_01 = 1;");
       expect(frame).toContain("FIRST_20 = 20;");
       expect(frame).not.toContain("SECOND_01 = 1;");
 
-      // Press k 6 times -> scrolls back to top, file still 1/2
-      for (let step = 0; step < 6; step++) {
-        await act(async () => {
-          setup.mockInput.pressKey("k");
-        });
-      }
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      frame = setup.captureCharFrame();
+      frame = await pressAndRender(setup, "k", { times: 6 });
       expect(frame).toContain("Changed Files (1/2)");
       expect(frame).toContain("FIRST_01 = 1;");
 
-      // Ctrl+d / Ctrl+u and PageDown / PageUp and mouse wheel scroll naturally
-      await act(async () => {
-        setup.mockInput.pressKey("d", { ctrl: true });
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      expect(setup.captureCharFrame()).not.toContain("Changed Files (1/2)");
+      expect(await pressAndRender(setup, "d", { ctrl: true })).not.toContain("Changed Files (1/2)");
 
-      await act(async () => {
-        setup.mockInput.pressKey("u", { ctrl: true });
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      expect(setup.captureCharFrame()).toContain("Changed Files (1/2)");
+      expect(await pressAndRender(setup, "u", { ctrl: true })).toContain("Changed Files (1/2)");
 
-      await act(async () => {
-        setup.mockInput.pressKey("\u001b[6~"); // PageDown
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      expect(setup.captureCharFrame()).not.toContain("Changed Files (1/2)");
+      const pageDown = "\u001b[6~";
+      const pageUp = "\u001b[5~";
+      expect(await pressAndRender(setup, pageDown)).not.toContain("Changed Files (1/2)");
 
-      await act(async () => {
-        setup.mockInput.pressKey("\u001b[5~"); // PageUp
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      expect(setup.captureCharFrame()).toContain("Changed Files (1/2)");
+      expect(await pressAndRender(setup, pageUp)).toContain("Changed Files (1/2)");
 
       for (let step = 0; step < 3; step++) {
         await act(async () => {
           await setup.mockMouse.scroll(10, 12, "down");
         });
       }
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      expect(setup.captureCharFrame()).toContain("FIRST_06 = 6;");
+      expect(await renderCanvas(setup)).toContain("FIRST_06 = 6;");
       expect(setup.captureCharFrame()).not.toContain("Changed Files (1/2)");
 
       for (let step = 0; step < 3; step++) {
@@ -1218,86 +841,38 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
           await setup.mockMouse.scroll(10, 12, "up");
         });
       }
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      expect(setup.captureCharFrame()).toContain("Changed Files (1/2)");
+      expect(await renderCanvas(setup)).toContain("Changed Files (1/2)");
 
-      // 3. Scroll down with j, then press 'n' -> switches to file 2 AND resets scroll to top
-      for (let step = 0; step < 5; step++) {
-        await act(async () => {
-          setup.mockInput.pressKey("j");
-        });
-      }
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      expect(setup.captureCharFrame()).not.toContain("Changed Files (1/2)");
+      expect(await pressAndRender(setup, "j", { times: 5 })).not.toContain("Changed Files (1/2)");
 
-      await act(async () => {
-        setup.mockInput.pressKey("n");
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      frame = setup.captureCharFrame();
+      frame = await pressAndRender(setup, "n");
       expect(frame).toContain("Changed Files (2/2)");
       expect(frame).toContain("SECOND_01 = 1;");
       expect(frame).not.toContain("FIRST_01 = 1;");
 
-      // Scroll down on file 2, then press 'p' -> returns to file 1 AND resets scroll to top
-      for (let step = 0; step < 5; step++) {
-        await act(async () => {
-          setup.mockInput.pressKey("j");
-        });
-      }
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      expect(setup.captureCharFrame()).not.toContain("Changed Files (2/2)");
+      expect(await pressAndRender(setup, "j", { times: 5 })).not.toContain("Changed Files (2/2)");
 
-      await act(async () => {
-        setup.mockInput.pressKey("p");
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      frame = setup.captureCharFrame();
+      frame = await pressAndRender(setup, "p");
       expect(frame).toContain("Changed Files (1/2)");
       expect(frame).toContain("FIRST_01 = 1;");
 
-      // 4. Tab 3 (Act): focused input receives j, k, p, n literally without scrolling or switching files
-      await act(async () => {
-        setup.mockInput.pressKey("3");
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      frame = setup.captureCharFrame();
+      frame = await pressAndRender(setup, "3");
       const noteRow = frame.split("\n").findIndex((ln) => ln.includes("Review Note")) + 2;
       expect(noteRow).toBeGreaterThan(2);
 
-      await act(async () => {
-        await setup.mockMouse.click(8, noteRow);
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
+      await clickAndRender(setup, 8, noteRow);
 
       for (const ch of ["j", "k", "p", "n"]) {
         await act(async () => {
           setup.mockInput.pressKey(ch);
         });
       }
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      frame = setup.captureCharFrame();
+      frame = await renderCanvas(setup);
       expect(frame).toContain("NoteVal=jkpn");
       expect(frame).toContain("Preview Files (1/2)");
       expect(frame).toContain("Review Note");
     } finally {
-      await setup.dispose();
+      await disposeCanvas(setup);
     }
   });
 
@@ -1353,20 +928,10 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
     );
 
     try {
-      await act(async () => {
-        await mobile.renderOnce();
-      });
-      let frame = mobile.captureCharFrame();
+      let frame = await renderCanvas(mobile);
       expect(frame).toContain("c comment");
 
-      // 1. Open comment composer on file 1, type text with q/j/k/p/n, then Esc -> cancelled, no badge
-      await act(async () => {
-        setupKey(mobile, "c");
-      });
-      await act(async () => {
-        await mobile.renderOnce();
-      });
-      frame = mobile.captureCharFrame();
+      frame = await pressAndRender(mobile, "c");
       expect(frame).toContain("Comment: src/app.ts");
       for (const ln of frame.split("\n")) {
         expect(ln.length).toBeLessThanOrEqual(44);
@@ -1375,74 +940,30 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
       await act(async () => {
         await mobile.mockInput.typeText("discard qpn");
       });
-      await act(async () => {
-        mobile.mockInput.pressEscape();
-        await new Promise((resolve) => setTimeout(resolve, 90));
-      });
-      await act(async () => {
-        await mobile.renderOnce();
-      });
-      frame = mobile.captureCharFrame();
+      frame = await pressAndRender(mobile, "escape");
       expect(frame).toContain("Comment cancelled");
       expect(frame).not.toContain("comment]");
 
-      // 2. Pin comment 1 on src/app.ts (contains Esc sequence + reserved shortcut letters qpn)
-      await act(async () => {
-        setupKey(mobile, "c");
-      });
-      await act(async () => {
-        await mobile.renderOnce();
-      });
+      await pressAndRender(mobile, "c");
       await act(async () => {
         await mobile.mockInput.typeText("Guard\x1b]52;c;evil\x07 qpn");
       });
-      await act(async () => {
-        mobile.mockInput.pressEnter();
-      });
-      await act(async () => {
-        await mobile.renderOnce();
-      });
-      frame = mobile.captureCharFrame();
+      frame = await pressAndRender(mobile, "enter");
       expect(frame).toContain("[1 comment]");
       for (const ln of frame.split("\n")) {
         expect(ln.length).toBeLessThanOrEqual(44);
       }
 
-      // 3. Navigate to file 2 (n) and pin comment 2 -> badge updates to [2 comments]
-      await act(async () => {
-        setupKey(mobile, "n");
-      });
-      await act(async () => {
-        await mobile.renderOnce();
-      });
-      await act(async () => {
-        setupKey(mobile, "c");
-      });
-      await act(async () => {
-        await mobile.renderOnce();
-      });
+      await pressAndRender(mobile, "n");
+      await pressAndRender(mobile, "c");
       await act(async () => {
         await mobile.mockInput.typeText("Add test");
       });
-      await act(async () => {
-        mobile.mockInput.pressEnter();
-      });
-      await act(async () => {
-        await mobile.renderOnce();
-      });
-      frame = mobile.captureCharFrame();
+      frame = await pressAndRender(mobile, "enter");
       expect(frame).toContain("[2 comments]");
       expect(frame).toContain("S send");
 
-      // 4. Press S (Shift+S) -> flushes both comments via rex-bus, clears badge, shows toast
-      await act(async () => {
-        mobile.mockInput.pressKey("S");
-      });
-      await act(async () => {
-        await mobile.flush();
-        await mobile.renderOnce();
-      });
-      frame = mobile.captureCharFrame();
+      frame = await pressAndRender(mobile, "S", { flush: true });
       expect(spawned).toHaveLength(1);
       const bodyArg = spawned[0]!.find((a) => a.startsWith("--body="));
       expect(bodyArg).toBeDefined();
@@ -1459,10 +980,9 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
       expect(frame).not.toContain("[2 comments]");
       expect(frame).toContain("Sent 2 comments #303 -> chief");
     } finally {
-      await mobile.dispose();
+      await disposeCanvas(mobile);
     }
 
-    // 5. Audit & Decide views focus finding / option + --no-bus callback file output
     const dir = mkdtempSync(path.join(os.tmpdir(), "rex-canvas-nobus-"));
     tempDirs.push(dir);
     const outFile = path.join(dir, "audit-comments.json");
@@ -1505,37 +1025,19 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
       { width: 76, height: 24 }
     );
     try {
-      await act(async () => {
-        await auditSetup.renderOnce();
-      });
+      await renderCanvas(auditSetup);
       await act(async () => {
         auditSetup.mockInput.pressArrow("down");
       });
-      await act(async () => {
-        auditSetup.mockInput.pressKey("2"); // even from Proof tab, focuses selected finding!
-      });
-      await act(async () => {
-        await auditSetup.renderOnce();
-      });
-      await act(async () => {
-        setupKey(auditSetup, "c");
-      });
-      await act(async () => {
-        await auditSetup.renderOnce();
-      });
+      await pressAndRender(auditSetup, "2");
+      await pressAndRender(auditSetup, "c");
       await act(async () => {
         await auditSetup.mockInput.typeText("Confirm outbound block");
       });
       await act(async () => {
         auditSetup.mockInput.pressEnter();
       });
-      await act(async () => {
-        auditSetup.mockInput.pressKey("S");
-      });
-      await act(async () => {
-        await auditSetup.flush();
-        await auditSetup.renderOnce();
-      });
+      await pressAndRender(auditSetup, "S", { flush: true });
       const written = JSON.parse(readFileSync(outFile, "utf8")) as PinnedCommentBatchPayload;
       expect(written).toEqual({
         canvas_id: "audit-api",
@@ -1550,7 +1052,7 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
       });
       expect(auditSetup.captureCharFrame()).toContain("Flushed 1 comment (audit-comments.json)");
     } finally {
-      await auditSetup.dispose();
+      await disposeCanvas(auditSetup);
     }
 
     const decideOut: PinnedCommentBatchPayload[] = [];
@@ -1587,31 +1089,18 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
       { width: 76, height: 22 }
     );
     try {
-      await act(async () => {
-        await decideSetup.renderOnce();
-      });
+      await renderCanvas(decideSetup);
       await act(async () => {
         decideSetup.mockInput.pressArrow("down");
       });
-      await act(async () => {
-        setupKey(decideSetup, "c");
-      });
-      await act(async () => {
-        await decideSetup.renderOnce();
-      });
+      await pressAndRender(decideSetup, "c");
       await act(async () => {
         await decideSetup.mockInput.typeText("Too much VRAM");
       });
       await act(async () => {
         decideSetup.mockInput.pressEnter();
       });
-      await act(async () => {
-        decideSetup.mockInput.pressKey("S");
-      });
-      await act(async () => {
-        await decideSetup.flush();
-        await decideSetup.renderOnce();
-      });
+      await pressAndRender(decideSetup, "S", { flush: true });
       expect(decideOut).toEqual([
         {
           canvas_id: "decide-queue",
@@ -1626,7 +1115,7 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
         },
       ]);
     } finally {
-      await decideSetup.dispose();
+      await disposeCanvas(decideSetup);
     }
   });
 
@@ -1655,36 +1144,19 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
 
     const setup = await testRender(<RexCanvasApp specPath={specFile} />, { width: 64, height: 22 });
     try {
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      expect(setup.captureCharFrame()).toContain("State One");
+      expect(await renderCanvas(setup)).toContain("State One");
 
-      // Pin a comment before reload to verify reload preserves pinned comments
-      await act(async () => {
-        setup.mockInput.pressKey("c");
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
+      await pressAndRender(setup, "c");
       await act(async () => {
         await setup.mockInput.typeText("Keep across reload");
       });
-      await act(async () => {
-        setup.mockInput.pressEnter();
-      });
-      await act(async () => {
-        await setup.renderOnce();
-      });
-      expect(setup.captureCharFrame()).toContain("[1 comment]");
+      expect(await pressAndRender(setup, "enter")).toContain("[1 comment]");
 
-      // Write malformed mid-write partial JSON directly -> no crash, shows inline validation error
       writeFileSync(specFile, '{"title":"Partial Mid-Write', "utf8");
       const errFrame = await waitForRenderedText(setup, "Spec Validation Error");
       expect(errFrame).toContain("Invalid JSON");
       expect(errFrame).toContain("[1 comment]");
 
-      // Rapidly save V2 then V3 inside <40ms -> ~150ms debounce coalesces cleanly onto V3
       writeFileSync(
         specFile,
         JSON.stringify({
@@ -1710,11 +1182,7 @@ print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
       expect(finalFrame).not.toContain("Spec Validation Error");
       expect(finalFrame).toContain("[1 comment]");
     } finally {
-      await setup.dispose();
+      await disposeCanvas(setup);
     }
   });
 });
-
-function setupKey(setup: Awaited<ReturnType<typeof testRender>>, key: string): void {
-  setup.mockInput.pressKey(key);
-}

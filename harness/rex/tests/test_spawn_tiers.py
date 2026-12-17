@@ -1,52 +1,22 @@
-"""Tests for `rex-spawn-track --tier` frontier presets, <=16K handoff guard, and native-CLI invariants."""
-
 from __future__ import annotations
 
 import argparse
 import ast
-import importlib.machinery
-import importlib.util
 import json
 import shlex
 import shutil
 import subprocess
-import sys
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
 import pytest
 
-from rex_fixtures import snapshot_index
+from rex_fixtures import init_git_repo, load_rex_script
 
 REX_DIR = Path(__file__).resolve().parents[1]
 SPAWN_SCRIPT = REX_DIR / "rex-spawn-track"
 
-
-def _load_script(name: str, path: Path) -> ModuleType:
-    existing = sys.modules.get(name)
-    if existing is not None:
-        return existing
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    spec = importlib.util.spec_from_loader(name, loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    loader.exec_module(mod)
-    return mod
-
-
-spawn_mod = _load_script("rex_spawn_track", SPAWN_SCRIPT)
-
-
-def _init_git_repo(repo: Path) -> None:
-    repo.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Tester"], check=True)
-    (repo / "README.md").write_text("demo\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
-    snapshot_index(repo)
+spawn_mod = load_rex_script("rex_spawn_track", SPAWN_SCRIPT)
 
 
 def _mock_rex_spawn(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
@@ -60,6 +30,69 @@ def _mock_rex_spawn(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
 
     monkeypatch.setattr(spawn_mod, "_run_json", fake_run_json)
     return calls
+
+
+@pytest.mark.parametrize("branch", ["--orphan", "-x", "a..b", "a\tb", "a\x1bb", "a b", "a@{b", "a\\b"])
+def test_invalid_branch_rejected_before_git_or_rex(branch, tmp_path, monkeypatch, capsys):
+    calls = _mock_rex_spawn(monkeypatch)
+    with pytest.raises(ValueError, match="--branch"):
+        spawn_mod._ensure_local_worktree(str(tmp_path), "worker", branch)
+    assert spawn_mod.main(["--anchor", "worker", "--worktree", "--host", "devbox", f"--branch={branch}"]) == 1
+    assert "--branch" in capsys.readouterr().err
+    assert not calls
+
+
+@pytest.mark.parametrize(("anchor", "host"), [
+    ("-option", None), ("bad name", None), ("worker", "-option"),
+    ("worker", "ssh://-option"), ("worker", "ssh://user@-option"), ("worker", "bad host"),
+])
+def test_reject_unsafe_spawn_tokens(monkeypatch, anchor, host):
+    calls = _mock_rex_spawn(monkeypatch)
+    with pytest.raises(ValueError):
+        spawn_mod.spawn_track(argparse.Namespace(anchor=anchor, host=host), ["true"])
+    assert not calls
+
+
+def test_flag_detection_stops_at_end_of_options():
+    assert not spawn_mod._has_flag(["--prompt", "--", "--flag"], "--flag")
+    assert not spawn_mod._has_flag(["--", "--flag=value"], frozenset({"--flag"}))
+    assert spawn_mod._has_flag(["--flag=value", "--"], "--flag")
+    assert not spawn_mod.is_oneshot_command(["claude", "--", "--print"])
+
+
+@pytest.mark.parametrize("tier", ["astra", "opus", "local"])
+def test_handoff_preserves_option_like_prompt(monkeypatch, tmp_path, tier):
+    calls = _mock_rex_spawn(monkeypatch)
+    brief = tmp_path / "brief.md"
+    brief.write_text("--help", encoding="utf-8")
+    assert spawn_mod.main(["--anchor", "worker", "--repo", str(tmp_path), "--tier", tier,
+                           "--handoff-file", str(brief)]) == 0
+    assert " -- --help; rc=$?" in calls[-1][-1]
+
+
+def test_remote_worktree_setup_gates_worker(tmp_path):
+    repo = tmp_path / "repo"
+    worktree = tmp_path / "worker's directory"
+    wrapper = spawn_mod.build_wrapped_shell(
+        ["pwd"], anchor="worker", app="sh", remote_worktree=(str(repo), str(worktree), "topic/worker")
+    )
+    assert "&& mkdir" in wrapper and "&& cd" in wrapper
+
+    def run():
+        return subprocess.run(["/bin/sh", "-c", wrapper], cwd=tmp_path,
+                              env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)},
+                              capture_output=True, text=True, errors="replace", timeout=30)
+
+    missing = run()
+    assert missing.returncode != 0 and "REX_RUN_START" not in missing.stdout
+    init_git_repo(repo)
+    worktree.write_text("occupied")
+    occupied = run()
+    assert occupied.returncode != 0 and "REX_RUN_START" not in occupied.stdout
+    worktree.unlink()
+    ready = run()
+    assert ready.returncode == 0, ready.stderr
+    assert str(worktree) in ready.stdout
 
 
 def _write_codex_models_cache(codex_home: Path, models: list[str | dict[str, Any]]) -> Path:
@@ -91,7 +124,7 @@ def test_tier_astra_presets_interactive_exec_worktree_and_notify(
     trusted = tmp_path / "trusted-ws"
     codex_home = tmp_path / "codex-home"
     trusted.mkdir()
-    _init_git_repo(repo)
+    init_git_repo(repo)
     _write_codex_models_cache(codex_home, ["gpt-6.3-astra", "gpt-6.2-astra"])
     calls = _mock_rex_spawn(monkeypatch)
     monkeypatch.setenv("REX_TRUSTED_CWD", str(trusted))
@@ -100,8 +133,7 @@ def test_tier_astra_presets_interactive_exec_worktree_and_notify(
     monkeypatch.delenv("REX_ASTRA_MODEL", raising=False)
     expected_common_dir = str(repo.resolve() / ".git")
 
-    # 1. Interactive spawn with --worktree lands directly in the worktree (ignores REX_TRUSTED_CWD)
-    #    and passes --add-dir <git-common-dir> so git commits succeed inside workspace-write.
+    # Worktrees need write access to the common Git directory for commits.
     rc = spawn_mod.main(["--anchor", f"A-{expected_effort}", "--repo", str(repo), "--worktree", "--tier", tier])
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
@@ -136,8 +168,6 @@ def test_tier_astra_presets_interactive_exec_worktree_and_notify(
     assert "--full-auto" not in wrapper
     assert ".local/state/rex" not in wrapper
 
-    # 2. Handoff brief + --notify-chief runs `codex exec` with --add-dir <git-common-dir>,
-    #    exports REX_NOTIFY_CHIEF=1, and pings Chief on exit
     brief = tmp_path / "brief.md"
     brief.write_text("Goal: implement kernel.\nVerify: pytest -q\n", encoding="utf-8")
     rc2 = spawn_mod.main(
@@ -245,7 +275,7 @@ def test_tier_astra_explicit_cwd_and_subcommands(
     explicit_cwd = tmp_path / "explicit-cwd"
     codex_home = tmp_path / "codex-home"
     explicit_cwd.mkdir()
-    _init_git_repo(repo)
+    init_git_repo(repo)
     _write_codex_models_cache(codex_home, ["gpt-6.3-astra", "gpt-6.2-astra"])
     calls = _mock_rex_spawn(monkeypatch)
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
@@ -253,7 +283,6 @@ def test_tier_astra_explicit_cwd_and_subcommands(
     monkeypatch.delenv("REX_ASTRA_MODEL", raising=False)
     expected_common_dir = str(repo.resolve() / ".git")
 
-    # Explicit --cwd alongside --worktree passes -C <target_dir> and --add-dir <git-common-dir> to codex exec
     rc = spawn_mod.main(
         [
             "--anchor",
@@ -333,12 +362,11 @@ def test_tier_opus_native_claude_and_env_isolation(
     repo = tmp_path / "ui-repo"
     trusted = tmp_path / "trusted"
     trusted.mkdir()
-    _init_git_repo(repo)
+    init_git_repo(repo)
     calls = _mock_rex_spawn(monkeypatch)
     monkeypatch.setenv("REX_TRUSTED_CWD", str(trusted))
     monkeypatch.setenv("REX_BUS_DB", str(tmp_path / "bus.db"))
 
-    # 1. Interactive opus lands in worktree and strips CLAUDECODE + ANTHROPIC_API_KEY
     rc = spawn_mod.main(["--anchor", "UI-1", "--repo", str(repo), "--worktree", "--tier", "opus"])
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
@@ -351,7 +379,6 @@ def test_tier_opus_native_claude_and_env_isolation(
     assert "unset CLAUDECODE ANTHROPIC_API_KEY" in wrapper
     assert shlex.join(["claude", "--model", "opus"]) in wrapper
 
-    # 2. Handoff brief + --notify-chief spawns non-interactive `claude -p --model opus`
     brief = tmp_path / "ui-qa.md"
     brief.write_text("Review screenshot diff.\n", encoding="utf-8")
     rc2 = spawn_mod.main(
@@ -381,12 +408,11 @@ def test_tier_neon_native_agy_trusted_cwd_and_handoff(
     repo = tmp_path / "core-repo"
     trusted = tmp_path / "trusted-kb"
     trusted.mkdir()
-    _init_git_repo(repo)
+    init_git_repo(repo)
     calls = _mock_rex_spawn(monkeypatch)
     monkeypatch.setenv("REX_TRUSTED_CWD", str(trusted))
     monkeypatch.setenv("REX_BUS_DB", str(tmp_path / "bus.db"))
 
-    # 1. Interactive prompt with REX_TRUSTED_CWD uses agy --dangerously-skip-permissions + directive
     rc = spawn_mod.main(
         [
             "--anchor",
@@ -413,7 +439,6 @@ def test_tier_neon_native_agy_trusted_cwd_and_handoff(
     assert f"Target working directory for all repo edits/commands: {expected_wt}" in wrapper
     assert "Audit diff for bloat" in wrapper
 
-    # 2. --handoff-file with --notify-chief emits `agy --dangerously-skip-permissions -p`
     brief = tmp_path / "audit.md"
     brief.write_text("Audit git diff.\n", encoding="utf-8")
     rc2 = spawn_mod.main(
@@ -442,24 +467,21 @@ def test_handoff_16kb_guard_on_file_steer_and_inline_brief(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     _mock_rex_spawn(monkeypatch)
     monkeypatch.setenv("REX_BUS_DB", str(tmp_path / "bus.db"))
 
-    # Exact 16 KB (16384 bytes) succeeds without --force
     exact = tmp_path / "exact.md"
     exact.write_text("x" * 16384, encoding="utf-8")
     assert spawn_mod.main(["--anchor", "H-OK", "--repo", str(repo), "--tier", "astra-fast", "--handoff-file", str(exact)]) == 0
     assert json.loads(capsys.readouterr().out)["handoff_bytes"] == 16384
 
-    # 16385 bytes rejected cleanly unless --force
     oversized = tmp_path / "oversized.md"
     oversized.write_text("x" * 16385, encoding="utf-8")
     rc_bad = spawn_mod.main(["--anchor", "H-BAD", "--repo", str(repo), "--tier", "astra", "--handoff-file", str(oversized)])
     assert rc_bad == 1
     assert "16385 bytes" in capsys.readouterr().err
 
-    # --force warns to stderr and proceeds
     rc_force = spawn_mod.main(
         ["--anchor", "H-FORCE", "--repo", str(repo), "--tier", "astra", "--handoff-file", str(oversized), "--force"]
     )
@@ -469,19 +491,16 @@ def test_handoff_16kb_guard_on_file_steer_and_inline_brief(
     assert "16385 bytes" in captured.err
     assert "handoff_warning" in json.loads(captured.out)
 
-    # Empty or missing handoff file fails cleanly
     empty = tmp_path / "empty.md"
     empty.write_text("   \n", encoding="utf-8")
     assert spawn_mod.main(["--anchor", "H-EMPTY", "--repo", str(repo), "--tier", "opus", "--handoff-file", str(empty)]) == 1
     assert spawn_mod.main(["--anchor", "H-MISS", "--repo", str(repo), "--tier", "opus", "--handoff-file", str(tmp_path / "no.md")]) == 1
     capsys.readouterr()
 
-    # Inline oversized trailing prompt on --tier also guarded
     rc_inline = spawn_mod.main(["--anchor", "H-INLINE", "--repo", str(repo), "--tier", "astra", "--", "y" * 16385])
     assert rc_inline == 1
     assert "16 KB" in capsys.readouterr().err
 
-    # Oversized --steer brief guarded cleanly before touching rex
     rc_steer = spawn_mod.main(["--steer", "track-1", "z" * 16385, "--json"])
     assert rc_steer == 1
     assert "16385 bytes" in capsys.readouterr().err
@@ -501,7 +520,6 @@ def test_tier_flag_incompatibilities_and_zero_oauth_invariant(
         assert exc_think.value.code == 2
         capsys.readouterr()
 
-    # Static + runtime invariant: zero 3rd-party OAuth proxies, zero pi subscription hacks, zero --full-auto
     source = SPAWN_SCRIPT.read_text(encoding="utf-8")
     tree = ast.parse(source)
     assert isinstance(tree, ast.Module)
@@ -510,7 +528,7 @@ def test_tier_flag_incompatibilities_and_zero_oauth_invariant(
         assert forbidden not in lower, f"Forbidden token {forbidden!r} in rex-spawn-track"
 
     repo = tmp_path / "inv-repo"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     calls = _mock_rex_spawn(monkeypatch)
     monkeypatch.setenv("REX_BUS_DB", str(tmp_path / "bus.db"))
     for tier, expected_bin in (("astra-fast", "codex"), ("astra", "codex"), ("opus", "claude"), ("neon", "agy")):
@@ -528,13 +546,12 @@ def test_resolve_astra_model_from_env_and_models_cache(
 ) -> None:
     codex_home = tmp_path / "codex-home"
     repo = tmp_path / "astra-repo"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     calls = _mock_rex_spawn(monkeypatch)
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
     monkeypatch.setenv("REX_BUS_DB", str(tmp_path / "bus.db"))
     monkeypatch.delenv("REX_ASTRA_MODEL", raising=False)
 
-    # 1. `gpt-6.3-astra` present in models_cache.json (even after older entries) -> resolves `gpt-6.3-astra`
     _write_codex_models_cache(codex_home, ["gpt-6.2-astra", "gpt-6.3-astra", "gpt-6-astra"])
     assert spawn_mod.resolve_astra_model() == "gpt-6.3-astra"
     assert spawn_mod.main(["--anchor", "R-63", "--repo", str(repo), "--tier", "astra"]) == 0
@@ -542,7 +559,6 @@ def test_resolve_astra_model_from_env_and_models_cache(
     assert out_63["model"] == "gpt-6.3-astra"
     assert "-m gpt-6.3-astra" in calls[-1][-1]
 
-    # 2. Only `gpt-6.2-astra` + `gpt-6-astra` present -> falls back to newest available (`gpt-6.2-astra`)
     _write_codex_models_cache(codex_home, ["gpt-6-astra", "gpt-6.2-astra", "gpt-6.2-sol"])
     assert spawn_mod.resolve_astra_model() == "gpt-6.2-astra"
     assert spawn_mod.main(["--anchor", "R-62", "--repo", str(repo), "--tier", "astra-fast"]) == 0
@@ -550,11 +566,9 @@ def test_resolve_astra_model_from_env_and_models_cache(
     assert out_62["model"] == "gpt-6.2-astra"
     assert "-m gpt-6.2-astra" in calls[-1][-1]
 
-    # 3. Numeric version sorting selects `gpt-6.10-astra` over `gpt-6.2-astra` when `6.3` is absent
     _write_codex_models_cache(codex_home, ["gpt-6.2-astra", "gpt-6.10-astra"])
     assert spawn_mod.resolve_astra_model() == "gpt-6.10-astra"
 
-    # 4. Hidden or unsupported `gpt-6.3-astra` is skipped in favor of visible supported `gpt-6.2-astra`
     _write_codex_models_cache(
         codex_home,
         [
@@ -564,7 +578,6 @@ def test_resolve_astra_model_from_env_and_models_cache(
     )
     assert spawn_mod.resolve_astra_model() == "gpt-6.2-astra"
 
-    # 5. Missing, malformed, or astra-less models_cache.json falls back cleanly to `gpt-6.2-astra`
     _write_codex_models_cache(codex_home, ["gpt-6.2-sol", "gpt-6.1-terra"])
     assert spawn_mod.resolve_astra_model() == "gpt-6.2-astra"
     (codex_home / "models_cache.json").write_text("{not-json", encoding="utf-8")
@@ -572,7 +585,6 @@ def test_resolve_astra_model_from_env_and_models_cache(
     (codex_home / "models_cache.json").unlink()
     assert spawn_mod.resolve_astra_model() == "gpt-6.2-astra"
 
-    # 6. `REX_ASTRA_MODEL` env takes precedence over models_cache.json (whitespace ignored)
     _write_codex_models_cache(codex_home, ["gpt-6.3-astra"])
     monkeypatch.setenv("REX_ASTRA_MODEL", "   ")
     assert spawn_mod.resolve_astra_model() == "gpt-6.3-astra"
@@ -589,7 +601,7 @@ def test_tier_astra_worktree_and_external_git_common_dir_add_dir(
     codex_home = tmp_path / "codex-home"
     subdir.mkdir(parents=True)
     plain_dir.mkdir()
-    _init_git_repo(repo)
+    init_git_repo(repo)
     _write_codex_models_cache(codex_home, ["gpt-6.3-astra"])
     calls = _mock_rex_spawn(monkeypatch)
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
@@ -597,7 +609,6 @@ def test_tier_astra_worktree_and_external_git_common_dir_add_dir(
     monkeypatch.delenv("REX_ASTRA_MODEL", raising=False)
     expected_common_dir = str(repo.resolve() / ".git")
 
-    # 1. Existing worktree passed directly via --repo (without --worktree) STILL gets --add-dir <git-common-dir>
     existing_wt = Path(spawn_mod._ensure_local_worktree(str(repo), "WT-PRE", None))
     assert spawn_mod.main(["--anchor", "WT-DIRECT", "--repo", str(existing_wt), "--tier", "astra"]) == 0
     capsys.readouterr()
@@ -605,12 +616,10 @@ def test_tier_astra_worktree_and_external_git_common_dir_add_dir(
     assert f"--add-dir {shlex.quote(expected_common_dir)}" in wrapper_wt
     assert ".local/state/rex" not in wrapper_wt
 
-    # 2. Subdirectory inside repo whose git-common-dir sits outside working directory ALSO gets --add-dir
     assert spawn_mod.main(["--anchor", "WT-SUB", "--repo", str(subdir), "--tier", "astra-fast"]) == 0
     capsys.readouterr()
     assert f"--add-dir {shlex.quote(expected_common_dir)}" in calls[-1][-1]
 
-    # 3. Normal repo root and plain non-git directories do NOT add redundant --add-dir
     assert spawn_mod.main(["--anchor", "ROOT-OK", "--repo", str(repo), "--tier", "astra"]) == 0
     capsys.readouterr()
     assert "--add-dir" not in calls[-1][-1]
@@ -618,8 +627,7 @@ def test_tier_astra_worktree_and_external_git_common_dir_add_dir(
     capsys.readouterr()
     assert "--add-dir" not in calls[-1][-1]
 
-    # 4. Explicit --add-dir for another path keeps both; duplicate --add-dir <common> is not repeated;
-    #    explicit -s read-only does NOT get --add-dir write escape.
+    # An explicit read-only sandbox must never gain write access through --add-dir.
     other_dir = tmp_path / "shared-assets"
     other_dir.mkdir()
     assert (
@@ -661,13 +669,12 @@ def test_tier_astra_worktree_and_external_git_common_dir_add_dir(
     capsys.readouterr()
     assert "--add-dir" not in calls[-1][-1]
 
-    # 5. Live codex CLI supports --add-dir on both `codex` and `codex exec`
+    # Both installed Codex entry points must support the flag the wrapper adds.
     if shutil.which("codex"):
         for help_cmd in (["codex", "--help"], ["codex", "exec", "--help"]):
             proc = subprocess.run(help_cmd, text=True, capture_output=True, check=True)
             assert "--add-dir" in proc.stdout
 
-    # 6. AST invariant: _build_codex_tier_command must compute _codex_add_dir_opts before building commands
     tree = ast.parse(SPAWN_SCRIPT.read_text(encoding="utf-8"), filename=str(SPAWN_SCRIPT))
     codex_fn = next(
         n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_build_codex_tier_command"

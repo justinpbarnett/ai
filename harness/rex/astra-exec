@@ -13,6 +13,7 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -109,6 +110,8 @@ def _parse_args(argv):
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--timeout", type=float, metavar="SEC", help="Time limit for headless Codex")
     args = parser.parse_args(argv)
+    if args.mode == "rex" and args.cd:
+        parser.error("--cd cannot be combined with --mode rex.")
     if args.same_session and args.session:
         parser.error("--same-session and --session cannot be combined.")
     return args
@@ -289,16 +292,29 @@ def _quota_paused(code, *, stdout="", stderr="", last=""):
     return any(_has_quota_notice_line(text) for text in texts)
 
 
+@contextmanager
+def _spawn_git_env():
+    # Spawn's git probes inherit the process environment.
+    saved = {key: os.environ[key] for key in SCRUBBED_ENV_KEYS if key in os.environ}
+    try:
+        for key in saved:
+            os.environ.pop(key, None)
+        yield
+    finally:
+        os.environ.update(saved)
+
+
 def _execute(args, result, tmp):
     brief = _brief(args)
     repo = str(args.repo.expanduser().resolve())
     rex = args.mode == "rex"
     anchor = spawn._slug(args.anchor or f"astra-{os.getpid()}-{uuid.uuid4().hex[:8]}")
     if args.worktree:
-        if rex or args.dry_run:
-            result.worktree = str(spawn._local_worktree_paths(repo, anchor, preview=True)[1])
-        else:
-            result.worktree = spawn._ensure_local_worktree(repo, anchor, args.branch)
+        with _spawn_git_env():
+            if rex or args.dry_run:
+                result.worktree = str(spawn._local_worktree_paths(repo, anchor, preview=True)[1])
+            else:
+                result.worktree = spawn._ensure_local_worktree(repo, anchor, args.branch)
     result.target_dir = result.worktree or repo
     if not rex and args.cd:
         result.target_dir = str(args.cd.expanduser().resolve())
@@ -307,7 +323,8 @@ def _execute(args, result, tmp):
     if rex:
         result.command = _rex_command(args, repo, anchor, result.effort, brief, tmp)
     else:
-        result.command = _codex_command(result, last_message, brief)
+        with _spawn_git_env():
+            result.command = _codex_command(result, last_message, brief)
     if args.dry_run:
         result.status = "dry_run"
         result.exit_code = 0
@@ -366,7 +383,4 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    # Git probes inside the shared Rex helpers inherit this CLI's environment.
-    for key in SCRUBBED_ENV_KEYS:
-        os.environ.pop(key, None)
     raise SystemExit(main(sys.argv[1:]))

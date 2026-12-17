@@ -17,6 +17,13 @@ sys.path.insert(0, str(GUARD_DIR))
 import guard  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def state_file(tmp_path, monkeypatch):
+    path = tmp_path / "devloop.json"
+    monkeypatch.setenv("CHIEF_GUARD_STATE_FILE", str(path))
+    return path
+
+
 def _payload(
     name: str,
     args: dict[str, Any] | None = None,
@@ -88,13 +95,143 @@ def test_allows_orchestration_and_readonly_tools(tool_name: str) -> None:
     assert res == {"decision": "allow"}
 
 
+@pytest.mark.parametrize("tool", ["write_file", "edit_file"])
+@pytest.mark.parametrize("path", [
+    "/var/artifacts/conv-123/flight-board.md", "tmp/flight-board.md",
+    "/tmp/flight-board.md", "flight-board.md", "/workspace/project/flight-board.md",
+])
+def test_retired_board_redirects_to_kairos(tool, path):
+    for key in ("Path", "path"):
+        result = guard.evaluate(_payload(tool, {key: path}))
+        assert result["decision"] == "deny"
+        assert "Kairos" in result["reason"] and "http://127.0.0.1:8797" in result["reason"]
+
+
+def test_retired_board_cannot_be_edited_through_an_alias(tmp_path):
+    alias = tmp_path / "alias.md"
+    alias.symlink_to(tmp_path / "flight-board.md")
+    result = guard.evaluate(_payload("edit_file", {"Path": str(alias)}, artifact_dir=str(tmp_path)))
+    assert result["decision"] == "deny" and "Kairos" in result["reason"]
+
+
+def _dispatch(prompt, agent="worker", session="conv-123", workspaces=None):
+    payload = _payload("invoke_subagent", {"TypeName": agent, "Prompt": prompt}, workspace_paths=workspaces)
+    payload["conversationId"] = session
+    return guard.evaluate(payload)
+
+
+def test_dev_loop_skips_research_and_unrelated_agents(state_file):
+    prompt = "Implement a feature in ~/dev/app"
+    assert _dispatch(prompt) == {"decision": "allow"}
+    before = state_file.read_bytes()
+    for agent in ("research", "other", ""):
+        for _ in range(5):
+            assert _dispatch(prompt, agent) == {"decision": "allow"}
+        assert _dispatch("Launch rex-spawn-track --tier neon", agent) == {"decision": "allow"}
+    assert state_file.read_bytes() == before
+    assert _dispatch(prompt) == {"decision": "allow"}
+    assert _dispatch(prompt)["decision"] == "deny"
+
+
+@pytest.mark.parametrize("agent", ["worker", "neon-lead"])
+def test_dev_loop_limits_mutations_and_preserves_streak_on_checks(agent, state_file):
+    assert _dispatch("Fix ~/dev/app/src/main.py", "worker") == {"decision": "allow"}
+    assert _dispatch("Build in `/work/dev/app`", "neon-lead") == {"decision": "allow"}
+    before = state_file.read_bytes()
+    for check in (
+        "Read-only lookup. Do not edit or commit.", "Readonly. Don't write files.",
+        "Never build, fix or modify anything.", "Run pytest without patch or update.",
+        "rex-spawn-track --status", "rex-bus read 123", "git status", "git diff --patch", "git log",
+        "rex-spawn-track --json --status", "git log --grep=fix", "Run pytest -k 'commit'",
+        "Read-only: inspect the patch", "Check the change. Do not edit files or commit.",
+        "Read-only: check the latest commit and build logs", "git log -1 to get the commit hash",
+        "Run pytest -q tests/test_build.py", "Inspect ~/dev/build/fix.py",
+    ):
+        assert _dispatch(f"In ~/dev/app: {check}", agent) == {"decision": "allow"}, check
+    assert state_file.read_bytes() == before
+    for action in ("Edit files and run pytest", "Refactor the code after git diff", "Run pytest and fix failures"):
+        result = _dispatch(f"{action} in ~/dev/app", agent)
+        assert result["decision"] == "deny"
+        assert "Dev-loop auto-eject" in result["reason"]
+        assert "rex-spawn-track --tier neon --new-session --anchor app" in result["reason"]
+        assert "http://127.0.0.1:8797" in result["reason"]
+    assert state_file.read_bytes() == before
+
+
+@pytest.mark.parametrize("eject", [
+    "Launch rex-spawn-track", "Launch /opt/bin/rex-spawn-track --anchor app",
+    "Launch --tier neon --new-session", "Launch --tier=neon",
+    "Launch --new-session", "Open http://127.0.0.1:8797", "Steer via Kairos",
+    "Use the Kairos pin-and-steer canvas", "Pin this run in Kairos",
+    "Use Kairos for pinning", "Open the Kairos live steering plane",
+])
+def test_dev_loop_eject_resets_only_current_session(eject):
+    prompt = "Build in ~/dev/app"
+    for session in ("conv-123", "second"):
+        assert _dispatch(prompt, session=session)["decision"] == "allow"
+        assert _dispatch(prompt, session=session)["decision"] == "allow"
+    assert _dispatch(f"{eject} to build in ~/dev/app") == {"decision": "allow"}
+    assert _dispatch(prompt, session="second")["decision"] == "deny"
+    assert [_dispatch(prompt)["decision"] for _ in range(3)] == ["allow", "allow", "deny"]
+
+
+def test_dev_loop_switches_repo_and_counts_kairos_paths():
+    for repo in ("kairos", "other.repo-1", "kairos"):
+        path = Path("/Users") / "dev" / repo
+        prompt = f"Update {path} with a fix"
+        assert [_dispatch(prompt)["decision"] for _ in range(3)] == ["allow", "allow", "deny"]
+
+
+def test_dev_loop_expiry_after_last_allowed_dispatch(monkeypatch, state_file):
+    now = 10000.0
+    monkeypatch.setattr(guard.time, "time", lambda: now)
+    prompt = "Implement in ~/dev/app"
+    assert _dispatch(prompt)["decision"] == "allow"
+    now += 60
+    assert _dispatch(prompt)["decision"] == "allow"
+    assert json.loads(state_file.read_text()) == {"conv-123": {"repo": "app", "count": 2, "updated_at": now}}
+    now += 1799
+    assert _dispatch(prompt)["decision"] == "deny"
+    now += 1
+    assert _dispatch(prompt)["decision"] == "allow"
+    assert json.loads(state_file.read_text())["conv-123"]["count"] == 1
+
+
+def test_dev_loop_only_counts_concrete_repos(state_file):
+    for prompt in ("Write to /dev/null", "Edit /dev/tty", "Build https://example.org/dev/foo", "Build it"):
+        assert _dispatch(prompt) == {"decision": "allow"}
+    workspaces = ["/workspace/project", "/work/dev/app/src"]
+    for prompt in ("Write /tmp/output.md", "Create artifacts/report.md"):
+        assert _dispatch(prompt, workspaces=workspaces) == {"decision": "allow"}
+    assert not state_file.exists()
+    for key in ("typeName", "type_name"):
+        payload = _payload("invoke_subagent", {key: "worker", "prompt": "Patch it"}, workspace_paths=workspaces)
+        assert guard.evaluate(payload) == {"decision": "allow"}
+    assert _dispatch("Build ~/dev/app", workspaces=["~/dev/other"])["decision"] == "deny"
+
+
+@pytest.mark.parametrize("initial", ["", "{broken", "[]", '{"default":{"count":"bad"}}'])
+def test_dev_loop_recovers_invalid_state(state_file, initial):
+    state_file.write_text(initial)
+    assert _dispatch("Wire ~/dev/app", session=None) == {"decision": "allow"}
+    assert json.loads(state_file.read_text())["default"]["count"] == 1
+
+
+def test_unavailable_state_blocks_mutations_but_allows_eject(state_file):
+    state_file.mkdir()
+    blocked = _dispatch("Build in ~/dev/app")
+    assert blocked["decision"] == "deny" and "state" in blocked["reason"]
+    assert _dispatch("Steer via Kairos") == {"decision": "allow"}
+    assert _dispatch("Run pytest in ~/dev/app") == {"decision": "allow"}
+
+
 def test_write_file_allows_artifact_dir(tmp_path: Path) -> None:
     artifacts = tmp_path / "artifacts"
-    target = artifacts / "flight-board.md"
+    target = artifacts / "brief.md"
     res = guard.evaluate(
         _payload(
             "write_file",
-            {"Path": str(target), "Content": "# Flight Board"},
+            {"Path": str(target), "Content": "# Brief"},
             workspace_paths=[str(tmp_path / "repo")],
             artifact_dir=str(artifacts),
         )
@@ -232,7 +369,7 @@ def test_edit_file_allows_artifact_dir_and_tmp(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     artifacts = tmp_path / "artifacts"
     for path in (
-        str(artifacts / "flight-board.md"),
+        str(artifacts / "brief.md"),
         str(repo / "tmp" / "draft.md"),
         "tmp/draft.md",
         "/tmp/chief-draft.md",
@@ -555,7 +692,7 @@ def test_non_outbound_tmp_scratch_and_artifacts_stay_unaffected(tmp_path: Path) 
     art_res = guard.evaluate(
         _payload(
             "write_file",
-            {"Path": str(artifacts / "flight-board.md"), "Content": "Status \u2014 active"},
+            {"Path": str(artifacts / "brief.md"), "Content": "Status \u2014 active"},
             workspace_paths=[str(repo)],
             artifact_dir=str(artifacts),
         )

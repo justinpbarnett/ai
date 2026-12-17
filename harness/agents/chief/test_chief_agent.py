@@ -76,14 +76,29 @@ def test_chief_frontmatter_and_hooks_integrity() -> None:
 
     hooks = json.loads(HOOKS_JSON.read_text(encoding="utf-8"))
     pre = hooks["chief-guard"]["PreToolUse"][0]
-    assert set(pre["matcher"].split("|")) == {"run_command", "edit_file", "write_file"}
+    assert set(pre["matcher"].split("|")) == {"run_command", "edit_file", "write_file", "invoke_subagent"}
     assert (CHIEF_DIR / "guard.py").is_file()
 
 
+@pytest.mark.parametrize("path", [CHIEF_MD, NATIVE_DIR / "agent.md"])
+def test_chief_tracks_runs_in_kairos(path, monkeypatch):
+    monkeypatch.syspath_prepend(REPO_ROOT / "harness" / "lib")
+    import outbound_prose
+
+    text = path.read_text(encoding="utf-8")
+    assert "flight-board.md" not in text.lower() and "flight board" not in text.lower()
+    assert "Kairos" in text and "http://127.0.0.1:8797" in text
+    assert outbound_prose.scan_ai_typography(text) == []
+    if path == CHIEF_MD:
+        plane = text.split("## Kairos Plane and Rex Panes", 1)[1]
+        for token in ("automatic", "read-only", "bus.db", "Needs you", "<=5"):
+            assert token in plane
+
+
 def test_chief_tiered_dispatch_rules_and_wakeup_tier() -> None:
-    assert len(CHIEF_MD.read_text().splitlines()) <= 75
+    assert len(CHIEF_MD.read_text().splitlines()) <= 72
     _, body = _parse_frontmatter(CHIEF_MD)
-    dispatch = body.split("## Dispatch Reflex", 1)[1].split("## Flight Board", 1)[0]
+    dispatch = body.split("## Dispatch Reflex (one turn, then yield)", 1)[1].split("## Kairos Plane and Rex Panes", 1)[0]
     for required in (
         'TypeName="worker"',
         'TypeName="research"',
@@ -91,6 +106,10 @@ def test_chief_tiered_dispatch_rules_and_wakeup_tier() -> None:
         "rex-spawn-track --status",
         'TypeName="neon-lead"',
         "rex-spawn-track --tier neon",
+        "Dev-Loop Auto-Eject",
+        "2 consecutive mutating/build dispatches on the same repo",
+        "rex-spawn-track --tier neon --new-session --anchor <repo>",
+        "Kairos pin-and-steer canvas",
         "--keep-open --notify-chief --handoff-file",
         'Model="flash"',
         '"flash_lite"',
@@ -128,7 +147,6 @@ def test_chief_tiered_dispatch_rules_and_wakeup_tier() -> None:
 
 
 def test_chief_cross_family_routing_is_lean_and_dash_free(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert len(CHIEF_MD.read_text().splitlines()) <= 72
     _, body = _parse_frontmatter(CHIEF_MD)
     assert "### Cross-Family Routing" in body
     section = body.split("### Cross-Family Routing", 1)[1].split("### Mode B Wakeup Protocol", 1)[0]
@@ -208,7 +226,10 @@ def test_research_agent_matches_worker_schema_and_is_strictly_readonly() -> None
     assert set(research_fm["tools"]) == {"read_file", "run_command", "search_web", "update_steps", "send_message"}
     assert research_fm["hooks"] == ["hooks.json"]
     hooks = json.loads(RESEARCH_MD.with_name("hooks.json").read_text())
-    assert hooks["research-guard"] == json.loads(HOOKS_JSON.read_text())["chief-guard"]
+    research_pre, = hooks["research-guard"]["PreToolUse"]
+    chief_pre, = json.loads(HOOKS_JSON.read_text())["chief-guard"]["PreToolUse"]
+    assert research_pre["matcher"] == "run_command|edit_file|write_file"
+    assert research_pre["hooks"] == chief_pre["hooks"]
     assert RESEARCH_GUARD.stat().st_mode & 0o111
     assert len(RESEARCH_MD.read_text().splitlines()) <= 55
     for token in ("$0", "/fanout", FANOUT, "--budget-usd 0.10", "--trace-db", "--out", "needs-worker", "send_message"):

@@ -25,7 +25,7 @@ import threading
 import time
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, TextIO
 
 _BUS_MOD: ModuleType | None = None
 
@@ -61,6 +61,8 @@ ESCALATE_STATES: frozenset[tuple[str, str]] = frozenset(
 DEBOUNCE_SECONDS = 15.0
 CONTENT_DEDUP_SECONDS = 600.0
 DEFAULT_ESCALATE_DELAY = 10.0
+DEFAULT_INBOX_UNREAD_CAP = 5
+DEFAULT_INBOX_MAX_LINES = 200
 SETTLE_SECONDS = 1.5
 PROMPT_SETTLE_SECONDS = 1.5
 PROMPT_CAPTURE_LINES = 40
@@ -205,6 +207,82 @@ def _norm_msg(raw: str) -> str:
 def _short_msg(raw: str, limit: int = 140) -> str:
     clean = _norm_msg(raw)
     return (clean[: limit - 1] + "…") if len(clean) > limit else (clean or "-")
+
+
+def _inbox_unread_cap() -> int:
+    try:
+        return max(0, int(os.environ.get("REX_INBOX_UNREAD_CAP", DEFAULT_INBOX_UNREAD_CAP)))
+    except ValueError:
+        return DEFAULT_INBOX_UNREAD_CAP
+
+
+def _inbox_max_lines() -> int:
+    try:
+        return max(1, int(os.environ.get("REX_INBOX_MAX_LINES", DEFAULT_INBOX_MAX_LINES)))
+    except ValueError:
+        return DEFAULT_INBOX_MAX_LINES
+
+
+def _entry_summary(entry: dict[str, Any]) -> str:
+    return _short_msg(str(entry.get("summary") or entry.get("msg") or f"{entry.get('app') or 'track'} done"), 140)
+
+
+def prune_inbox_entries(
+    entries: list[dict[str, Any]], *, unread_cap: int | None = None, max_lines: int | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Archive excess unread completions in place and retain the newest history."""
+    cap = _inbox_unread_cap() if unread_cap is None else max(0, unread_cap)
+    limit = _inbox_max_lines() if max_lines is None else max(1, max_lines)
+    changed = len(entries) > limit
+    unread = []
+    for i, entry in enumerate(entries):
+        if "read" not in entry:
+            entry["read"] = False
+            changed = True
+        if not entry["read"] and entry.get("new_state", "done") == "done":
+            unread.append(i)
+    for i in unread[:max(0, len(unread) - cap)]:
+        entries[i].update(read=True, auto_archived=True, archive_reason="cap_exceeded")
+        changed = True
+    return entries[-limit:], changed
+
+
+def _load_inbox_entries(fh: TextIO) -> tuple[list[dict[str, Any]], bool]:
+    entries = []
+    changed = False
+    for raw in fh:
+        try:
+            entry = json.loads(raw)
+        except json.JSONDecodeError:
+            changed = True
+            continue
+        if not isinstance(entry, dict):
+            changed = True
+            continue
+        if "read" not in entry:
+            changed = True
+            entry["read"] = False
+        entries.append(entry)
+    return entries, changed
+
+
+def _rewrite_inbox(fh: TextIO, entries: list[dict[str, Any]]) -> None:
+    # Keep the locked inode so waiting writers cannot append to an unlinked file.
+    fh.seek(0)
+    fh.writelines(json.dumps(entry) + "\n" for entry in entries)
+    fh.truncate()
+
+
+def prune_inbox(inbox_path: Path, *, unread_cap: int | None = None, max_lines: int | None = None) -> bool:
+    if not inbox_path.is_file():
+        return False
+    with inbox_path.open("r+", encoding="utf-8", errors="ignore") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        entries, repaired = _load_inbox_entries(fh)
+        pruned, changed = prune_inbox_entries(entries, unread_cap=unread_cap, max_lines=max_lines)
+        if changed or repaired:
+            _rewrite_inbox(fh, pruned)
+        return changed or repaired
 
 
 def format_alert_body(event: WakeupEvent, tail_lines: list[str]) -> str:
@@ -392,6 +470,8 @@ class BridgeEngine:
         self.chief_target = chief_target.strip() or "chief"
         self.client = client
         self.inbox_path = inbox_path
+        if self.inbox_path.is_file():
+            prune_inbox(self.inbox_path)
         self.ping_queue_path = ping_queue_path or (inbox_path.parent / "ping_queue.jsonl")
         if bus_db_path is not None:
             self.bus_db_path = bus_db_path
@@ -1039,6 +1119,11 @@ class BridgeEngine:
         self, event: WakeupEvent, *, existing_msg: dict[str, Any] | None = None,
         route: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
+        norm_msg = _norm_msg(event.msg)
+        summary = _short_msg(event.msg or f"{event.app or 'track'} done", 140)
+        is_notify_or_routed = existing_msg is not None or route is not None or self._is_notify_chief(event.block_id)
+        if not is_notify_or_routed and norm_msg.lower() in {"no_change", "no change"}:
+            return None
         self.inbox_path.parent.mkdir(parents=True, exist_ok=True)
         entry = {
             "ts": event.ts or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -1048,7 +1133,8 @@ class BridgeEngine:
             "app": event.app,
             "old_state": event.old_state,
             "new_state": event.new_state,
-            "msg": _norm_msg(event.msg),
+            "msg": norm_msg,
+            "summary": summary,
             "read": False,
         }
         bus = _bus()
@@ -1062,17 +1148,27 @@ class BridgeEngine:
         with self.inbox_path.open("a+", encoding="utf-8") as fh:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
             fh.seek(0)
-            for raw in fh:
-                with contextlib.suppress(json.JSONDecodeError):
-                    prior = json.loads(raw)
-                    if isinstance(prior, dict) and prior.get("run_id") == run_id:
-                        self._completion_logged_blocks.add(event.block_id)
-                        return None
+            entries, _ = _load_inbox_entries(fh)
+            if any(prior.get("run_id") == run_id for prior in entries):
+                self._completion_logged_blocks.add(event.block_id)
+                return None
+            last_for_block = next((e for e in reversed(entries) if e.get("block_id") == event.block_id), None)
+            dup_indices = [
+                i for i, prior in enumerate(entries)
+                if prior.get("block_id") == event.block_id and _entry_summary(prior) == summary
+                and (not prior["read"] or prior is last_for_block)
+            ]
+            if dup_indices and not is_notify_or_routed:
+                self._completion_logged_blocks.add(event.block_id)
+                return None
+            for i in dup_indices:
+                if not entries[i]["read"]:
+                    entries[i].update(read=True, auto_archived=True, archive_reason="deduped")
             env = existing_msg
             if env is None:
                 env = bus.record_completion_once(
                     run_id, **(route or {"to_agent": "chief"}), from_agent=label, task_id=label,
-                    summary=_short_msg(event.msg or f"{event.app or 'track'} done", 140),
+                    summary=summary,
                     body=format_alert_body(event, tail), idempotency_key=f"completion:{run_id}",
                     db_path=self.bus_db_path,
                 )
@@ -1080,7 +1176,12 @@ class BridgeEngine:
             if tail and "Captured pane tail:" not in env["body"]:
                 env = bus.enrich_message_tail(env["id"], tail, db_path=self.bus_db_path) or env
             entry["bus_id"] = env["id"]
-            fh.write(json.dumps(entry) + "\n")
+            entries.append(entry)
+            entries, _ = prune_inbox_entries(entries)
+            # a+ creates the file safely, but O_APPEND would override seek(0).
+            flags = fcntl.fcntl(fh.fileno(), fcntl.F_GETFL)
+            fcntl.fcntl(fh.fileno(), fcntl.F_SETFL, flags & ~os.O_APPEND)
+            _rewrite_inbox(fh, entries)
         self.inbox_logged_count += 1
         self._completion_logged_blocks.add(event.block_id)
         return env
@@ -2362,21 +2463,14 @@ def read_inbox(inbox_path: Path, *, unread_only: bool = False, mark_read: bool =
     """Read Mode B silent completions from chief_inbox.jsonl and optionally mark read."""
     if not inbox_path.exists():
         return []
-    entries: list[dict[str, Any]] = []
     with inbox_path.open("r+" if mark_read else "r", encoding="utf-8", errors="ignore") as fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        for raw in fh:
-            with contextlib.suppress(json.JSONDecodeError):
-                obj = json.loads(raw)
-                if isinstance(obj, dict):
-                    obj.setdefault("read", False)
-                    entries.append(obj)
+        entries, _ = _load_inbox_entries(fh)
         selected = [dict(e) for e in entries if not unread_only or not e["read"]]
         if mark_read and any(not entry["read"] for entry in entries):
-            # Keep the locked inode so blocked appenders cannot write to an unlinked file.
-            fh.seek(0)
-            fh.writelines(json.dumps(dict(entry, read=True)) + "\n" for entry in entries)
-            fh.truncate()
+            for entry in entries:
+                entry["read"] = True
+            _rewrite_inbox(fh, entries)
     return selected
 
 

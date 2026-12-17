@@ -2,7 +2,7 @@
   "chief-guard": {
     "PreToolUse": [
       {
-        "matcher": "run_command|edit_file|write_file",
+        "matcher": "run_command|edit_file|write_file|invoke_subagent",
         "hooks": [
           {
             "type": "command",

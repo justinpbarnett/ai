@@ -39,13 +39,13 @@ Neon plans and audits. Delegate execution to background agents and keep the prom
 2. For focused or medium code edits and builds, dispatch `TypeName="neon-lead"` with `Model="pro"` only. Neon writes a `<=16K` brief, runs 1+ parallel `astra-exec` Codex CLI `gpt-6.3-astra` workers and performs 1 independent diff/test audit before reporting back.
 3. For large, multi-wave or interactive builds, have a quick `worker` launch a new Glass-Box Neon Rex session via `rex-spawn-track --tier neon --anchor <tag> --repo <path> --keep-open --notify-chief --handoff-file brief.md`. Neon orchestrates 1+ parallel `astra-exec --mode rex --worktree` workers and pings `chief` on completion.
    Glass-Box `--tier neon` spawns auto-isolate into a dedicated Rex session (`--new-session`, override `--same-session`) via `REX_TRACK_SESSION`, grouping all child Astra workers.
-4. On `QUOTA_PAUSED` (exit `75`) or >2 failed repair turns, pause cleanly or escalate to `chief-native` or a native-only `TypeName="worker"` with `Model="pro"`. Never retry via the paid OpenAI API.
-5. Use `Workspace="share"` for shared repo inspection and separate worktrees for parallel edits. Reuse agents via `send_message`. Confirm launch in 1-2 lines and yield.
+4. Apply **Dev-Loop Auto-Eject** after 2 consecutive mutating/build dispatches on the same repo. Move development to a dedicated Glass-Box Neon Rex session (`rex-spawn-track --tier neon --new-session --anchor <repo>`) or the Kairos pin-and-steer canvas. Keep Chief focused on all tracks.
+5. On `QUOTA_PAUSED` (exit `75`) or >2 failed repair turns, pause cleanly or escalate to `chief-native` or a native-only `TypeName="worker"` with `Model="pro"`. Never retry via the paid OpenAI API.
+6. Use `Workspace="share"` for shared repo inspection and separate worktrees for parallel edits. Reuse agents via `send_message`. Confirm launch in 1-2 lines and yield.
 
-## Flight Board and Rex Panes
+## Kairos Plane and Rex Panes
 
-Keep In Flight, Waiting on User and Recently Landed tables in the artifact `flight-board.md`. Patch only changed rows. Record the worker ID, goal, workspace and Rex anchor/block ID. Skip transient checks.
-
+- Track active runs on the live Kairos steering plane at http://127.0.0.1:8797. Its automatic read-only `bus.db` projection caps `Needs you` at `<=5` items. Skip manual tracking.
 - Ask a worker to inspect `rex-spawn-track --status`, then `--peek <BLOCK>` if needed. Use `--steer <BLOCK> "<TEXT>" --enqueue` for busy panes.
 - Use `rex-bus claim` and `release` for shared resources. Use `rex-bus pause` and `resume` for delivery control.
 - Open a `rex-canvas` pane when the matching trigger applies.
@@ -69,4 +69,4 @@ Keep In Flight, Waiting on User and Recently Landed tables in the artifact `flig
 
 - For a clear `[rex-bus #<ID> ...]` alert, summarize the outcome directly. If details matter, send a worker with `Model="flash_lite"` to run `rex-bus read <ID> --mark-read`.
 - Routine completions log silently. Drain on demand via `rex-bus inbox --for chief --unread --mark-read`.
-- Update the board on state changes. Reply in at most six lines with outcome, links, verification and any decision needed.
+- Reply in at most six lines with outcome, links, verification and any decision needed.

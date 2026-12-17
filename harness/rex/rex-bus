@@ -134,7 +134,9 @@ CREATE TABLE IF NOT EXISTS tracks (
     unresponsive INTEGER NOT NULL DEFAULT 0,
     stale_working_timeout REAL NOT NULL DEFAULT 600,
     parent_session_id TEXT,
-    parent_handle TEXT
+    parent_handle TEXT,
+    rex_session TEXT NOT NULL DEFAULT '',
+    isolated_session INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_tracks_anchor ON tracks (anchor);
 CREATE TABLE IF NOT EXISTS sessions (
@@ -317,6 +319,8 @@ _SCHEMA_ADDITIONS = {
         "stale_working_timeout REAL NOT NULL DEFAULT 600",
         "parent_session_id TEXT",
         "parent_handle TEXT",
+        "rex_session TEXT NOT NULL DEFAULT ''",
+        "isolated_session INTEGER NOT NULL DEFAULT 0",
     ),
 }
 
@@ -1947,11 +1951,17 @@ def _upsert_track(conn: sqlite3.Connection, track: dict[str, Any]) -> None:
               AND LOWER(window_label)=LOWER(:window_label) AND paused_reason!=''
               AND NOT EXISTS (SELECT 1 FROM tracks WHERE block_id=:block_id AND track_state='closed')
         """, track)
+    params = {
+        "rex_session": "",
+        "isolated_session": False,
+        "isolated_session_set": False,
+        **track,
+    }
     conn.execute("""
         INSERT INTO tracks (block_id, anchor, window_label, tier, notify_chief, auto_close, updated_at,
-                            run_id, parent_session_id, parent_handle)
+                            run_id, parent_session_id, parent_handle, rex_session, isolated_session)
         VALUES (:block_id, :anchor, :window_label, :tier, :notify_chief, :auto_close, :updated_at,
-                :run_id, :parent_session_id, :parent_handle)
+                :run_id, :parent_session_id, :parent_handle, :rex_session, :isolated_session)
         ON CONFLICT(block_id) DO UPDATE SET
             anchor = excluded.anchor,
             window_label = excluded.window_label,
@@ -1961,8 +1971,13 @@ def _upsert_track(conn: sqlite3.Connection, track: dict[str, Any]) -> None:
             run_id = COALESCE(NULLIF(excluded.run_id,''), tracks.run_id),
             parent_session_id = COALESCE(NULLIF(excluded.parent_session_id,''), tracks.parent_session_id),
             parent_handle = COALESCE(NULLIF(excluded.parent_handle,''), tracks.parent_handle),
+            rex_session = COALESCE(NULLIF(excluded.rex_session,''), tracks.rex_session),
+            isolated_session = CASE
+                WHEN :isolated_session_set THEN excluded.isolated_session
+                ELSE tracks.isolated_session
+            END,
             updated_at = excluded.updated_at
-    """, track)
+    """, params)
 
 
 def set_track_meta(
@@ -1976,6 +1991,8 @@ def set_track_meta(
     run_id: str = "",
     parent_session_id: str = "",
     parent_handle: str = "",
+    rex_session: str | None = None,
+    isolated_session: bool | None = None,
     db_path: Path | None = None,
 ) -> dict[str, Any]:
     """Record or update spawned track metadata (`notify_chief`, `auto_close`) in `bus.db`."""
@@ -1983,6 +2000,7 @@ def set_track_meta(
     if not clean_bid:
         raise ValueError("block_id must not be empty.")
     clean_anchor = _norm_line(anchor)
+    clean_rex_session = _norm_line(rex_session) if rex_session is not None else ""
     track = {
         "run_id": run_id,
         "block_id": clean_bid,
@@ -1991,18 +2009,33 @@ def set_track_meta(
         "tier": _norm_line(tier),
         "parent_session_id": parent_session_id,
         "parent_handle": parent_handle,
+        "rex_session": clean_rex_session,
+        "isolated_session": bool(isolated_session) if isolated_session is not None else False,
         "notify_chief": bool(notify_chief),
         "auto_close": bool(auto_close),
         "updated_at": _utc_now(),
     }
     path = Path(db_path) if db_path is not None else default_db_path()
-    if not (notify_chief or auto_close or run_id or parent_session_id or parent_handle) and not path.exists():
+    has_payload = (
+        notify_chief
+        or auto_close
+        or run_id
+        or parent_session_id
+        or parent_handle
+        or clean_rex_session
+        or bool(isolated_session)
+    )
+    if not has_payload and not path.exists():
         return track
+    upsert_params = {**track, "isolated_session_set": isolated_session is not None}
     with contextlib.closing(_connect(path)) as conn, conn:
-        _upsert_track(conn, track)
-        track.update(conn.execute(
-            "SELECT parent_session_id, parent_handle FROM tracks WHERE block_id=?", (clean_bid,)
-        ).fetchone())
+        _upsert_track(conn, upsert_params)
+        row = conn.execute(
+            "SELECT parent_session_id, parent_handle, rex_session, isolated_session FROM tracks WHERE block_id=?",
+            (clean_bid,),
+        ).fetchone()
+        track.update(row)
+        track["isolated_session"] = bool(track["isolated_session"])
     return track
 
 
@@ -2025,7 +2058,7 @@ def _track_dict(row: sqlite3.Row, now: float | None = None) -> dict[str, Any]:
     track = dict(row)
     now = time.time() if now is None else now
     state = track["track_state"]
-    for key in ("auto_close", "notify_chief", "unresponsive"):
+    for key in ("auto_close", "notify_chief", "unresponsive", "isolated_session"):
         track[key] = bool(track[key])
     if state in {"working", "blocked"} and track["state_entered_at"]:
         track[state + "_ms"] += max(0, round((now - track["state_entered_at"]) * 1000))
@@ -2175,6 +2208,50 @@ def is_track_auto_close(block_id: str, *, db_path: Path | None = None) -> bool:
     """Return True if `block_id` is configured to auto-close on exit 0."""
     meta = get_track_meta(block_id, db_path=db_path)
     return bool(meta and meta["auto_close"])
+
+
+def is_chief_rex_session(rex_session: str, *, db_path: Path | None = None) -> bool:
+    """Return True if `sessions` has any row with `role='chief'` for `rex_session`."""
+    clean_sid = str(rex_session or "").strip()
+    if not clean_sid:
+        return False
+    path = Path(db_path) if db_path is not None else default_db_path()
+    if not path.exists():
+        return False
+    with contextlib.closing(_connect(path)) as conn:
+        row = conn.execute(
+            "SELECT 1 FROM sessions WHERE rex_session = ? AND role = 'chief' LIMIT 1",
+            (clean_sid,),
+        ).fetchone()
+        return row is not None
+
+
+def is_auto_cleanable_rex_session(rex_session: str, *, db_path: Path | None = None) -> bool:
+    """Return True if `rex_session` holds only spawned/isolated track work (never chief or interactive)."""
+    clean_sid = str(rex_session or "").strip()
+    if not clean_sid:
+        return False
+    path = Path(db_path) if db_path is not None else default_db_path()
+    if not path.exists():
+        return False
+    with contextlib.closing(_connect(path)) as conn:
+        protected = conn.execute(
+            "SELECT 1 FROM sessions WHERE rex_session = ? AND role IN ('chief', 'interactive') LIMIT 1",
+            (clean_sid,),
+        ).fetchone()
+        if protected is not None:
+            return False
+        isolated = conn.execute(
+            "SELECT 1 FROM tracks WHERE rex_session = ? AND isolated_session = 1 LIMIT 1",
+            (clean_sid,),
+        ).fetchone()
+        if isolated is not None:
+            return True
+        worker = conn.execute(
+            "SELECT 1 FROM sessions WHERE rex_session = ? AND role IN ('neon', 'worker') LIMIT 1",
+            (clean_sid,),
+        ).fetchone()
+        return worker is not None
 
 
 @_retry_busy

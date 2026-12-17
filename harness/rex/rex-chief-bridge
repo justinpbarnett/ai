@@ -69,6 +69,7 @@ EVERYONE_INTERVAL = 30.0
 PAIR_WINDOW = 60.0
 PAIR_WAKE_LIMIT = 4
 DEFAULT_DEFER_NOTIFY_AFTER = 30.0
+DEFAULT_EMPTY_SESSION_GRACE_SECONDS = 10.0
 SEND_ENTER_DELAY = 0.15
 LAUNCHD_LABEL = "com.rex.chief-bridge"
 
@@ -266,14 +267,32 @@ def _dedup_texts(texts: list[str]) -> list[str]:
 class RexClient:
     """Thin Rex CLI adapter for topology, focus detection, capture, and delivery."""
 
+    def __init__(self) -> None:
+        self.last_sessions: list[dict[str, Any]] | None = None
+
+    def list_sessions(self) -> list[dict[str, Any]]:
+        sessions = _rex_json(["ls", "--json"]).get("sessions") or []
+        return [s for s in sessions if isinstance(s, dict)]
+
+    def inspect_session(self, session_id: str) -> dict[str, Any]:
+        view = _rex_json(["session", "inspect", session_id, "--json"])
+        return view if isinstance(view, dict) else {}
+
+    def kill_session(self, session_id: str) -> None:
+        _rex_run(["session", "kill", session_id])
+
     def fetch_topology(self) -> dict[str, BlockMeta]:
         blocks: dict[str, BlockMeta] = {}
-        sessions = _rex_json(["ls", "--json"]).get("sessions") or []
-        for sess in sessions:
-            sid = str(sess["session_id"])
+        summaries: list[dict[str, Any]] = []
+        for sess in self.list_sessions():
+            sid = str(sess.get("session_id") or "")
+            if not sid:
+                continue
             slabel = str(sess.get("label") or "")
-            view = _rex_json(["session", "inspect", sid, "--json"])
-            for win in view.get("windows") or []:
+            view = self.inspect_session(sid)
+            windows = view.get("windows") or []
+            summaries.append({"session_id": sid, "label": slabel, "window_count": len(windows)})
+            for win in windows:
                 wid = str(win.get("window_id") or "")
                 wlabel = str(win.get("label") or "")
                 for layer in win.get("layers") or []:
@@ -281,6 +300,7 @@ class RexClient:
                         bid = str(blk.get("block_id") or "")
                         if bid:
                             blocks[bid] = BlockMeta(sid, slabel, wid, wlabel, bid)
+        self.last_sessions = summaries
         return blocks
 
     def fetch_focus(self) -> tuple[set[str], set[str]]:
@@ -404,6 +424,7 @@ class BridgeEngine:
         stale_working_timeout: float = 600,
         notify_chief_blocks: set[str] | None = None,
         auto_close_blocks: set[str] | None = None,
+        empty_session_grace_seconds: float = DEFAULT_EMPTY_SESSION_GRACE_SECONDS,
     ) -> None:
         self.chief_target = chief_target.strip() or "chief"
         self.client = client
@@ -465,7 +486,17 @@ class BridgeEngine:
         self.delivered_count = 0
         self.inbox_logged_count = 0
         self.auto_closed_count = 0
+        self.auto_closed_sessions_count: int = 0
         self.reconnect_count = 0
+        self.empty_session_grace_seconds = max(0.0, float(empty_session_grace_seconds))
+        self._chief_session_ids: set[str] = set()
+        self._non_track_session_ids: set[str] = set()
+        self._non_track_blocks: dict[str, set[str]] = {}
+        self._track_session_ids: set[str] = set()
+        self._empty_session_since: dict[str, float] = {}
+        self._empty_session_labels: dict[str, str] = {}
+        self._empty_session_retry_at: dict[str, float] = {}
+        self._dry_run_killed_sessions: set[str] = set()
         if self.chief_target.lower().startswith("block:"):
             self.known_chief_block_ids.add(self.chief_target)
 
@@ -514,6 +545,211 @@ class BridgeEngine:
                 self.flush_due_at = None
                 self._chief_defer_since = None
 
+    def _record_track_session(self, sid: str, bid: str = "") -> None:
+        if not sid:
+            return
+        self._track_session_ids.add(sid)
+        blocks = self._non_track_blocks.get(sid)
+        if blocks and bid and bid in blocks:
+            blocks.discard(bid)
+            if not blocks:
+                self._non_track_blocks.pop(sid, None)
+                if sid != self.chief_session_id and sid not in self._chief_session_ids:
+                    self._non_track_session_ids.discard(sid)
+
+    def _record_non_track_session(self, sid: str, bid: str = "") -> None:
+        if not sid:
+            return
+        self._non_track_session_ids.add(sid)
+        if bid:
+            self._non_track_blocks.setdefault(sid, set()).add(bid)
+
+    def _clear_empty_session_tracking(self, sid: str) -> None:
+        self._empty_session_since.pop(sid, None)
+        self._empty_session_labels.pop(sid, None)
+        self._empty_session_retry_at.pop(sid, None)
+        self._dry_run_killed_sessions.discard(sid)
+
+    def _is_eligible_empty_session(self, sid: str, slabel: str) -> bool:
+        clean_sid = str(sid or "").strip()
+        if not clean_sid:
+            return False
+        if slabel.strip().lower() == self.chief_target.lower():
+            return False
+        if (
+            clean_sid == self.chief_session_id
+            or clean_sid in self._chief_session_ids
+            or clean_sid in self._non_track_session_ids
+        ):
+            return False
+        if self.bus_db_path.exists():
+            bus = _bus()
+            try:
+                if bus.is_chief_rex_session(clean_sid, db_path=self.bus_db_path):
+                    return False
+                if any(
+                    s.get("rex_session") == clean_sid
+                    for s in bus.list_sessions(role="interactive", include_inactive=True, db_path=self.bus_db_path)
+                ):
+                    return False
+                if clean_sid in self._track_session_ids:
+                    return True
+                return bool(bus.is_auto_cleanable_rex_session(clean_sid, db_path=self.bus_db_path))
+            except sqlite3.Error:
+                return False
+        return clean_sid in self._track_session_ids
+
+    def _observed_sessions(self) -> list[dict[str, Any]] | None:
+        cached = getattr(self.client, "last_sessions", None)
+        if isinstance(cached, list):
+            return [s for s in cached if isinstance(s, dict)]
+        list_fn = getattr(self.client, "list_sessions", None)
+        if not callable(list_fn):
+            return None
+        try:
+            sessions = list_fn() or []
+        except REX_ERRORS as exc:
+            self.log.debug("Failed listing sessions for empty-session sweep: %s", exc)
+            return None
+        live_sids = {m.session_id for m in self.topology.values() if m.session_id}
+        inspect_fn = getattr(self.client, "inspect_session", None)
+        observed: list[dict[str, Any]] = []
+        for sess in sessions:
+            if not isinstance(sess, dict):
+                continue
+            sid = str(sess.get("session_id") or "")
+            if not sid:
+                continue
+            slabel = str(sess.get("label") or "")
+            if "window_count" in sess and sess["window_count"] is not None:
+                wcount = int(sess["window_count"])
+            elif "windows" in sess and sess["windows"] is not None:
+                wcount = len(sess["windows"])
+            elif sid in live_sids:
+                wcount = 1
+            elif callable(inspect_fn):
+                try:
+                    view = inspect_fn(sid)
+                    wcount = len(view.get("windows") or []) if isinstance(view, dict) else 1
+                except REX_ERRORS as exc:
+                    self.log.debug("Failed inspecting %s during empty-session sweep: %s", sid, exc)
+                    continue
+            else:
+                wcount = 1
+            observed.append({"session_id": sid, "label": slabel, "window_count": wcount})
+        return observed
+
+    def _maybe_kill_empty_session(self, sid: str, slabel: str, *, immediate: bool) -> bool:
+        del immediate
+        clean_sid = str(sid or "").strip()
+        clean_label = str(slabel or "")
+        if not self._is_eligible_empty_session(clean_sid, clean_label):
+            self._clear_empty_session_tracking(clean_sid)
+            return False
+        list_fn = getattr(self.client, "list_sessions", None)
+        inspect_fn = getattr(self.client, "inspect_session", None)
+        kill_fn = getattr(self.client, "kill_session", None)
+        if not (callable(list_fn) and callable(inspect_fn) and callable(kill_fn)):
+            return False
+        try:
+            sessions = list_fn()
+            if not isinstance(sessions, list):
+                return False
+            distinct_sids = {
+                str(s.get("session_id") or "")
+                for s in sessions
+                if isinstance(s, dict) and s.get("session_id")
+            }
+            if len(sessions) <= 1 or len(distinct_sids) <= 1:
+                return False
+            current = next(
+                (s for s in sessions if isinstance(s, dict) and str(s.get("session_id") or "") == clean_sid),
+                None,
+            )
+            if current is None:
+                self._clear_empty_session_tracking(clean_sid)
+                return False
+            live_label = str(current.get("label") or clean_label)
+            if live_label.strip().lower() == self.chief_target.lower():
+                self._clear_empty_session_tracking(clean_sid)
+                return False
+            view = inspect_fn(clean_sid)
+            if not isinstance(view, dict):
+                return False
+            view_label = str(view.get("label") or live_label)
+            if view_label.strip().lower() == self.chief_target.lower():
+                self._clear_empty_session_tracking(clean_sid)
+                return False
+            if len(view.get("windows") or []) > 0:
+                self._clear_empty_session_tracking(clean_sid)
+                return False
+            if self.dry_run:
+                self.log.info(
+                    "[DRY-RUN] auto-kill empty track session %s (%s)",
+                    clean_sid,
+                    live_label or clean_sid,
+                )
+                return False
+            kill_fn(clean_sid)
+        except REX_ERRORS as exc:
+            if "not_found" in str(exc).lower():
+                self._clear_empty_session_tracking(clean_sid)
+                return False
+            self.log.warning("Failed auto-kill for empty session %s: %s", clean_sid, exc)
+            return False
+        self.auto_closed_sessions_count += 1
+        self._clear_empty_session_tracking(clean_sid)
+        if isinstance(getattr(self.client, "last_sessions", None), list):
+            self.client.last_sessions = [
+                s for s in self.client.last_sessions
+                if not isinstance(s, dict) or s.get("session_id") != clean_sid
+            ]
+        self.log.info("Auto-killed empty track session %s (%s)", clean_sid, live_label or clean_sid)
+        return True
+
+    def _sweep_empty_sessions(self, *, now: float | None = None) -> None:
+        observed = self._observed_sessions()
+        if observed is None:
+            return
+        ts = self.clock() if now is None else now
+        seen_sids: set[str] = set()
+        for sess in observed:
+            sid = str(sess.get("session_id") or "")
+            if not sid:
+                continue
+            seen_sids.add(sid)
+            slabel = str(sess.get("label") or "")
+            if int(sess.get("window_count") or 0) > 0:
+                self._clear_empty_session_tracking(sid)
+                continue
+            if not self._is_eligible_empty_session(sid, slabel):
+                self._clear_empty_session_tracking(sid)
+                continue
+            first_seen = self._empty_session_since.setdefault(sid, ts)
+            self._empty_session_labels[sid] = slabel
+            if _elapsed(ts, first_seen) >= self.empty_session_grace_seconds:
+                self._maybe_kill_empty_session(sid, slabel, immediate=False)
+        for stale_sid in list(self._empty_session_since):
+            if stale_sid not in seen_sids:
+                self._clear_empty_session_tracking(stale_sid)
+
+    def _flush_due_empty_sessions(self, now: float) -> None:
+        if not self._empty_session_since:
+            return
+        for sid, first_seen in list(self._empty_session_since.items()):
+            if _elapsed(now, first_seen) < self.empty_session_grace_seconds:
+                continue
+            if now < self._empty_session_retry_at.get(sid, 0.0):
+                continue
+            if self.dry_run and sid in self._dry_run_killed_sessions:
+                continue
+            slabel = self._empty_session_labels.get(sid, "")
+            killed = self._maybe_kill_empty_session(sid, slabel, immediate=False)
+            if self.dry_run and not killed and sid in self._empty_session_since:
+                self._dry_run_killed_sessions.add(sid)
+            elif not killed and sid in self._empty_session_since:
+                self._empty_session_retry_at[sid] = now + max(1.0, self.empty_session_grace_seconds)
+
     def refresh_topology(self, *, seed_states: bool = False) -> None:
         new_topology = self.client.fetch_topology()
         prev_bids = set(self.topology)
@@ -525,15 +761,22 @@ class BridgeEngine:
         self._reconcile_sessions(live_topology=True)
         self._refresh_focus()
         for bid, meta in self.topology.items():
+            if bid in self.closed_block_ids:
+                continue
             if self._is_chief(bid, meta):
                 self._remember_chief(bid, meta)
                 self.escalations.pop(bid, None)
                 self.pending_worker_steers.pop(bid, None)
                 self._worker_retry_at.pop(bid, None)
+            elif self._is_tracked_worker(bid, meta):
+                self._record_track_session(meta.session_id, bid)
+            else:
+                self._record_non_track_session(meta.session_id, bid)
         self._prune_stale_pending_alerts()
 
         if seed_states:
             self._seed_worker_states()
+        self._sweep_empty_sessions()
 
     def _select_chief(self) -> None:
         want = self.chief_target.lower()
@@ -622,6 +865,10 @@ class BridgeEngine:
             return
         chiefs = bus.list_sessions(role="chief", include_inactive=True, db_path=self.bus_db_path)
         self.known_chief_block_ids.update(s["block_id"] for s in chiefs if s["status"] == "active")
+        self._chief_session_ids.update(s["rex_session"] for s in chiefs if s.get("rex_session"))
+        for sess in bus.list_sessions(role="interactive", include_inactive=True, db_path=self.bus_db_path):
+            if sess.get("rex_session"):
+                self._record_non_track_session(str(sess["rex_session"]), str(sess.get("block_id") or ""))
         active_chief_windows = {s["window_id"] for s in chiefs if s["status"] == "active" and s.get("window_id")}
         # A shell can outlive its harness. Wait for fresh OSC activity or an
         # explicit join before reusing a dead Chief's address on that block.
@@ -677,16 +924,23 @@ class BridgeEngine:
     def _is_chief(self, bid: str, meta: BlockMeta | None) -> bool:
         if self._is_tracked_worker(bid, meta):
             return False
+        chief = False
         if bid and (bid == self.chief_block_id or bid in self.known_chief_block_ids):
-            return True
-        if self.chief_target.lower().startswith("block:") and bid == self.chief_target:
-            return True
-        if meta is None:
-            return False
-        if meta.window_id in self.chief_window_ids or meta.window_id in self.known_chief_window_ids:
-            return True
-        want = self.chief_target.lower()
-        return meta.window_label.lower() == want or (not want.startswith("block:") and want in meta.window_label.lower())
+            chief = True
+        elif self.chief_target.lower().startswith("block:") and bid == self.chief_target:
+            chief = True
+        elif meta is not None:
+            want = self.chief_target.lower()
+            chief = (
+                meta.window_id in self.chief_window_ids
+                or meta.window_id in self.known_chief_window_ids
+                or meta.window_label.lower() == want
+                or (not want.startswith("block:") and want in meta.window_label.lower())
+            )
+        if chief and meta is not None and meta.session_id:
+            self._chief_session_ids.add(meta.session_id)
+            self._record_non_track_session(meta.session_id, bid)
+        return chief
 
     def _is_tracked_worker(self, bid: str, meta: BlockMeta | None = None) -> bool:
         if not bid or bid in self.closed_block_ids:
@@ -727,6 +981,8 @@ class BridgeEngine:
                 for bid, meta in list(self.topology.items()):
                     if sid and meta.session_id == sid:
                         self._mark_block_closed(bid)
+                if sid:
+                    self._clear_empty_session_tracking(sid)
             with contextlib.suppress(Exception):
                 self.refresh_topology(seed_states=False)
             if evt["type"] == "session_destroyed":
@@ -825,6 +1081,12 @@ class BridgeEngine:
                     window_label=meta.window_label, rex_session=meta.session_id,
                     auto_close=bool(track.get("auto_close")), now_ts=wall_now, db_path=self.bus_db_path,
                 )
+                if role == "chief":
+                    self._remember_chief(bid, meta)
+                elif role in {"neon", "worker"}:
+                    self._record_track_session(meta.session_id, bid)
+                else:
+                    self._record_non_track_session(meta.session_id, bid)
         human_input = record.get("state") == "working" and record.get("msg") == "Working on prompt"
         bus.touch_session_activity(
             block_id=bid, human_input=human_input, now_ts=wall_now, db_path=self.bus_db_path,
@@ -834,6 +1096,9 @@ class BridgeEngine:
         self.known_chief_block_ids.add(bid)
         if meta is not None:
             self.known_chief_window_ids.add(meta.window_id)
+            if meta.session_id:
+                self._chief_session_ids.add(meta.session_id)
+                self._record_non_track_session(meta.session_id, bid)
 
     def _program_status(
         self, sid: str, bid: str, meta: BlockMeta | None, is_chief: bool, bp: dict[str, Any],
@@ -1051,16 +1316,18 @@ class BridgeEngine:
             return False
         try:
             close_fn(sid, bid)
-            self._mark_block_closed(bid)
-            self.auto_closed_count += 1
-            self.log.info("Auto-closed exited block %s (%s/%s)", bid, meta.session_label or sid, meta.window_label)
-            return True
         except REX_ERRORS as exc:
             if "not_found" in str(exc).lower():
                 self._mark_block_closed(bid)
                 return False
             self.log.warning("Failed auto-close for %s: %s", bid, exc)
             return False
+        self._record_track_session(meta.session_id or sid, bid)
+        self._mark_block_closed(bid)
+        self.auto_closed_count += 1
+        self.log.info("Auto-closed exited block %s (%s/%s)", bid, meta.session_label or sid, meta.window_label)
+        self._maybe_kill_empty_session(sid, meta.session_label, immediate=True)
+        return True
 
     def _parent_route(self, bid: str) -> tuple[dict[str, Any] | None, dict[str, Any]]:
         """Return the wake recipient and bus arguments for the same inbox."""
@@ -1481,6 +1748,7 @@ class BridgeEngine:
             if new_state in {"done", "idle"}:
                 self._maybe_deliver_queued_steer(event)
             return
+        self._record_track_session(meta.session_id, bid)
 
         state = self._worker_transition_state(event)
         if state is None:
@@ -2253,12 +2521,19 @@ class BridgeEngine:
 
         self._drain_session_mentions(now)
         self._flush_pending_alerts_if_safe(now=now)
+        self._flush_due_empty_sessions(now)
 
     def next_timeout(self, cap: float = 0.5) -> float:
         now = self.clock()
         deadlines = [esc.due_at for esc in self.escalations.values()]
         deadlines.extend(self._worker_retry_at.values())
         deadlines.extend(self._session_flush_due_at.values())
+        for sid, first_seen in self._empty_session_since.items():
+            if self.dry_run and sid in self._dry_run_killed_sessions:
+                continue
+            deadlines.append(
+                max(first_seen + self.empty_session_grace_seconds, self._empty_session_retry_at.get(sid, 0.0))
+            )
         if self.flush_due_at is not None:
             deadlines.append(self.flush_due_at)
         if not deadlines:
@@ -2343,6 +2618,7 @@ def _write_status(status_path: Path, engine: BridgeEngine, *, running: bool) -> 
         "bus_unread": bus_unread,
         "inbox_logged": engine.inbox_logged_count,
         "auto_closed": engine.auto_closed_count,
+        "auto_closed_sessions": engine.auto_closed_sessions_count,
         "events_delivered": engine.delivered_count,
         "reconnects": engine.reconnect_count,
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

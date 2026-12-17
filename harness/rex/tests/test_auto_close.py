@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -394,3 +395,452 @@ def test_auto_close_static_safety_invariants() -> None:
     prune_names = {name for name, _ in _call_names(prune_fn)}
     assert "_base_window_skip_reason" in prune_names
     assert "_extract_exit_code" in prune_names
+
+    # Bug-class invariant: _maybe_kill_empty_session must check eligibility, live sessions,
+    # live window count, and dry_run strictly before kill_fn, and transitions never kill sessions.
+    assert "_maybe_kill_empty_session" not in trans_calls
+    assert "kill_session" not in trans_calls
+    assert "kill_session" not in {name for name, _ in auto_calls}
+    assert max(ln for name, ln in auto_calls if name == "close_fn") < min(
+        ln for name, ln in auto_calls if name == "_maybe_kill_empty_session"
+    )
+    assert max(ln for name, ln in auto_calls if name == "_mark_block_closed") < min(
+        ln for name, ln in auto_calls if name == "_maybe_kill_empty_session"
+    )
+
+    kill_fn_ast = methods["_maybe_kill_empty_session"]
+    kill_calls = _call_names(kill_fn_ast)
+    elig_lines = [ln for name, ln in kill_calls if name == "_is_eligible_empty_session"]
+    list_lines = [ln for name, ln in kill_calls if name == "list_fn"]
+    insp_lines = [ln for name, ln in kill_calls if name == "inspect_fn"]
+    kill_lines = [ln for name, ln in kill_calls if name == "kill_fn"]
+    assert elig_lines and list_lines and insp_lines and kill_lines
+    assert max(elig_lines) < min(list_lines) < min(insp_lines) < min(kill_lines)
+    dry_lines = [
+        node.lineno for node in ast.walk(kill_fn_ast)
+        if isinstance(node, ast.Attribute) and node.attr == "dry_run"
+    ]
+    assert dry_lines and max(dry_lines) < min(kill_lines)
+
+    sweep_fn = next(n for n in spawn_tree.body if isinstance(n, ast.FunctionDef) and n.name == "_sweep_windows")
+    sweep_calls = _call_names(sweep_fn)
+    safe_prune_lines = [ln for name, ln in sweep_calls if name == "_safe_to_prune_session"]
+    session_kill_lines = [
+        node.lineno for node in ast.walk(sweep_fn)
+        if isinstance(node, ast.Call)
+        and any(isinstance(a, ast.Constant) and a.value == "kill" for a in ast.walk(node))
+    ]
+    assert safe_prune_lines and session_kill_lines and min(safe_prune_lines) < min(session_kill_lines)
+
+    safe_prune_fn = next(
+        n for n in spawn_tree.body if isinstance(n, ast.FunctionDef) and n.name == "_safe_to_prune_session"
+    )
+    assert "is_chief_rex_session" in {name for name, _ in _call_names(safe_prune_fn)}
+
+
+class _SessionFleetClient(_AutoCloseFakeClient):
+    """Mutable multi-session fake exposing RexClient session RPCs and last_sessions."""
+
+    def __init__(
+        self,
+        sessions: dict[str, dict[str, Any]],
+        states: dict[str, str] | None = None,
+        **opts: Any,
+    ) -> None:
+        self.sessions = sessions
+        self.last_sessions: list[dict[str, Any]] | None = None
+        self.killed_sessions: list[str] = []
+        self.list_calls = 0
+        self.inspect_calls = 0
+        super().__init__(states or {}, topology_map={}, **opts)
+
+    def fetch_topology(self) -> dict[str, Any]:
+        topo: dict[str, Any] = {}
+        summaries: list[dict[str, Any]] = []
+        for sid, sess in self.sessions.items():
+            slabel = str(sess.get("label") or "")
+            windows = sess.get("windows") or []
+            summaries.append({"session_id": sid, "label": slabel, "window_count": len(windows)})
+            for win in windows:
+                wid = win["window_id"]
+                wlabel = win["label"]
+                for bid in win["blocks"]:
+                    topo[bid] = bridge_mod.BlockMeta(sid, slabel, wid, wlabel, bid)
+        self.last_sessions = summaries
+        return topo
+
+    def fetch_focus(self) -> tuple[set[str], set[str]]:
+        return set(self.active_wids), set(self.focused_bids)
+
+    def list_sessions(self) -> list[dict[str, Any]]:
+        self.list_calls += 1
+        return [{"session_id": sid, "label": str(s.get("label") or "")} for sid, s in self.sessions.items()]
+
+    def inspect_session(self, session_id: str) -> dict[str, Any]:
+        self.inspect_calls += 1
+        sess = self.sessions[session_id]
+        return {
+            "session_id": session_id,
+            "label": str(sess.get("label") or ""),
+            "windows": [
+                {"window_id": w["window_id"], "label": w["label"], "layers": [{"blocks": [{"block_id": b} for b in w["blocks"]]}]}
+                for w in sess.get("windows") or []
+            ],
+        }
+
+    def close_block(self, session_id: str, block_id: str) -> None:
+        super().close_block(session_id, block_id)
+        sess = self.sessions.get(session_id)
+        if not sess:
+            return
+        for win in list(sess.get("windows") or []):
+            if block_id in win["blocks"]:
+                win["blocks"].remove(block_id)
+        sess["windows"] = [w for w in sess["windows"] if w["blocks"]]
+
+    def kill_session(self, session_id: str) -> None:
+        self.killed_sessions.append(session_id)
+        self.sessions.pop(session_id, None)
+
+
+def test_rex_client_steady_state_topology_adds_zero_extra_cli_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    cmds: list[list[str]] = []
+
+    def fake_json(args: list[str], *, timeout: int = 10) -> Any:
+        cmds.append(args)
+        if args == ["ls", "--json"]:
+            return {"sessions": [{"session_id": "s1", "label": "chief"}, {"session_id": "s2", "label": "neon"}]}
+        if args == ["session", "inspect", "s1", "--json"]:
+            return {"windows": [{"window_id": "w1", "label": "chief", "layers": [{"blocks": [{"block_id": "b1"}]}]}]}
+        return {"windows": []}
+
+    monkeypatch.setattr(bridge_mod, "_rex_json", fake_json)
+    client = bridge_mod.RexClient()
+    topo = client.fetch_topology()
+    assert set(topo) == {"b1"}
+    assert client.last_sessions == [
+        {"session_id": "s1", "label": "chief", "window_count": 1},
+        {"session_id": "s2", "label": "neon", "window_count": 0},
+    ]
+    assert cmds == [["ls", "--json"], ["session", "inspect", "s1", "--json"], ["session", "inspect", "s2", "--json"]]
+
+
+def test_bridge_immediate_and_multiwindow_empty_session_cleanup(tmp_path: Path) -> None:
+    now = [100.0]
+    db = tmp_path / "bus.db"
+    sessions = {
+        "session:chief": {"label": "chief", "windows": [{"window_id": "w:c", "label": "chief", "blocks": ["block:chief"]}]},
+        "session:single": {"label": "astra-iso", "windows": [{"window_id": "w:1", "label": "astra-1", "blocks": ["block:w1"]}]},
+        "session:multi": {
+            "label": "neon-lead",
+            "windows": [
+                {"window_id": "w:lead", "label": "neon-lead", "blocks": ["block:lead"]},
+                {"window_id": "w:sub", "label": "sub-astra", "blocks": ["block:sub"]},
+            ],
+        },
+    }
+    bus_mod.set_track_meta(
+        "block:w1", anchor="astra-1", tier="astra", auto_close=True,
+        rex_session="session:single", isolated_session=True, db_path=db,
+    )
+    bus_mod.set_track_meta(
+        "block:lead", anchor="neon-lead", tier="neon", auto_close=False,
+        rex_session="session:multi", isolated_session=True, db_path=db,
+    )
+    bus_mod.set_track_meta(
+        "block:sub", anchor="sub-astra", tier="astra", auto_close=True,
+        rex_session="session:multi", isolated_session=False, db_path=db,
+    )
+
+    client = _SessionFleetClient(sessions, {"block:chief": "idle", "block:w1": "working", "block:lead": "idle", "block:sub": "working"})
+    eng = bridge_mod.BridgeEngine(
+        chief_target="chief",
+        client=client,
+        inbox_path=tmp_path / "inbox.jsonl",
+        bus_db_path=db,
+        clock=lambda: now[0],
+        empty_session_grace_seconds=10.0,
+    )
+    eng.refresh_topology(seed_states=True)
+    # Zero extra list_sessions / inspect_session calls during steady-state refresh_topology.
+    assert client.list_calls == 0
+    assert client.inspect_calls == 0
+
+    # Immediate kill after closing the sole block in an isolated session.
+    eng.handle_ndjson_line(_exit_ev("session:single", "block:w1", 0))
+    assert client.closed_blocks == [("session:single", "block:w1")]
+    assert client.killed_sessions == ["session:single"]
+    assert "session:single" not in sessions
+    assert eng.auto_closed_sessions_count == 1
+
+    # Multi-window session: closing sub-astra leaves neon-lead open -> do NOT kill.
+    eng.handle_ndjson_line(_exit_ev("session:multi", "block:sub", 0))
+    assert ("session:multi", "block:sub") in client.closed_blocks
+    assert client.killed_sessions == ["session:single"]
+    assert "session:multi" in sessions
+
+    # User manually closes the --keep-open neon-lead tab -> race-protected for 10s grace period.
+    sessions["session:multi"]["windows"].clear()
+    eng.handle_ndjson_line(json.dumps({
+        "type": "session_event",
+        "payload": {"session_id": "session:multi", "event": {"type": "window_closed", "payload": {
+            "session_id": "session:multi", "window_id": "w:lead", "block_id": "block:lead", "name": "window_closed",
+        }}},
+    }))
+    assert "session:multi" in eng._empty_session_since
+    assert client.killed_sessions == ["session:single"]
+
+    now[0] += 9.9
+    eng.maybe_flush()
+    eng.refresh_topology()
+    assert client.killed_sessions == ["session:single"]
+    assert eng.next_timeout(cap=5.0) <= 0.2
+
+    now[0] += 0.2
+    eng.maybe_flush()
+    assert client.killed_sessions == ["session:single", "session:multi"]
+    assert "session:multi" not in sessions
+    assert eng.auto_closed_sessions_count == 2
+
+
+def test_bridge_startup_sweep_and_protections(tmp_path: Path) -> None:
+    now = [100.0]
+    db = tmp_path / "bus.db"
+
+    # Previously emptied isolated session + neon worker session.
+    bus_mod.set_track_meta(
+        "block:old-iso", anchor="old-iso", rex_session="session:orphan-iso", isolated_session=True, db_path=db
+    )
+    bus_mod.join_session(
+        session_id="b-neon", handle="neon-old", role="neon", block_id="block:old-neon",
+        rex_session="session:orphan-neon", db_path=db, use_env=False,
+    )
+    bus_mod.leave_session(session_id="b-neon", status="dead", db_path=db)
+
+    # Protected sessions: custom-labeled Chief, interactive user session, untracked empty session.
+    bus_mod.join_session(
+        session_id="b-chief", handle="chief-1", role="chief", block_id="block:chief",
+        rex_session="session:probe-round11-review", db_path=db, use_env=False,
+    )
+    bus_mod.join_session(
+        session_id="b-user", handle="user-dev", role="interactive", block_id="block:user",
+        rex_session="session:user-empty", db_path=db, use_env=False,
+    )
+    bus_mod.leave_session(session_id="b-user", status="left", db_path=db)
+
+    sessions = {
+        "session:probe-round11-review": {
+            "label": "probe-round11-review",
+            "windows": [{"window_id": "w:c", "label": "chief", "blocks": ["block:chief"]}],
+        },
+        "session:orphan-iso": {"label": "orphan-iso", "windows": []},
+        "session:orphan-neon": {"label": "orphan-neon", "windows": []},
+        "session:user-empty": {"label": "user-empty", "windows": []},
+        "session:manual-empty": {"label": "manual-empty", "windows": []},
+        "session:live-interactive": {
+            "label": "mixed",
+            "windows": [{"window_id": "w:sh", "label": "shell", "blocks": ["block:sh"]}],
+        },
+        "session:chief-name": {"label": "chief", "windows": []},
+    }
+    bus_mod.set_track_meta("block:sh-track", anchor="sh", rex_session="session:live-interactive", isolated_session=True, db_path=db)
+
+    client = _SessionFleetClient(sessions, {"block:chief": "idle", "block:sh": "idle"})
+    eng = bridge_mod.BridgeEngine(
+        chief_target="chief",
+        client=client,
+        inbox_path=tmp_path / "inbox.jsonl",
+        bus_db_path=db,
+        clock=lambda: now[0],
+        empty_session_grace_seconds=10.0,
+    )
+    eng.refresh_topology(seed_states=True)
+    # Close the interactive block manually later.
+    sessions["session:live-interactive"]["windows"].clear()
+    eng.refresh_topology()
+
+    assert set(eng._empty_session_since) == {"session:orphan-iso", "session:orphan-neon"}
+    now[0] += 11.0
+    eng.maybe_flush()
+    assert set(client.killed_sessions) == {"session:orphan-iso", "session:orphan-neon"}
+    assert "session:probe-round11-review" in sessions
+    assert "session:user-empty" in sessions
+    assert "session:manual-empty" in sessions
+    assert "session:live-interactive" in sessions
+    assert "session:chief-name" in sessions
+
+    # Even if probe-round11-review were somehow empty, it is NEVER eligible or killed.
+    sessions["session:probe-round11-review"]["windows"].clear()
+    eng.refresh_topology()
+    now[0] += 15.0
+    eng.maybe_flush()
+    assert "session:probe-round11-review" in sessions
+
+
+def test_bridge_spawn_race_promotes_fresh_track_and_dry_run_errors(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    now = [100.0]
+    db = tmp_path / "race.db"
+    sessions = {
+        "session:chief": {"label": "chief", "windows": [{"window_id": "w:c", "label": "chief", "blocks": ["block:chief"]}]},
+        "session:new-iso": {"label": "new-iso", "windows": [{"window_id": "w:n", "label": "neon-1", "blocks": ["block:n1"]}]},
+    }
+    client = _SessionFleetClient(sessions, {"block:chief": "idle", "block:n1": "working"})
+    eng = bridge_mod.BridgeEngine(
+        chief_target="chief",
+        client=client,
+        inbox_path=tmp_path / "inbox.jsonl",
+        bus_db_path=db,
+        clock=lambda: now[0],
+        empty_session_grace_seconds=5.0,
+    )
+    # 1) Simulate window_created arriving 10ms before set_track_meta commits.
+    eng.refresh_topology(seed_states=True)
+    assert "session:new-iso" in eng._non_track_session_ids
+
+    # 2) set_track_meta commits and OSC status arrives -> promoted to tracked session.
+    bus_mod.set_track_meta(
+        "block:n1", anchor="neon-1", tier="neon", auto_close=True,
+        rex_session="session:new-iso", isolated_session=True, db_path=db,
+    )
+    eng.handle_ndjson_line(_status_ev("session:new-iso", "block:n1", "working"))
+    assert "session:new-iso" in eng._track_session_ids
+    assert "session:new-iso" not in eng._non_track_session_ids
+
+    # 3) Dry-run logs without calling kill_session.
+    sessions["session:new-iso"]["windows"].clear()
+    eng.dry_run = True
+    with caplog.at_level(logging.INFO):
+        eng.refresh_topology()
+        now[0] += 6.0
+        eng.maybe_flush()
+    assert client.killed_sessions == []
+    assert "[DRY-RUN] auto-kill empty track session session:new-iso" in caplog.text
+
+    # 4) not_found and arbitrary REX_ERRORS during kill_session never crash bridge loop.
+    eng.dry_run = False
+    eng._dry_run_killed_sessions.clear()
+
+    def raise_not_found(sid: str) -> None:
+        raise RuntimeError("session_not_found")
+
+    client.kill_session = raise_not_found  # type: ignore[method-assign]
+    eng.refresh_topology()
+    now[0] += 6.0
+    assert eng._maybe_kill_empty_session("session:new-iso", "new-iso", immediate=True) is False
+    assert "session:new-iso" not in eng._empty_session_since
+
+    def raise_ipc_err(sid: str) -> None:
+        raise RuntimeError("ipc timeout")
+
+    client.kill_session = raise_ipc_err  # type: ignore[method-assign]
+    with caplog.at_level(logging.WARNING):
+        assert eng._maybe_kill_empty_session("session:new-iso", "new-iso", immediate=True) is False
+    assert "Failed auto-kill for empty session session:new-iso" in caplog.text
+    assert eng.auto_closed_sessions_count == 0
+
+
+@pytest.mark.parametrize("race_mode", ["late_window", "last_session", "renamed_chief", "bad_inspect"])
+def test_bridge_hostile_racy_kill_gates(tmp_path: Path, race_mode: str) -> None:
+    now = [100.0]
+    db = tmp_path / "hostile.db"
+    bus_mod.set_track_meta(
+        "block:w1", anchor="w1", rex_session="session:target", isolated_session=True, db_path=db
+    )
+    sessions = {
+        "session:chief": {"label": "chief", "windows": [{"window_id": "w:c", "label": "chief", "blocks": ["block:chief"]}]},
+        "session:target": {"label": "target", "windows": []},
+    }
+    client = _SessionFleetClient(sessions, {"block:chief": "idle"})
+    eng = bridge_mod.BridgeEngine(
+        chief_target="chief",
+        client=client,
+        inbox_path=tmp_path / "inbox.jsonl",
+        bus_db_path=db,
+        clock=lambda: now[0],
+        empty_session_grace_seconds=0.0,
+    )
+    eng._track_session_ids.add("session:target")
+
+    orig_list = client.list_sessions
+    orig_inspect = client.inspect_session
+
+    def hostile_list() -> list[dict[str, Any]]:
+        rows = orig_list()
+        if race_mode == "last_session":
+            return [r for r in rows if r["session_id"] == "session:target"]
+        if race_mode == "renamed_chief":
+            for r in rows:
+                if r["session_id"] == "session:target":
+                    r["label"] = "chief"
+        return rows
+
+    def hostile_inspect(sid: str) -> Any:
+        if race_mode == "late_window" and sid == "session:target":
+            return {"session_id": sid, "label": "target", "windows": [{"window_id": "w:late"}]}
+        if race_mode == "bad_inspect" and sid == "session:target":
+            return None
+        return orig_inspect(sid)
+
+    client.list_sessions = hostile_list  # type: ignore[method-assign]
+    client.inspect_session = hostile_inspect  # type: ignore[method-assign]
+
+    assert eng._maybe_kill_empty_session("session:target", "target", immediate=True) is False
+    assert client.killed_sessions == []
+    assert eng.auto_closed_sessions_count == 0
+
+
+def test_bridge_never_kills_sole_session_and_list_sessions_fallback(tmp_path: Path) -> None:
+    now = [100.0]
+    db = tmp_path / "sole.db"
+    bus_mod.set_track_meta(
+        "block:sole", anchor="sole", auto_close=True,
+        rex_session="session:sole", isolated_session=True, db_path=db,
+    )
+    sessions = {
+        "session:sole": {"label": "sole-track", "windows": [{"window_id": "w:1", "label": "sole", "blocks": ["block:sole"]}]},
+    }
+    client = _SessionFleetClient(sessions, {"block:sole": "working"})
+    eng = bridge_mod.BridgeEngine(
+        chief_target="chief",
+        client=client,
+        inbox_path=tmp_path / "inbox.jsonl",
+        bus_db_path=db,
+        clock=lambda: now[0],
+        empty_session_grace_seconds=5.0,
+    )
+    eng.refresh_topology(seed_states=True)
+    eng.handle_ndjson_line(_exit_ev("session:sole", "block:sole", 0))
+    assert client.closed_blocks == [("session:sole", "block:sole")]
+    assert client.killed_sessions == []
+    assert "session:sole" in sessions
+
+    # Even after grace sweep, sole session is NEVER killed.
+    eng.refresh_topology()
+    now[0] += 10.0
+    eng.maybe_flush()
+    assert client.killed_sessions == []
+    assert "session:sole" in sessions
+
+    # Client exposing list_sessions/inspect_session WITHOUT last_sessions also works.
+    sessions["session:chief"] = {
+        "label": "chief",
+        "windows": [{"window_id": "w:c", "label": "chief", "blocks": ["block:chief"]}],
+    }
+    sessions["session:fallback"] = {"label": "fallback", "windows": []}
+    bus_mod.set_track_meta(
+        "block:fb", anchor="fb", rex_session="session:fallback", isolated_session=True, db_path=db,
+    )
+    client.last_sessions = None
+    client.fetch_topology = lambda: {  # type: ignore[method-assign]
+        "block:chief": bridge_mod.BlockMeta("session:chief", "chief", "w:c", "chief", "block:chief"),
+    }
+    eng.refresh_topology()
+    assert "session:sole" in client.killed_sessions
+    assert "session:fallback" in eng._empty_session_since
+    assert "session:fallback" not in client.killed_sessions
+    now[0] += 6.0
+    eng.maybe_flush()
+    assert "session:fallback" in client.killed_sessions
+    assert "session:fallback" not in sessions

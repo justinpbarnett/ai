@@ -322,3 +322,230 @@ def test_prune_rechecks_session_before_kill(fleet, monkeypatch, change):
     spawn.prune_dead([None])
     assert ["rex", "window", "close", "-s", NEON, "window:astra"] in calls
     assert ["rex", "session", "kill", NEON] not in calls
+
+
+def test_bus_isolated_session_helpers_and_migration(tmp_path):
+    legacy = tmp_path / "legacy.db"
+    import sqlite3
+
+    with sqlite3.connect(legacy) as conn:
+        conn.executescript("""
+            CREATE TABLE tracks (
+                block_id TEXT PRIMARY KEY,
+                anchor TEXT NOT NULL DEFAULT '',
+                window_label TEXT NOT NULL DEFAULT '',
+                tier TEXT NOT NULL DEFAULT '',
+                notify_chief INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO tracks (block_id, anchor, window_label, tier, notify_chief, updated_at)
+            VALUES ('block:legacy', 'old', 'old', 'neon', 0, '2026-12-12T00:00:00Z');
+        """)
+
+    old_meta = bus.get_track_meta("block:legacy", db_path=legacy)
+    assert old_meta is not None
+    assert old_meta["rex_session"] == ""
+    assert old_meta["isolated_session"] is False
+
+    # Preserve rex_session and isolated_session when omitted on later updates.
+    first = bus.set_track_meta(
+        "block:iso", anchor="iso", tier="neon", rex_session="session:iso", isolated_session=True, db_path=legacy
+    )
+    assert first["rex_session"] == "session:iso"
+    assert first["isolated_session"] is True
+    updated = bus.set_track_meta("block:iso", anchor="iso", auto_close=True, db_path=legacy)
+    assert updated["rex_session"] == "session:iso"
+    assert updated["isolated_session"] is True
+
+    db = tmp_path / "bus.db"
+    assert bus.is_chief_rex_session("", db_path=db) is False
+    assert bus.is_auto_cleanable_rex_session("", db_path=db) is False
+    assert bus.is_auto_cleanable_rex_session("session:missing", db_path=db) is False
+    assert not db.exists()
+
+    bus.set_track_meta("block:t1", anchor="t1", rex_session="session:iso-only", isolated_session=True, db_path=db)
+    assert bus.is_auto_cleanable_rex_session("session:iso-only", db_path=db) is True
+
+    bus.join_session(
+        session_id="bus-neon", handle="neon-1", role="neon", block_id="block:n1",
+        rex_session="session:neon-worker", db_path=db, use_env=False,
+    )
+    bus.leave_session(session_id="bus-neon", status="dead", db_path=db)
+    assert bus.is_auto_cleanable_rex_session("session:neon-worker", db_path=db) is True
+
+    bus.join_session(
+        session_id="bus-chief", handle="chief-1", role="chief", block_id="block:c1",
+        rex_session="session:probe-round11-review", db_path=db, use_env=False,
+    )
+    bus.leave_session(session_id="bus-chief", status="left", db_path=db)
+    assert bus.is_chief_rex_session("session:probe-round11-review", db_path=db) is True
+    assert bus.is_auto_cleanable_rex_session("session:probe-round11-review", db_path=db) is False
+
+    # Any historical or active interactive row blocks auto-cleanup even if tracks had isolated_session=1.
+    bus.set_track_meta("block:mixed", anchor="mixed", rex_session="session:mixed", isolated_session=True, db_path=db)
+    bus.join_session(
+        session_id="bus-user", handle="user-shell", role="interactive", block_id="block:u1",
+        rex_session="session:mixed", db_path=db, use_env=False,
+    )
+    assert bus.is_auto_cleanable_rex_session("session:mixed", db_path=db) is False
+
+
+def test_spawn_records_isolated_session_metadata(fleet, monkeypatch, tmp_path):
+    views, _ = fleet
+    del views[NEON]
+    db = tmp_path / "spawn_meta.db"
+    monkeypatch.setenv("REX_BUS_DB", str(db))
+    orig_json = spawn._run_json
+    counter = [0]
+
+    def fake_json(cmd, **kwargs):
+        out = orig_json(cmd, **kwargs)
+        if cmd[1] == "window" and "block_ids" not in out:
+            counter[0] += 1
+            out = {**out, "block_ids": [f"block:spawn-{counter[0]}"]}
+        return out
+
+    monkeypatch.setattr(spawn, "_run_json", fake_json)
+
+    created = spawn.spawn_track(SimpleNamespace(anchor="neon", tier="neon", bus_db_path=db), ["true"])
+    assert created["session_id"] == "session:fresh"
+    meta = bus.get_track_meta(created["block_id"], db_path=db)
+    assert meta is not None
+    assert meta["rex_session"] == "session:fresh"
+    assert meta["isolated_session"] is True
+
+    # Reusing an existing session records rex_session without setting isolated_session=True.
+    reused = spawn.spawn_track(
+        SimpleNamespace(anchor="child-astra", tier="astra", session="session:fresh", bus_db_path=db), ["true"]
+    )
+    reused_meta = bus.get_track_meta(reused["block_id"], db_path=db)
+    assert reused_meta is not None
+    assert reused_meta["rex_session"] == "session:fresh"
+    assert reused_meta["isolated_session"] is False
+
+
+def test_cleanup_done_kills_emptied_isolated_session_and_guards_chief(monkeypatch, tmp_path):
+    db = tmp_path / "cleanup.db"
+    monkeypatch.setenv("REX_BUS_DB", str(db))
+    monkeypatch.setenv("REX_CHIEF_WINDOW", "chief")
+    monkeypatch.setenv("REX_BLOCK", "block:chief")
+
+    bus.join_session(
+        session_id="bus-chief", handle="chief-1", role="chief", block_id="block:chief",
+        rex_session="session:probe-round11-review", db_path=db, use_env=False,
+    )
+    bus.set_track_meta(
+        "block:empty-iso", anchor="old-iso", tier="neon",
+        rex_session="session:empty-iso", isolated_session=True, db_path=db,
+    )
+
+    views = {
+        "session:probe-round11-review": {
+            "label": "probe-round11-review",
+            "active_window_id": "window:chief",
+            "windows": [window("chief", "app")],
+        },
+        "session:iso": {
+            "label": "neon-track",
+            "windows": [window("t1"), window("t2")],
+        },
+        "session:empty-iso": {"label": "empty-iso", "windows": []},
+        "session:untracked-empty": {"label": "scratch", "windows": []},
+        "session:partial": {
+            "label": "partial",
+            "windows": [window("done-one"), window("working-two")],
+        },
+    }
+    calls = []
+
+    def fake_json(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[1:3] == ["ls", "--json"]:
+            return {"sessions": [{"session_id": sid, "label": v["label"]} for sid, v in views.items()]}
+        if cmd[1:3] == ["session", "inspect"]:
+            return views[cmd[3]]
+        if cmd[-1] == "process":
+            bid = cmd[cmd.index("-b") + 1]
+            if bid == "block:working-two":
+                return {"foreground": {"name": "pytest"}, "last_exit": None}
+            return {"foreground": None, "last_exit": {"exit_code": 0}}
+        if cmd[-1] == "program_status":
+            bid = cmd[cmd.index("-b") + 1]
+            state = "working" if bid == "block:working-two" else "done"
+            return {"records": [{"state": state}]}
+        return {}
+
+    def fake_text(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[1:3] == ["window", "close"]:
+            sid, wid = cmd[4], cmd[5]
+            views[sid]["windows"] = [w for w in views[sid]["windows"] if w["window_id"] != wid]
+        elif cmd[1:3] == ["session", "kill"]:
+            views.pop(cmd[3], None)
+        return ""
+
+    monkeypatch.setattr(spawn, "_run_json", fake_json)
+    monkeypatch.setattr(spawn, "_run_text", fake_text)
+
+    res = spawn.cleanup_done([None], bus_db_path=db)
+    killed_sids = [item["session_id"] for item in res["killed_sessions"]]
+    assert killed_sids == ["session:iso", "session:empty-iso"]
+    assert "session:probe-round11-review" in views
+    assert "session:untracked-empty" in views
+    assert "session:partial" in views
+    assert len(views["session:partial"]["windows"]) == 1
+
+    # Chief session recorded in bus.db is NEVER killed even if empty under a custom label.
+    views["session:probe-round11-review"]["windows"] = []
+    bus.set_track_meta(
+        "block:chief-as-empty", anchor="x", rex_session="session:probe-round11-review",
+        isolated_session=True, db_path=db,
+    )
+    assert spawn._safe_to_prune_session(None, "session:probe-round11-review", "chief", set(), bus_db_path=db) is False
+    res2 = spawn.cleanup_done([None], bus_db_path=db)
+    assert res2["killed_sessions"] == []
+    assert "session:probe-round11-review" in views
+
+
+@pytest.mark.parametrize("change", ["new_window", "sole_session", "renamed_chief", "chief_in_bus"])
+def test_cleanup_rechecks_session_before_kill(fleet, monkeypatch, tmp_path, change):
+    views, calls = fleet
+    db = tmp_path / "cleanup_race.db"
+    monkeypatch.setenv("REX_BUS_DB", str(db))
+    views[NEON]["windows"] = [window("astra")]
+    send = spawn._run_text
+
+    def query_done(args):
+        if args[-1] == "program_status":
+            return {"records": [{"state": "done"}]}
+        if args[0] == "ls":
+            return {"sessions": [{"session_id": sid, "label": v.get("label", sid.split(":")[1])}
+                                 for sid, v in views.items()]}
+        if args[:2] == ["session", "inspect"]:
+            return views[args[2]]
+        if args[-1] == "process":
+            return {"foreground": None, "last_exit": {"exit_code": 0}}
+        return {}
+
+    monkeypatch.setattr(spawn, "_run_json", lambda cmd, **kw: calls.append(cmd) or query_done(cmd[1:]))
+
+    def race(cmd, **kwargs):
+        if cmd[-1] == "window:astra":
+            if change == "new_window":
+                views[NEON]["windows"] = [window("late-worker")]
+            elif change == "sole_session":
+                del views[HOME_SID]
+            elif change == "renamed_chief":
+                views[NEON]["label"] = "chief"
+            else:
+                bus.join_session(
+                    session_id="c-race", handle="chief-race", role="chief", block_id="block:cr",
+                    rex_session=NEON, db_path=db, use_env=False,
+                )
+        return send(cmd, **kwargs)
+
+    monkeypatch.setattr(spawn, "_run_text", race)
+    res = spawn.cleanup_done([None], bus_db_path=db)
+    assert ["rex", "window", "close", "-s", NEON, "window:astra"] in calls
+    assert ["rex", "session", "kill", NEON] not in calls
+    assert res["killed_sessions"] == []

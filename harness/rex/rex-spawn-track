@@ -1102,7 +1102,7 @@ def _window_command(
 
 def _register_spawned_track(
     launch: _Launch, created: dict[str, Any], block_id: str | None, session_id: str | None,
-    bus_session: _BusSession, bus_db_path: Path | None,
+    bus_session: _BusSession, bus_db_path: Path | None, *, created_session: bool = False,
 ) -> str | None:
     try:
         if not block_id:
@@ -1115,6 +1115,7 @@ def _register_spawned_track(
             block_id, run_id=launch.run_id, anchor=launch.anchor, window_label=launch.anchor,
             tier=launch.tier or "", notify_chief=launch.notify_chief, auto_close=launch.auto_close,
             parent_session_id=bus_session.parent_id or "", parent_handle=bus_session.parent_handle or "",
+            rex_session=session_id or "", isolated_session=created_session,
             db_path=bus_db_path,
         )
         bus.join_session(
@@ -1184,7 +1185,10 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
         "host": host or "local",
     }
     if not host:
-        error = _register_spawned_track(launch, created, block_id, session_id, bus_session, bus_db_path)
+        error = _register_spawned_track(
+            launch, created, block_id, session_id, bus_session, bus_db_path,
+            created_session=created_session,
+        )
         if error:
             result["registration_error"] = error
         else:
@@ -1632,16 +1636,32 @@ def _prune_skip_reason(
     return (None, {"exit_code": exit_code})
 
 
-def _safe_to_prune_session(host: str | None, sid: str, chief_name: str, closed_ids: set[str]) -> bool:
+def _is_auto_cleanable_session(sid: str, *, bus_db_path: Path | None = None) -> bool:
+    try:
+        return bool(_bus().is_auto_cleanable_rex_session(sid, db_path=bus_db_path))
+    except OPERATION_ERRORS:
+        return False
+
+
+def _safe_to_prune_session(
+    host: str | None,
+    sid: str,
+    chief_name: str,
+    closed_ids: set[str],
+    *,
+    bus_db_path: Path | None = None,
+) -> bool:
     """Recheck for new windows, a renamed chief, or a vanished peer before killing."""
     try:
+        if not host and _bus().is_chief_rex_session(sid, db_path=bus_db_path):
+            return False
         sessions = _run_json(_rex_cmd(host, "ls", "--json")).get("sessions") or []
         current = next((s for s in sessions if s.get("session_id") == sid), None)
         if len(sessions) <= 1 or not current or str(current.get("label") or "").strip().lower() == chief_name:
             return False
         view = _run_json(_rex_cmd(host, "session", "inspect", sid, "--json"))
         return all(w.get("window_id") in closed_ids for w in view.get("windows") or [])
-    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
+    except OPERATION_ERRORS:
         return False
 
 
@@ -1656,6 +1676,7 @@ def _sweep_windows(
     caller_block = os.environ.get("REX_BLOCK", "")
     closed: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
+    killed_sessions: list[dict[str, Any]] = []
 
     for host in hosts:
         hlabel = host or "local"
@@ -1671,7 +1692,7 @@ def _sweep_windows(
             view = _run_json(_rex_cmd(host, "session", "inspect", sid, "--json"))
             active_wid = str(view.get("active_window_id") or "")
             windows = view.get("windows") or []
-            closed_ids = set()
+            closed_ids: set[str] = set()
             for win in windows:
                 wid = str(win.get("window_id") or "")
                 wlabel = str(win.get("label") or "")
@@ -1693,12 +1714,23 @@ def _sweep_windows(
                     _run_text(_rex_cmd(host, "window", "close", "-s", sid, wid))
                     closed_ids.add(wid)
                 closed.append(entry)
-            if (check_fn is _prune_skip_reason and not dry_run and len(closed_ids) == len(windows)
-                    and remaining_sessions > 1 and slabel.strip().lower() != chief_name
-                    and _safe_to_prune_session(host, sid, chief_name, closed_ids)):
+            eligible_empty = (
+                check_fn is _prune_skip_reason
+                or len(closed_ids) > 0
+                or (not host and _is_auto_cleanable_session(sid, bus_db_path=bus_db_path))
+            )
+            if (
+                not dry_run
+                and eligible_empty
+                and len(closed_ids) == len(windows)
+                and remaining_sessions > 1
+                and slabel.strip().lower() != chief_name
+                and _safe_to_prune_session(host, sid, chief_name, closed_ids, bus_db_path=bus_db_path)
+            ):
                 _run_text(_rex_cmd(host, "session", "kill", sid))
                 remaining_sessions -= 1
-    return {"dry_run": dry_run, "closed": closed, "skipped": skipped}
+                killed_sessions.append({"host": hlabel, "session": slabel, "session_id": sid})
+    return {"dry_run": dry_run, "closed": closed, "skipped": skipped, "killed_sessions": killed_sessions}
 
 
 def cleanup_done(hosts: list[str | None], *, dry_run: bool = False, bus_db_path: Path | None = None) -> dict[str, Any]:
@@ -1809,6 +1841,8 @@ def _sweep_command(args: argparse.Namespace, hosts: list[str | None]) -> int:
             print(f"[{verb}] {item['host']} {item['session']}/{item['window']} ({item['window_id']}){exit_part}")
         for item in result["skipped"]:
             print(f"[SKIP:{item['reason']}] {item['host']} {item['session']}/{item['window']} ({item['window_id']})")
+        for item in result.get("killed_sessions") or []:
+            print(f"[KILLED SESSION] {item['host']} {item['session']} ({item['session_id']})")
         action_lbl = verb.lower()
         print(f"Summary: {len(result['closed'])} {action_lbl}, {len(result['skipped'])} skipped")
     return 0

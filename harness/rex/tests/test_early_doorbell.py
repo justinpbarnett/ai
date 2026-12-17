@@ -30,6 +30,8 @@ def send(state, *flags):
 @pytest.fixture
 def scene(tmp_path):
     now = 100.0
+    bus.init_db()
+    bus.set_track_meta(WORKER, anchor=LABEL)
     client = _FakeRexClient({CHIEF: "working", WORKER: "working"}, prompts={CHIEF: PROMPT})
 
     def restart():

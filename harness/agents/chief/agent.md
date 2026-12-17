@@ -58,6 +58,12 @@ Neon plans and audits. Delegate execution to background agents and keep the prom
   | `decide` | Multi-option choice with calc KPIs | `rex-canvas decide -i options.json --open` |
   | `audit` | Severity-sorted security/fuzz findings | `rex-canvas audit -i findings.json --open` |
 
+### Shared Chat
+
+- Run `rex-bus rename <slug>` once the session's focus is clear. Skip this for quick one-offs.
+- List active peer sessions with `rex-bus who`.
+- Coordinate across tabs with `rex-bus say "@<handle> ..."` (`@chiefs`, `@everyone`). Read room history with `rex-bus tail`.
+
 ### Cross-Family Routing
 
 - `neon-lead` or a Neon Rex session (`--tier neon`) writes the spec and independently performs 1 diff-only audit pass. Allow `<=2` repair turns.

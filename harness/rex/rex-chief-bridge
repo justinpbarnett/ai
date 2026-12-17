@@ -559,9 +559,8 @@ class BridgeEngine:
         for alert in self.pending_alerts:
             src_bid = self._pending_escalation_sources.get(alert)
             if src_bid and (
-                src_bid in self.closed_block_ids
-                or self._is_chief(src_bid, self.topology.get(src_bid))
-                or (self.topology and src_bid not in self.topology)
+                (self.topology and src_bid not in self.topology)
+                or not self._is_tracked_worker(src_bid, self.topology.get(src_bid))
             ):
                 self._pending_escalation_sources.pop(alert, None)
                 bus_id = _bus().extract_bus_id(alert)
@@ -650,6 +649,8 @@ class BridgeEngine:
                         st, raw_msg = self.client.get_program_state(meta.session_id, bid), ""
                     st = self._normalize_live_state(st)
                     self.last_state[bid] = st
+                    if not self._is_tracked_worker(bid, meta):
+                        continue
                     track = bus.get_track_meta(bid, db_path=self.bus_db_path) if self.bus_db_path.exists() else None
                     if track and track.get("track_state") == "stopped" and st in {"done", "error", "idle", "aborted", "unset"}:
                         self.last_state[bid] = "idle" if not track.get("paused_reason") else "stopped"
@@ -739,6 +740,22 @@ class BridgeEngine:
             return True
         want = self.chief_target.lower()
         return meta.window_label.lower() == want or (not want.startswith("block:") and want in meta.window_label.lower())
+
+    def _is_tracked_worker(self, bid: str, meta: BlockMeta | None = None) -> bool:
+        if not bid or bid in self.closed_block_ids or self._is_chief(bid, meta):
+            return False
+        if bid in self.notify_chief_blocks or bid in self.auto_close_blocks:
+            return True
+        if not self.bus_db_path.exists():
+            return False
+        bus = _bus()
+        sess = bus.get_active_session_by_block(bid, db_path=self.bus_db_path)
+        if sess:
+            if sess.get("role") == "chief":
+                return False
+            if sess.get("role") in {"worker", "neon"}:
+                return True
+        return bus.get_track_meta(bid, db_path=self.bus_db_path) is not None
 
     def _is_chief_sender(self, from_agent: str) -> bool:
         return self._is_chief(from_agent, None) or from_agent.strip().lower() in {
@@ -947,7 +964,7 @@ class BridgeEngine:
                     self._process_transition(
                         sid, bid, meta, "done", app="process", msg="Exited 0", ts="", kind="", from_child_exit=True
                     )
-                if old != "error" and self._is_auto_close(bid):
+                if old != "error" and self._is_auto_close(bid) and self._is_tracked_worker(bid, meta):
                     self._auto_close_exited_block(sid, bid, meta)
 
     def _update_chief_state(self, new_state: str) -> None:
@@ -1405,6 +1422,12 @@ class BridgeEngine:
             return
 
         if meta is None:
+            return
+        if not self._is_tracked_worker(bid, meta):
+            self.escalations.pop(bid, None)
+            self.last_state[bid] = new_state
+            if new_state in {"done", "idle"}:
+                self._maybe_deliver_queued_steer(event)
             return
 
         origin = ""
@@ -1939,6 +1962,8 @@ class BridgeEngine:
             self.known_chief_window_ids.add(meta.window_id)
             self.log.debug("Suppressed self/superseded-chief alert for %s", bid)
             return None
+        if not self._is_tracked_worker(bid, meta):
+            return None
         if self._is_focused(bid, meta):
             return None
 
@@ -2061,6 +2086,9 @@ class BridgeEngine:
         if state == "closed":
             self._mark_block_closed(bid)
             return state
+        if not self._is_tracked_worker(bid, meta):
+            self.last_state[bid] = state
+            return state
         if state == "working":
             self.last_state[bid] = "working"
             return state
@@ -2132,9 +2160,9 @@ class BridgeEngine:
                         self._mark_block_closed(bid)
 
         for bid, meta in list(self.topology.items()):
-            if self._is_chief(bid, meta) or bid in self.closed_block_ids:
-                continue
             if self.last_state.get(bid) != "working" and bid not in working_tracks:
+                continue
+            if not self._is_tracked_worker(bid, meta):
                 continue
             live_state = self._query_live_state(meta.session_id, bid)
             if live_state is None:

@@ -1309,7 +1309,7 @@ def build_approve_spec(raw_input: Any) -> dict[str, Any]:
 
 
 def load_fleet_data(script_dir: Path, *, host: str | None = None) -> dict[str, Any]:
-    """Collect live Rex panes and unread Chief inbox items via read-only CLI calls."""
+    """Collect panes, unread Chief messages, active sessions and room chat via read-only CLI calls."""
     spawn_bin = _resolve_companion_bin("rex-spawn-track", "REX_SPAWN_TRACK_BIN", script_dir)
     bus_bin = _resolve_companion_bin("rex-bus", "REX_BUS_BIN", script_dir)
 
@@ -1319,37 +1319,45 @@ def load_fleet_data(script_dir: Path, *, host: str | None = None) -> dict[str, A
         if not clean_host or clean_host.startswith("-") or re.search(r"\s", clean_host):
             raise ValueError(f"Invalid --host '{host}'")
         status_cmd.append(f"--host={clean_host}")
-    rc_s, out_s, err_s = _run_cmd(status_cmd, timeout=15)
-    panes: list[dict[str, Any]] = []
     status_warning = ""
-    if rc_s == 0 and out_s.strip():
-        try:
-            parsed = parse_strict_json(out_s)
-            if isinstance(parsed, list):
-                panes = [p for p in parsed if isinstance(p, dict)]
-        except ValueError as exc:
-            status_warning = f"Invalid JSON from rex-spawn-track: {exc}"
-    elif rc_s != 0:
-        status_warning = _clean_single(err_s.strip() or out_s.strip() or f"rex-spawn-track exited {rc_s}", 512)
 
-    rc_b, out_b, err_b = _run_cmd([bus_bin, "inbox", "--for", "chief", "--unread", "--json"], timeout=12)
-    inbox: list[dict[str, Any]] = []
-    if rc_b == 0 and out_b.strip():
-        try:
-            parsed_b = parse_strict_json(out_b)
-            if isinstance(parsed_b, list):
-                inbox = [m for m in parsed_b if isinstance(m, dict)]
-        except ValueError as exc:
-            if not status_warning:
-                status_warning = f"Invalid JSON from rex-bus: {exc}"
-    elif rc_b != 0 and not status_warning:
-        status_warning = _clean_single(err_b.strip() or out_b.strip(), 512)
+    def query(cmd: list[str], timeout: int = 12) -> list[dict[str, Any]]:
+        nonlocal status_warning
+        rc, out, err = _run_cmd(cmd, timeout=timeout)
+        source = "rex-spawn-track" if cmd[0] == spawn_bin else f"rex-bus {cmd[1]}"
+        if rc:
+            warning = err.strip() or out.strip() or f"{source} exited {rc}"
+        else:
+            try:
+                parsed = parse_strict_json(out)
+                if not isinstance(parsed, list):
+                    raise ValueError("expected a list")
+                return [item for item in parsed if isinstance(item, dict)]
+            except ValueError as exc:
+                warning = f"Invalid JSON from {source}: {exc}"
+        status_warning = status_warning or _neutralize_templates(_clean_single(warning, 512))
+        return []
 
-    return {"panes": panes, "inbox": inbox, "warning": status_warning}
+    panes = query(status_cmd, timeout=15)
+    inbox = query([bus_bin, "inbox", "--for", "chief", "--unread", "--json"])
+    sessions = query([bus_bin, "who", "--json"])
+    chat = query([bus_bin, "tail", "--limit", "20", "--json"])
+    return {"panes": panes, "inbox": inbox, "sessions": sessions, "chat": chat, "warning": status_warning}
+
+
+def _fleet_text(value: Any, limit: int = 128) -> str:
+    return _neutralize_templates(_clean_single(value, limit)) or "-"
+
+
+def _fleet_names(values: Any) -> str:
+    if isinstance(values, list):
+        # Bus mentions carry token metadata, while aliases are plain strings.
+        values = ", ".join(str(v.get("token") or "") if isinstance(v, dict) else str(v) for v in values)
+    return _fleet_text(values, 512)
 
 
 def build_fleet_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[str, Any]:
-    """Build live watchtower canvas spec from rex-spawn-track --status + rex-bus unread inbox."""
+    """Build the fleet watchtower from pane status and read-only bus snapshots."""
     panes = [p for p in (data.get("panes") or []) if isinstance(p, dict)]
     inbox = [m for m in (data.get("inbox") or []) if isinstance(m, dict)]
     warning = _clean_single(data.get("warning") or "", 512)
@@ -1386,6 +1394,39 @@ def build_fleet_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[
             "needs_decision": _clean_single(m.get("needs_decision") or "", 512),
         }
         for m in inbox
+    ]
+
+    session_rows = [
+        {
+            "handle": _fleet_text(session.get("handle")),
+            "role": _fleet_text(session.get("role"), 32),
+            "harness": _fleet_text(session.get("harness"), 64),
+            "unread": _fleet_text(session.get("unread_mentions") or 0, 16),
+            "window_label": _fleet_text(session.get("window_label")),
+            "aliases": _fleet_names(session.get("aliases")),
+            "pending": _fleet_text(session.get("pending_wakes") or 0, 16),
+            "block_id": _fleet_text(session.get("block_id")),
+            "session_id": _fleet_text(session.get("session_id")),
+        }
+        for session in data.get("sessions") or []
+        if isinstance(session, dict)
+    ]
+    role_order = {"chief": 0, "neon": 1, "worker": 2, "interactive": 3}
+    session_rows.sort(key=lambda row: (role_order.get(row["role"].lower(), 4), row["handle"].casefold()))
+
+    chat_rows = [
+        {
+            "id": _fleet_text(message.get("id"), 32),
+            "from_agent": _fleet_text(message.get("from_agent")),
+            "to_agent": _fleet_text(message.get("to_agent")),
+            "state": _fleet_text(message.get("state"), 24),
+            "summary": _fleet_text(message.get("summary"), 512),
+            "ts": _fleet_text(message.get("ts"), 64),
+            "channel": _fleet_text(message.get("channel")),
+            "mentions": _fleet_names(message.get("mentions")),
+        }
+        for message in data.get("chat") or []
+        if isinstance(message, dict)
     ]
 
     alerts_cnt = sum(1 for p in pane_rows if p["state"] in {"blocked", "error"})
@@ -1549,16 +1590,104 @@ def build_fleet_spec(data: dict[str, Any], *, theme: str | None = None) -> dict[
         ),
     ]
 
+    roster_body = [
+        {
+            "type": "table",
+            "id": "roster",
+            "title": f"Active Sessions ({len(session_rows)})",
+            "columns": [
+                {"key": "handle", "label": "Handle"},
+                {"key": "role", "label": "Role", "width": 11},
+                {"key": "harness", "label": "Harness", "width": 9},
+                {"key": "unread", "label": "Unread", "width": 6, "align": "right"},
+                {"key": "window_label", "label": "Window", "hide_narrow": True},
+            ],
+            "rows": session_rows,
+            "max_rows": 14,
+        },
+        {
+            "type": "card",
+            "title": "Selected Session",
+            "children": [
+                {
+                    "type": "text",
+                    "content": "{{selected.roster.handle}} [{{selected.roster.role}}] ({{selected.roster.harness}})"
+                    if session_rows else "No active sessions",
+                    "bold": True,
+                },
+                {
+                    "type": "text",
+                    "content": "Block: {{selected.roster.block_id}} · Window: {{selected.roster.window_label}}"
+                    if session_rows else "",
+                    "dim": True,
+                },
+                {
+                    "type": "text",
+                    "content": "Aliases: {{selected.roster.aliases}} · Pending wakes: {{selected.roster.pending}}"
+                    if session_rows else "",
+                },
+            ],
+        },
+        {
+            "type": "row",
+            "children": [{"type": "button", "label": "Refresh", "action": {"type": "reload"}}],
+        },
+    ]
+
+    chat_body = [
+        {
+            "type": "table",
+            "id": "chat",
+            "title": f"Recent Room Chat ({len(chat_rows)})",
+            "columns": [
+                {"key": "from_agent", "label": "From", "width": 12},
+                {"key": "to_agent", "label": "To", "width": 12},
+                {"key": "state", "label": "St", "width": 7},
+                {"key": "summary", "label": "Summary"},
+            ],
+            "rows": chat_rows,
+            "max_rows": 20,
+        },
+        {
+            "type": "card",
+            "title": "Selected Chat Entry",
+            "children": [
+                {
+                    "type": "text",
+                    "content": "#{{selected.chat.id}} {{selected.chat.from_agent}} -> {{selected.chat.to_agent}} [{{selected.chat.state}}]"
+                    if chat_rows else "No chat messages",
+                    "bold": True,
+                },
+                {
+                    "type": "text",
+                    "content": "{{selected.chat.ts}} · channel: {{selected.chat.channel}} · mentions: {{selected.chat.mentions}}"
+                    if chat_rows else "",
+                    "dim": True,
+                },
+                {"type": "text", "content": "{{selected.chat.summary}}" if chat_rows else ""},
+            ],
+        },
+        {
+            "type": "row",
+            "children": [{"type": "button", "label": "Refresh", "action": {"type": "reload"}}],
+        },
+    ]
+
     return apply_theme(
         {
             "title": "Rex Fleet Watchtower",
             "canvas_id": "fleet",
             "view": "fleet",
-            "subtitle": f"{len(pane_rows)} panes · {alerts_cnt} alerts · {unread_cnt} unread",
+            "subtitle": (
+                f"{len(pane_rows)} panes · {alerts_cnt} alerts · {unread_cnt} unread · "
+                f"{len(session_rows)} sessions · {len(chat_rows)} chat"
+            ),
             "badge": {"text": badge_text, "tone": badge_tone},
             "tabs": [
                 {"id": "panes", "label": "Panes", "badge": str(len(pane_rows)), "body": tab1_body},
                 {"id": "inbox", "label": "Inbox", "badge": str(unread_cnt), "body": tab2_body},
+                {"id": "roster", "label": "Roster", "badge": str(len(session_rows)), "body": roster_body},
+                {"id": "chat", "label": "Chat", "badge": str(len(chat_rows)), "body": chat_body},
             ],
         },
         theme,

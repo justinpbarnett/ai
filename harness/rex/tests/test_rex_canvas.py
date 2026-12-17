@@ -371,6 +371,75 @@ def test_pr_primitive_from_local_git_repo_and_contrib_workdir(
     assert contrib_spec["tabs"][1]["body"][0]["files"][0]["path"] == "pkg/foo.py"
 
 
+def test_fleet_roster_and_chat_rows() -> None:
+    payload = "{{form.secret}}\x1b]7501;injected\x07"
+    data = {
+        "sessions": [
+            {"role": "worker", "handle": "zulu"},
+            {
+                "role": "worker", "handle": "alpha" + payload, "harness": "codex",
+                "window_label": "dev", "session_id": "s1", "block_id": "b1",
+                "aliases": ["api", "db" + payload], "pending_wakes": 1, "unread_mentions": 3,
+            },
+            {"role": "chief", "handle": "lead"},
+        ],
+        "chat": [
+            {"id": 9, "summary": "Ready" + payload, "mentions": [{"token": "@lead"}], "channel": "room"},
+            {"id": 2, "summary": "Done"},
+        ],
+    }
+    spec = _assert_spec_validates_cleanly(json.dumps(views_mod.build_fleet_spec(data)))
+    assert spec["subtitle"].endswith("3 sessions · 2 chat")
+    roster, chat = spec["tabs"][2:]
+    for tab, name, badge in [(roster, "roster", "3"), (chat, "chat", "2")]:
+        table, card, controls = tab["body"]
+        assert tab["id"] == table["id"] == name
+        assert tab["badge"] == badge
+        assert card["type"] == "card"
+        assert controls["children"][0]["action"] == {"type": "reload"}
+        for row in table["rows"]:
+            for value in row.values():
+                assert all(bad not in str(value) for bad in ("{{", "}}", "\x1b", "injected"))
+    sessions = roster["body"][0]["rows"]
+    assert [s["handle"] for s in sessions] == ["lead", "alpha{ {form.secret} }", "zulu"]
+    assert sessions[1]["aliases"] == "api, db{ {form.secret} }"
+    assert sessions[1]["pending"] == "1"
+    assert sessions[1]["unread"] == "3"
+    assert sessions[1]["session_id"] == "s1"
+    assert chat["body"][0]["max_rows"] == 20
+    messages = chat["body"][0]["rows"]
+    assert [m["id"] for m in messages] == ["9", "2"]
+    assert messages[0]["mentions"] == "@lead"
+    assert messages[0]["summary"] == "Ready{ {form.secret} }"
+
+
+def test_fleet_legacy_inputs() -> None:
+    spec = views_mod.build_fleet_spec({"panes": [], "inbox": []})
+    _assert_spec_validates_cleanly(json.dumps(spec))
+    for tab, empty in zip(spec["tabs"][2:], ["No active sessions", "No chat messages"], strict=True):
+        assert tab["badge"] == "0"
+        assert tab["body"][0]["rows"] == []
+        assert tab["body"][1]["children"][0]["content"] == empty
+
+
+@pytest.mark.parametrize("command, key", [("who", "sessions"), ("tail", "chat")])
+@pytest.mark.parametrize("failure", [(1, "", "bus unavailable"), (0, "broken", "")])
+def test_fleet_bus_failure(monkeypatch: pytest.MonkeyPatch, command: str, key: str, failure: tuple[int, str, str]) -> None:
+    def fake_run(cmd: list[str], *, timeout: int) -> tuple[int, str, str]:
+        if cmd[1] == "--status":
+            assert cmd[2:] == ["--json", "--host=dev"]
+        else:
+            assert "--host=dev" not in cmd
+        return failure if cmd[1] == command else (0, "[{}]", "")
+
+    monkeypatch.setattr(views_mod, "_run_cmd", fake_run)
+    data = views_mod.load_fleet_data(REX_DIR, host="dev")
+    assert data["warning"].startswith(failure[2] or f"Invalid JSON from rex-bus {command}")
+    for field in ("panes", "inbox", "sessions", "chat"):
+        assert data[field] == ([] if field == key else [{}])
+    _assert_spec_validates_cleanly(json.dumps(views_mod.build_fleet_spec(data)))
+
+
 def test_approve_fleet_decide_audit_primitives_and_open_update(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -410,7 +479,7 @@ def test_approve_fleet_decide_audit_primitives_and_open_update(
     assert upd["action"] == "updated"
     assert (state_dir / "batch.json").is_file()
 
-    # 2. fleet (read-only rex-spawn-track --status + rex-bus inbox)
+    # 2. fleet (read-only pane status and bus queries)
     fleet_cmds: list[list[str]] = []
 
     def fake_fleet_run(cmd: list[str], *, cwd: Path | None = None, timeout: int = 20) -> tuple[int, str, str]:
@@ -460,20 +529,26 @@ def test_approve_fleet_decide_audit_primitives_and_open_update(
                 ),
                 "",
             )
+        if cmd[1:] == ["who", "--json"]:
+            return 0, json.dumps([{"handle": "api-fix", "role": "worker"}]), ""
+        if cmd[1:] == ["tail", "--limit", "20", "--json"]:
+            return 0, json.dumps([{"id": 43, "summary": "Tests passed"}]), ""
         raise AssertionError(f"Unexpected fleet cmd: {cmd}")
 
     monkeypatch.setattr(views_mod, "_run_cmd", fake_fleet_run)
     assert canvas_mod.main(["fleet"]) == 0
     fleet_spec = _assert_spec_validates_cleanly(capsys.readouterr().out)
     assert fleet_spec["badge"]["text"] == "1 ALERT"
-    assert [t["label"] for t in fleet_spec["tabs"]] == ["Panes", "Inbox"]
+    assert [t["label"] for t in fleet_spec["tabs"]] == ["Panes", "Inbox", "Roster", "Chat"]
     assert fleet_spec["tabs"][0]["body"][1]["type"] == "table"
     assert fleet_spec["tabs"][0]["body"][2]["type"] == "card"
     assert all(
         n["type"] != "row" or all(c["type"] in {"kpi", "button"} for c in n["children"])
         for n in fleet_spec["tabs"][0]["body"]
     )
-    assert len(fleet_cmds) == 2
+    assert len(fleet_cmds) == 4
+    assert fleet_spec["tabs"][2]["body"][0]["rows"][0]["handle"] == "api-fix"
+    assert fleet_spec["tabs"][3]["body"][0]["rows"][0]["summary"] == "Tests passed"
 
     # 3. decide
     decide_in = tmp_path / "decide.json"

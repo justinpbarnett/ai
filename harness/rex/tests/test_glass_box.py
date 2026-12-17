@@ -653,6 +653,9 @@ class _FakeRexClient:
     ) -> None:
         self.states = dict(states)
         self.msgs = dict(msgs or {})
+        bus_mod.init_db()
+        for bid in {"block:w1", "block:w2"}.intersection(states):
+            bus_mod.set_track_meta(bid)
         self.active_wids = set(active_wids or {"window:c"})
         self.focused_bids = set(focused_bids or {"block:chief"})
         self.tails = dict(tails or {})

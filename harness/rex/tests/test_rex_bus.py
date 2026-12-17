@@ -102,6 +102,12 @@ _EMPTY_AGY_PROMPT = [
 ]
 
 
+def _register_workers(engine, *block_ids):
+    db_path = bus_mod.init_db(engine.bus_db_path)
+    for bid in block_ids:
+        bus_mod.set_track_meta(bid, db_path=db_path)
+
+
 class _FakeRexClient:
     def __init__(
         self,
@@ -437,9 +443,14 @@ def test_bridge_wake_lifecycle_and_formatting():
 def test_hook_me_by_track_name_and_rejoin_inference(monkeypatch):
     original = bus_mod.join_session(block_id="local:one", handle="agent-one", now_ts=1)
     assert original["role"] == "interactive"
+    assert bus_mod.join_session(block_id="local:one", harness="neon")["role"] == "interactive"
+    monkeypatch.setenv("REX_RUN_ID", "run-1")
+    assert bus_mod.join_session(block_id="local:one")["role"] == "interactive"
+    monkeypatch.setenv("REX_TRACK_TIER", "neon")
+    assert bus_mod.join_session(block_id="local:one")["role"] == "interactive"
+    monkeypatch.setenv("REX_TRACK_NAME", "agent-one")
     rejoined = bus_mod.join_session(block_id="local:one", harness="neon")
     assert rejoined["session_id"] == original["session_id"] and rejoined["role"] == "neon"
-    monkeypatch.setenv("REX_TRACK_NAME", "agent-one")
     bus_mod.send_message(to_agent="@agent-one", summary="Check")
     output = bus_mod.handle_hook_stdin(for_agent="me")
     assert "for agent-one (1)" in output["hookSpecificOutput"]["additionalContext"]
@@ -447,6 +458,64 @@ def test_hook_me_by_track_name_and_rejoin_inference(monkeypatch):
     assert current["last_active_at"] == current["last_human_input_at"] > 0
     assert not bus_mod.handle_hook_stdin(for_agent="me", raw_stdin='{"hook_event_name":"Stop"}')
     assert bus_mod.get_session(original["session_id"])["last_human_input_at"] == current["last_human_input_at"]
+
+
+def test_join_role_precedence(monkeypatch):
+    def unexpected_ps(*args, **kwargs):
+        pytest.fail("A higher-priority role already matched")
+
+    monkeypatch.setenv("REX_AGENT_ROLE", "invalid")
+    monkeypatch.setenv("REX_TRACK_NAME", " build ")
+    monkeypatch.setenv("REX_TRACK_TIER", " NeOn ")
+    monkeypatch.setenv("REX_CHIEF_WINDOW", "Lead")
+    assert _bus_cli("join", "--role", "interactive", "--window-label", "lead", "--pid", "42")["role"] == "interactive"
+    monkeypatch.setattr(subprocess, "run", unexpected_ps)
+
+    def join(**kwargs):
+        return bus_mod.join_session(pid=42, window_label=" LEAD ", **kwargs)["role"]
+
+    with pytest.raises(ValueError, match="Invalid role"):
+        join()
+    assert join(role="chief") == "chief"
+    monkeypatch.setenv("REX_AGENT_ROLE", " WoRKer ")
+    assert join() == "worker"
+    monkeypatch.setenv("REX_AGENT_ROLE", "  ")
+    assert join() == "neon"
+    monkeypatch.setenv("REX_TRACK_TIER", "astra")
+    assert join(harness="neon") == "worker"
+    monkeypatch.setenv("REX_TRACK_NAME", "  ")
+    assert join() == "chief"
+
+
+@pytest.mark.parametrize("flag", ["--agent chief", "--agent=chief", "--agent chief-native", "--agent=chief-native"])
+@pytest.mark.parametrize("parent", [False, True])
+def test_join_chief_launch(monkeypatch, flag, parent):
+    commands = ["/bin/zsh -lc run"] if parent else []
+    commands.append(f"claude {flag} --resume")
+
+    def ps(cmd, **kwargs):
+        assert cmd[:4] == ["ps", "-o", "ppid=,args=", "-p"]
+        return subprocess.CompletedProcess(cmd, 0, f"{int(cmd[-1]) + 1} {commands.pop(0)}")
+
+    monkeypatch.setattr(subprocess, "run", ps)
+    assert bus_mod.join_session(pid=42, window_label="Anticipate")["role"] == "chief"
+    assert not commands
+
+
+def test_join_interactive_ignores_distant_chief_and_unusable_ps(monkeypatch):
+    commands = iter(["43 codex --agent chief-review", "44 claude --agent chief"])
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, next(commands)))
+    assert bus_mod.join_session(pid=42)["role"] == "interactive"
+    assert next(commands) == "44 claude --agent chief"
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "{}"))
+    assert bus_mod.join_session(pid=43)["role"] == "interactive"
+
+
+@pytest.mark.parametrize("role", ["chief", "worker"])
+def test_join_preserves_role_on_rename(role):
+    original = bus_mod.join_session(role=role, window_label="Anticipate")
+    renamed = bus_mod.join_session(session_id=original["session_id"], handle="renamed")
+    assert (renamed["role"], renamed["handle"]) == (role, "renamed")
 
 
 def test_reroute_to_already_read_recipient_reconciles_legacy_read():
@@ -730,6 +799,7 @@ def test_ping_chief_to_bus_to_bridge_1line_doorbell_and_no_tail_dump(
         escalate_delay=10.0,
         clock=lambda: now[0],
     )
+    _register_workers(eng, "block:w1", "block:w2")
     eng.refresh_topology(seed_states=True)
     eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", app="rex-ping", msg=osc_msg, record_id="ping"))
     eng.maybe_flush()
@@ -796,6 +866,7 @@ def test_ping_chief_direct_delivery_dedups_against_bridge_osc(
         inbox_path=tmp_path / "inbox.jsonl",
         bus_db_path=db_path,
     )
+    _register_workers(eng, "block:w1")
     eng.refresh_topology(seed_states=True)
     eng.handle_ndjson_line(
         _status_ev("session:1", "block:w1", "done", app="rex-ping", msg=res["osc_msg"], record_id="ping")
@@ -815,6 +886,7 @@ def test_mode_b_silent_done_writes_to_bus_db_without_wakeup(tmp_path: Path) -> N
         bus_db_path=db_path,
         clock=lambda: now[0],
     )
+    _register_workers(eng, "block:w1")
     eng.refresh_topology(seed_states=True)
     eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", app="pytest", msg="42 passed"))
     eng.maybe_flush()
@@ -1072,6 +1144,7 @@ def test_enqueue_auto_deliver_on_done_and_spawn_track_enqueue(
         bus_db_path=db_path,
         clock=lambda: now[0],
     )
+    _register_workers(eng, "block:w1")
     eng.refresh_topology(seed_states=True)
     client.states["block:w1"] = "done"
     eng.handle_ndjson_line(_status_ev("session:1", "block:w1", "done", msg="Batch complete"))
@@ -1116,6 +1189,7 @@ def test_rex_bus_pause_resume_global_and_per_tab_blocks_bridge_deliveries(tmp_pa
         escalate_delay=10.0,
         clock=lambda: now[0],
     )
+    _register_workers(eng, "block:w1", "block:w2")
     eng.refresh_topology(seed_states=True)
 
     # Queue steers for both track-api and track-ui
@@ -1254,6 +1328,7 @@ def test_bridge_defers_while_chief_typing_notifies_once_and_delivers_when_empty(
         defer_notify_after=30.0,
         clock=lambda: now[0],
     )
+    _register_workers(eng, "block:w1")
     eng.refresh_topology(seed_states=True)
 
     # Explicit ping arrives while user is actively typing in Chief -> MUST defer!
@@ -1325,6 +1400,7 @@ def test_bridge_worker_enqueue_defers_while_typing_or_capture_fails(tmp_path: Pa
         prompt_settle_seconds=1.5,
         clock=lambda: now[0],
     )
+    _register_workers(eng, "block:w1")
     eng.refresh_topology(seed_states=True)
     m = bus_mod.send_message(
         to_agent="track-api", from_agent="chief", state="steer", delivery_policy="enqueue", summary="Run follow-up", db_path=db_path
@@ -1496,6 +1572,7 @@ def test_bridge_suppresses_self_and_superseded_chief_alerts(
         escalate_delay=10.0,
         clock=lambda: now[0],
     )
+    _register_workers(eng, "block:w1")
     eng.refresh_topology(seed_states=True)
 
     # 1. Self-chief and sibling chief-pane events never alert or corrupt active chief_state
@@ -1597,6 +1674,7 @@ def test_bridge_suppresses_closed_and_missing_block_alerts(
         escalate_delay=10.0,
         clock=lambda: now[0],
     )
+    _register_workers(eng, "block:w1", "block:w2")
     eng.refresh_topology(seed_states=True)
 
     # 1. Closed block (block_closed / window_closed) ignores subsequent blocked/error events
@@ -1631,9 +1709,11 @@ def test_bridge_suppresses_closed_and_missing_block_alerts(
         escalate_delay=10.0,
         clock=lambda: now[0],
     )
-    eng2.refresh_topology(seed_states=True)
+    _register_workers(eng2, "block:w2")
+    eng2.refresh_topology()
     client.states["block:w2"] = "blocked"
     eng2.handle_ndjson_line(_status_ev("session:1", "block:w2", "blocked", kind="permission", msg="Allow UI?"))
+    assert "block:w2" in eng2.escalations
     client.record_errors.add("block:w2")
     now[0] += 11.0
     eng2.maybe_flush()
@@ -1678,8 +1758,10 @@ def test_bridge_suppresses_closed_and_missing_block_alerts(
         escalate_delay=10.0,
         clock=lambda: now[0],
     )
-    eng_real.refresh_topology(seed_states=True)
+    _register_workers(eng_real, "block:w3")
+    eng_real.refresh_topology()
     eng_real.handle_ndjson_line(_status_ev("s1", "block:w3", "blocked", kind="permission", msg="Approve?"))
+    assert "block:w3" in eng_real.escalations
     now[0] += 12.0
     eng_real.maybe_flush()
     assert bus_mod.get_stats(db_path=tmp_path / "bus_real.db")["total"] == 0
@@ -1696,6 +1778,7 @@ def test_bridge_suppresses_closed_and_missing_block_alerts(
         escalate_delay=10.0,
         clock=lambda: now[0],
     )
+    _register_workers(eng3, "block:w2")
     eng3.refresh_topology(seed_states=True)
     client.states["block:w2"] = "blocked"
     eng3.handle_ndjson_line(_status_ev("session:1", "block:w2", "blocked", kind="permission", msg="Approve UI?"))
@@ -1752,9 +1835,10 @@ def test_bridge_suppresses_unset_to_blocked_dying_pane_but_allows_live_blocked(t
         escalate_delay=10.0,
         clock=lambda: now[0],
     )
+    _register_workers(eng, "block:dying_empty", "block:dying_exited", "block:no_win", "block:live_startup")
     eng.refresh_topology(seed_states=True)
 
-    # Dying/untracked unset -> blocked variants must be suppressed
+    # Even tracked panes must have live evidence for unset -> blocked.
     for bid in ("block:dying_empty", "block:dying_exited", "block:no_win"):
         client.states[bid] = "blocked"
         eng.handle_ndjson_line(_status_ev("session:1", bid, "blocked", kind="permission", msg="Approve plan"))

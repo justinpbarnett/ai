@@ -17,6 +17,9 @@ class InboxBridge:
         self.engine = bridge.BridgeEngine(
             chief_target="chief", client=self.client, inbox_path=self.path, clock=lambda: self.now,
         )
+        bus.init_db(self.engine.bus_db_path)
+        bus.set_track_meta(WORKER, anchor="track-api", db_path=self.engine.bus_db_path)
+        bus.set_track_meta(PEER, anchor="track-ui", db_path=self.engine.bus_db_path)
         self.engine.refresh_topology()
 
     def status(self, bid, state, msg=""):

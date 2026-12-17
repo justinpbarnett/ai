@@ -33,6 +33,8 @@ def cli(*args, code=0):
 @pytest.fixture
 def engine(tmp_path):
     now = [10.0]
+    bus.init_db()
+    bus.set_track_meta(BID, anchor=LABEL)
     client = _FakeRexClient({"block:chief": "idle", BID: "working"})
     eng = bridge.BridgeEngine(chief_target="chief", client=client, inbox_path=tmp_path / "chief_inbox.jsonl",
                               clock=lambda: now[0], stale_working_timeout=6)

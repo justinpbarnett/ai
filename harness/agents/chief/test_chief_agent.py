@@ -95,8 +95,30 @@ def test_chief_tracks_runs_in_kairos(path, monkeypatch):
             assert token in plane
 
 
+def test_chief_shared_chat(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(REPO_ROOT / "harness" / "lib")
+    import outbound_prose
+
+    lines = CHIEF_MD.read_text(encoding="utf-8").splitlines()
+    start = lines.index("### Shared Chat")
+    end = lines.index("### Cross-Family Routing")
+    section = "\n".join(lines[start:end]).rstrip()
+    assert 4 <= len(section.splitlines()) <= 6
+    assert section.count("\n- ") == 3
+    for token in (
+        "rex-bus rename <slug>",
+        "rex-bus who",
+        'rex-bus say "@<handle> ..."',
+        "@chiefs",
+        "@everyone",
+        "rex-bus tail",
+    ):
+        assert token in section
+    assert outbound_prose.scan_ai_typography(section) == []
+
+
 def test_chief_tiered_dispatch_rules_and_wakeup_tier() -> None:
-    assert len(CHIEF_MD.read_text().splitlines()) <= 72
+    assert len(CHIEF_MD.read_text().splitlines()) <= 78
     _, body = _parse_frontmatter(CHIEF_MD)
     dispatch = body.split("## Dispatch Reflex (one turn, then yield)", 1)[1].split("## Kairos Plane and Rex Panes", 1)[0]
     for required in (

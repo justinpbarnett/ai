@@ -37,6 +37,8 @@ RESERVED_HANDLES = frozenset({*VALID_ROLES, *ROLE_PLURALS, "everyone", "all", "b
 HANDLE_RE = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
 FENCED_CODE_RE = re.compile(r"^[ \t]*(```|~~~).*?(?:^[ \t]*\1[ \t]*$|\Z)", re.M | re.S)
 MENTION_RE = re.compile(r"(?:^|[\s(\[])@([a-zA-Z0-9][a-zA-Z0-9._-]*)")
+TRANSIENT_SHELL_RE = re.compile(r"^(?:\S*/)?-?(?:ba|z)?sh\s+-[a-zA-Z]*c(?:\s|$)")
+CHIEF_AGENT_RE = re.compile(r"(?:^|\s)--agent(?:=|\s+)chief(?:-native)?(?:\s|$)")
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS messages (
@@ -512,6 +514,8 @@ def _parents(pid):
         try:
             proc = subprocess.run(["ps", "-o", "ppid=,args=", "-p", str(pid)], timeout=1,
                                   capture_output=True, text=True, check=True)
+            if not isinstance(getattr(proc, "stdout", None), str):
+                break
             parent, args = proc.stdout.strip().split(maxsplit=1)
             pid = int(parent)
         except (OSError, subprocess.SubprocessError, ValueError):
@@ -522,7 +526,7 @@ def _parents(pid):
 def _harness_pid():
     initial = pid = os.getppid()
     for parent, args in _parents(pid):
-        if not re.match(r"^(?:\S*/)?-?(?:ba|z)?sh\s+-[a-zA-Z]*c(?:\s|$)", args):
+        if not TRANSIENT_SHELL_RE.match(args):
             return pid
         pid = parent
     return initial
@@ -589,13 +593,23 @@ def rename_session(new_handle, *, session_id=None, block_id=None, auto_suffix=Fa
     return result
 
 
-def _infer_role(window_label, harness):
-    if window_label and window_label.lower() == (os.getenv("REX_CHIEF_WINDOW") or "chief").lower():
+def _infer_role(window_label, *, pid=None):
+    role = os.getenv("REX_AGENT_ROLE", "").strip().lower()
+    if role:
+        if role not in VALID_ROLES:
+            raise ValueError(f"Invalid role: {role}")
+        return role
+    if os.getenv("REX_TRACK_NAME", "").strip():
+        return "neon" if os.getenv("REX_TRACK_TIER", "").strip().lower() == "neon" else "worker"
+    chief_window = os.getenv("REX_CHIEF_WINDOW", "").strip().lower() or "chief"
+    if (window_label or "").strip().lower() == chief_window:
         return "chief"
-    if os.getenv("REX_TRACK_TIER") == "neon" or harness == "neon":
-        return "neon"
-    if os.getenv("REX_TRACK_NAME") or os.getenv("REX_RUN_ID"):
-        return "worker"
+    for _, args in _parents(pid):
+        if TRANSIENT_SHELL_RE.match(args):
+            continue
+        if CHIEF_AGENT_RE.search(args):
+            return "chief"
+        break
     return "interactive"
 
 
@@ -615,6 +629,7 @@ def join_session(*, handle=None, role=None, harness=None, block_id=None, window_
         window_id = window_id or info.get("window_id")
         window_label = window_label or info.get("window_label")
         rex_session = rex_session or info.get("rex_session")
+    inferred_role = role or _infer_role(window_label, pid=pid)
     now = time.time() if now_ts is None else now_ts
     with contextlib.closing(_connect(db_path)) as conn, conn:
         # Never run ps under the WAL writer lock. Check ownership again after taking it.
@@ -644,8 +659,10 @@ def join_session(*, handle=None, role=None, harness=None, block_id=None, window_
         track = conn.execute("SELECT * FROM tracks WHERE block_id=?", (block_id,)).fetchone()
         track = dict(track) if track else {}
         harness = harness or previous.get("harness") or "unknown"
-        window_label = window_label or previous.get("window_label") or track.get("window_label")
-        inferred_role = _infer_role(window_label, harness)
+        if not window_label:
+            window_label = previous.get("window_label") or track.get("window_label")
+            if window_label and inferred_role == "interactive" and not role:
+                inferred_role = _infer_role(window_label)
         if not role:
             role = previous.get("role", inferred_role) if inferred_role == "interactive" else inferred_role
         if auto_close is None:

@@ -34,9 +34,10 @@ def room(tmp_path):
         )
         room.engine.refresh_topology()
 
-    def status(bid, state, msg=""):
+    def status(bid, state, msg="", *, kind=""):
         client.states[bid] = state
-        room.engine.handle_ndjson_line(_status_ev(topology[bid].session_id, bid, state, app="codex", msg=msg))
+        sid = client.topology_map[bid].session_id
+        room.engine.handle_ndjson_line(_status_ev(sid, bid, state, app="codex", msg=msg, kind=kind))
 
     def tick(seconds=bridge.PROMPT_SETTLE_SECONDS):
         nonlocal now
@@ -52,6 +53,95 @@ def room(tmp_path):
     room.second = bus.get_active_session_by_block(SECOND)["session_id"]
     room.status, room.tick, room.settle, room.restart = status, tick, settle, restart
     return room
+
+
+@pytest.mark.parametrize("label,handle", [
+    ("Anticipate", "@anticipate"),
+    ("probe-round11-review/Anticipate", "@probe-round11-review-anticipate"),
+])
+@pytest.mark.parametrize("role", ["interactive", "chief"])
+def test_peer_status_stays_out_of_worker_routing_but_accepts_mentions(room, label, handle, role):
+    peer = "block:peer"
+    room.client.topology_map[peer] = bridge.BlockMeta("rex-b", "chat", "window:p", label, peer)
+    room.client.states[peer] = "working"
+    room.engine.refresh_topology(seed_states=True)
+    assert bus.get_track_meta(peer) is None
+    assert bus.get_active_session_by_block(peer) is None
+    if role == "chief":
+        bus.join_session(block_id=peer, role=role, rex_session="rex-b", window_id="window:p", window_label=label)
+
+    room.status(peer, "working")
+    session = bus.get_active_session_by_block(peer)
+    assert session["role"] == role
+    room.tick(0)
+    room.tick(9)
+    for state, msg in (("blocked", "Approve deploy?"), ("error", "Deploy failed"), ("done", "Complete")):
+        room.status(peer, "working")
+        room.status(peer, state, msg, kind="permission" if state == "blocked" else "")
+        assert peer not in room.engine.escalations
+        room.tick(11)
+        room.settle()
+        assert bus.get_track_meta(peer) is None
+        assert bus.get_stats()["total"] == room.engine.inbox_logged_count == 0
+        assert not room.deliveries and not room.engine.pending_alerts
+
+    assert bus.get_session(session["session_id"])["role"] == role
+    bus.send_message(to_agent=handle, from_session_id=room.first, summary="Check deploy")
+    room.settle()
+    assert [bid for _, bid, _ in room.deliveries] == [peer]
+    assert f"-> {handle} | info] Check deploy" in room.deliveries[0][2]
+
+    bus.set_track_meta(WORKER, parent_session_id=room.second)
+    room.status(WORKER, "working")
+    room.status(WORKER, "blocked", "Approve deploy?", kind="permission")
+    assert set(room.engine.escalations) == {WORKER}
+    room.tick(10)
+    room.tick()
+    assert [bid for _, bid, _ in room.deliveries] == [peer, SECOND]
+    assert "blocked] Approve deploy?" in room.deliveries[-1][2]
+    assert bus.list_inbox(session_id=room.second)[0]["state"] == "blocked"
+
+
+def test_peer_chief_overrides_stale_track_before_topology_refresh(room, monkeypatch):
+    bus.set_track_meta(WORKER, notify_chief=True, auto_close=True, parent_session_id=room.first)
+    room.status(WORKER, "working")
+    room.status(WORKER, "blocked", "Approve?")
+    assert WORKER in room.engine.escalations
+    room.engine._queue_alert_text("stale", source_block_id=WORKER, is_escalation=True)
+    bus.join_session(block_id=WORKER, role="chief", window_label="astra-1", window_id="window:w", rex_session="rex-a")
+    room.status(WORKER, "working")
+    monkeypatch.setattr(room.engine, "_auto_close_exited_block", lambda *args: pytest.fail("Closing peer Chief"))
+    event = json.loads(_status_ev("rex-a", WORKER, "done"))
+    event["payload"]["event"]["payload"].update(name="child_exited", payload={"exit_code": 0})
+    room.engine.handle_ndjson_line(json.dumps(event))
+    assert not room.engine.escalations
+    assert bus.get_track_meta(WORKER)["track_state"] == "blocked"
+    room.tick(11)
+    room.settle()
+    assert not room.engine.pending_alerts and not room.deliveries and not bus.list_inbox()
+
+
+@pytest.mark.parametrize("role", ["worker", "neon"])
+def test_worker_session_can_start_tracking_without_prior_track(room, role):
+    bus.join_session(block_id=WORKER, role=role, window_label="astra-1", window_id="window:w", rex_session="rex-a")
+    assert bus.get_track_meta(WORKER) is None
+    room.status(WORKER, "working")
+    assert bus.get_track_meta(WORKER)["track_state"] == "working"
+    room.status(WORKER, "blocked", "Approve?")
+    assert WORKER in room.engine.escalations
+
+
+@pytest.mark.parametrize("ready", ["done", "idle"])
+def test_interactive_peer_accepts_targeted_steer_after_prompt_settles(room, ready):
+    room.status(WORKER, "working")
+    msg = bus.send_message(to_agent="astra-1", from_agent="chief", state="steer",
+                           delivery_policy="enqueue", summary="Check deploy")
+    room.status(WORKER, ready)
+    assert WORKER in room.engine.pending_worker_steers and not room.deliveries
+    room.tick()
+    assert [bid for _, bid, _ in room.deliveries] == [WORKER]
+    assert bus.read_message(msg["id"])["delivered_at"]
+    assert bus.get_track_meta(WORKER) is None
 
 
 def test_parent_completion_tracks_renamed_chief_across_restart(room):
@@ -309,6 +399,24 @@ def test_lock_recheck_is_per_recipient_even_with_another_broadcast_pending(room,
     room.settle()
     assert not room.deliveries
     assert [m["session_id"] for m in bus.list_pending_session_mentions()] == [room.first]
+
+
+def test_worker_only_paths_guard_before_routing():
+    engine = next(n for n in ast.parse(BRIDGE_SCRIPT.read_text()).body
+                  if isinstance(n, ast.ClassDef) and n.name == "BridgeEngine")
+    methods = {n.name: n for n in engine.body if isinstance(n, ast.FunctionDef)}
+    for method, action, exit_type in (
+        ("_process_transition", "_transition", ast.Return),
+        ("_probe_workers", "_query_live_state", ast.Continue),
+        ("_reconcile_live_state", "_transition", ast.Return),
+        ("_verify_live_alert_target", "get_record", ast.Return),
+    ):
+        nodes = list(ast.walk(methods[method]))
+        guards = [n for n in nodes if isinstance(n, ast.If)
+                  and ast.unparse(n.test) == "not self._is_tracked_worker(bid, meta)"
+                  and isinstance(n.body[-1], exit_type)]
+        actions = [n for n in nodes if isinstance(n, ast.Call) and ast.unparse(n.func) in {action, f"self.{action}"}]
+        assert guards and actions and guards[0].end_lineno < min(n.lineno for n in actions), method
 
 
 def test_session_drain_uses_session_lock_and_never_queues_singleton():

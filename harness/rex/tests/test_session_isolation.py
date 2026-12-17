@@ -200,6 +200,8 @@ def engine(fleet, tmp_path):
     now = [100.0]
     eng = bridge.BridgeEngine(chief_target="chief", client=client, inbox_path=tmp_path / "inbox.jsonl",
                               bus_db_path=tmp_path / "bus.db", clock=lambda: now[0], escalate_delay=10)
+    bus.init_db(eng.bus_db_path)
+    bus.set_track_meta(WORKER, anchor="astra", tier="astra", db_path=eng.bus_db_path)
     eng.refresh_topology(seed_states=True)
     return eng, client, now
 

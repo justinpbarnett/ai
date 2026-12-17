@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,7 +7,7 @@ import { testRender } from "@opentui/react/test-utils";
 import { act } from "react";
 import type { PinnedCommentBatchPayload } from "../src/actions.ts";
 import { RexCanvasApp } from "../src/App.tsx";
-import type { RexCanvasSpec } from "../src/schema.ts";
+import { parseAndValidateSpec, type RexCanvasSpec } from "../src/schema.ts";
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -145,6 +146,66 @@ function makeSpec(): RexCanvasSpec {
 }
 
 describe("RexCanvasApp OpenTUI rendering & interactions", () => {
+  test("switches fleet roster and chat selections in a 58-col split", async () => {
+    const data = {
+      panes: [],
+      inbox: [],
+      sessions: [
+        { handle: "lead", role: "chief", harness: "claude" },
+        {
+          handle: "alpha", role: "worker", harness: "codex",
+          block_id: "b2", window_label: "api", aliases: ["dev"], pending_wakes: 2,
+        },
+      ],
+      chat: [
+        { id: 8, from_agent: "lead", to_agent: "alpha", state: "info", summary: "Run tests" },
+        {
+          id: 9, from_agent: "alpha", to_agent: "lead", state: "done", summary: "Tests passed",
+          ts: "12:00", channel: "room", mentions: [{ token: "@lead" }],
+        },
+      ],
+    };
+    // Exercise the CLI's actual table widths and selected-row bindings.
+    const build = `
+import json, sys
+from rex_canvas_views import build_fleet_spec
+print(json.dumps(build_fleet_spec(json.load(sys.stdin))))
+`;
+    const result = parseAndValidateSpec(execFileSync("python3", ["-B", "-c", build], {
+      cwd: path.resolve(import.meta.dir, "../.."),
+      input: JSON.stringify(data),
+      encoding: "utf8",
+    }));
+    if (!result.ok) throw new Error(result.errors.join("\n"));
+    const setup = await testRender(<RexCanvasApp initialSpec={result.spec} />, { width: 58, height: 34 });
+
+    try {
+      expect(await waitForRenderedText(setup, "Live Panes")).toContain("Live Panes");
+      await act(async () => { setup.mockInput.pressKey("3"); });
+      let frame = await waitForRenderedText(setup, "Active Sessions (2)");
+      expect(frame).toContain("lead [chief] (claude)");
+      expect(frame).toMatch(/alpha +worker/);
+      await act(async () => { setup.mockInput.pressArrow("down"); });
+      frame = await waitForRenderedText(setup, "alpha [worker] (codex)");
+      expect(frame).toContain("alpha [worker] (codex)");
+      expect(frame).toContain("Block: b2 · Window: api");
+      expect(frame).toContain("Aliases: dev · Pending wakes: 2");
+
+      await act(async () => { setup.mockInput.pressKey("4"); });
+      frame = await waitForRenderedText(setup, "Recent Room Chat (2)");
+      expect(frame).toContain("Run tests");
+      expect(frame).toContain("Tests passed");
+      expect(frame).toContain("#8 lead -> alpha [info]");
+      await act(async () => { setup.mockInput.pressArrow("down"); });
+      frame = await waitForRenderedText(setup, "#9 alpha -> lead [done]");
+      expect(frame).toContain("#9 alpha -> lead [done]");
+      expect(frame).toContain("12:00 · channel: room · mentions: @lead");
+      expect(frame.split("Selected Chat Entry")[1]).toContain("Tests passed");
+    } finally {
+      await act(async () => { await setup.dispose(); });
+    }
+  });
+
   test("renders tabs, evaluates live calc on toggle/preset/bus click, and switches tabs in 58-col split", async () => {
     const spawned: string[][] = [];
     const setup = await testRender(

@@ -548,7 +548,6 @@ class BridgeEngine:
     def _record_track_session(self, sid: str, bid: str = "") -> None:
         if not sid:
             return
-        self._track_session_ids.add(sid)
         blocks = self._non_track_blocks.get(sid)
         if blocks and bid and bid in blocks:
             blocks.discard(bid)
@@ -556,6 +555,10 @@ class BridgeEngine:
                 self._non_track_blocks.pop(sid, None)
                 if sid != self.chief_session_id and sid not in self._chief_session_ids:
                     self._non_track_session_ids.discard(sid)
+        self._track_session_ids.discard(sid)
+        with contextlib.suppress(sqlite3.Error):
+            if self.bus_db_path.exists() and _bus().is_auto_cleanable_rex_session(sid, db_path=self.bus_db_path):
+                self._track_session_ids.add(sid)
 
     def _record_non_track_session(self, sid: str, bid: str = "") -> None:
         if not sid:
@@ -582,22 +585,15 @@ class BridgeEngine:
             or clean_sid in self._non_track_session_ids
         ):
             return False
-        if self.bus_db_path.exists():
-            bus = _bus()
-            try:
-                if bus.is_chief_rex_session(clean_sid, db_path=self.bus_db_path):
-                    return False
-                if any(
-                    s.get("rex_session") == clean_sid
-                    for s in bus.list_sessions(role="interactive", include_inactive=True, db_path=self.bus_db_path)
-                ):
-                    return False
-                if clean_sid in self._track_session_ids:
-                    return True
-                return bool(bus.is_auto_cleanable_rex_session(clean_sid, db_path=self.bus_db_path))
-            except sqlite3.Error:
-                return False
-        return clean_sid in self._track_session_ids
+        if not self.bus_db_path.exists():
+            return False
+        bus = _bus()
+        try:
+            return not bus.is_chief_rex_session(clean_sid, db_path=self.bus_db_path) and bool(
+                bus.is_auto_cleanable_rex_session(clean_sid, db_path=self.bus_db_path)
+            )
+        except sqlite3.Error:
+            return False
 
     def _observed_sessions(self) -> list[dict[str, Any]] | None:
         cached = getattr(self.client, "last_sessions", None)

@@ -339,7 +339,7 @@ def _dispatch_denial(args: dict[str, Any], payload: dict[str, Any]) -> str | Non
         return f"Cannot update Chief's dev-loop state. Launch an isolated Rex session or steer via Kairos ({KAIROS_URL})."
     return (
         f"Dev-loop auto-eject: 2 consecutive mutating dispatches already ran on repo '{repo}'. "
-        f"Launch an isolated Glass-Box Rex session (rex-spawn-track --tier neon --new-session --anchor {repo}) "
+        f"Launch a Glass-Box Neon Rex track in the project session (rex-spawn-track --tier neon --anchor {repo}) "
         f"or steer via Kairos ({KAIROS_URL}) instead of turning Chief into an in-the-loop dev session."
     )
 

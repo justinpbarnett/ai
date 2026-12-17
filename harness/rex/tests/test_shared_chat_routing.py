@@ -65,6 +65,8 @@ def test_spawn_then_ping_renamed_parent(tabs, monkeypatch, tmp_path):
 
     def create(cmd, **kwargs):
         calls.append(cmd)
+        if cmd[1] == "ls":
+            return {"sessions": [{"session_id": REX_SESSION, "label": "shared"}]}
         return {"window_id": "window:child", "block_ids": [CHILD]}
 
     monkeypatch.setattr(spawn, "_run_json", create)
@@ -81,7 +83,7 @@ def test_spawn_then_ping_renamed_parent(tabs, monkeypatch, tmp_path):
     assert session["role"] == "worker" and session["harness"] == "true"
     assert session["rex_session"] == REX_SESSION and session["block_id"] == CHILD
     assert session["window_id"] == "window:child" and session["cwd"] == str(tmp_path)
-    cmd, = calls
+    cmd, = [c for c in calls if c[1:3] == ["window", "new"]]
     wrapper = cmd[-1]
     env = dict(cmd[i + 1].split("=", 1) for i, arg in enumerate(cmd) if arg == "--env")
     for key, value in (("REX_SESSION_ID", child_id), ("REX_PARENT_SESSION_ID", "parent"),
@@ -193,7 +195,8 @@ def test_bare_shell_registration_by_caller_block(tabs, monkeypatch):
     child = bus.get_session(result["bus_session_id"])
     assert child["handle"] == "a-1" and not child["auto_close"]
     assert child["parent_session_id"] == "parent"
-    assert "--" not in calls[0] and f"REX_SESSION_ID={child['session_id']}" in calls[0]
+    cmd, = [c for c in calls if c[1:3] == ["window", "new"]]
+    assert "--" not in cmd and f"REX_SESSION_ID={child['session_id']}" in cmd
 
 
 @pytest.mark.parametrize("command,interrupt_ping,rc", [

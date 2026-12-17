@@ -117,6 +117,14 @@ def test_chief_shared_chat(monkeypatch: pytest.MonkeyPatch) -> None:
     assert outbound_prose.scan_ai_typography(section) == []
 
 
+def _assert_project_session_rules(section: str) -> None:
+    for token in (
+        "one Rex session per project", "canonical git common dir",
+        "--new-session", "--session", "--same-session", "REX_TRACK_SESSION",
+    ):
+        assert token in section
+
+
 def test_chief_tiered_dispatch_rules_and_wakeup_tier() -> None:
     assert len(CHIEF_MD.read_text().splitlines()) <= 78
     _, body = _parse_frontmatter(CHIEF_MD)
@@ -130,7 +138,7 @@ def test_chief_tiered_dispatch_rules_and_wakeup_tier() -> None:
         "rex-spawn-track --tier neon",
         "Dev-Loop Auto-Eject",
         "2 consecutive mutating/build dispatches on the same repo",
-        "rex-spawn-track --tier neon --new-session --anchor <repo>",
+        "rex-spawn-track --tier neon --anchor <repo>",
         "Kairos pin-and-steer canvas",
         "--keep-open --notify-chief --handoff-file",
         'Model="flash"',
@@ -146,6 +154,7 @@ def test_chief_tiered_dispatch_rules_and_wakeup_tier() -> None:
         "OpenAI API",
     ):
         assert required in dispatch, f"Missing dispatch rule token {required!r} in chief/agent.md"
+    _assert_project_session_rules(dispatch)
     reads, builds = dispatch.split("2. ", 1)
     assert 'Model="flash"' in reads and "astra-exec" not in reads
     assert "flash" not in builds.lower()
@@ -209,6 +218,7 @@ def test_neon_lead_contract(monkeypatch: pytest.MonkeyPatch) -> None:
     assert lead["inheritMcp"] is True and lead["inheritCustomizations"] is True
     assert lead["commandExecutionPolicy"] == "auto" and "model" not in lead
     assert lead["tools"] == worker["tools"]
+    _assert_project_session_rules(body.split("## Execution", 1)[1].split("\n## ", 1)[0])
     assert len(NEON_LEAD_MD.read_text().splitlines()) <= 65
     for token in (
         'Model="pro"', "gpt-6.3-astra", "astra-exec --json --handoff-file",

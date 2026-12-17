@@ -58,6 +58,21 @@ rex-spawn-track --anchor PROJ-456 --repo ~/code/api --worktree --host devbox -- 
 
 Prints JSON with `anchor`, `worktree`, `cwd`, `target_dir`, `window_id`, `block_id`, and `host`. When `--cwd` / `$REX_TRUSTED_CWD` differs from `--repo` / the created worktree, the window starts in the trusted workspace (avoiding per-worktree trust prompts) with `REX_TRACK_DIR` / `REX_TRACK_BRANCH` exported and any `agyy -i` prompt automatically directed to `target_dir`. When no command follows `--`, it launches `$REX_DEFAULT_AGENT` (default `agyy` → `agy --dangerously-skip-permissions`, which natively emits OSC 7501; pass `--agent shell` for a bare shell). Exit `0` emits `done`, non-zero emits `error`, and `--keep-open` preserves output and status until you close the pane (or omit with `--auto-close`).
 
+#### Where a track opens
+
+By default, all tiers share one Rex session per project. Each track opens a tab named by `--anchor`. For instance, running the Neon and Astra commands above opens two tabs in `my-app`.
+
+For local paths, Rex uses the parent of the shared `.git` directory reported by `git rev-parse --path-format=absolute --git-common-dir`. Linked worktrees and subdirectories therefore use the main checkout's name. Otherwise Rex uses the resolved directory name, or the containing directory for a file. Remote paths use the last path component without probing local Git. Labels are sanitized and capped at 128 characters, with `tracks` as the fallback.
+
+Placement overrides take precedence in this order.
+
+1. `--new-session` always creates a dedicated session named by `--anchor` or an optional `--session LABEL`.
+2. `--session ID_OR_LABEL` selects an exact match. A missing label creates a session. A missing `session:` ID goes directly to Rex for validation.
+3. `--same-session` stays in the local caller's session and clears inherited placement. Without a local caller, it uses the first session or creates one named by the anchor.
+4. With no flags, a live local `REX_TRACK_SESSION` takes precedence over the project. A stale value falls back to the project. When labels repeat, Rex prefers the session containing the caller's `REX_BLOCK`, then the first match.
+
+When a session is resolved, the new tab receives `REX_TRACK_SESSION` and the JSON result includes `session_id` and the label as `session` when known. Unless given a placement override, `astra-exec --mode rex` forwards a nonblank `REX_TRACK_SESSION` as an explicit `--session`. It omits that flag for an unset or blank value.
+
 ### 2. Inspect fleet status, peek, or clean up finished windows
 
 ```sh
@@ -78,6 +93,10 @@ rex-spawn-track --cleanup
 rex-spawn-track --prune --dry-run
 rex-spawn-track --prune
 ```
+
+The bridge and local `--cleanup` remove an empty session only if the bus records a track that created it (`isolated_session=1`). Later tabs share that session without taking ownership. Closing the creator's tab leaves the session open until the last tab closes. User-created sessions survive even if all their tabs were workers. Chief or interactive history, a missing bus database, and the last remaining session all prevent automatic removal.
+
+Remote `--cleanup` can remove a session it emptied during that sweep. Explicit `--prune` can also remove empty sessions without a creator record. Both retain the chief and last-session safeguards.
 
 ### 3. Emit OSC 7501 manually or from scripts
 

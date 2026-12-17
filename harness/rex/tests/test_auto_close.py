@@ -603,6 +603,59 @@ def test_bridge_immediate_and_multiwindow_empty_session_cleanup(tmp_path: Path) 
     assert eng.auto_closed_sessions_count == 2
 
 
+@pytest.mark.parametrize("spawn_created", [True, False])
+def test_bridge_shared_project_last_tab(tmp_path: Path, spawn_created: bool) -> None:
+    db = tmp_path / "bus.db"
+    sid = "session:probe"
+    windows = []
+    sessions = {
+        "session:chief": {"label": "chief", "windows": [{"window_id": "w:c", "label": "chief", "blocks": ["block:chief"]}]},
+        sid: {"label": "probe", "windows": windows},
+    }
+    states = {"block:chief": "idle"}
+    for i, role in enumerate(("neon", "worker", "worker", "worker")):
+        bid, anchor = f"block:{i}", f"job-{i}"
+        windows.append({"window_id": f"w:{i}", "label": anchor, "blocks": [bid]})
+        states[bid] = "working"
+        bus_mod.set_track_meta(
+            bid, anchor=anchor, auto_close=True, rex_session=sid, isolated_session=spawn_created and i == 0,
+            db_path=db,
+        )
+        bus_mod.join_session(
+            session_id=f"bus-{i}", handle=anchor, role=role, block_id=bid, rex_session=sid,
+            auto_close=True, db_path=db, use_env=False,
+        )
+    client = _SessionFleetClient(sessions, states)
+    eng = bridge_mod.BridgeEngine(
+        chief_target="chief", client=client, inbox_path=tmp_path / "inbox.jsonl",
+        bus_db_path=db, empty_session_grace_seconds=0,
+    )
+    eng.refresh_topology(seed_states=True)
+    assert (sid in eng._track_session_ids) is spawn_created
+    for i in range(4):
+        eng.handle_ndjson_line(_exit_ev(sid, f"block:{i}", 0))
+        assert client.closed_blocks[-1] == (sid, f"block:{i}")
+        if i < 3 or not spawn_created:
+            assert not client.killed_sessions
+            assert len(sessions[sid]["windows"]) == 3 - i
+    eng.refresh_topology()
+    assert client.killed_sessions == ([sid] if spawn_created else [])
+
+
+def test_bridge_rechecks_cached_ownership(tmp_path: Path) -> None:
+    sid = "session:probe"
+    db = tmp_path / "bus.db"
+    eng = bridge_mod.BridgeEngine(
+        chief_target="chief", client=_SessionFleetClient({}), inbox_path=tmp_path / "inbox.jsonl", bus_db_path=db,
+    )
+    eng._track_session_ids.add(sid)
+    assert not eng._is_eligible_empty_session(sid, "probe")
+    bus_mod.set_track_meta("block:t", anchor="t", rex_session=sid, isolated_session=False, db_path=db)
+    assert not eng._is_eligible_empty_session(sid, "probe")
+    eng._record_track_session(sid, "block:t")
+    assert sid not in eng._track_session_ids
+
+
 def test_bridge_startup_sweep_and_protections(tmp_path: Path) -> None:
     now = [100.0]
     db = tmp_path / "bus.db"
@@ -659,10 +712,11 @@ def test_bridge_startup_sweep_and_protections(tmp_path: Path) -> None:
     sessions["session:live-interactive"]["windows"].clear()
     eng.refresh_topology()
 
-    assert set(eng._empty_session_since) == {"session:orphan-iso", "session:orphan-neon"}
+    assert set(eng._empty_session_since) == {"session:orphan-iso"}
     now[0] += 11.0
     eng.maybe_flush()
-    assert set(client.killed_sessions) == {"session:orphan-iso", "session:orphan-neon"}
+    assert client.killed_sessions == ["session:orphan-iso"]
+    assert "session:orphan-neon" in sessions
     assert "session:probe-round11-review" in sessions
     assert "session:user-empty" in sessions
     assert "session:manual-empty" in sessions

@@ -199,13 +199,13 @@ def _extract_flag_values(tokens: list[str], short_flag: str | None, long_flag: s
     return values
 
 
-def _resolve_external_git_common_dir(target_dir: str) -> str | None:
-    """Return resolved git common dir when it sits outside `target_dir` (e.g. git worktree)."""
+def _resolve_git_common_dir(target_dir: str) -> tuple[Path, Path] | None:
+    """Return the resolved probe directory and its shared Git directory."""
     base = Path(target_dir).expanduser()
     if not base.is_dir():
         return None
     proc = subprocess.run(
-        ["git", "-C", str(base), "rev-parse", "--git-common-dir"],
+        ["git", "-C", str(base), "rev-parse", "--path-format=absolute", "--git-common-dir"],
         text=True,
         errors="replace",
         capture_output=True,
@@ -218,15 +218,40 @@ def _resolve_external_git_common_dir(target_dir: str) -> str | None:
     if not raw_common:
         return None
     resolved_base = base.resolve()
-    common_path = Path(raw_common)
-    resolved_common = (
-        common_path.resolve()
-        if common_path.is_absolute()
-        else (resolved_base / common_path).resolve()
-    )
-    if resolved_common == resolved_base or resolved_common.is_relative_to(resolved_base):
+    return resolved_base, (resolved_base / raw_common).resolve()
+
+
+def _resolve_external_git_common_dir(target_dir: str) -> str | None:
+    """Return the Git common directory only when outside the target directory."""
+    paths = _resolve_git_common_dir(target_dir)
+    if not paths:
+        return None
+    resolved_base, resolved_common = paths
+    if resolved_common.is_relative_to(resolved_base):
         return None
     return str(resolved_common)
+
+
+def _sanitize_project_label(raw: str) -> str:
+    return SAFE_RE.sub("-", raw).strip("-._")[:128].strip("-._") or "tracks"
+
+
+def _resolve_project_name(repo: str | None, host: str | None = None) -> str:
+    raw = (repo or "").strip()
+    if host is not None:
+        trimmed = raw.rstrip("/")
+        if trimmed in {"", ".", "..", "~"}:
+            return "tracks"
+        return _sanitize_project_label(Path(trimmed).name)
+
+    target = Path(raw).expanduser() if raw else Path(os.getcwd())
+    probe_dir = target.parent if target.is_file() else target
+    paths = _resolve_git_common_dir(str(probe_dir))
+    if paths:
+        _, common_dir = paths
+        if common_dir.name == ".git" and common_dir.parent.name:
+            return _sanitize_project_label(common_dir.parent.name)
+    return _sanitize_project_label(probe_dir.resolve(strict=False).name)
 
 
 def _codex_sandbox_opts(tokens: list[str]) -> tuple[list[str], bool]:
@@ -813,7 +838,7 @@ def build_wrapped_shell(
     return "; ".join(parts)
 
 
-def _session_options(args: argparse.Namespace) -> tuple[str | None, bool, bool]:
+def _session_options(args: argparse.Namespace) -> tuple[str | None, bool, bool, str | None]:
     explicit_session = (getattr(args, "session", None) or "").strip() or None
     explicit_new = bool(getattr(args, "new_session", False))
     same_session = bool(getattr(args, "same_session", False))
@@ -821,44 +846,55 @@ def _session_options(args: argparse.Namespace) -> tuple[str | None, bool, bool]:
         raise ValueError("--new-session and --same-session cannot be combined.")
     if same_session and explicit_session:
         raise ValueError("--same-session and --session cannot be combined.")
-    return explicit_session, explicit_new, same_session
+    inherited = None
+    if not (explicit_session or explicit_new or same_session or getattr(args, "host", None)):
+        inherited = os.environ.get("REX_TRACK_SESSION", "").strip() or None
+    return explicit_session, explicit_new, same_session, inherited
 
 
-def _inherited_session(label: str, caller: str | None) -> str:
-    if label.startswith("session:"):
-        return label
-    sessions = _run_json(_rex_cmd(None, "ls", "--json")).get("sessions") or []
-    matches = [str(s["session_id"]) for s in sessions if s.get("label") == label]
-    if len(matches) == 1:
-        return matches[0]
-    if caller:
-        for sid in matches:
-            view = _run_json(_rex_cmd(None, "session", "inspect", sid, "--json"))
+def _session_by_label(
+    sessions: list[dict[str, Any]], label: str, caller: str | None,
+) -> dict[str, Any] | None:
+    matches = [s for s in sessions if s.get("label") == label]
+    if caller and len(matches) > 1:
+        for session in matches:
+            view = _run_json(_rex_cmd(None, "session", "inspect", session["session_id"], "--json"))
             if any(b.get("block_id") == caller for w in view.get("windows") or []
                    for layer in w.get("layers") or [] for b in layer.get("blocks") or []):
-                return sid
-    return label
+                return session
+    return matches[0] if matches else None
 
 
-def _resolve_session(host: str | None, anchor: str, *, explicit: str | None,
-                     new: bool, isolate: bool, inherited: str | None) -> tuple[str | None, str | None, bool]:
+def _resolve_session(
+    host: str | None, anchor: str, *, repo: str | None, explicit: str | None,
+    new: bool, same: bool, inherited: str | None,
+) -> tuple[str | None, str | None, bool]:
     """Return window target, known label, and whether we own a new session ID."""
-    if not new:
-        if explicit:
-            return explicit, None if explicit.startswith("session:") else explicit, False
-        caller = os.environ.get("REX_BLOCK") if not host else None
-        if not isolate:
-            if inherited:
-                label = None if inherited.startswith("session:") else inherited
-                return _inherited_session(inherited, caller), label, False
-            if caller:
-                return None, None, False
-        sessions = _run_json(_rex_cmd(host, "ls", "--json")).get("sessions") or []
-        for sess in sessions:
-            if not isolate or sess.get("label") == anchor:
-                return str(sess["session_id"]), sess.get("label"), False
-
     label = explicit or anchor
+    if not new:
+        caller = os.environ.get("REX_BLOCK") if not host else None
+        if same and caller:
+            return None, None, False
+
+        sessions = _run_json(_rex_cmd(host, "ls", "--json")).get("sessions") or []
+        target = explicit or inherited
+        if target:
+            match = next((s for s in sessions if s.get("session_id") == target), None)
+            if not match and (explicit or not target.startswith("session:")):
+                match = _session_by_label(sessions, target, caller)
+            if match:
+                return str(match["session_id"]), match.get("label"), False
+            if explicit and explicit.startswith("session:"):
+                return explicit, None, False
+
+        if same and sessions:
+            return str(sessions[0]["session_id"]), sessions[0].get("label"), False
+        if not same and not explicit:
+            label = _resolve_project_name(repo, host)
+            match = _session_by_label(sessions, label, caller)
+            if match:
+                return str(match["session_id"]), label, False
+
     created = _run_json(_rex_cmd(host, "api", "call", "session.create", json.dumps({"label": label})))
     sid = created.get("session_id")
     return str(sid or label), label, bool(sid)
@@ -1136,7 +1172,7 @@ def _register_spawned_track(
 
 def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
     """Create optional worktree, open named Rex window, and return structured metadata."""
-    explicit, new, same = _session_options(args)
+    explicit, new, same, inherited = _session_options(args)
     anchor = rex_safety.validate_cli_token(args.anchor, "--anchor")
     host = getattr(args, "host", None)
     _validate_host(host)
@@ -1152,8 +1188,6 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
     effort, thinking = _validate_tier_options(args)
     handoff_text, handoff_metadata = _prepare_handoff(args, cmd)
     bus_db_path = getattr(args, "bus_db_path", None)
-    isolate = getattr(args, "tier", None) == "neon" and not same and not explicit
-    inherited = None if host or same else os.environ.get("REX_TRACK_SESSION", "").strip() or None
     created_session = False
     local = _prepare_local_tier(args, anchor, repo, thinking) if thinking else None
     try:
@@ -1162,7 +1196,7 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
             handoff_text=handoff_text, effort=effort, local=local,
         )
         session_id, session_label, created_session = _resolve_session(
-            host, anchor, explicit=explicit, new=new, isolate=isolate, inherited=inherited,
+            host, anchor, repo=repo, explicit=explicit, new=new, same=same, inherited=inherited,
         )
         bus_session = _BusSession() if host else _new_bus_session(bus_db_path)
         rex_args = _window_command(args, launch, session_id, bus_session, clear_track_session=same and session_id is None)
@@ -1170,7 +1204,10 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
     except Exception:
         if created_session:
             with contextlib.suppress(*OPERATION_ERRORS):
-                _run_text(_rex_cmd(host, "session", "kill", session_id))
+                # Another track may already have joined the new project session.
+                view = _run_json(_rex_cmd(host, "session", "inspect", session_id, "--json"))
+                if isinstance(view, dict) and view.get("windows") == []:
+                    _run_text(_rex_cmd(host, "session", "kill", session_id))
         if local and local.slot and local.lease:
             with contextlib.suppress(*OPERATION_ERRORS):
                 _bus().release_resource(local.slot, owner=local.owner, db_path=bus_db_path,
@@ -1197,7 +1234,7 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
         result["parent_session_id"] = bus_session.parent_id
     if bus_session.parent_handle:
         result["parent_handle"] = bus_session.parent_handle
-    if session_id and (new or isolate or explicit or inherited):
+    if session_id:
         result["session_id"] = session_id
         if session_label:
             result["session"] = session_label
@@ -1714,11 +1751,9 @@ def _sweep_windows(
                     _run_text(_rex_cmd(host, "window", "close", "-s", sid, wid))
                     closed_ids.add(wid)
                 closed.append(entry)
-            eligible_empty = (
-                check_fn is _prune_skip_reason
-                or len(closed_ids) > 0
-                or (not host and _is_auto_cleanable_session(sid, bus_db_path=bus_db_path))
-            )
+            eligible_empty = check_fn is _prune_skip_reason
+            if check_fn is _cleanup_skip_reason:
+                eligible_empty = bool(closed_ids) if host else _is_auto_cleanable_session(sid, bus_db_path=bus_db_path)
             if (
                 not dry_run
                 and eligible_empty
@@ -1761,10 +1796,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--handoff-file", metavar="PATH", help="Clean-room brief file for --tier (enforces <=16 KB / 16384-byte ceiling unless --force).")
     parser.add_argument("--slot-ttl", type=int, default=DEFAULT_LOCAL_SLOT_TTL, help=f"Lease TTL in seconds for --tier local slots (default: {DEFAULT_LOCAL_SLOT_TTL}).")
     parser.add_argument("--app", help="App identifier for OSC 7501.")
-    parser.add_argument("--session", help="Target Rex session ID or label, or label for --new-session.")
+    parser.add_argument("--session", help="Target a Rex session ID or label, creating a missing label on spawn.")
     placement = parser.add_mutually_exclusive_group()
-    placement.add_argument("--new-session", action="store_true", help="Create a session named by --session or --anchor.")
-    placement.add_argument("--same-session", action="store_true", help="Stay in the caller session, even for Neon.")
+    placement.add_argument("--new-session", action="store_true", help="Always create a dedicated session named by --session or --anchor.")
+    placement.add_argument("--same-session", action="store_true", help="Use the caller session instead of inherited or project placement.")
     parser.add_argument("--focus", action="store_true", help="Focus the newly opened window.")
     close_grp = parser.add_mutually_exclusive_group()
     close_grp.add_argument(

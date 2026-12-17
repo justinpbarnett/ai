@@ -429,6 +429,20 @@ def test_input_errors_cd_and_summary_fallback(tmp_path):
     assert "timed out" in timeout["summary"]
 
 
+@pytest.mark.parametrize("inherited", [None, "", "   ", " session:probe "])
+def test_rex_session_forwarding(sibling, monkeypatch, inherited):
+    if inherited is None:
+        monkeypatch.delenv("REX_TRACK_SESSION", raising=False)
+    else:
+        monkeypatch.setenv("REX_TRACK_SESSION", inherited)
+    invoke("--mode", "rex", "--prompt", "work", cli=sibling)
+    cmd = calls()[0]["argv"]
+    if inherited and inherited.strip():
+        assert cmd[cmd.index("--session") + 1] == "session:probe"
+    else:
+        assert "--session" not in cmd
+
+
 @pytest.mark.parametrize("flags,expected", [
     ([], ["--session", "session:neon"]),
     (["--session", "other"], ["--session", "other"]),

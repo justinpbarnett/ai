@@ -139,7 +139,7 @@ def test_spawn_track_command_building(monkeypatch: pytest.MonkeyPatch, tmp_path:
     def fake_run_json(cmd: list[str], *, timeout: int = 12) -> Any:
         calls.append(cmd)
         if cmd[:3] == ["rex", "-S", "devbox"] and cmd[3:5] == ["ls", "--json"]:
-            return {"sessions": [{"session_id": "session:s1", "label": "work"}]}
+            return {"sessions": [{"session_id": "session:s1", "label": "app"}]}
         return {"window_id": "window:w1", "block_ids": ["block:b1"], "revision": 1}
 
     monkeypatch.delenv("REX_TRUSTED_CWD", raising=False)
@@ -167,6 +167,8 @@ def test_spawn_track_command_building(monkeypatch: pytest.MonkeyPatch, tmp_path:
         "window_id": "window:w1",
         "block_id": "block:b1",
         "host": "devbox",
+        "session_id": "session:s1",
+        "session": "app",
     }
     spawn_cmd = calls[-1]
     assert spawn_cmd[:6] == ["rex", "-S", "devbox", "window", "new", "PROJ-99"]

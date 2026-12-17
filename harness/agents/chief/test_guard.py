@@ -153,13 +153,14 @@ def test_dev_loop_limits_mutations_and_preserves_streak_on_checks(agent, state_f
         result = _dispatch(f"{action} in ~/dev/app", agent)
         assert result["decision"] == "deny"
         assert "Dev-loop auto-eject" in result["reason"]
-        assert "rex-spawn-track --tier neon --new-session --anchor app" in result["reason"]
+        assert "rex-spawn-track --tier neon --anchor app" in result["reason"]
         assert "http://127.0.0.1:8797" in result["reason"]
     assert state_file.read_bytes() == before
 
 
 @pytest.mark.parametrize("eject", [
     "Launch rex-spawn-track", "Launch /opt/bin/rex-spawn-track --anchor app",
+    "Launch rex-spawn-track --tier neon --anchor app",
     "Launch --tier neon --new-session", "Launch --tier=neon",
     "Launch --new-session", "Open http://127.0.0.1:8797", "Steer via Kairos",
     "Use the Kairos pin-and-steer canvas", "Pin this run in Kairos",

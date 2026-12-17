@@ -2227,7 +2227,7 @@ def is_chief_rex_session(rex_session: str, *, db_path: Path | None = None) -> bo
 
 
 def is_auto_cleanable_rex_session(rex_session: str, *, db_path: Path | None = None) -> bool:
-    """Return True if `rex_session` holds only spawned/isolated track work (never chief or interactive)."""
+    """Require a track that created the session and no chief or interactive history."""
     clean_sid = str(rex_session or "").strip()
     if not clean_sid:
         return False
@@ -2245,13 +2245,7 @@ def is_auto_cleanable_rex_session(rex_session: str, *, db_path: Path | None = No
             "SELECT 1 FROM tracks WHERE rex_session = ? AND isolated_session = 1 LIMIT 1",
             (clean_sid,),
         ).fetchone()
-        if isolated is not None:
-            return True
-        worker = conn.execute(
-            "SELECT 1 FROM sessions WHERE rex_session = ? AND role IN ('neon', 'worker') LIMIT 1",
-            (clean_sid,),
-        ).fetchone()
-        return worker is not None
+        return isolated is not None
 
 
 @_retry_busy

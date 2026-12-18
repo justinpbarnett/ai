@@ -22,14 +22,14 @@
 #   "children"            → create individual symlinks for each skill (codex, droid, etc.)
 # Children mode leaves a symlinked target skills directory and its contents untouched.
 
-# Shared Passion tech-skills symlinked into ~/.agents/skills for non-Claude
+# Shared Passion skills symlinked into ~/.agents/skills for non-Claude
 # harnesses (Pi, Codex, OpenCode, Gemini CLI, Droid, Antigravity) without
 # duplicating files into ~/dev/ai/skills/. Claude Code loads them via plugins.
 # ./install.sh planning installs only this profile. "all" includes it when
-# the team checkout is available. Set TECH_SKILLS_DIR for another checkout.
+# the team checkout is available. Set PASSION_SKILLS_DIR for another checkout.
 [planning]
 target = "~/.agents"
-checkout = "~/dev/passion/tech-skills"
+checkout = "~/dev/passion/skills"
 context = "plugins/plan/runtime/planning-context.md"
 
 [planning.skill_groups]
@@ -41,12 +41,22 @@ context = "plugins/plan/runtime/planning-context.md"
 ]
 "plugins/plan/runtime" = [
     "domain-modeling", "to-spec", "to-tickets", "retro",
-    "setup-tech-skills", "writing-for-agents",
+    "setup-skills", "writing-for-agents",
 ]
 "plugins/plan/skills" = ["wayfinder", "triage"]
 "plugins/jira/skills" = ["ticket", "sprint"]
 "plugins/rock/skills" = ["rock", "doctor"]
 "plugins/studio/skills" = ["deck", "deck-picture"]
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Shared ~/.agents skills (Antigravity, Pi, Codex, Gemini CLI, etc.)
+# ─────────────────────────────────────────────────────────────────────────────
+[agents]
+target = "~/.agents"
+skills_mode = "children"
+
+[agents.symlinks]
+skills = "skills"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Claude Code

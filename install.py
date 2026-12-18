@@ -117,7 +117,8 @@ def configure_planning(config: dict[str, Any], *, uninstall: bool, dry_run: bool
     skills_dir = target / "skills"
     context = target / "passion-planning-context.md"
     context_path = Path(config["context"])
-    checkout = expand_path(os.environ.get("TECH_SKILLS_DIR") or config["checkout"])
+    skills_dir_override = os.environ.get("PASSION_SKILLS_DIR") or os.environ.get("TECH_SKILLS_DIR")
+    checkout = expand_path(skills_dir_override or config["checkout"])
 
     # The context link records the chosen checkout even if it has since moved or
     # been removed. A plain uninstall can still remove exactly its dangling links.
@@ -125,7 +126,7 @@ def configure_planning(config: dict[str, Any], *, uninstall: bool, dry_run: bool
         previous_context = context.resolve()
         if previous_context.parts[-len(context_path.parts):] == context_path.parts:
             previous = previous_context.parents[len(context_path.parts) - 1]
-            if uninstall or "TECH_SKILLS_DIR" not in os.environ:
+            if uninstall or not skills_dir_override:
                 checkout = previous
 
     sources = {
@@ -139,8 +140,10 @@ def configure_planning(config: dict[str, Any], *, uninstall: bool, dry_run: bool
     legacy_links = {}
     for destination, source in sources.items():
         if source.parent.name == "runtime":
-            name = "setup-matt-pocock-skills" if destination.name == "setup-tech-skills" else destination.name
+            name = "setup-matt-pocock-skills" if destination.name == "setup-skills" else destination.name
             legacy_links[skills_dir / name] = source.parent / "pocock" / name
+            if destination.name == "setup-skills":
+                legacy_links[skills_dir / "setup-tech-skills"] = source.parent / "setup-tech-skills"
 
     if skills_dir.is_symlink() or (skills_dir.exists() and not skills_dir.is_dir()):
         raise ValueError(f"existing {skills_dir} must be a real directory to manage individual planning skills")
@@ -159,9 +162,9 @@ def configure_planning(config: dict[str, Any], *, uninstall: bool, dry_run: bool
     if missing:
         message = (
             f"shared planning is unavailable in {checkout} (missing {missing[0].relative_to(checkout)}). "
-            "Set TECH_SKILLS_DIR to a checkout with the planning skills."
+            "Set PASSION_SKILLS_DIR to a checkout with the planning skills."
         )
-        if optional and "TECH_SKILLS_DIR" not in os.environ:
+        if optional and not skills_dir_override:
             print(f"    SKIP {message}")
             return set()
         raise ValueError(message)

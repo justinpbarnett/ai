@@ -153,7 +153,7 @@ def find_ste_lint_script(repo_root: Path | None = None) -> Path | None:
         candidates.append(
             repo_root.parent
             / "passion"
-            / "tech-skills"
+            / "skills"
             / "plugins"
             / "general"
             / "skills"

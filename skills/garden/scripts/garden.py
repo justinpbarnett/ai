@@ -448,7 +448,7 @@ def _load_instruction_bundle(path: Path) -> tuple[str, dict[str, str], int]:
     total_bytes = 0
     for fp in sorted(p.rglob("*")):
         if fp.is_file() and fp.suffix.lower() in (".md", ".txt", ".mdc") and not any(
-            part in IGNORED_DIRS for part in fp.parts
+            part in IGNORED_DIRS for part in fp.relative_to(p).parts[:-1]
         ):
             raw = fp.read_bytes()
             rel = fp.relative_to(p).as_posix()

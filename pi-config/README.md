@@ -270,7 +270,7 @@ To try it without installing, run `pi -ne -e "$HOME/dev/ai/pi-config/extensions/
 
 ## Planning and implementation commands
 
-Shared engineering skills (`to-spec`, `to-tickets`, `implement`, `code-review`, `diagnosing-bugs`, `prototype`, `codebase-design`, `wayfinder`, `triage`, etc.) are symlinked into `~/.agents/skills/` via `./install.sh planning` from `~/dev/passion/tech-skills` and exposed natively via Pi's `/skill:<name>` commands. Run `/reload` in an existing Pi session to pick up new or updated skills.
+Shared engineering skills (`to-spec`, `to-tickets`, `implement`, `code-review`, `diagnosing-bugs`, `prototype`, `codebase-design`, `wayfinder`, `triage`, etc.) are symlinked into `~/.agents/skills/` via `./install.sh planning` from `~/dev/passion/skills` and exposed natively via Pi's `/skill:<name>` commands. Run `/reload` in an existing Pi session to pick up new or updated skills.
 
 ## Improve a codebase
 

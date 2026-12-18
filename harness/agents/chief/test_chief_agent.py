@@ -418,6 +418,50 @@ def test_antigravity_agents_harnesses_toml_and_symlinks(tmp_path: Path, monkeypa
             assert dest.resolve() == (AGENTS_DIR / name).resolve()
 
 
+def test_shared_agents_skills_profile_preserves_siblings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = tomllib.loads(HARNESSES_TOML.read_text(encoding="utf-8"))
+    agents_cfg = config.get("agents", {})
+    assert agents_cfg.get("target") == "~/.agents"
+    assert agents_cfg.get("skills_mode") == "children"
+    assert agents_cfg.get("symlinks", {}).get("skills") == "skills"
+
+    fake_home = tmp_path / "home"
+    skills_dir = fake_home / ".agents" / "skills"
+    skills_dir.mkdir(parents=True)
+
+    # Seed sibling skills that must survive install and uninstall.
+    sibling_target = tmp_path / "external" / "essai"
+    sibling_target.mkdir(parents=True)
+    (sibling_target / "SKILL.md").write_text("---\nname: essai\n---\n", encoding="utf-8")
+    (skills_dir / "essai").symlink_to(sibling_target)
+    hey_dir = skills_dir / "hey"
+    hey_dir.mkdir()
+    (hey_dir / "SKILL.md").write_text("---\nname: hey\n---\n", encoding="utf-8")
+
+    sys.path.insert(0, str(REPO_ROOT))
+    try:
+        import install as install_mod
+
+        monkeypatch.setenv("HOME", str(fake_home))
+        install_mod.configure_harness("agents", agents_cfg, uninstall=False, dry_run=False)
+        expected_skills = [
+            p for p in (REPO_ROOT / "skills").iterdir() if p.is_dir() and (p / "SKILL.md").is_file()
+        ]
+        assert expected_skills
+        for src in expected_skills:
+            dst = skills_dir / src.name
+            assert dst.is_symlink() and dst.resolve() == src.resolve()
+        assert (skills_dir / "essai").is_symlink() and (skills_dir / "essai").resolve() == sibling_target.resolve()
+        assert hey_dir.is_dir() and not hey_dir.is_symlink()
+
+        install_mod.configure_harness("agents", agents_cfg, uninstall=True, dry_run=False)
+        assert (skills_dir / "essai").is_symlink() and (skills_dir / "essai").resolve() == sibling_target.resolve()
+        assert hey_dir.is_dir() and not hey_dir.is_symlink()
+    finally:
+        if str(REPO_ROOT) in sys.path:
+            sys.path.remove(str(REPO_ROOT))
+
+
 def test_chief_and_skill_expose_rex_canvas_trigger_table() -> None:
     _, body = _parse_frontmatter(CHIEF_MD)
     for prim in ("| `pr` |", "| `approve` |", "| `fleet` |", "| `decide` |", "| `audit` |"):

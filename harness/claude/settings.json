@@ -36,6 +36,18 @@
     "anthropic-skills:xlsx": "name-only"
   },
   "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "p=\"$(dirname \"$(realpath \"$HOME/.claude/settings.json\")\")/hooks/git_egress_guard.py\"; [ -f \"$p\" ] && exec python3 \"$p\" || { echo \"git_egress_guard.py missing: $p\" >&2; exit 2; }",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "Skill|Agent|Task|Bash",

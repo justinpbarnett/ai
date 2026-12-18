@@ -2058,17 +2058,15 @@ def _track_dict(row: sqlite3.Row, now: float | None = None) -> dict[str, Any]:
     track = dict(row)
     now = time.time() if now is None else now
     state = track["track_state"]
-    for key in ("auto_close", "notify_chief", "unresponsive", "isolated_session"):
+    for key in ("auto_close", "notify_chief", "isolated_session"):
         track[key] = bool(track[key])
     if state in {"working", "blocked"} and track["state_entered_at"]:
         track[state + "_ms"] += max(0, round((now - track["state_entered_at"]) * 1000))
     track["agent_runtime_ms"] = track["working_ms"]
     track["human_wait_ms"] = track["blocked_ms"]
     hb = track["last_heartbeat_at"] or track["state_entered_at"]
-    stale = max(0, now - hb) if state == "working" and hb > 0 else 0
-    track["stale_seconds"] = stale
-    timeout = track["stale_working_timeout"]
-    track["unresponsive"] = track["unresponsive"] or (timeout > 0 and stale >= timeout)
+    track["stale_seconds"] = max(0, now - hb) if state == "working" and hb > 0 else 0
+    track["unresponsive"] = state == "working" and bool(track["unresponsive"])
     return track
 
 
@@ -2142,7 +2140,8 @@ def close_track(block_id: str, *, db_path: Path | None = None) -> None:
 
 def check_heartbeat(
     block_id: str, tail_hash: str, now: float, timeout: float,
-    *, live_state: str | None = None, process_active: bool = False, db_path: Path | None = None,
+    *, live_state: str | None = None, process_active: bool = False, allow_stall: bool = True,
+    db_path: Path | None = None,
 ) -> float | None:
     """Return a stall duration once per interval without output, OSC or process progress."""
     with contextlib.closing(_connect(db_path)) as conn, conn:
@@ -2164,12 +2163,12 @@ def check_heartbeat(
                 """, (norm, now, elapsed, _utc_now(now_ts=now), block_id))
                 return None
         heartbeat = row["last_heartbeat_at"]
-        if heartbeat <= 0:
+        if allow_stall and heartbeat <= 0:
             heartbeat = row["state_entered_at"] or now
         if (tail_hash and tail_hash != row["tail_hash"]) or process_active:
             heartbeat = now
         elapsed = max(0.0, now - heartbeat)
-        stalled = timeout > 0 and elapsed >= timeout
+        stalled = allow_stall and timeout > 0 and elapsed >= timeout
         conn.execute("""
             UPDATE tracks SET last_heartbeat_at=?, tail_hash=?, unresponsive=? WHERE block_id=?
         """, (heartbeat, tail_hash or row["tail_hash"], stalled, block_id))

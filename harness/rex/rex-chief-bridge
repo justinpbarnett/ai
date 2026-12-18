@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
-from functools import cache
+from functools import cache, cached_property
 from pathlib import Path
 from types import ModuleType
 from typing import Any, TextIO
@@ -172,15 +172,88 @@ def sample_process_tree(root_pid: int) -> tuple[frozenset[int], float] | None:
 _DEFAULT_PROCESS_SAMPLER = sample_process_tree
 
 
-def _extract_local_root_pid(proc_info: Any) -> int | None:
-    if not isinstance(proc_info, dict) or proc_info.get("remote") is True:
-        return None
+def _lsof_fds(output: str, live_pids: set[str]) -> Iterator[dict[str, str]]:
+    # Names can precede TCP state. Only a new process or descriptor ends a record.
+    pid = ""
+    fd: dict[str, str] | None = None
+    for line in output.splitlines():
+        field, value = line[:1], line[1:]
+        if field in {"p", "f"}:
+            if fd is not None:
+                yield fd
+            if field == "p":
+                pid = value
+            fd = {} if field == "f" and pid in live_pids else None
+        elif fd is not None and (field != "T" or value.startswith("ST=")):
+            fd[field] = value
+    if fd is not None:
+        yield fd
+
+
+def sample_process_io(
+    pids: frozenset[int], *, since: float, exclude_paths: frozenset[Path] = frozenset(),
+) -> bool:
+    """Look for a live TCP connection or a recently modified writable file."""
+    requested = {str(pid) for pid in pids if type(pid) is int and pid > 0}
+    if not requested:
+        return False
+    try:
+        ps = subprocess.run(
+            ["ps", "-p", ",".join(sorted(requested, key=int)), "-o", "pid=,stat="],
+            env={**os.environ, "LC_ALL": "C"}, text=True, errors="replace", capture_output=True,
+            timeout=2, check=False, shell=False,
+        )
+        if ps.returncode != 0 or not ps.stdout:
+            return False
+        live_pids = set()
+        for line in ps.stdout.splitlines():
+            fields = line.split()
+            if len(fields) == 2 and fields[0] in requested and not fields[1].startswith(("T", "Z")):
+                live_pids.add(fields[0])
+        if not live_pids:
+            return False
+        lsof = subprocess.run(
+            ["lsof", "-nP", "-F", "fatPTn", "-p", ",".join(sorted(live_pids, key=int))],
+            text=True, errors="replace", capture_output=True, timeout=2, check=False, shell=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if lsof.returncode not in (0, 1) or not lsof.stdout:
+        return False
+    for fd in _lsof_fds(lsof.stdout, live_pids):
+        if fd.get("P") == "TCP" and fd.get("T") == "ST=ESTABLISHED":
+            return True
+        if fd.get("t") != "REG" or fd.get("a") not in {"w", "u"}:
+            continue
+        path = fd.get("n", "")
+        if not path.startswith("/") or path.startswith("/dev/"):
+            continue
+        try:
+            if Path(path).resolve() not in exclude_paths and os.stat(path).st_mtime > since:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+_DEFAULT_IO_PROBE = sample_process_io
+
+
+def _remote_process(proc_info: dict[str, Any]) -> bool:
     host = proc_info.get("host")
-    if host and str(host).strip().lower() != "local":
+    return proc_info.get("remote") is True or bool(host and str(host).strip().lower() != "local")
+
+
+def _process_exited(proc_info: dict[str, Any]) -> bool:
+    return (proc_info.get("last_exit") is not None
+            and not isinstance(proc_info.get("child"), dict)
+            and not isinstance(proc_info.get("foreground"), dict))
+
+
+def _extract_local_root_pid(proc_info: Any) -> int | None:
+    if not isinstance(proc_info, dict) or _remote_process(proc_info) or _process_exited(proc_info):
         return None
     child, foreground = proc_info.get("child"), proc_info.get("foreground")
-    if proc_info.get("last_exit") is not None and not isinstance(child, dict) and not isinstance(foreground, dict):
-        return None
     ancestors = proc_info.get("ancestors")
     ancestor = ancestors[-1] if isinstance(ancestors, list) and ancestors else None
     for process in (child, ancestor, foreground):
@@ -397,25 +470,39 @@ class RexClient:
         self.last_sessions = summaries
         return blocks
 
-    def is_local_block(self, session_id: str, block_id: str, meta: BlockMeta | None = None) -> bool:
+    @cached_property
+    def _server_locality(self) -> str:
+        try:
+            whoami = _rex_json(["whoami", "--json"], timeout=5)
+        except REX_ERRORS:
+            return "unknown"
+        if not isinstance(whoami, dict):
+            return "unknown"
+        endpoint = whoami.get("endpoint")
+        if not isinstance(endpoint, str) or not endpoint:
+            return "unknown"
+        if not endpoint.startswith("unix://"):
+            return "remote"
+        host_id = whoami.get("host_id")
+        if not isinstance(host_id, str):
+            return "unknown"
+        self._local_host_id = host_id
+        return "local"
+
+    def block_locality(self, session_id: str, block_id: str, meta: BlockMeta | None = None) -> str:
         server = os.environ.get("REX_SERVER")
         if server and not server.startswith("unix://"):
-            return False
+            return "remote"
         if meta and meta.host and meta.host.strip().lower() != "local":
-            return False
+            return "remote"
         if not meta or not meta.host_id:
-            return True
-        if self._local_host_id is None:
-            self._local_host_id = ""
-            try:
-                whoami = _rex_json(["whoami", "--json"], timeout=5)
-            except REX_ERRORS:
-                return False
-            if isinstance(whoami, dict) and str(whoami.get("endpoint")).startswith("unix://"):
-                host_id = whoami.get("host_id")
-                if isinstance(host_id, str):
-                    self._local_host_id = host_id
-        return meta.host_id == self._local_host_id
+            return "local"
+        if self._server_locality != "local":
+            return self._server_locality
+        return "local" if meta.host_id == self._local_host_id else "remote"
+
+    def is_local_block(self, session_id: str, block_id: str, meta: BlockMeta | None = None) -> bool:
+        return self.block_locality(session_id, block_id, meta) == "local"
 
     def fetch_focus(self) -> tuple[set[str], set[str]]:
         clients = _rex_json(["client", "ls", "--json"]).get("clients") or []
@@ -537,6 +624,7 @@ class BridgeEngine:
         clock: Any = time.monotonic,
         stale_working_timeout: float = 600,
         process_sampler: Callable[[int], tuple[frozenset[int], float] | None] | None = None,
+        io_probe: Callable[[frozenset[int], float], bool] | None = None,
         notify_chief_blocks: set[str] | None = None,
         auto_close_blocks: set[str] | None = None,
         empty_session_grace_seconds: float = DEFAULT_EMPTY_SESSION_GRACE_SECONDS,
@@ -561,6 +649,7 @@ class BridgeEngine:
         self.clock = clock
         self.stale_working_timeout = max(0.0, stale_working_timeout)
         self._process_sampler = process_sampler
+        self._io_probe = io_probe
         self._proc_probes: dict[str, tuple[int, frozenset[int], float]] = {}
         self._wall_offset = time.time() - clock()
         self._next_probe = self._next_queue_scan = 0.0
@@ -2499,19 +2588,35 @@ class BridgeEngine:
                 self.pending_worker_steers[bid] = (meta.session_id, target)
         return state
 
+    def _block_locality(self, meta: BlockMeta, bid: str) -> str:
+        if meta.host and meta.host.strip().lower() != "local":
+            return "remote"
+        block_locality = getattr(self.client, "block_locality", None)
+        if callable(block_locality):
+            return block_locality(meta.session_id, bid, meta)
+        is_local = getattr(self.client, "is_local_block", None)
+        if callable(is_local) and not is_local(meta.session_id, bid, meta):
+            return "remote"
+        return "local"
+
     def _probe_local_process_activity(
         self, meta: BlockMeta, bid: str, sample: Callable[[int], tuple[frozenset[int], float] | None],
-    ) -> bool:
-        if meta.host and meta.host.strip().lower() != "local":
-            return False
+        *, io_since: float | None = None,
+    ) -> bool | None:
+        """Return None only for remote workers whose silence we cannot assess."""
         try:
-            is_local = getattr(self.client, "is_local_block", None)
-            if callable(is_local) and not is_local(meta.session_id, bid, meta):
-                return False
+            locality = self._block_locality(meta, bid)
+            if locality != "local":
+                self._proc_probes.pop(bid, None)
+                return None if locality == "remote" else False
             get_process = getattr(self.client, "get_process", None)
             if not callable(get_process):
                 return False
-            root_pid = _extract_local_root_pid(get_process(meta.session_id, bid))
+            proc_info = get_process(meta.session_id, bid)
+            if isinstance(proc_info, dict) and _remote_process(proc_info):
+                self._proc_probes.pop(bid, None)
+                return False if _process_exited(proc_info) else None
+            root_pid = _extract_local_root_pid(proc_info)
             if root_pid is None:
                 return False
             stats = sample(root_pid)
@@ -2530,7 +2635,18 @@ class BridgeEngine:
         # Keep sub-threshold increases anchored so they accumulate across polls.
         if active or total_cpu < prev[2]:
             self._proc_probes[bid] = (root_pid, pids, total_cpu)
-        return active
+        if active or io_since is None:
+            return active
+        if self._io_probe is not None:
+            return self._io_probe(pids, io_since)
+        # A substituted tree sampler may return synthetic PIDs.
+        if sample_process_io is _DEFAULT_IO_PROBE and (
+            self._process_sampler is not None or sample_process_tree is not _DEFAULT_PROCESS_SAMPLER
+        ):
+            return False
+        db = self.bus_db_path.resolve()
+        excluded = frozenset({db, Path(f"{db}-wal"), Path(f"{db}-shm")})
+        return sample_process_io(pids, since=io_since, exclude_paths=excluded)
 
     def _probe_workers(self, now: float) -> None:
         timeout = self.stale_working_timeout
@@ -2591,10 +2707,14 @@ class BridgeEngine:
             if tail is None:
                 continue
             digest = hashlib.sha256("\n".join(tail[-20:]).encode()).hexdigest() if tail else ""
-            process_active = self._probe_local_process_activity(meta, bid, sample)
+            track = working_tracks.get(bid, {})
+            heartbeat = track.get("last_heartbeat_at") or track.get("state_entered_at") or 0
+            wall_now = now + self._wall_offset
+            io_since = heartbeat if heartbeat > 0 and wall_now - heartbeat >= timeout else None
+            activity = self._probe_local_process_activity(meta, bid, sample, io_since=io_since)
             stalled = bus.check_heartbeat(
-                bid, digest, now + self._wall_offset, timeout, live_state=live_state,
-                process_active=process_active, db_path=self.bus_db_path,
+                bid, digest, wall_now, timeout, live_state=live_state, process_active=activity is True,
+                allow_stall=activity is not None, db_path=self.bus_db_path,
             )
             if stalled is None:
                 continue

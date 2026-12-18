@@ -35,6 +35,8 @@ ASTRA_MODEL_RE = re.compile(r"^gpt-(\d+(?:\.\d+)*)-astra$")
 ASTRA_EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 ASTRA_EFFORT_SET: frozenset[str] = frozenset(ASTRA_EFFORT_LEVELS)
 OPUS_MODEL = "opus"
+EMPTY_MCP_CONFIG = '{"mcpServers":{}}'
+CLAUDE_MCP_OPT_IN_ENV = "REX_CLAUDE_ALLOW_MCP"
 NEON_MODEL = "gemini-4-neon"
 HANDOFF_MAX_BYTES = 16 * 1024
 LOCAL_THINKING_LEVELS: tuple[str, ...] = ("low", "high", "xhigh")
@@ -101,6 +103,29 @@ def _has_flag(tokens: list[str], flags: frozenset[str] | str) -> bool:
         if tok in flags or (tok.startswith("-") and tok.partition("=")[0] in flags):
             return True
     return False
+
+
+def _claude_mcp_allowed(*, allow_mcp: bool = False) -> bool:
+    return allow_mcp or os.environ.get(CLAUDE_MCP_OPT_IN_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _claude_mcp_opts(tokens: list[str], *, allow_mcp: bool = False) -> list[str]:
+    if _claude_mcp_allowed(allow_mcp=allow_mcp) or _has_flag(tokens, frozenset({"--mcp-config", "--strict-mcp-config"})):
+        return []
+    return ["--strict-mcp-config", "--mcp-config", EMPTY_MCP_CONFIG]
+
+
+def _ensure_claude_mcp_isolation(
+    cmd: list[str], *, interactive: bool = False, allow_mcp: bool = False,
+) -> None:
+    if interactive or not cmd or Path(cmd[0]).name.lower() != "claude":
+        return
+    if not _has_flag(cmd[1:], frozenset({"-p", "--print"})):
+        return
+    mcp_opts = _claude_mcp_opts(cmd[1:], allow_mcp=allow_mcp)
+    if mcp_opts:
+        index = cmd.index("--") if "--" in cmd else len(cmd)
+        cmd[index:index] = mcp_opts
 
 
 def _handoff_args(tokens: list[str], prompt: str) -> list[str]:
@@ -334,6 +359,7 @@ def _build_opus_tier_command(
     spawn_cwd: str,
     auto_print: bool,
     interactive: bool = False,
+    allow_mcp: bool = False,
 ) -> list[str]:
     """Build native `claude --model opus` command (interactive or print mode)."""
     extra = list(cmd)
@@ -344,15 +370,11 @@ def _build_opus_tier_command(
         add_dir_opts = ["--add-dir", target_dir]
     model_opts = [] if _has_flag(extra, frozenset({"--model"})) else ["--model", OPUS_MODEL]
     has_print = _has_flag(extra, frozenset({"-p", "--print"}))
-
-    if handoff_text is not None:
-        print_opts = [] if interactive or has_print else ["-p"]
-        return ["claude", *print_opts, *model_opts, *add_dir_opts, *extra, *_handoff_args(extra, handoff_text)]
-
-    if not interactive and extra and auto_print and not has_print:
-        return ["claude", "-p", *model_opts, *add_dir_opts, *extra]
-
-    return ["claude", *model_opts, *add_dir_opts, *extra]
+    headless = not interactive and (handoff_text is not None or has_print or (bool(extra) and auto_print))
+    print_opts = ["-p"] if headless and not has_print else []
+    mcp_opts = _claude_mcp_opts(extra, allow_mcp=allow_mcp) if headless else []
+    prompt = _handoff_args(extra, handoff_text) if handoff_text is not None else []
+    return ["claude", *print_opts, *model_opts, *mcp_opts, *add_dir_opts, *extra, *prompt]
 
 
 def _agy_prompt(mode: str, text: str) -> list[str]:
@@ -1019,7 +1041,7 @@ def _build_tier_command(
     return TIER_BUILDERS[tier](cmd, interactive=interactive, handoff_text=handoff_text, **options)
 
 
-def _append_handoff(cmd: list[str], text: str, *, interactive: bool = False) -> None:
+def _append_handoff(cmd: list[str], text: str, *, interactive: bool = False, allow_mcp: bool = False) -> None:
     cli = Path(cmd[0]).name.lower()
     if interactive:
         if cli not in {"agy", "agyy", "antigravity", "claude", "codex", "pi"}:
@@ -1030,7 +1052,11 @@ def _append_handoff(cmd: list[str], text: str, *, interactive: bool = False) -> 
         else:
             cmd.extend(_handoff_args(cmd, text))
         return
-    if cli in {"agy", "agyy", "claude"} and not _has_flag(
+    if cli == "claude":
+        index = cmd.index("--") if "--" in cmd else len(cmd)
+        print_opts = [] if _has_flag(cmd[1:], frozenset({"-p", "--print"})) else ["-p"]
+        cmd[index:index] = [*print_opts, *_claude_mcp_opts(cmd[1:], allow_mcp=allow_mcp)]
+    elif cli in {"agy", "agyy"} and not _has_flag(
         cmd[1:], frozenset({"-p", "--print", "--prompt", "-i", "--prompt-interactive"})
     ):
         cmd.insert(cmd.index("--") if "--" in cmd else len(cmd), "-p")
@@ -1074,6 +1100,7 @@ def _prepare_launch(
     tier = getattr(args, "tier", None)
     notify_chief = bool(getattr(args, "notify_chief", False))
     interactive = bool(getattr(args, "interactive", False))
+    allow_mcp = bool(getattr(args, "allow_mcp", False))
     oneshot = not interactive and (notify_chief or getattr(args, "auto_close", None) is True)
     worktree = remote_wt = None
     if getattr(args, "worktree", False):
@@ -1092,7 +1119,7 @@ def _prepare_launch(
             if interactive and not resolved:
                 raise _InteractiveError("--handoff-file requires an agent command when --interactive is set.")
             if resolved:
-                _append_handoff(resolved, handoff_text, interactive=interactive)
+                _append_handoff(resolved, handoff_text, interactive=interactive, allow_mcp=allow_mcp)
     else:
         # Only Neon uses the trusted agy workspace when choosing a tier's cwd.
         resolved = AGENT_ALIASES["agyy"] if tier == "neon" else []
@@ -1116,11 +1143,12 @@ def _prepare_launch(
         )
         metadata.update(tier=tier, cli="codex", model=model, reasoning_effort=effort)
     elif tier == "opus":
-        options.update(target_dir=target_dir, spawn_cwd=cwd, auto_print=oneshot)
+        options.update(target_dir=target_dir, spawn_cwd=cwd, auto_print=oneshot, allow_mcp=allow_mcp)
         metadata.update(tier=tier, cli="claude", model=OPUS_MODEL)
 
     if tier is not None:
         resolved = _build_tier_command(tier, cmd, interactive=interactive, handoff_text=handoff_text, **options)
+    _ensure_claude_mcp_isolation(resolved, interactive=interactive, allow_mcp=allow_mcp)
     if interactive:
         _require_interactive(resolved, handoff_text=handoff_text)
         if notify_chief:
@@ -1892,6 +1920,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--interactive", action="store_true",
         help="Launch an interactive TUI (never -p or exec) with optional --handoff-file or inline prompt. "
              "Implies --keep-open. Rejects --no-keep-open and --auto-close.",
+    )
+    parser.add_argument(
+        "--allow-mcp", action="store_true", default=False,
+        help="Allow org/user MCP servers on headless Claude tracks (overrides default empty --mcp-config).",
     )
     parser.add_argument(
         "--notify-chief", action="store_true",

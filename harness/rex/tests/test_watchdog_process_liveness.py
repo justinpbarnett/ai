@@ -1,6 +1,11 @@
+import ast
+import inspect
 import os
+import signal
 import subprocess
 import sys
+import time
+from pathlib import Path
 from unittest.mock import Mock, call
 
 import pytest
@@ -95,7 +100,7 @@ def test_local_root_pid(info, expected):
 
 @pytest.fixture
 def make_engine(tmp_path):
-    def create(sampler=None, *, second_worker=False):
+    def create(sampler=None, *, second_worker=False, io_probe=None):
         bus.init_db()
         workers = {BID: 99}
         if second_worker:
@@ -109,7 +114,7 @@ def make_engine(tmp_path):
         )
         engine = bridge.BridgeEngine(
             chief_target="chief", client=client, inbox_path=tmp_path / "inbox.jsonl",
-            clock=lambda: 10.0, stale_working_timeout=6, process_sampler=sampler,
+            clock=lambda: 10.0, stale_working_timeout=6, process_sampler=sampler, io_probe=io_probe,
         )
         engine.refresh_topology(seed_states=True)
         return engine
@@ -238,15 +243,11 @@ def test_locality_lookup_is_lazy_and_cached(monkeypatch):
     assert not client.is_local_block(SID, BID, topology[BID])
 
 
-@pytest.mark.parametrize("identity", [
-    {"endpoint": "ssh://remote", "host_id": "here"},
-    {"endpoint": "unix:///rex", "host_id": "elsewhere"},
-    {}, OSError("whoami unavailable"),
-])
+@pytest.mark.parametrize("identity", [{}, {"endpoint": "unix:///rex"}, OSError("whoami unavailable")])
 def test_unverified_host_id_never_samples(make_engine, monkeypatch, identity):
     engine = make_engine()
     engine.topology[BID].host_id = "here"
-    engine.client.is_local_block = bridge.RexClient().is_local_block
+    engine.client.block_locality = bridge.RexClient().block_locality
     rex = Mock(side_effect=[identity])
     monkeypatch.setattr(bridge, "_rex_json", rex)
     read = Mock()
@@ -258,17 +259,58 @@ def test_unverified_host_id_never_samples(make_engine, monkeypatch, identity):
     assert len(alerts()) == 1
 
 
-@pytest.mark.parametrize("reason", ["host", "server", "remote", "missing_pid", "missing_rpc", "rpc_error"])
-def test_unavailable_process_falls_back_to_tail(make_engine, monkeypatch, reason):
-    sampler = Mock()
-    engine = make_engine(sampler)
+@pytest.mark.parametrize("reason", ["host", "server", "remote", "proc_host", "endpoint", "mismatch", "legacy"])
+def test_remote_track_only_advances_on_output(make_engine, monkeypatch, reason):
+    engine = make_engine()
+    engine._proc_probes[BID] = (99, ROOT, 0.0)
+    run = Mock(side_effect=AssertionError("remote PID must never be inspected locally"))
+    monkeypatch.setattr(bridge.subprocess, "run", run)
     if reason == "host":
         engine.topology[BID].host = "remote-box"
     elif reason == "server":
         monkeypatch.setenv("REX_SERVER", "ssh://remote")
-        engine.client.is_local_block = bridge.RexClient().is_local_block
+        engine.client.block_locality = bridge.RexClient().block_locality
     elif reason == "remote":
-        engine.client.procs[BID]["remote"] = True
+        engine.client.procs[BID].update(remote=True, last_exit=0)
+    elif reason == "proc_host":
+        engine.client.procs[BID] = {"host": "remote-box", "foreground": {"pid": 99}, "last_exit": 0}
+    elif reason == "legacy":
+        engine.client.is_local_block = Mock(return_value=False)
+    else:
+        engine.topology[BID].host_id = "here"
+        engine.client.block_locality = bridge.RexClient().block_locality
+        identity = ({"endpoint": "ssh://remote", "host_id": "here"} if reason == "endpoint"
+                    else {"endpoint": "unix:///rex", "host_id": "elsewhere"})
+        rex = Mock(return_value=identity)
+        monkeypatch.setattr(bridge, "_rex_json", rex)
+
+    engine._probe_workers(10)
+    initial = bus.get_track_meta(BID)
+    assert initial["tail_hash"]
+    assert BID not in engine._proc_probes
+    engine._probe_workers(17)
+    quiet = bus.get_track_meta(BID)
+    assert not quiet["unresponsive"]
+    assert quiet["last_heartbeat_at"] == initial["last_heartbeat_at"] == 10 + engine._wall_offset
+    assert quiet["tail_hash"] == initial["tail_hash"]
+    engine.client.tails[BID].append("new output")
+    engine._probe_workers(20)
+    changed = bus.get_track_meta(BID)
+    assert changed["last_heartbeat_at"] == 20 + engine._wall_offset
+    assert changed["tail_hash"] != initial["tail_hash"]
+    assert not changed["unresponsive"]
+    assert not alerts()
+    run.assert_not_called()
+    if reason in {"endpoint", "mismatch"}:
+        rex.assert_called_once_with(["whoami", "--json"], timeout=5)
+
+
+@pytest.mark.parametrize("reason", ["missing_pid", "missing_rpc", "rpc_error", "remote_exit"])
+def test_unavailable_process_falls_back_to_tail(make_engine, reason):
+    sampler = Mock()
+    engine = make_engine(sampler)
+    if reason == "remote_exit":
+        engine.client.procs[BID] = {"remote": True, "last_exit": 0, "child": None, "foreground": None}
     elif reason == "missing_pid":
         engine.client.procs[BID] = {"child": {}}
     elif reason == "missing_rpc":
@@ -289,3 +331,259 @@ def test_failed_ps_still_alerts(make_engine, monkeypatch):
     engine._probe_workers(17)
     assert len(alerts()) == 1
     assert not engine._proc_probes
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_io_probe_only_at_timeout(make_engine, active):
+    sampler = Mock(return_value=(ROOT, 0.0))
+    io_probe = Mock(return_value=active)
+    engine = make_engine(sampler, io_probe=io_probe)
+    engine._probe_workers(10)
+    sampler.return_value = (ROOT, 0.9)
+    engine._probe_workers(14)
+    io_probe.assert_not_called()
+    assert not alerts()
+    engine._probe_workers(16)
+    io_probe.assert_called_once_with(ROOT, 10 + engine._wall_offset)
+    track = bus.get_track_meta(BID)
+    assert track["last_heartbeat_at"] == (16 if active else 10) + engine._wall_offset
+    assert track["unresponsive"] is (not active)
+    assert len(alerts()) == (0 if active else 1)
+
+
+def test_cpu_or_pid_progress_skips_io_at_timeout(make_engine):
+    sampler = Mock(side_effect=[(ROOT, 0.0), (ROOT, 1.0), (ROOT | {101}, 1.0)])
+    io_probe = Mock()
+    engine = make_engine(sampler, io_probe=io_probe)
+    for now in (10, 16, 22):
+        engine._probe_workers(now)
+    io_probe.assert_not_called()
+    assert not alerts()
+
+
+@pytest.mark.parametrize("injected", [True, False])
+def test_synthetic_pids_never_reach_host_tools(make_engine, monkeypatch, injected):
+    sampler = Mock(return_value=(ROOT, 0.0))
+    engine = make_engine(sampler if injected else None)
+    if not injected:
+        monkeypatch.setattr(bridge, "sample_process_tree", sampler)
+    run = Mock(side_effect=AssertionError("synthetic PID reached host tools"))
+    monkeypatch.setattr(bridge.subprocess, "run", run)
+    engine._probe_workers(10)
+    engine._probe_workers(17)
+    run.assert_not_called()
+    assert len(alerts()) == 1
+
+
+def test_monkeypatched_io_probe_receives_bus_exclusions(make_engine, monkeypatch):
+    engine = make_engine(Mock(return_value=(ROOT, 0.0)))
+    probe = Mock(return_value=True)
+    monkeypatch.setattr(bridge, "sample_process_io", probe)
+    engine._probe_workers(10)
+    engine._probe_workers(17)
+    db = engine.bus_db_path.resolve()
+    probe.assert_called_once_with(
+        ROOT, since=10 + engine._wall_offset,
+        exclude_paths=frozenset({db, Path(f"{db}-wal"), Path(f"{db}-shm")}),
+    )
+    assert not alerts()
+
+
+ESTABLISHED = "p99\nf3\nau\ntIPv4\nPTCP\nn127.0.0.1:10->127.0.0.1:20\nTST=ESTABLISHED\nTQR=0\n"
+
+
+def test_default_io_probe_tracks_a_quiet_worker_across_timeouts(make_engine, monkeypatch):
+    engine = make_engine()
+    engine.stale_working_timeout = 600
+    engine._wall_offset = 0  # The real bus file is newer than both simulated heartbeats.
+    tree = subprocess.CompletedProcess([], 0, "99 1 00:00.10\n")
+    status = subprocess.CompletedProcess([], 0, "99 S\n")
+    bus_fd = f"p99\nf4\nau\ntREG\nn{engine.bus_db_path}\n"
+    run = Mock(side_effect=[
+        tree, tree, status, subprocess.CompletedProcess([], 0, ESTABLISHED),
+        tree, status, subprocess.CompletedProcess([], 0, bus_fd),
+    ])
+    monkeypatch.setattr(bridge.subprocess, "run", run)
+    engine._probe_workers(10)
+    engine._probe_workers(610)
+    assert not alerts()
+    assert bus.get_track_meta(BID)["last_heartbeat_at"] == 610
+    engine._probe_workers(1210)
+    assert len(alerts()) == 1
+    assert [c.args[0][0] for c in run.call_args_list] == ["ps", "ps", "ps", "lsof", "ps", "ps", "lsof"]
+
+
+def mock_io_commands(monkeypatch, output, *, ps="99 S+\n", lsof_rc=0):
+    run = Mock(side_effect=[
+        subprocess.CompletedProcess([], 0, ps),
+        subprocess.CompletedProcess([], lsof_rc, output),
+    ])
+    monkeypatch.setattr(bridge.subprocess, "run", run)
+    return run
+
+
+@pytest.mark.parametrize("rc", [0, 1])
+def test_io_tcp_filters_processes_and_accepts_partial_output(monkeypatch, rc):
+    run = mock_io_commands(monkeypatch, ESTABLISHED, ps="99 S+\n100 T\n101 Z+\n102 R\n", lsof_rc=rc)
+    assert bridge.sample_process_io(frozenset({99, 100, 101, 102}), since=10)
+    opts = dict(text=True, errors="replace", capture_output=True, timeout=2, shell=False, check=False)
+    assert run.call_args_list == [
+        call(["ps", "-p", "99,100,101,102", "-o", "pid=,stat="], env={**os.environ, "LC_ALL": "C"}, **opts),
+        call(["lsof", "-nP", "-F", "fatPTn", "-p", "99,102"], **opts),
+    ]
+
+
+@pytest.mark.parametrize("output,active", [
+    (ESTABLISHED.replace("ESTABLISHED", "LISTEN"), False),
+    (ESTABLISHED.replace("PTCP", "PUDP"), False),
+    ("p99\nf3\nPTCP\nf4\nTST=ESTABLISHED", False),
+    ("p99\nf3\nPTCP\np100\nf4\nTST=ESTABLISHED", False),
+    (ESTABLISHED + "f4\nPTCP\nTST=LISTEN", True),
+    (ESTABLISHED + "p100\nf4\nPTCP\nTST=LISTEN", True),
+    (ESTABLISHED.replace("p99", "p100"), False),
+])
+def test_io_tcp_record_boundaries(monkeypatch, output, active):
+    mock_io_commands(monkeypatch, output)
+    assert bridge.sample_process_io(ROOT, since=10) is active
+
+
+@pytest.mark.parametrize("status", ["T+", "Z", "Zs"])
+def test_io_stopped_or_zombie_skips_lsof(monkeypatch, status):
+    run = mock_io_commands(monkeypatch, ESTABLISHED, ps=f"99 {status}\n")
+    assert not bridge.sample_process_io(ROOT, since=10)
+    assert run.call_count == 1
+
+
+@pytest.mark.parametrize("access,kind,age,active", [
+    ("w", "REG", -1, True), ("u", "REG", -1, True),
+    ("w", "REG", 0, False), ("u", "REG", 1, False),
+    ("r", "REG", -1, False), ("w", "CHR", -1, False),
+])
+def test_io_writable_file(monkeypatch, tmp_path, access, kind, age, active):
+    path = tmp_path / "output file"
+    path.write_text("updated")
+    since = path.stat().st_mtime + age
+    mock_io_commands(monkeypatch, f"p99\nf3\naw\ntREG\nn{tmp_path}/gone\nf4\na{access}\nt{kind}\nn{path}")
+    assert bridge.sample_process_io(ROOT, since=since) is active
+
+
+@pytest.mark.parametrize("name", ["/dev/null", "relative", "bus.db", "bus.db-wal", "bus.db-shm"])
+def test_io_ignores_devices_relative_paths_and_bus_files(monkeypatch, tmp_path, name):
+    excluded = frozenset((tmp_path / f"bus.db{suffix}").resolve() for suffix in ("", "-wal", "-shm"))
+    if name.startswith("bus.db"):
+        path = tmp_path / name
+        path.touch()
+        alias = tmp_path / "alias"
+        alias.symlink_to(path)
+        name = str(alias)
+    elif name == "relative":
+        monkeypatch.chdir(tmp_path)
+        Path(name).touch()
+    mock_io_commands(monkeypatch, f"p99\nf4\nau\ntREG\nn{name}\n")
+    assert not bridge.sample_process_io(ROOT, since=0, exclude_paths=excluded)
+
+
+@pytest.mark.parametrize("command", ["ps", "lsof"])
+@pytest.mark.parametrize("failure", ["oserror", "timeout", "empty", "exit"])
+def test_io_command_failures(monkeypatch, command, failure):
+    result = {
+        "oserror": OSError(), "timeout": subprocess.TimeoutExpired(command, 2),
+        "empty": subprocess.CompletedProcess([], 0, ""),
+        "exit": subprocess.CompletedProcess([], 2, "99 S\n" if command == "ps" else ESTABLISHED),
+    }[failure]
+    responses = [subprocess.CompletedProcess([], 0, "99 S\n")] if command == "lsof" else []
+    monkeypatch.setattr(bridge.subprocess, "run", Mock(side_effect=[*responses, result]))
+    assert not bridge.sample_process_io(ROOT, since=10)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS ps and lsof integration")
+@pytest.mark.parametrize("mode", ["tcp", "file", "idle", "stopped"])
+def test_live_process_io(tmp_path, mode):
+    for command in ("ps", "lsof"):
+        try:
+            subprocess.run([command, "-p", str(os.getpid())], capture_output=True, timeout=3, check=False)
+        except PermissionError:
+            pytest.skip(f"OS policy denies execution of {command}")
+    script = """
+import socket, sys
+mode, path = sys.argv[1:]
+if mode in ("tcp", "stopped"):
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    client = socket.create_connection(listener.getsockname(), timeout=3)
+    server, _ = listener.accept()
+elif mode == "file":
+    output = open(path, "w")
+    output.write("progress")
+    output.flush()
+print("ready", flush=True)
+sys.stdin.read()
+"""
+    since = time.time()
+    with subprocess.Popen(
+        [sys.executable, "-c", script, mode, str(tmp_path / "output")],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    ) as child:
+        assert child.stdout.readline().strip() == "ready"
+        pids = frozenset({child.pid})
+        if mode == "stopped":
+            assert bridge.sample_process_io(pids, since=since)
+            try:
+                child.send_signal(signal.SIGSTOP)
+                _, status = os.waitpid(child.pid, os.WUNTRACED)
+                assert os.WIFSTOPPED(status)
+                assert not bridge.sample_process_io(pids, since=since)
+            finally:
+                child.send_signal(signal.SIGCONT)
+        else:
+            assert bridge.sample_process_io(pids, since=since) is (mode != "idle")
+
+
+@pytest.mark.parametrize("state,flag,expected,stale", [
+    ("working", 0, False, 601), ("working", 1, True, 601), ("idle", 1, False, 0),
+])
+def test_track_dict_uses_stored_alarm(state, flag, expected, stale):
+    bus.init_db()
+    bus.transition_track(BID, "worker", state, now=10, timeout=600)
+    row = bus.get_track_meta(BID)
+    row.update(unresponsive=flag, last_heartbeat_at=10)
+    track = bus._track_dict(row, now=611)
+    assert track["stale_seconds"] == stale
+    assert track["unresponsive"] is expected
+
+
+def test_disallow_stall_clears_alarm_and_tracks_progress_and_live_state():
+    bus.init_db()
+    bus.transition_track(BID, "worker", "working", now=10, timeout=600)
+    assert bus.check_heartbeat(BID, "first", 10, 600) is None
+    assert bus.check_heartbeat(BID, "first", 610, 600) == 600
+    assert bus.get_track_meta(BID)["unresponsive"]
+    assert bus.check_heartbeat(BID, "first", 620, 600, allow_stall=False) is None
+    quiet = bus.get_track_meta(BID)
+    assert not quiet["unresponsive"]
+    assert quiet["last_heartbeat_at"] == 10
+    assert bus.check_heartbeat(BID, "changed", 630, 600, allow_stall=False) is None
+    changed = bus.get_track_meta(BID)
+    assert changed["tail_hash"] == "changed"
+    assert changed["last_heartbeat_at"] == 630
+    assert not changed["unresponsive"]
+    assert bus.check_heartbeat(BID, "", 1240, 600, process_active=True, allow_stall=False) is None
+    assert bus.get_track_meta(BID)["last_heartbeat_at"] == 1240
+    assert bus.check_heartbeat(BID, "", 1850, 600, live_state="idle", allow_stall=False) is None
+    assert bus.get_track_meta(BID)["track_state"] == "idle"
+
+
+def test_io_and_track_class_invariants():
+    probe = ast.parse(inspect.getsource(bridge.sample_process_io))
+    runs = [n for n in ast.walk(probe) if isinstance(n, ast.Call) and ast.unparse(n.func) == "subprocess.run"]
+    assert len(runs) == 2
+    for run in runs:
+        options = {kw.arg: ast.literal_eval(kw.value) for kw in run.keywords if kw.arg in {"timeout", "check", "shell"}}
+        assert 0 < options["timeout"] <= 3
+        assert options["check"] is False
+        assert options["shell"] is False
+    track = ast.parse(inspect.getsource(bus._track_dict))
+    for comparison in (n for n in ast.walk(track) if isinstance(n, ast.Compare)):
+        source = ast.unparse(comparison)
+        assert not ("stale" in source and "timeout" in source)

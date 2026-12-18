@@ -385,6 +385,8 @@ def test_tier_opus_native_claude_and_env_isolation(
     wrapper = calls[-1][-1]
     assert "unset CLAUDECODE ANTHROPIC_API_KEY" in wrapper
     assert shlex.join(["claude", "--model", "opus"]) in wrapper
+    assert "--strict-mcp-config" not in wrapper
+    assert "--mcp-config" not in wrapper
 
     brief = tmp_path / "ui-qa.md"
     brief.write_text("Review screenshot diff.\n", encoding="utf-8")
@@ -405,7 +407,10 @@ def test_tier_opus_native_claude_and_env_isolation(
     capsys.readouterr()
     wrapper2 = calls[-1][-1]
     assert "unset CLAUDECODE ANTHROPIC_API_KEY" in wrapper2
-    assert shlex.join(["claude", "-p", "--model", "opus", brief.read_text(encoding="utf-8")]) in wrapper2
+    assert shlex.join([
+        "claude", "-p", "--model", "opus", "--strict-mcp-config", "--mcp-config",
+        '{"mcpServers":{}}', brief.read_text(encoding="utf-8"),
+    ]) in wrapper2
     assert "rex-ping-chief --from UI-2" in wrapper2
 
 
@@ -707,6 +712,121 @@ def launches(monkeypatch):
 
     monkeypatch.setattr(spawn_mod, "_window_command", capture)
     return captured
+
+
+EMPTY_MCP_OPTS = ["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
+
+
+class TestClaudeMcpIsolation:
+    @pytest.fixture
+    def launch(self, launches, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "brief.md").write_text("task", encoding="utf-8")
+
+        def run(*argv):
+            assert spawn_mod.main(["--anchor", "worker", *argv]) == 0
+            return launches[-1].cmd
+
+        return run
+
+    @pytest.mark.parametrize(("argv", "expected"), [
+        (["--tier", "opus", "--handoff-file", "brief.md"], ["claude", "-p", "--model", "opus", *EMPTY_MCP_OPTS, "task"]),
+        (["--tier", "opus", "--notify-chief", "--", "task"], ["claude", "-p", "--model", "opus", *EMPTY_MCP_OPTS, "task"]),
+        (["--tier", "opus", "--", "-p", "task"], ["claude", "--model", "opus", *EMPTY_MCP_OPTS, "-p", "task"]),
+        (["--agent", "claude", "--handoff-file", "brief.md"], ["claude", "-p", *EMPTY_MCP_OPTS, "task"]),
+        (["--agent", "claude -p", "--", "task"], ["claude", "-p", "task", *EMPTY_MCP_OPTS]),
+        (["--", "claude", "-p", "task"], ["claude", "-p", "task", *EMPTY_MCP_OPTS]),
+        (["--", "claude", "-p", "--", "--prompt"], ["claude", "-p", *EMPTY_MCP_OPTS, "--", "--prompt"]),
+        (["--", "claude", "--print", "--", "--mcp-config"], ["claude", "--print", *EMPTY_MCP_OPTS, "--", "--mcp-config"]),
+    ])
+    def test_headless(self, launch, argv, expected):
+        assert launch(*argv) == expected
+
+    @pytest.mark.parametrize(("argv", "expected"), [
+        (["--tier", "opus"], ["claude", "--model", "opus"]),
+        (["--tier", "opus", "--interactive", "--handoff-file", "brief.md"], ["claude", "--model", "opus", "task"]),
+        (["--agent", "claude", "--interactive", "--handoff-file", "brief.md"], ["claude", "task"]),
+        (["--", "claude", "--", "-p"], ["claude", "--", "-p"]),
+    ])
+    def test_interactive(self, launch, argv, expected):
+        assert launch(*argv) == expected
+
+    @pytest.mark.parametrize(("argv", "expected"), [
+        (["--tier", "opus", "--handoff-file", "brief.md"], ["claude", "-p", "--model", "opus", "task"]),
+        (["--agent", "claude", "--handoff-file", "brief.md"], ["claude", "-p", "task"]),
+        (["--", "claude", "-p", "task"], ["claude", "-p", "task"]),
+    ])
+    def test_allow_mcp(self, launch, argv, expected):
+        assert launch("--allow-mcp", *argv) == expected
+
+    @pytest.mark.parametrize("value", ["1", " TrUe ", "YES", "on"])
+    def test_env_opt_in(self, launch, monkeypatch, value):
+        monkeypatch.setenv("REX_CLAUDE_ALLOW_MCP", value)
+        assert launch("--tier", "opus", "--", "-p", "task") == ["claude", "--model", "opus", "-p", "task"]
+
+    @pytest.mark.parametrize("value", ["0", "false", ""])
+    def test_env_disabled(self, launch, monkeypatch, value):
+        monkeypatch.setenv("REX_CLAUDE_ALLOW_MCP", value)
+        assert launch("--", "claude", "-p", "task") == ["claude", "-p", "task", *EMPTY_MCP_OPTS]
+
+    @pytest.mark.parametrize("opts", [["--mcp-config", "custom.json"], ["--mcp-config=custom.json"], ["--strict-mcp-config"]])
+    def test_caller_config(self, launch, opts):
+        assert launch("--tier", "opus", "--", "-p", *opts, "task") == ["claude", "--model", "opus", "-p", *opts, "task"]
+
+    def test_static_headless_commands(self):
+        for path in REX_DIR.rglob("*"):
+            if "tests" in path.relative_to(REX_DIR).parts or path.name.startswith("test_"):
+                continue
+            if not (path.match("rex-*") or path.name == "astra-exec" or path.suffix == ".py"):
+                continue
+            if not path.is_file() or path.suffix == ".pyc":
+                continue
+            source = path.read_text(encoding="utf-8")
+            lines = source.splitlines()
+            for node in ast.walk(ast.parse(source, filename=str(path))):
+                if not isinstance(node, (ast.List, ast.Tuple)):
+                    continue
+                strings = [e for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+                if not strings or not strings[0].value.lower().endswith("claude"):
+                    continue
+                flags = set()
+                for token in strings[1:]:
+                    if token.value == "--":
+                        break
+                    flags.add(token.value)
+                if not flags.intersection({"-p", "--print"}):
+                    continue
+                if any("# allow-claude-mcp:" in lines[n - 1] for n in (node.lineno, strings[0].lineno)):
+                    continue
+                assert {"--strict-mcp-config", "--mcp-config"} <= flags, f"{path}:{node.lineno} missing MCP isolation"
+
+    @pytest.mark.parametrize(("extra", "handoff", "auto_print"), [
+        ([], "--help", False),
+        (["--", "--help"], None, True),
+        (["-p", "--", "--help"], None, False),
+        (["--print", "--", "--help"], None, False),
+    ])
+    def test_opus_builder(self, extra, handoff, auto_print):
+        cmd = spawn_mod._build_opus_tier_command(
+            extra, handoff_text=handoff, target_dir="/repo", spawn_cwd="/other",
+            auto_print=auto_print, allow_mcp=False,
+        )
+        print_opts = [] if handoff is None and not auto_print else ["-p"]
+        assert cmd == [
+            "claude", *print_opts, "--model", "opus", *EMPTY_MCP_OPTS, "--add-dir", "/repo",
+            *extra, *(["--", handoff] if handoff is not None else []),
+        ]
+
+    def test_append_handoff(self):
+        cmd = ["claude", "--", "--help"]
+        spawn_mod._append_handoff(cmd, "go", interactive=False, allow_mcp=False)
+        assert cmd == ["claude", "-p", *EMPTY_MCP_OPTS, "--", "--help", "go"]
+
+    @pytest.mark.parametrize("flag", ["-p", "--print"])
+    def test_raw_print(self, flag):
+        cmd = ["claude", flag, "--", "--help"]
+        spawn_mod._ensure_claude_mcp_isolation(cmd, allow_mcp=False)
+        assert cmd == ["claude", flag, *EMPTY_MCP_OPTS, "--", "--help"]
 
 
 def _assert_interactive(result, cmd):

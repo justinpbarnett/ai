@@ -2140,9 +2140,11 @@ def close_track(block_id: str, *, db_path: Path | None = None) -> None:
             """, (track["working_ms"], track["blocked_ms"], block_id))
 
 
-def check_heartbeat(block_id: str, tail_hash: str, now: float, timeout: float,
-                    *, live_state: str | None = None, db_path: Path | None = None) -> float | None:
-    """Return a stall duration once per interval without output or OSC progress."""
+def check_heartbeat(
+    block_id: str, tail_hash: str, now: float, timeout: float,
+    *, live_state: str | None = None, process_active: bool = False, db_path: Path | None = None,
+) -> float | None:
+    """Return a stall duration once per interval without output, OSC or process progress."""
     with contextlib.closing(_connect(db_path)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM tracks WHERE block_id=? AND track_state='working'", (block_id,)).fetchone()
@@ -2164,7 +2166,7 @@ def check_heartbeat(block_id: str, tail_hash: str, now: float, timeout: float,
         heartbeat = row["last_heartbeat_at"]
         if heartbeat <= 0:
             heartbeat = row["state_entered_at"] or now
-        if tail_hash and tail_hash != row["tail_hash"]:
+        if (tail_hash and tail_hash != row["tail_hash"]) or process_active:
             heartbeat = now
         elapsed = max(0.0, now - heartbeat)
         stalled = timeout > 0 and elapsed >= timeout

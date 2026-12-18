@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import logging.handlers
+import math
 import os
 import plistlib
 import queue
@@ -24,6 +25,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
+from functools import cache
 from pathlib import Path
 from types import ModuleType
 from typing import Any, TextIO
@@ -71,6 +73,7 @@ PAIR_WAKE_LIMIT = 4
 DEFAULT_DEFER_NOTIFY_AFTER = 30.0
 DEFAULT_EMPTY_SESSION_GRACE_SECONDS = 10.0
 SEND_ENTER_DELAY = 0.15
+CPU_PROGRESS_THRESHOLD = 1.0
 LAUNCHD_LABEL = "com.rex.chief-bridge"
 
 
@@ -103,6 +106,91 @@ def _block_key(value: str) -> str:
     return rex_runtime.block_key(value)
 
 
+def parse_ps_cputime(raw: str) -> float | None:
+    """Decode BSD and GNU ps TIME, including BSD's unbounded minutes."""
+    if not isinstance(raw, str):
+        return None
+    match = re.fullmatch(r"(?:(?:(\d+)-)?(\d+):)?(\d+):(\d{2}(?:\.\d+)?)", raw.strip(), re.ASCII)
+    if not match:
+        return None
+    days, hours, minutes, seconds = match.groups()
+    d, h, m, s = float(days or 0), float(hours or 0), float(minutes), float(seconds)
+    if (days and h >= 24) or (hours and m >= 60) or s >= 60:
+        return None
+    total = ((d * 24 + h) * 60 + m) * 60 + s
+    return total if math.isfinite(total) else None
+
+
+def _read_ps_table() -> dict[int, tuple[int, float]] | None:
+    try:
+        proc = subprocess.run(
+            ["ps", "-eo", "pid=,ppid=,time="], env={**os.environ, "LC_ALL": "C"},
+            text=True, errors="replace", capture_output=True, timeout=3, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    table = {}
+    for line in proc.stdout.splitlines():
+        fields = line.split()
+        if len(fields) != 3:
+            continue
+        pid, ppid, raw_time = fields
+        if not pid.isdecimal() or not ppid.isdecimal() or max(len(pid), len(ppid)) > 10:
+            continue
+        cpu = parse_ps_cputime(raw_time)
+        if cpu is not None:
+            table[int(pid)] = (int(ppid), cpu)
+    return table
+
+
+def _process_tree_stats(
+    root_pid: int, table: dict[int, tuple[int, float]],
+) -> tuple[frozenset[int], float] | None:
+    if type(root_pid) is not int or root_pid <= 0 or root_pid not in table:
+        return None
+    children: dict[int, list[int]] = {}
+    for pid, (ppid, _) in table.items():
+        children.setdefault(ppid, []).append(pid)
+    pending = [root_pid]
+    seen: set[int] = set()
+    while pending:
+        pid = pending.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        pending.extend(children.get(pid, ()))
+    return frozenset(seen), math.fsum(table[pid][1] for pid in seen)
+
+
+def sample_process_tree(root_pid: int) -> tuple[frozenset[int], float] | None:
+    table = _read_ps_table()
+    return _process_tree_stats(root_pid, table) if table is not None else None
+
+
+_DEFAULT_PROCESS_SAMPLER = sample_process_tree
+
+
+def _extract_local_root_pid(proc_info: Any) -> int | None:
+    if not isinstance(proc_info, dict) or proc_info.get("remote") is True:
+        return None
+    host = proc_info.get("host")
+    if host and str(host).strip().lower() != "local":
+        return None
+    child, foreground = proc_info.get("child"), proc_info.get("foreground")
+    if proc_info.get("last_exit") is not None and not isinstance(child, dict) and not isinstance(foreground, dict):
+        return None
+    ancestors = proc_info.get("ancestors")
+    ancestor = ancestors[-1] if isinstance(ancestors, list) and ancestors else None
+    for process in (child, ancestor, foreground):
+        if isinstance(process, dict):
+            pid = process.get("pid")
+            if type(pid) is int and 0 < pid <= 2**31 - 1:
+                return pid
+    return None
+
+
 @dataclasses.dataclass
 class BlockMeta:
     session_id: str
@@ -110,6 +198,8 @@ class BlockMeta:
     window_id: str
     window_label: str
     block_id: str
+    host_id: str = ""
+    host: str = ""
 
 
 @dataclasses.dataclass
@@ -269,6 +359,7 @@ class RexClient:
 
     def __init__(self) -> None:
         self.last_sessions: list[dict[str, Any]] | None = None
+        self._local_host_id: str | None = None
 
     def list_sessions(self) -> list[dict[str, Any]]:
         sessions = _rex_json(["ls", "--json"]).get("sessions") or []
@@ -299,9 +390,32 @@ class RexClient:
                     for blk in layer.get("blocks") or []:
                         bid = str(blk.get("block_id") or "")
                         if bid:
-                            blocks[bid] = BlockMeta(sid, slabel, wid, wlabel, bid)
+                            blocks[bid] = BlockMeta(
+                                sid, slabel, wid, wlabel, bid,
+                                host_id=str(blk.get("host_id") or ""), host=str(blk.get("host") or ""),
+                            )
         self.last_sessions = summaries
         return blocks
+
+    def is_local_block(self, session_id: str, block_id: str, meta: BlockMeta | None = None) -> bool:
+        server = os.environ.get("REX_SERVER")
+        if server and not server.startswith("unix://"):
+            return False
+        if meta and meta.host and meta.host.strip().lower() != "local":
+            return False
+        if not meta or not meta.host_id:
+            return True
+        if self._local_host_id is None:
+            self._local_host_id = ""
+            try:
+                whoami = _rex_json(["whoami", "--json"], timeout=5)
+            except REX_ERRORS:
+                return False
+            if isinstance(whoami, dict) and str(whoami.get("endpoint")).startswith("unix://"):
+                host_id = whoami.get("host_id")
+                if isinstance(host_id, str):
+                    self._local_host_id = host_id
+        return meta.host_id == self._local_host_id
 
     def fetch_focus(self) -> tuple[set[str], set[str]]:
         clients = _rex_json(["client", "ls", "--json"]).get("clients") or []
@@ -422,6 +536,7 @@ class BridgeEngine:
         logger: logging.Logger | None = None,
         clock: Any = time.monotonic,
         stale_working_timeout: float = 600,
+        process_sampler: Callable[[int], tuple[frozenset[int], float] | None] | None = None,
         notify_chief_blocks: set[str] | None = None,
         auto_close_blocks: set[str] | None = None,
         empty_session_grace_seconds: float = DEFAULT_EMPTY_SESSION_GRACE_SECONDS,
@@ -445,6 +560,8 @@ class BridgeEngine:
         self.log = logger or logging.getLogger("rex-chief-bridge")
         self.clock = clock
         self.stale_working_timeout = max(0.0, stale_working_timeout)
+        self._process_sampler = process_sampler
+        self._proc_probes: dict[str, tuple[int, frozenset[int], float]] = {}
         self._wall_offset = time.time() - clock()
         self._next_probe = self._next_queue_scan = 0.0
         self._next_session_prune = self._next_focus_touch = 0.0
@@ -502,6 +619,7 @@ class BridgeEngine:
 
     def _clear_block_runtime_state(self, bid: str) -> None:
         self.last_state.pop(bid, None)
+        self._proc_probes.pop(bid, None)
         self.escalations.pop(bid, None)
         self._prompt_stable.pop(bid, None)
         self.pending_worker_steers.pop(bid, None)
@@ -832,6 +950,8 @@ class BridgeEngine:
                 else:
                     st, raw_msg = self.client.get_program_state(meta.session_id, bid), ""
                 st = self._normalize_live_state(st)
+                if st != "working" or self.last_state.get(bid) != "working":
+                    self._proc_probes.pop(bid, None)
                 self.last_state[bid] = st
                 if not self._is_tracked_worker(bid, meta):
                     continue
@@ -1661,6 +1781,8 @@ class BridgeEngine:
 
     def _apply_worker_transition(self, event: WakeupEvent, info: dict[str, Any]) -> None:
         bid, new_state = event.block_id, event.new_state
+        if new_state != "working" or event.old_state != "working":
+            self._proc_probes.pop(bid, None)
         event.run_id = info["run_id"]
         if event.run_id and info["turn_epoch"] > 1 and not self._is_auto_close(bid):
             event.run_id += f":turn:{info['turn_epoch']}"
@@ -2312,6 +2434,7 @@ class BridgeEngine:
         now = time.time()
         self._wall_offset = now - self.clock()
         _bus().reset_heartbeats(now, db_path=self.bus_db_path)
+        self._proc_probes.clear()
         self._prompt_stable.clear()
         _bus().send_message(to_agent="chief", from_agent="rex-bridge", summary="host_wake", doorbell=False, use_env=False,
                             body=f"Host resumed after {wall_delta - mono_delta:.1f}s", db_path=self.bus_db_path)
@@ -2347,6 +2470,8 @@ class BridgeEngine:
 
     def _reconcile_live_state(self, bid: str, meta: BlockMeta, live_state: str) -> str:
         state = self._normalize_live_state(live_state)
+        if state != "working" or self.last_state.get(bid) != "working":
+            self._proc_probes.pop(bid, None)
         if state == "closed":
             self._mark_block_closed(bid)
             return state
@@ -2373,6 +2498,39 @@ class BridgeEngine:
             if target and not self.dry_run and bus.peek_next_queued_for_agent(target, db_path=self.bus_db_path) is not None:
                 self.pending_worker_steers[bid] = (meta.session_id, target)
         return state
+
+    def _probe_local_process_activity(
+        self, meta: BlockMeta, bid: str, sample: Callable[[int], tuple[frozenset[int], float] | None],
+    ) -> bool:
+        if meta.host and meta.host.strip().lower() != "local":
+            return False
+        try:
+            is_local = getattr(self.client, "is_local_block", None)
+            if callable(is_local) and not is_local(meta.session_id, bid, meta):
+                return False
+            get_process = getattr(self.client, "get_process", None)
+            if not callable(get_process):
+                return False
+            root_pid = _extract_local_root_pid(get_process(meta.session_id, bid))
+            if root_pid is None:
+                return False
+            stats = sample(root_pid)
+        except REX_ERRORS as exc:
+            self.log.debug("Skipped process probe for %s: %s", bid, exc)
+            return False
+        if stats is None:
+            return False
+
+        pids, total_cpu = stats
+        prev = self._proc_probes.get(bid)
+        if prev is None or prev[0] != root_pid:
+            self._proc_probes[bid] = (root_pid, pids, total_cpu)
+            return False
+        active = pids != prev[1] or total_cpu - prev[2] >= CPU_PROGRESS_THRESHOLD
+        # Keep sub-threshold increases anchored so they accumulate across polls.
+        if active or total_cpu < prev[2]:
+            self._proc_probes[bid] = (root_pid, pids, total_cpu)
+        return active
 
     def _probe_workers(self, now: float) -> None:
         timeout = self.stale_working_timeout
@@ -2404,6 +2562,17 @@ class BridgeEngine:
                     if bid not in self.topology and not self._is_chief(bid, None):
                         self._mark_block_closed(bid)
 
+        # Share a single lazy snapshot, including a failed read, for this sweep only.
+        read_table = cache(_read_ps_table)
+
+        def sample(root_pid: int) -> tuple[frozenset[int], float] | None:
+            if self._process_sampler is not None:
+                return self._process_sampler(root_pid)
+            if sample_process_tree is not _DEFAULT_PROCESS_SAMPLER:
+                return sample_process_tree(root_pid)
+            table = read_table()
+            return _process_tree_stats(root_pid, table) if table is not None else None
+
         for bid, meta in list(self.topology.items()):
             if self.last_state.get(bid) != "working" and bid not in working_tracks:
                 continue
@@ -2415,13 +2584,17 @@ class BridgeEngine:
             if live_state != "working":
                 self._reconcile_live_state(bid, meta, live_state)
                 continue
+            if self.last_state.get(bid) != "working":
+                self._proc_probes.pop(bid, None)
             self.last_state[bid] = "working"
             tail = self._capture_tail_for_probe(meta.session_id, bid)
             if tail is None:
                 continue
             digest = hashlib.sha256("\n".join(tail[-20:]).encode()).hexdigest() if tail else ""
+            process_active = self._probe_local_process_activity(meta, bid, sample)
             stalled = bus.check_heartbeat(
-                bid, digest, now + self._wall_offset, timeout, live_state=live_state, db_path=self.bus_db_path
+                bid, digest, now + self._wall_offset, timeout, live_state=live_state,
+                process_active=process_active, db_path=self.bus_db_path,
             )
             if stalled is None:
                 continue

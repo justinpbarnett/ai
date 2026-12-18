@@ -610,11 +610,21 @@ def test_watchdog_class_invariants():
 
     probe_calls = calls_in(methods["_probe_workers"])
     live_lines = [ln for name, ln in probe_calls if name in {"_query_live_state", "get_program_state"}]
+    process_lines = [ln for name, ln in probe_calls if name == "_probe_local_process_activity"]
     hb_lines = [ln for name, ln in probe_calls if name == "check_heartbeat"]
     send_lines = [ln for name, ln in probe_calls if name == "send_message"]
     reconcile_lines = [ln for name, ln in probe_calls if name == "_reconcile_live_state"]
-    assert live_lines and hb_lines and send_lines and reconcile_lines
-    assert min(live_lines) < min(hb_lines) < min(send_lines)
+    assert live_lines and process_lines and hb_lines and send_lines and reconcile_lines
+    assert min(live_lines) < min(process_lines) < min(hb_lines) < min(send_lines)
+
+    bridge_tree = ast.parse((REX_DIR / "rex-chief-bridge").read_text(), filename="rex-chief-bridge")
+    read_ps = next(n for n in bridge_tree.body if isinstance(n, ast.FunctionDef) and n.name == "_read_ps_table")
+    runs = [n for n in ast.walk(read_ps) if isinstance(n, ast.Call) and ast.unparse(n.func) == "subprocess.run"]
+    assert len(runs) == 1
+    options = {kw.arg: ast.literal_eval(kw.value) for kw in runs[0].keywords if kw.arg in {"timeout", "check", "shell"}}
+    assert 0 < options["timeout"] <= 3
+    assert options["check"] is False
+    assert options.get("shell", False) is False
 
     query_fn = methods["_query_live_state"]
     assert "get_program_state" in ast.unparse(query_fn)
@@ -628,7 +638,7 @@ def test_watchdog_class_invariants():
 
     bus_tree = ast.parse((REX_DIR / "rex-bus").read_text(), filename="rex-bus")
     hb_fn = next(n for n in bus_tree.body if isinstance(n, ast.FunctionDef) and n.name == "check_heartbeat")
-    assert "live_state" in [arg.arg for arg in hb_fn.args.kwonlyargs]
+    assert {"live_state", "process_active"} <= {arg.arg for arg in hb_fn.args.kwonlyargs}
 
 
 def test_peek_and_alert_boundaries(monkeypatch):

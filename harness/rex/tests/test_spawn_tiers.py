@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import inspect
 import json
 import shlex
 import shutil
@@ -264,6 +265,12 @@ def test_help_lists_astra_efforts(capsys):
         spawn_mod.main(["--help"])
     assert exc.value.code == 0
     help_text = capsys.readouterr().out
+    guidance = " ".join(help_text.split())
+    assert "--interactive Launch an interactive TUI" in guidance
+    assert "Implies --keep-open" in guidance
+    assert "--notify-chief Ping Chief" in guidance
+    assert "warn on stderr" in guidance
+    assert "OSC turn-done events where supported or on TUI exit" in guidance
     assert "--effort" in help_text
     assert ",".join(spawn_mod.ASTRA_EFFORT_LEVELS) in help_text
 
@@ -686,3 +693,186 @@ def test_tier_astra_worktree_and_external_git_common_dir_add_dir(
     ]
     assert "_codex_sandbox_opts" in called_names
     assert "_codex_add_dir_opts" in called_names
+
+
+@pytest.fixture
+def launches(monkeypatch):
+    _mock_rex_spawn(monkeypatch)
+    captured = []
+    window_command = spawn_mod._window_command
+
+    def capture(args, launch, *pos, **kwargs):
+        captured.append(launch)
+        return window_command(args, launch, *pos, **kwargs)
+
+    monkeypatch.setattr(spawn_mod, "_window_command", capture)
+    return captured
+
+
+def _assert_interactive(result, cmd):
+    assert result["interactive"] is True
+    assert result["auto_close"] is False
+    assert not {"exec", "-p", "--print", "--prompt"}.intersection(cmd)
+    assert spawn_mod.is_oneshot_command(cmd) is False
+
+
+class TestInteractiveTierContract:
+    def test_builders(self):
+        assert set(spawn_mod.TIER_BUILDERS) == set(spawn_mod.SUPPORTED_TIERS)
+        for builder in spawn_mod.TIER_BUILDERS.values():
+            parameter = inspect.signature(builder).parameters["interactive"]
+            assert parameter.kind == inspect.Parameter.KEYWORD_ONLY
+            assert parameter.default is False
+        tree = ast.parse(SPAWN_SCRIPT.read_text(encoding="utf-8"), filename=str(SPAWN_SCRIPT))
+        prep = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_prepare_launch")
+        tier_calls = [
+            n for n in ast.walk(prep)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_build_tier_command"
+        ]
+        assert len(tier_calls) == 1
+        assert any(kw.arg == "interactive" for kw in tier_calls[0].keywords)
+        direct_tier_builders = [
+            n.func.id for n in ast.walk(prep)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+            and n.func.id != "_build_tier_command"
+            and n.func.id.startswith("_build_") and n.func.id.endswith("_tier_command")
+        ]
+        assert direct_tier_builders == []
+
+    @pytest.mark.parametrize("tier", spawn_mod.SUPPORTED_TIERS)
+    @pytest.mark.parametrize("seed", [None, "inline", "brief", "--help"])
+    def test_interactive(self, launches, tmp_path, tier, seed):
+        args = argparse.Namespace(anchor="worker", repo=str(tmp_path), tier=tier, interactive=True)
+        extra = []
+        if seed == "inline":
+            extra = ["Audit changes"]
+        elif seed:
+            brief = tmp_path / "brief.md"
+            brief.write_text(seed)
+            args.handoff_file = str(brief)
+        result = spawn_mod.spawn_track(args, extra)
+        cmd = launches[-1].cmd
+        _assert_interactive(result, cmd)
+        if seed == "--help":
+            if tier == "neon":
+                assert cmd[-1] == "-i=--help"
+            else:
+                assert cmd[-2:] == ["--", seed]
+        elif seed:
+            assert cmd[-1] == ("Audit changes" if extra else seed)
+            if tier == "neon":
+                assert cmd[-2] == "-i"
+        else:
+            assert "-i" not in cmd
+
+    @pytest.mark.parametrize("tier", spawn_mod.SUPPORTED_TIERS)
+    def test_batch_default(self, launches, tmp_path, tier):
+        brief = tmp_path / "brief.md"
+        brief.write_text("Audit changes")
+        args = argparse.Namespace(anchor="worker", repo=str(tmp_path), tier=tier, handoff_file=str(brief))
+        result = spawn_mod.spawn_track(args, [])
+        cmd = launches[-1].cmd
+        assert ("exec" if tier.startswith("astra") else "-p") in cmd
+        assert cmd[-1] == "Audit changes"
+        assert spawn_mod.is_oneshot_command(cmd) is True
+        assert result["auto_close"] is True
+        assert "interactive" not in result
+
+    @pytest.mark.parametrize("tier", spawn_mod.SUPPORTED_TIERS)
+    def test_notify_and_keep_open(self, launches, capsys, tier):
+        assert spawn_mod.main(["--anchor", "worker", "--tier", tier, "--interactive", "--keep-open",
+                               "--notify-chief", "--", "Audit changes"]) == 0
+        output = capsys.readouterr()
+        result = json.loads(output.out)
+        _assert_interactive(result, launches[-1].cmd)
+        assert result["notify_chief"] is True
+        assert output.err.count("--notify-chief") == 1
+        assert "OSC turn-done" in output.err and "TUI exit" in output.err
+
+    @pytest.mark.parametrize("tier", spawn_mod.SUPPORTED_TIERS)
+    @pytest.mark.parametrize("flag", ["--auto-close", "--no-keep-open"])
+    def test_close_conflicts(self, tier, flag):
+        argv = ["--anchor", "worker", "--tier", tier, "--interactive", flag]
+        with pytest.raises(SystemExit) as error:
+            spawn_mod.main(argv)
+        assert error.value.code == 2
+        with pytest.raises(ValueError, match=f"--interactive and {flag}"):
+            spawn_mod.spawn_track(spawn_mod._build_parser().parse_args(argv), [])
+
+
+@pytest.mark.parametrize(("tier", "extra"), [
+    ("astra", ["exec"]), ("astra-fast", ["--json"]), ("astra", ["review"]),
+    ("opus", ["--print"]), ("opus", ["-p=brief"]), ("neon", ["--prompt"]),
+    ("neon", ["-i=hello", "-p=brief"]), ("local", ["--export"]),
+    ("local", ["--mode=json"]), ("local", ["--mode", "rpc"]), ("local", ["-p"]),
+])
+def test_interactive_rejects_batch(launches, tier, extra):
+    argv = ["--anchor", "worker", "--tier", tier, "--interactive"]
+    with pytest.raises(SystemExit) as error:
+        spawn_mod.main([*argv, "--", *extra])
+    assert error.value.code == 2
+    with pytest.raises(ValueError, match="--interactive"):
+        spawn_mod.spawn_track(spawn_mod._build_parser().parse_args(argv), extra)
+    assert not launches
+
+
+@pytest.mark.parametrize("agent", [None, "agy", "antigravity", "claude", "codex", "pi", "shell"])
+def test_interactive_agent(launches, tmp_path, agent):
+    args = argparse.Namespace(anchor="worker", agent=agent, interactive=True)
+    if agent != "shell":
+        brief = tmp_path / "brief.md"
+        brief.write_text("--help")
+        args.handoff_file = str(brief)
+    result = spawn_mod.spawn_track(args, [])
+    cmd = launches[-1].cmd
+    _assert_interactive(result, cmd)
+    if agent == "shell":
+        assert cmd == []
+    elif agent in {None, "agy", "antigravity"}:
+        assert cmd[-1] == "-i=--help"
+    else:
+        assert cmd[-2:] == ["--", "--help"]
+
+
+@pytest.mark.parametrize("extra", [
+    ["--", "pytest", "-q"], ["--agent", "shell"], ["--agent", "unknown"],
+    ["--agent", "claude -p"], ["--agent", "codex exec"], ["--agent", "pi --mode rpc"],
+    ["--agent", "agy --print"],
+])
+def test_interactive_invalid_agent(launches, tmp_path, extra):
+    brief = tmp_path / "brief.md"
+    brief.write_text("Audit changes")
+    argv = ["--anchor", "worker", "--interactive"]
+    if extra[0] == "--agent":
+        argv.extend(["--handoff-file", str(brief)])
+    with pytest.raises(SystemExit) as error:
+        spawn_mod.main([*argv, *extra])
+    assert error.value.code == 2
+    assert not launches
+
+
+def test_interactive_requires_spawn(capsys):
+    with pytest.raises(SystemExit) as error:
+        spawn_mod.main(["--status", "--interactive"])
+    assert error.value.code == 2
+    assert "--interactive can only be used when spawning a track." in capsys.readouterr().err
+
+
+def test_neon_stream_json_before_prompt(launches, tmp_path):
+    brief = tmp_path / "brief.md"
+    brief.write_text("Audit changes")
+    assert spawn_mod.main(["--anchor", "worker", "--tier", "neon", "--handoff-file", str(brief),
+                           "--", "--output-format", "stream-json"]) == 0
+    assert launches[-1].cmd == ["agy", "--dangerously-skip-permissions", "--output-format",
+                                "stream-json", "-p", "Audit changes"]
+
+
+@pytest.mark.parametrize("interactive", [True, False])
+def test_neon_dash_handoff_in_trusted_workspace(interactive):
+    cmd = spawn_mod._build_neon_tier_command([], handoff_text="--help", auto_print=True, interactive=interactive)
+    mode = "-i" if interactive else "-p"
+    assert cmd[-1] == f"{mode}=--help"
+    rewritten = spawn_mod._rewrite_interactive_prompt(cmd, target_dir="repo", spawn_cwd="trusted", branch="")
+    assert rewritten[-1].startswith(f"{mode}=Target working directory")
+    assert rewritten[-1].endswith("\n\n--help")
+    assert spawn_mod.is_oneshot_command(rewritten) is not interactive

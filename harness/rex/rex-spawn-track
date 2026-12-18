@@ -98,7 +98,7 @@ def _has_flag(tokens: list[str], flags: frozenset[str] | str) -> bool:
     for tok in tokens:
         if tok == "--":
             break
-        if tok in flags or (tok.startswith("--") and tok.partition("=")[0] in flags):
+        if tok in flags or (tok.startswith("-") and tok.partition("=")[0] in flags):
             return True
     return False
 
@@ -294,11 +294,14 @@ def _build_codex_tier_command(
     auto_exec: bool,
     model: str | None = None,
     allow_git_probe: bool = True,
+    interactive: bool = False,
 ) -> list[str]:
     """Build the native Codex command with the resolved Astra effort."""
     astra_model = model or resolve_astra_model()
     base_opts = ["-m", astra_model, "-c", f'model_reasoning_effort="{effort}"']
     extra = list(cmd)
+    if interactive:
+        _require_interactive(["codex", *extra])
 
     if handoff_text is None and extra and extra[0] in CODEX_PASSTHROUGH_SUBCOMMANDS:
         return ["codex", *base_opts, *extra]
@@ -318,17 +321,9 @@ def _build_codex_tier_command(
         else []
     )
 
-    if handoff_text is not None:
-        return ["codex", "exec", *base_opts, *cd_opts, *sandbox_opts, *add_dir_opts, *extra,
-                *_handoff_args(extra, handoff_text)]
-
-    if not extra:
-        return ["codex", *base_opts, *cd_opts, *sandbox_opts, *add_dir_opts]
-
-    if is_exec or auto_exec or _has_flag(extra, CODEX_EXEC_ONLY_FLAGS):
-        return ["codex", "exec", *base_opts, *cd_opts, *sandbox_opts, *add_dir_opts, *extra]
-
-    return ["codex", *base_opts, *cd_opts, *sandbox_opts, *add_dir_opts, *extra]
+    batch = not interactive and (is_exec or (extra and auto_exec) or _has_flag(extra, CODEX_EXEC_ONLY_FLAGS))
+    prompt = _handoff_args(extra, handoff_text) if handoff_text is not None else []
+    return ["codex", *(["exec"] if batch else []), *base_opts, *cd_opts, *sandbox_opts, *add_dir_opts, *extra, *prompt]
 
 
 def _build_opus_tier_command(
@@ -338,9 +333,12 @@ def _build_opus_tier_command(
     target_dir: str,
     spawn_cwd: str,
     auto_print: bool,
+    interactive: bool = False,
 ) -> list[str]:
     """Build native `claude --model opus` command (interactive or print mode)."""
     extra = list(cmd)
+    if interactive:
+        _require_interactive(["claude", *extra])
     add_dir_opts: list[str] = []
     if os.path.normpath(spawn_cwd) != os.path.normpath(target_dir) and not _has_flag(extra, frozenset({"--add-dir"})):
         add_dir_opts = ["--add-dir", target_dir]
@@ -348,13 +346,17 @@ def _build_opus_tier_command(
     has_print = _has_flag(extra, frozenset({"-p", "--print"}))
 
     if handoff_text is not None:
-        print_opts = [] if has_print else ["-p"]
+        print_opts = [] if interactive or has_print else ["-p"]
         return ["claude", *print_opts, *model_opts, *add_dir_opts, *extra, *_handoff_args(extra, handoff_text)]
 
-    if extra and auto_print and not has_print:
+    if not interactive and extra and auto_print and not has_print:
         return ["claude", "-p", *model_opts, *add_dir_opts, *extra]
 
     return ["claude", *model_opts, *add_dir_opts, *extra]
+
+
+def _agy_prompt(mode: str, text: str) -> list[str]:
+    return [f"{mode}={text}"] if text.startswith("-") else [mode, text]
 
 
 def _build_neon_tier_command(
@@ -362,18 +364,21 @@ def _build_neon_tier_command(
     *,
     handoff_text: str | None,
     auto_print: bool,
+    interactive: bool = False,
 ) -> list[str]:
     """Build native `agy --dangerously-skip-permissions` (agyy) command for Gemini 4 Neon."""
     extra = list(cmd)
+    if interactive:
+        _require_interactive(["agy", *extra])
     if extra and extra[0] in {"agy", "agyy"}:
         extra = extra[1:]
     base = list(AGENT_ALIASES["agyy"])
     has_mode = _has_flag(extra, frozenset({"-p", "--print", "--prompt", "-i", "--prompt-interactive"}))
 
     if handoff_text is not None:
-        if has_mode:
+        if not interactive and has_mode:
             return [*base, *extra, handoff_text]
-        return [*base, "-p", *extra, handoff_text]
+        return [*base, *extra, *_agy_prompt("-i" if interactive else "-p", handoff_text)]
 
     if not extra:
         return base
@@ -381,7 +386,7 @@ def _build_neon_tier_command(
     if has_mode or extra[0].startswith("-"):
         return [*base, *extra]
 
-    mode_flag = "-p" if auto_print else "-i"
+    mode_flag = "-p" if auto_print and not interactive else "-i"
     return [*base, mode_flag, *extra]
 
 
@@ -436,10 +441,41 @@ def is_oneshot_command(resolved_cmd: list[str], *, handoff_text: str | None = No
     if cli == "codex":
         return (bool(rest) and rest[0] in CODEX_ONESHOT_SUBCOMMANDS) or _has_flag(rest, CODEX_EXEC_ONLY_FLAGS)
     if cli == "pi":
-        return _has_flag(rest, frozenset({"-p", "--print"}))
+        return _has_flag(rest, frozenset({"-p", "--print", "--export"})) or any(
+            mode in {"json", "rpc"} for mode in _extract_flag_values(rest, None, "--mode")
+        )
     if cli in INTERACTIVE_SHELL_CLIS:
         return _is_shell_oneshot(rest)
     return True
+
+
+class _InteractiveError(ValueError):
+    """Invalid interactive command or option combination."""
+
+
+def _require_interactive(cmd: list[str], *, handoff_text: str | None = None) -> None:
+    # Mixed agy modes must fail even though -i normally takes precedence in detection.
+    cli = Path(cmd[0]).name.lower() if cmd else ""
+    if cli in {"agy", "agyy", "antigravity"} and _has_flag(
+        cmd[1:], frozenset({"-p", "--print", "--prompt"})
+    ):
+        raise _InteractiveError("--interactive cannot use agy -p, --print or --prompt.")
+    if is_oneshot_command(cmd, handoff_text=handoff_text):
+        raise _InteractiveError(f"--interactive cannot run a one-shot {cmd[0]} command.")
+
+
+def _validate_interactive_options(args: argparse.Namespace, *, spawning: bool = True) -> None:
+    auto = getattr(args, "auto_close", None) is True
+    if auto and getattr(args, "keep_open", False):
+        raise ValueError("--auto-close and --keep-open cannot be combined.")
+    if not getattr(args, "interactive", False):
+        return
+    if not spawning or any(getattr(args, name, None) for name in ("stop", "steer", "cleanup", "prune", "status", "peek")):
+        raise _InteractiveError("--interactive can only be used when spawning a track.")
+    if auto:
+        raise _InteractiveError("--interactive and --auto-close cannot be combined.")
+    if getattr(args, "no_keep_open", False):
+        raise _InteractiveError("--interactive and --no-keep-open cannot be combined.")
 
 
 def _resolve_auto_close(
@@ -449,11 +485,9 @@ def _resolve_auto_close(
     handoff_text: str | None,
 ) -> bool:
     """Resolve effective `auto_close` from explicit CLI flags or one-shot vs interactive defaults."""
+    _validate_interactive_options(args)
     explicit_auto = getattr(args, "auto_close", None)
-    explicit_keep = bool(getattr(args, "keep_open", False))
-    if explicit_auto is True and explicit_keep:
-        raise ValueError("--auto-close and --keep-open cannot be combined.")
-    if explicit_keep or explicit_auto is False:
+    if getattr(args, "interactive", False) or getattr(args, "keep_open", False) or explicit_auto is False:
         return False
     if explicit_auto is True:
         return True
@@ -704,11 +738,7 @@ def _rewrite_interactive_prompt(
         if tok in {"-i", "--prompt-interactive"} and i + 1 < len(out) and out[i + 1] != "--":
             out[i + 1] = f"{directive}\n\n{out[i + 1]}"
             return out
-        if tok.startswith("--prompt-interactive="):
-            val = tok.split("=", 1)[1]
-            out[i] = f"--prompt-interactive={directive}\n\n{val}"
-            return out
-        if tok.startswith(("--print=", "--prompt=")):
+        if tok.startswith(("-i=", "-p=", "--prompt-interactive=", "--print=", "--prompt=")):
             key, val = tok.split("=", 1)
             out[i] = f"{key}={directive}\n\n{val}"
             return out
@@ -958,20 +988,48 @@ def _prepare_local_tier(args: argparse.Namespace, anchor: str, repo: str, thinki
     return _LocalTier(provider, model, thinking, slot, owner, lease)
 
 
-def _build_local_tier_command(cmd: list[str], *, local: _LocalTier, handoff_text: str | None) -> list[str]:
+def _build_local_tier_command(
+    cmd: list[str], *, local: _LocalTier, handoff_text: str | None, interactive: bool = False,
+) -> list[str]:
+    if interactive:
+        _require_interactive(["pi", *cmd])
     opts = [
         "pi", "-ns", "-ne", "--no-mcp", "--provider", local.provider,
         "--model", local.model, "--thinking", local.thinking,
     ]
     if handoff_text is None:
         return [*opts, *cmd]
-    if not _has_flag(cmd, frozenset({"-p", "--print"})):
+    if not interactive and not _has_flag(cmd, frozenset({"-p", "--print"})):
         opts.append("-p")
     return [*opts, *cmd, *_handoff_args(cmd, handoff_text)]
 
 
-def _append_handoff(cmd: list[str], text: str) -> None:
-    cli = Path(cmd[0]).name
+TIER_BUILDERS: dict[str, Any] = {
+    "local": _build_local_tier_command,
+    "astra-fast": _build_codex_tier_command,
+    "astra": _build_codex_tier_command,
+    "opus": _build_opus_tier_command,
+    "neon": _build_neon_tier_command,
+}
+
+
+def _build_tier_command(
+    tier: str, cmd: list[str], *, interactive: bool, handoff_text: str | None, **options: Any,
+) -> list[str]:
+    return TIER_BUILDERS[tier](cmd, interactive=interactive, handoff_text=handoff_text, **options)
+
+
+def _append_handoff(cmd: list[str], text: str, *, interactive: bool = False) -> None:
+    cli = Path(cmd[0]).name.lower()
+    if interactive:
+        if cli not in {"agy", "agyy", "antigravity", "claude", "codex", "pi"}:
+            raise _InteractiveError(f"--interactive cannot seed {cli} with --handoff-file.")
+        _require_interactive(cmd)
+        if cli in {"agy", "agyy", "antigravity"}:
+            cmd.extend(_agy_prompt("-i", text))
+        else:
+            cmd.extend(_handoff_args(cmd, text))
+        return
     if cli in {"agy", "agyy", "claude"} and not _has_flag(
         cmd[1:], frozenset({"-p", "--print", "--prompt", "-i", "--prompt-interactive"})
     ):
@@ -997,6 +1055,7 @@ class _Launch(NamedTuple):
     notify_chief: bool
     local: _LocalTier | None
     tier_metadata: dict[str, Any]
+    interactive: bool = False
 
 
 def _spawn_cwd(explicit: str | None, host: str | None, target: str, cmd: list[str]) -> str:
@@ -1014,7 +1073,8 @@ def _prepare_launch(
 ) -> _Launch:
     tier = getattr(args, "tier", None)
     notify_chief = bool(getattr(args, "notify_chief", False))
-    oneshot = notify_chief or getattr(args, "auto_close", None) is True
+    interactive = bool(getattr(args, "interactive", False))
+    oneshot = not interactive and (notify_chief or getattr(args, "auto_close", None) is True)
     worktree = remote_wt = None
     if getattr(args, "worktree", False):
         if host:
@@ -1025,17 +1085,23 @@ def _prepare_launch(
     target_dir = worktree or (repo if host else str(Path(repo).expanduser()))
 
     metadata: dict[str, Any] = {}
-    resolved = []
+    options: dict[str, Any] = {}
     if tier is None:
         resolved = _resolve_command(list(cmd), agent=getattr(args, "agent", None))
-        if handoff_text is not None and resolved:
-            _append_handoff(resolved, handoff_text)
-    elif tier == "neon":
-        resolved = _build_neon_tier_command(cmd, handoff_text=handoff_text, auto_print=oneshot)
-        metadata.update(tier=tier, cli="agy", model=NEON_MODEL)
+        if handoff_text is not None:
+            if interactive and not resolved:
+                raise _InteractiveError("--handoff-file requires an agent command when --interactive is set.")
+            if resolved:
+                _append_handoff(resolved, handoff_text, interactive=interactive)
+    else:
+        # Only Neon uses the trusted agy workspace when choosing a tier's cwd.
+        resolved = AGENT_ALIASES["agyy"] if tier == "neon" else []
     cwd = _spawn_cwd(getattr(args, "cwd", None), host, target_dir, resolved)
-    if local:
-        resolved = _build_local_tier_command(cmd, local=local, handoff_text=handoff_text)
+    if tier == "neon":
+        options.update(auto_print=oneshot)
+        metadata.update(tier=tier, cli="agy", model=NEON_MODEL)
+    elif local:
+        options.update(local=local)
         metadata.update(tier=tier, provider=local.provider, model=local.model, thinking=local.thinking, slot=local.slot)
         if local.lease:
             metadata.update(lease_epoch=local.lease["lease_epoch"], slot_owner=local.owner,
@@ -1044,17 +1110,22 @@ def _prepare_launch(
             metadata["slot_forced"] = True
     elif effort is not None:
         model = resolve_astra_model()
-        resolved = _build_codex_tier_command(
-            cmd, effort=effort, handoff_text=handoff_text, target_dir=target_dir, spawn_cwd=cwd,
+        options.update(
+            effort=effort, target_dir=target_dir, spawn_cwd=cwd,
             auto_exec=oneshot, model=model, allow_git_probe=not host,
         )
         metadata.update(tier=tier, cli="codex", model=model, reasoning_effort=effort)
     elif tier == "opus":
-        resolved = _build_opus_tier_command(
-            cmd, handoff_text=handoff_text, target_dir=target_dir, spawn_cwd=cwd, auto_print=oneshot,
-        )
+        options.update(target_dir=target_dir, spawn_cwd=cwd, auto_print=oneshot)
         metadata.update(tier=tier, cli="claude", model=OPUS_MODEL)
 
+    if tier is not None:
+        resolved = _build_tier_command(tier, cmd, interactive=interactive, handoff_text=handoff_text, **options)
+    if interactive:
+        _require_interactive(resolved, handoff_text=handoff_text)
+        if notify_chief:
+            print("Warning: --interactive keeps the TUI open. --notify-chief only notifies Chief on "
+                  "OSC turn-done events where supported or on TUI exit.", file=sys.stderr)
     resolved = _rewrite_interactive_prompt(resolved, target_dir=target_dir, spawn_cwd=cwd, branch=branch)
     auto_close = _resolve_auto_close(args, resolved_cmd=resolved, handoff_text=handoff_text)
     app = getattr(args, "app", None) or (Path(resolved[0]).name if resolved else "shell")
@@ -1062,7 +1133,7 @@ def _prepare_launch(
     return _Launch(
         anchor=anchor, run_id=uuid.uuid4().hex, host=host, tier=tier, branch=branch, worktree=worktree,
         remote_wt=remote_wt, target_dir=target_dir, cwd=cwd, cmd=resolved, app=app, auto_close=auto_close,
-        notify_chief=notify_chief, local=local, tier_metadata=metadata,
+        notify_chief=notify_chief, local=local, tier_metadata=metadata, interactive=interactive,
     )
 
 
@@ -1115,7 +1186,7 @@ def _window_command(
         rex_args.append("--focus=false")
     no_keep_open = getattr(args, "no_keep_open", False)
     remote_auto = bool(host and getattr(args, "auto_close", None) is True)
-    if launch.cmd and not no_keep_open and not remote_auto:
+    if (launch.cmd or launch.interactive) and not no_keep_open and not remote_auto:
         rex_args.append("--keep-open")
     rex_args.append("--json")
     if launch.cmd or launch.remote_wt or clear_track_session:
@@ -1172,6 +1243,7 @@ def _register_spawned_track(
 
 def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
     """Create optional worktree, open named Rex window, and return structured metadata."""
+    _validate_interactive_options(args)
     explicit, new, same, inherited = _session_options(args)
     anchor = rex_safety.validate_cli_token(args.anchor, "--anchor")
     host = getattr(args, "host", None)
@@ -1183,8 +1255,6 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
     if branch is not None:
         rex_safety.validate_git_ref(branch, "--branch")
     explicit_auto = getattr(args, "auto_close", None) is True
-    if explicit_auto and getattr(args, "keep_open", False):
-        raise ValueError("--auto-close and --keep-open cannot be combined.")
     effort, thinking = _validate_tier_options(args)
     handoff_text, handoff_metadata = _prepare_handoff(args, cmd)
     bus_db_path = getattr(args, "bus_db_path", None)
@@ -1238,7 +1308,9 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
         result["session_id"] = session_id
         if session_label:
             result["session"] = session_label
-    if not host or explicit_auto:
+    if launch.interactive:
+        result["interactive"] = True
+    if not host or explicit_auto or launch.interactive:
         result["auto_close"] = launch.auto_close
     if launch.notify_chief:
         result["notify_chief"] = True
@@ -1816,7 +1888,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Keep window open after command exits (default for interactive agent/shell tabs).",
     )
     parser.add_argument("--no-keep-open", action="store_true", help="Close window immediately at Rex level when command exits.")
-    parser.add_argument("--notify-chief", action="store_true", help="Explicitly ping Chief via rex-ping-chief when command exits.")
+    parser.add_argument(
+        "--interactive", action="store_true",
+        help="Launch an interactive TUI (never -p or exec) with optional --handoff-file or inline prompt. "
+             "Implies --keep-open. Rejects --no-keep-open and --auto-close.",
+    )
+    parser.add_argument(
+        "--notify-chief", action="store_true",
+        help="Ping Chief when the command exits. With --interactive, warn on stderr and stay interactive. "
+             "Chief is notified only on OSC turn-done events where supported or on TUI exit.",
+    )
     parser.add_argument("--peek", metavar="BLOCK_OR_WINDOW", help="Summarize live pane output, status, and process.")
     parser.add_argument("--lines", type=int, default=35, help="Tail lines for --peek.")
     parser.add_argument("--stop", metavar="TARGET", help="Interrupt the active turn and hold queued steers.")
@@ -1956,6 +2037,7 @@ def main(argv: list[str] | None = None) -> int:
         _session_options(args)
         _validate_host(args.host)
         spawning = not (args.stop or args.steer or args.cleanup or args.prune or args.status or args.peek)
+        _validate_interactive_options(args, spawning=spawning)
         _validate_tier_options(args, spawning=spawning)
     except ValueError as exc:
         parser.error(str(exc))
@@ -1963,6 +2045,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--turn-epoch requires --stop")
     try:
         return _dispatch(args, cmd, parser)
+    except _InteractiveError as exc:
+        parser.error(str(exc))
     except OPERATION_ERRORS as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

@@ -52,11 +52,25 @@ rex-spawn-track --anchor PROJ-128 --repo ~/dev/my-app --worktree --tier astra --
 rex-spawn-track --anchor PROJ-129 --repo ~/dev/my-app --tier opus --handoff-file /tmp/ui-qa.md --notify-chief
 rex-spawn-track --anchor PROJ-130 --repo ~/dev/my-app --worktree --tier neon -- -i "Audit git diff for bloat"
 
+# Start a TUI with a brief or an inline prompt
+rex-spawn-track --anchor PROJ-131 --tier astra --interactive --handoff-file /tmp/brief.md
+rex-spawn-track --anchor PROJ-132 --tier neon --interactive -- "Walk me through this diff"
+
 # Remote Rex host (`rex hosts` label or ssh://user@host)
 rex-spawn-track --anchor PROJ-456 --repo ~/code/api --worktree --host devbox -- pytest -q
 ```
 
 Prints JSON with `anchor`, `worktree`, `cwd`, `target_dir`, `window_id`, `block_id`, and `host`. When `--cwd` / `$REX_TRUSTED_CWD` differs from `--repo` / the created worktree, the window starts in the trusted workspace (avoiding per-worktree trust prompts) with `REX_TRACK_DIR` / `REX_TRACK_BRANCH` exported and any `agyy -i` prompt automatically directed to `target_dir`. When no command follows `--`, it launches `$REX_DEFAULT_AGENT` (default `agyy` → `agy --dangerously-skip-permissions`, which natively emits OSC 7501; pass `--agent shell` for a bare shell). Exit `0` emits `done`, non-zero emits `error`, and `--keep-open` preserves output and status until you close the pane (or omit with `--auto-close`).
+
+Use `--interactive` on any tier to open a TUI, optionally seeded with `--handoff-file` or an inline prompt after `--`. It implies `--keep-open` and rejects `--auto-close` and `--no-keep-open`. Adding `--notify-chief` prints a warning on stderr and keeps the session interactive. Chief receives notifications only on OSC turn-done events where supported or when the TUI exits. Without `--interactive`, a tier handoff runs once and defaults to closing on success.
+
+#### Neon output
+
+A seeded `--tier neon --interactive` session uses `agy -i`. Headless Neon uses `agy -p` with the default clean text output. In agy 1.5.18, `--output-format text` buffers until completion. There is no `--verbose` or streaming-text flag. For live output, append `-- --output-format stream-json` to a handoff command. Rex places the format flag before `-p`. The pane will show raw NDJSON, including the initial tool list, step updates, and result.
+
+```bash
+rex-spawn-track --anchor PROJ-133 --tier neon --handoff-file /tmp/brief.md -- --output-format stream-json
+```
 
 #### Where a track opens
 

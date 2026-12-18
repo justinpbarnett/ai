@@ -68,12 +68,12 @@ def test_auto_close_defaults_and_cli_overrides(
     monkeypatch.setattr(spawn_mod, "_run_json", fake_run_json)
 
     oneshot_cases = [
-        ["--anchor", "os-handoff-astra", "--repo", "/tmp", "--tier", "astra", "--handoff-file", str(brief)],
-        ["--anchor", "os-exec-astra", "--repo", "/tmp", "--tier", "astra-fast", "--", "exec", "Fix bug"],
-        ["--anchor", "os-handoff-opus", "--repo", "/tmp", "--tier", "opus", "--handoff-file", str(brief)],
-        ["--anchor", "os-handoff-neon", "--repo", "/tmp", "--tier", "neon", "--handoff-file", str(brief)],
-        ["--anchor", "os-cmd", "--repo", "/tmp", "--", "pytest", "-q"],
-        ["--anchor", "os-shell-c", "--repo", "/tmp", "--", "bash", "-c", "echo hi"],
+        ["--anchor", "os-handoff-astra", "--repo", str(tmp_path), "--tier", "astra", "--handoff-file", str(brief)],
+        ["--anchor", "os-exec-astra", "--repo", str(tmp_path), "--tier", "astra-fast", "--", "exec", "Fix bug"],
+        ["--anchor", "os-handoff-opus", "--repo", str(tmp_path), "--tier", "opus", "--handoff-file", str(brief)],
+        ["--anchor", "os-handoff-neon", "--repo", str(tmp_path), "--tier", "neon", "--handoff-file", str(brief)],
+        ["--anchor", "os-cmd", "--repo", str(tmp_path), "--", "pytest", "-q"],
+        ["--anchor", "os-shell-c", "--repo", str(tmp_path), "--", "bash", "-c", "echo hi"],
     ]
     for argv in oneshot_cases:
         assert spawn_mod.main(argv) == 0
@@ -84,16 +84,23 @@ def test_auto_close_defaults_and_cli_overrides(
         assert "REX_AUTO_CLOSE=1" in calls[-1]
 
     interactive_cases = [
-        ["--anchor", "probe", "--repo", "/tmp"],
-        ["--anchor", "workshop-tasks", "--repo", "/tmp", "--", "agyy", "-i", "Orchestrate tasks"],
-        ["--anchor", "harness-74-neon", "--repo", "/tmp", "--tier", "neon", "--", "-i", "Audit"],
-        ["--anchor", "neon-prompt", "--repo", "/tmp", "--tier", "neon", "--", "Audit repo"],
-        ["--anchor", "astra-chat", "--repo", "/tmp", "--tier", "astra"],
-        ["--anchor", "opus-chat", "--repo", "/tmp", "--tier", "opus"],
-        ["--anchor", "claude-chat", "--repo", "/tmp", "--agent", "claude", "--", "Fix bug interactively"],
-        ["--anchor", "plain-shell", "--repo", "/tmp", "--agent", "shell"],
-        ["--anchor", "bash-tty", "--repo", "/tmp", "--", "bash"],
+        ["--anchor", "probe", "--repo", str(tmp_path)],
+        ["--anchor", "workshop-tasks", "--repo", str(tmp_path), "--", "agyy", "-i", "Orchestrate tasks"],
+        ["--anchor", "harness-74-neon", "--repo", str(tmp_path), "--tier", "neon", "--", "-i", "Audit"],
+        ["--anchor", "neon-prompt", "--repo", str(tmp_path), "--tier", "neon", "--", "Audit repo"],
+        ["--anchor", "astra-chat", "--repo", str(tmp_path), "--tier", "astra"],
+        ["--anchor", "opus-chat", "--repo", str(tmp_path), "--tier", "opus"],
+        ["--anchor", "claude-chat", "--repo", str(tmp_path), "--agent", "claude", "--", "Fix bug interactively"],
+        ["--anchor", "plain-shell", "--repo", str(tmp_path), "--agent", "shell"],
+        ["--anchor", "bash-tty", "--repo", str(tmp_path), "--", "bash"],
     ]
+    for tier in spawn_mod.SUPPORTED_TIERS:
+        base = ["--repo", str(tmp_path), "--tier", tier, "--interactive"]
+        interactive_cases.append(["--anchor", f"{tier}-blank", *base])
+        interactive_cases.append(["--anchor", f"{tier}-seed", *base, "--handoff-file", str(brief)])
+        with pytest.raises(SystemExit) as conflict:
+            spawn_mod.main(["--anchor", "bad", *base, "--auto-close"])
+        assert conflict.value.code == 2
     for argv in interactive_cases:
         assert spawn_mod.main(argv) == 0
         out = json.loads(capsys.readouterr().out)
@@ -103,7 +110,7 @@ def test_auto_close_defaults_and_cli_overrides(
 
     assert (
         spawn_mod.main(
-            ["--anchor", "keep-worker", "--repo", "/tmp", "--tier", "astra", "--handoff-file", str(brief), "--keep-open"]
+            ["--anchor", "keep-worker", "--repo", str(tmp_path), "--tier", "astra", "--handoff-file", str(brief), "--keep-open"]
         )
         == 0
     )
@@ -112,14 +119,14 @@ def test_auto_close_defaults_and_cli_overrides(
     meta_keep = bus_mod.get_track_meta(out_keep["block_id"], db_path=db_path)
     assert meta_keep is not None and meta_keep["auto_close"] is False
 
-    assert spawn_mod.main(["--anchor", "force-close-neon", "--repo", "/tmp", "--tier", "neon", "--auto-close", "--", "Audit"]) == 0
+    assert spawn_mod.main(["--anchor", "force-close-neon", "--repo", str(tmp_path), "--tier", "neon", "--auto-close", "--", "Audit"]) == 0
     out_force = json.loads(capsys.readouterr().out)
     assert out_force["auto_close"] is True
     assert bus_mod.is_track_auto_close(out_force["block_id"], db_path=db_path) is True
     assert "agy --dangerously-skip-permissions -p " in calls[-1][-1]
 
     with pytest.raises(SystemExit) as exc_conflict:
-        spawn_mod.main(["--anchor", "bad", "--repo", "/tmp", "--auto-close", "--keep-open"])
+        spawn_mod.main(["--anchor", "bad", "--repo", str(tmp_path), "--auto-close", "--keep-open"])
     assert exc_conflict.value.code == 2
     capsys.readouterr()
 

@@ -33,6 +33,7 @@ Run in the background as Neon (`Model="pro"`, never `flash` or `flash_lite`). In
 2. Use ChatGPT Pro auth only. Scrub `OPENAI_API_KEY` and `CODEX_API_KEY` from every launch environment.
 3. For focused work (`<2 min`), run `astra-exec --json --handoff-file brief.md`. Add `--worktree` for concurrent edits in one repo.
 4. For `>=2 min`, parallel or interactive work, run `astra-exec --mode rex --worktree --notify-chief --handoff-file brief.md`. Use `--fast` for medium effort (Rex `--tier astra-fast`). Track each pane through completion.
+   Child workers report to their parent via `rex-bus send --to parent` or `rex-ping-chief`. Bare `chief` routes to the parent. `--notify-parent` aliases `--notify-chief`.
    Glass-Box Rex tracks across all tiers, including `--tier neon`, share one Rex session per project by default. Rex identifies the project from the repo's canonical git common dir. Override the default with `--new-session`, `--session`, or `--same-session`. Tracks export `REX_TRACK_SESSION` so child `astra-exec --mode rex` workers stay grouped in that session.
 5. On `QUOTA_PAUSED` or exit `75`, stop immediately and report `QUOTA_PAUSED` to `chief`. Never fall back to the paid OpenAI API.
 6. For hard self-contained algorithms, optimization kernels, or test-gated bake-offs (and as a low-cost backup on `QUOTA_PAUSED`), prefer `/fanout best-of-n` or `/fanout evolve` on `deepseek/deepseek-v4.1-flash-1214` (`61.1%` TB4.1, pennies, `$0.003/M` cache) before burning `xhigh`/`max` ChatGPT Pro quota.

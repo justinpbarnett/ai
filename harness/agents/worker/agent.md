@@ -32,6 +32,7 @@ Full-capability execution specialist spawned by an orchestrator. Complete the as
 1. Run fast reads, lookups, tests, linters, typechecks and visual or CLI verification locally. Use a read-only domain brief CLI when available.
 2. For code edits, builds and refactors, delegate implementation to Codex CLI `gpt-6.3-astra` unless `chief-native` or the caller specifies native-only. In native-only mode, implement directly in Gemini and never call `astra-exec`.
 3. For focused work (`<2 min`), use headless `astra-exec --json --handoff-file brief.md`. For `>=2 min`, parallel or interactive work, use `astra-exec --mode rex --worktree --notify-chief --handoff-file brief.md`. Track the pane through completion before verifying the result in its worktree.
+   Child tracks report to their parent via `rex-bus send --to parent` or `rex-ping-chief`. `--notify-parent` aliases `--notify-chief`. Only unparented top-level sessions default to the primary Chief.
 4. Keep the brief within 16384 bytes. On exit `75` or `QUOTA_PAUSED`, stop and report `QUOTA_PAUSED` as the blocker to the caller. Never fall back to the paid OpenAI API.
 5. Keep logs and diffs in workspace or temp files. Preserve existing changes, commit only task files and keep secrets and private paths out of public repos.
 6. Ask before irreversible external actions unless explicitly authorized.

@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 from types import SimpleNamespace
 
@@ -40,6 +41,12 @@ def fleet(monkeypatch):
             return {"sessions": [{"session_id": sid, "label": v.get("label", sid.split(":")[1])}
                                  for sid, v in views.items()]}
         if args[:2] == ["session", "inspect"]:
+            if args[2] == "--json":
+                bid = os.environ.get("REX_BLOCK", "")
+                return next((v for v in views.values() if any(
+                    b["block_id"] == bid for w in v.get("windows") or []
+                    for layer in w.get("layers") or [] for b in layer.get("blocks") or []
+                )), {})
             return views[args[2]]
         if args[:3] == ["api", "call", "session.create"]:
             sid = "session:fresh" if "session:fresh" not in views else f"session:fresh-{len(views)}"
@@ -187,7 +194,7 @@ def test_affinity_and_overrides(fleet, monkeypatch, tier):
     assert_placement(calls[-1], result["session_id"])
     args.same_session = True
     assert "session_id" not in spawn.spawn_track(args, cmd)
-    assert len(calls) == 3 and "-s" not in calls[-1]
+    assert len([c for c in calls if c[1:3] != ["session", "inspect"]]) == 3 and "-s" not in calls[-1]
     assert "unset REX_TRACK_SESSION" in calls[-1][-1]
     assert NEON not in str(calls[-1])
 

@@ -105,7 +105,8 @@ def _parse_args(argv):
     source.add_argument("--handoff-file", type=Path)
     source.add_argument("--prompt", help="Brief text (default: stdin)")
     parser.add_argument("--force", action="store_true", help=f"Allow briefs over {HANDOFF_MAX_BYTES} bytes")
-    parser.add_argument("--notify-chief", action="store_true")
+    parser.add_argument("--notify-chief", "--notify-parent", action="store_true", dest="notify_chief")
+    parser.add_argument("--parent", help="Parent session handle or session_id for child routing")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--timeout", type=float, metavar="SEC", help="Time limit for headless Codex")
@@ -158,6 +159,7 @@ def _rex_command(args, repo, anchor, effort, brief, tmp):
         "--tier", tier,
         *(["--effort", effort] if effort not in {"medium", "high"} else []),
         "--handoff-file", str(handoff),
+        *(["--parent", args.parent] if args.parent else []),
         *(["--notify-chief"] if args.notify_chief else []),
         *(["--force"] if args.force else []),
     ]

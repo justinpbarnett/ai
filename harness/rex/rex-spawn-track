@@ -873,7 +873,10 @@ def build_wrapped_shell(
     if branch:
         rex_safety.validate_git_ref(branch, "--branch")
     run_id = run_id or uuid.uuid4().hex
-    parts = [f"export REX_RUN_ID={shlex.quote(run_id)}"]
+    parts = [
+        'case "$PATH" in "$HOME/.local/bin:"*|"$HOME/.local/bin") ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac',
+        f"export REX_RUN_ID={shlex.quote(run_id)}",
+    ]
     if clear_track_session:
         parts.append("unset REX_TRACK_SESSION")
     elif session:

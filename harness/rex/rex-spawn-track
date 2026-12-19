@@ -74,13 +74,53 @@ def _bus() -> ModuleType:
     return _sibling("rex-bus")
 
 
-def _resolve_caller_session(bus_db_path: Path | None) -> tuple[str | None, str | None]:
+def _caller_window_label(caller_block: str) -> str:
+    key = rex_runtime.block_key(caller_block)
+    with contextlib.suppress(*OPERATION_ERRORS):
+        view = _run_json(_rex_cmd(None, "session", "inspect", "--json"), timeout=2)
+        if not isinstance(view, dict):
+            return ""
+        for window in view.get("windows") or []:
+            label = str(window.get("label") or "").strip()
+            for layer in window.get("layers") or []:
+                if label and any(rex_runtime.block_key(str(block.get("block_id") or "")) == key
+                                 for block in layer.get("blocks") or []):
+                    return label
+    return ""
+
+
+def _resolve_caller_session(
+    bus_db_path: Path | None, *, parent_ref: str | None = None,
+) -> tuple[str | None, str | None]:
     bus = _bus()
-    if (bus_db_path or bus.default_db_path()).exists():
-        session = bus.resolve_current_session(db_path=bus_db_path)
-        if session:
-            return session["session_id"], session["handle"]
-    return None, None
+    exists = (bus_db_path or bus.default_db_path()).exists()
+    if ref := (parent_ref or "").strip():
+        resolved = bus.resolve_session_or_fallback(ref, db_path=bus_db_path) if exists else None
+        if not resolved:
+            raise ValueError(f"Parent session not found: {ref}")
+        return resolved["session_id"], resolved["handle"]
+
+    if not exists:
+        return None, None
+    session = bus.resolve_current_session(db_path=bus_db_path)
+    if session:
+        return session["session_id"], session["handle"]
+    caller_block = os.environ.get("REX_BLOCK", "").strip()
+    if not caller_block:
+        return None, None
+    track = bus.get_track_meta(caller_block, db_path=bus_db_path) or {}
+    label = (track.get("window_label") or track.get("anchor") or "").strip()
+    if not label and caller_block.startswith("block:"):
+        label = _caller_window_label(caller_block)
+    if not label:
+        return None, None
+    session = bus.resolve_current_session(handle=label, db_path=bus_db_path)
+    if session:
+        return session["session_id"], session["handle"]
+    candidate = bus.normalize_provisional_handle(label)
+    if candidate in bus.RESERVED_HANDLES:
+        return None, None
+    return None, candidate
 
 
 def _session_env(bus_session_id: str | None, parent_session_id: str | None, parent_handle: str | None) -> dict[str, str]:
@@ -1152,7 +1192,7 @@ def _prepare_launch(
     if interactive:
         _require_interactive(resolved, handoff_text=handoff_text)
         if notify_chief:
-            print("Warning: --interactive keeps the TUI open. --notify-chief only notifies Chief on "
+            print("Warning: --interactive keeps the TUI open. --notify-chief only notifies the parent or Chief on "
                   "OSC turn-done events where supported or on TUI exit.", file=sys.stderr)
     resolved = _rewrite_interactive_prompt(resolved, target_dir=target_dir, spawn_cwd=cwd, branch=branch)
     auto_close = _resolve_auto_close(args, resolved_cmd=resolved, handoff_text=handoff_text)
@@ -1171,10 +1211,13 @@ class _BusSession(NamedTuple):
     parent_handle: str | None = None
 
 
-def _new_bus_session(bus_db_path: Path | None) -> _BusSession:
+def _new_bus_session(bus_db_path: Path | None, *, parent_ref: str | None = None) -> _BusSession:
     parent_id = parent_handle = None
-    with contextlib.suppress(*OPERATION_ERRORS):
-        parent_id, parent_handle = _resolve_caller_session(bus_db_path)
+    if parent_ref and parent_ref.strip():
+        parent_id, parent_handle = _resolve_caller_session(bus_db_path, parent_ref=parent_ref)
+    else:
+        with contextlib.suppress(*OPERATION_ERRORS):
+            parent_id, parent_handle = _resolve_caller_session(bus_db_path)
     return _BusSession(f"sess-{uuid.uuid4().hex[:12]}", parent_id, parent_handle)
 
 
@@ -1296,7 +1339,9 @@ def spawn_track(args: argparse.Namespace, cmd: list[str]) -> dict[str, Any]:
         session_id, session_label, created_session = _resolve_session(
             host, anchor, repo=repo, explicit=explicit, new=new, same=same, inherited=inherited,
         )
-        bus_session = _BusSession() if host else _new_bus_session(bus_db_path)
+        bus_session = _BusSession() if host else _new_bus_session(
+            bus_db_path, parent_ref=getattr(args, "parent", None),
+        )
         rex_args = _window_command(args, launch, session_id, bus_session, clear_track_session=same and session_id is None)
         created = _run_json(rex_args, timeout=20)
     except Exception:
@@ -1926,9 +1971,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Allow org/user MCP servers on headless Claude tracks (overrides default empty --mcp-config).",
     )
     parser.add_argument(
-        "--notify-chief", action="store_true",
-        help="Ping Chief when the command exits. With --interactive, warn on stderr and stay interactive. "
-             "Chief is notified only on OSC turn-done events where supported or on TUI exit.",
+        "--notify-parent", "--notify-chief", action="store_true", dest="notify_chief",
+        help="Ping Chief if unparented, otherwise ping the parent session when the command exits. "
+             "With --interactive, warn on stderr and notify only on OSC turn-done events where supported or on TUI exit.",
+    )
+    parser.add_argument(
+        "--parent", metavar="REF", default=None,
+        help="Override the caller with a parent @handle or session_id for child routing.",
     )
     parser.add_argument("--peek", metavar="BLOCK_OR_WINDOW", help="Summarize live pane output, status, and process.")
     parser.add_argument("--lines", type=int, default=35, help="Tail lines for --peek.")

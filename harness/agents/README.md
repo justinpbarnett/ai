@@ -37,7 +37,7 @@ astra-exec --fast --handoff-file brief.md --dry-run
 astra-exec --mode rex --anchor parser --worktree --handoff-file brief.md --notify-chief
 ```
 
-Use headless mode for focused edits under two minutes. For longer or parallel jobs, Rex reports the launch. Check the pane or Chief notification for completion.
+Use headless mode for focused edits under two minutes. For longer or parallel jobs, Rex reports the launch. Check the pane for completion or use `--notify-parent` (alias for `--notify-chief`). Rex tracks report to their parent first. Only unparented top-level sessions report to the primary Chief by default.
 The model resolver prefers `gpt-6.3-astra`. High effort is the default. Use `--fast` for medium.
 Keep briefs within 16384 bytes. With no prompt or file, pipe the brief on stdin.
 

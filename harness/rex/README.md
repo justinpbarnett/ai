@@ -62,7 +62,7 @@ rex-spawn-track --anchor PROJ-456 --repo ~/code/api --worktree --host devbox -- 
 
 Prints JSON with `anchor`, `worktree`, `cwd`, `target_dir`, `window_id`, `block_id`, and `host`. When `--cwd` / `$REX_TRUSTED_CWD` differs from `--repo` / the created worktree, the window starts in the trusted workspace (avoiding per-worktree trust prompts) with `REX_TRACK_DIR` / `REX_TRACK_BRANCH` exported and any `agyy -i` prompt automatically directed to `target_dir`. When no command follows `--`, it launches `$REX_DEFAULT_AGENT` (default `agyy` → `agy --dangerously-skip-permissions`, which natively emits OSC 7501; pass `--agent shell` for a bare shell). Exit `0` emits `done`, non-zero emits `error`, and `--keep-open` preserves output and status until you close the pane (or omit with `--auto-close`).
 
-Use `--interactive` on any tier to open a TUI, optionally seeded with `--handoff-file` or an inline prompt after `--`. It implies `--keep-open` and rejects `--auto-close` and `--no-keep-open`. Adding `--notify-chief` prints a warning on stderr and keeps the session interactive. Chief receives notifications only on OSC turn-done events where supported or when the TUI exits. Without `--interactive`, a tier handoff runs once and defaults to closing on success.
+Use `--interactive` on any tier to open a TUI, optionally seeded with `--handoff-file` or an inline prompt after `--`. It implies `--keep-open` and rejects `--auto-close` and `--no-keep-open`. Adding `--notify-chief` prints a warning on stderr and keeps the session interactive. The parent session (or Chief if unparented) receives notifications only on OSC turn-done events where supported or when the TUI exits. Without `--interactive`, a tier handoff runs once and defaults to closing on success.
 
 #### Neon output
 
@@ -144,6 +144,12 @@ rex-osc-status --clear
 - **Long steering prompts & `enqueue` auto-deliver (`rex-spawn-track --steer`)**: single-line steers `<= 180` chars inject inline; multiline, `> 180`-char, or `--via-bus` steers store the full prompt in `bus.db` (`--state steer`) and inject only `[chief-steer rex-bus #<id>] Run: rex-bus read <id> --mark-read`. Pass `--enqueue` (or `rex-bus send --policy enqueue`) to queue a prompt while a pane is `working` — `rex-chief-bridge` rings its 1-line doorbell once on `working -> done` (or `idle`).
 - **Atomic resource leases (`claims`) & kill switch (`pause`/`resume`)**: serialize shared-resource access with TTL leases (`BEGIN IMMEDIATE`) and halt auto-deliveries globally (`all`) or per tab without losing mailbox logs.
 - **Peer-to-peer worker messaging**: tracks address each other or `broadcast` directly using `$REX_TRACK_NAME` auto-detection and `--reply-to` threading.
+
+### Reporting to a parent
+
+Local tracks inherit the caller as their parent. Pass `--parent <ref>` to `rex-spawn-track` or `astra-exec --mode rex` to choose another session by `@handle` or session ID. Both commands accept `--notify-parent` as an alias for `--notify-chief`. When joining manually, `rex-bus join` inherits `REX_PARENT_SESSION_ID` and `REX_PARENT_HANDLE` from the environment. Use `rex-bus join --parent <ref>` to override them. Check `rex-bus who` for `parent=@<handle>`.
+
+Report up with `rex-bus send --to parent`, `@parent` or `rex-ping-chief`. Bare `chief` and `@chief` also route to the parent. Only unparented top-level sessions report to the primary Chief by default. An explicit handle like `@chief-1` remains direct peer chat.
 
 ```sh
 # Structured mailbox, peer threads, leases & kill switch

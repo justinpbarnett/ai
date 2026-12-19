@@ -209,14 +209,19 @@ def _resolve_target_session(
         # Explicit Rex window and block names bypass the chat registry.
         return bus.resolve_session_or_fallback(chief_target, db_path=db_path) if chief_target.startswith("@") else None
 
-    parent_id = os.environ.get("REX_PARENT_SESSION_ID", "").strip()
-    parent_handle = os.environ.get("REX_PARENT_HANDLE", "").strip()
+    session = None
+    if caller_session_id:
+        session = bus.get_session(caller_session_id, db_path=db_path)
+    elif caller_block:
+        session = bus.get_active_session_by_block(caller_block, db_path=db_path)
+    parent_id = (session or {}).get("parent_session_id")
+    parent_handle = (session or {}).get("parent_handle")
     if not (parent_id or parent_handle) and caller_block:
         track = bus.get_track_meta(caller_block, db_path=db_path) or {}
         parent_id, parent_handle = track.get("parent_session_id"), track.get("parent_handle")
-    if not (parent_id or parent_handle) and caller_session_id:
-        session = bus.get_session(caller_session_id, db_path=db_path) or {}
-        parent_id, parent_handle = session.get("parent_session_id"), session.get("parent_handle")
+    if not (parent_id or parent_handle):
+        parent_id = os.environ.get("REX_PARENT_SESSION_ID", "").strip()
+        parent_handle = os.environ.get("REX_PARENT_HANDLE", "").strip()
     if parent_id or parent_handle:
         parent_ref = parent_id or f"@{parent_handle.lstrip('@')}"
         return bus.resolve_session_or_fallback(parent_ref, db_path=db_path)

@@ -5,7 +5,7 @@ description: Iterative oracle-driven look development for Blender bpy models, mo
 
 # Lookdev
 
-Keep reference images, videos, and breakdowns under `ref_oracles/` as read-only, unshipped inputs. Put specs, frames, grids, judgments, and handoffs in a separate unshipped `work_dir`. Ship only deterministic procedural `bpy`, `.gdshader`, or `.tscn` code (zero baked reference or GenAI media).
+Keep reference images, videos, and breakdowns under `ref_oracles/` as read-only, unshipped inputs. Put specs, frames, grids, judgments, and handoffs in a separate unshipped `work_dir`. Ship only deterministic procedural `bpy`, GPU VFX baker (`taichi` CUDA), `.gdshader`, or `.tscn` code (zero baked reference or GenAI media).
 
 Configure `lookdev.yaml` per the [adapter contract](references/rubrics.md#adapter-contract) and start the loop with
 
@@ -28,7 +28,7 @@ Run `scripts/deconstruct_oracle.py` with oracle paths, `--asset-type`, and `--ou
 
 Have Neon brief Codex CLI `gpt-6.3-astra` from `spec.json` (and prioritized `top_deltas` on later rounds). Run `build_cmd`, then `gate_cmd`. On failure, send `edit_cmd` a UTF-8 handoff (`<=16 KB`) containing the failing step and stderr tail, skip Opus, and re-run `build_cmd` and `gate_cmd`.
 
-Offload headless Blender or engine renders to a remote GPU host such as `omarchy`. Do not launch Blender or Godot directly on macOS.
+Route hard-surface `model` and `modular_component` builds to headless Blender `bpy` on `omarchy`, and route `vfx`, `hard_vacuum_vfx`, and fluids/plumes/volumetrics to headless GPU `FLIP` (`taichi` CUDA) on `omarchy` per [the GPU VFX pipeline](references/gpu-vfx-pipeline.md). Coordinate `omarchy` GPU access via `rex-bus claim omarchy-gpu` and do not launch Blender or Godot directly on macOS.
 
 For modular GLBs, run `scripts/check_modular_asset.py --mode chassis|module --glb LOD0.glb`. Check chassis mounts with `--sockets-spec sockets.json` or module fit with `--envelope WxHxD` in meters. Supply `--lod1` and `--lod2` for triangle reduction, bounds and material checks across the LOD chain. Use `--fps-target 120 --metrics-json metrics.json` to gate measured `gpu_avg_ms` or `fps_avg`.
 

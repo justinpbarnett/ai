@@ -3,7 +3,7 @@
 
 Zero external dependencies (Python 3 stdlib only). Checks length limits,
 emdashes (ignoring CLI --flags and markdown horizontal rules), hashtags,
-emojis, cheap bookmark bait, core AI-slop/filler tells, stiff corporate
+emojis, bookmark and B2C engagement bait, AI-slop/filler tells, stiff corporate
 phrasing, OPSEC/secret leaks, reader-first opening hooks, and casual
 3rd-5th grade readability/pacing.
 """
@@ -39,6 +39,12 @@ _EMOJI_RE = re.compile(
 _BOOKMARK_BAIT_RE = re.compile(
     r"\b(?:bookmark\s+this|you\s+must\s+save|must\s+save\s+this|"
     r"save\s+this\s+(?:post|thread|now|before)|don['\u2019]t\s+scroll\s+past)\b",
+    re.IGNORECASE,
+)
+_B2C_BAIT_RE = re.compile(
+    r"\b(?:(?:wait\s+until|watch\s+(?:till|until))\s+the\s+end|"
+    r"stop\s+scrolling|(?:nobody|no\s+one)\s+is\s+talking\s+about|"
+    r"this\s+changes\s+everything|you\s+won['\u2019]t\s+believe)\b",
     re.IGNORECASE,
 )
 _CURLY_QUOTE_RE = re.compile(r"[\u201c\u201d\u2018\u2019]")
@@ -256,6 +262,8 @@ def _scan_common(text: str, *, label: str) -> tuple[list[str], list[str]]:
     if _BOOKMARK_BAIT_RE.search(text_no_code):
         hit = _BOOKMARK_BAIT_RE.search(text_no_code)
         fails.append(f"{label}: contains cheap bookmark bait ({hit.group(0)!r})")
+    if hit := _B2C_BAIT_RE.search(text_no_code):
+        fails.append(f"{label}: contains B2C engagement bait ({hit.group(0)!r})")
     if _CURLY_QUOTE_RE.search(text_no_code):
         warns.append(f"{label}: contains curly quotes (use straight ASCII quotes)")
     tell_matches = sorted({m.group(0).lower() for m in _AI_TELLS_RE.finditer(text_no_code)})

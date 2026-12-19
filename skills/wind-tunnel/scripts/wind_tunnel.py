@@ -153,7 +153,13 @@ _MD_POST_HDR_RE = re.compile(r"(?m)^##\s+Post\s+\d+\b[^\n]*$")
 _FENCE_BODY_RE = re.compile(r"```(?:text|markdown|md)?\s*\n([\s\S]*?)\n?```", re.IGNORECASE)
 _LINT_WARN_RE = re.compile(r"^\s*(?:\[?(?:lint_x|taste|gate)\s+)?WARN(?:\b|:|\])", re.IGNORECASE | re.MULTILINE)
 _LINT_FAIL_RE = re.compile(r"^\s*(?:\[?(?:lint_x|taste|opsec|gate)\s+)?FAIL(?:\b|:|\])", re.IGNORECASE | re.MULTILINE)
+_B2C_BAIT_RE = re.compile(
+    r"\b(?:(?:wait\s+until|watch\s+(?:till|until))\s+the\s+end|stop\s+scrolling|"
+    r"(?:nobody|no\s+one)\s+is\s+talking\s+about|this\s+changes\s+everything|you\s+won['\u2019]t\s+believe)\b",
+    re.IGNORECASE,
+)
 _GOODHART_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("b2c_engagement_bait", _B2C_BAIT_RE),
     ("formulaic_opener_your_ai", re.compile(r"^\s*(?:your\s+ai\s+\w+\s+(?:probably|lies)|ask\s+an\s+llm\s+to\b|you['\u2019]re\s+probably\s+still\b|you\s+don['\u2019]t\s+need\s+to\b)", re.IGNORECASE)),
     ("formulaic_closer_copy_loop", re.compile(r"\b(?:copy\s+this\s+(?:\d+-part|exact)\s+loop|run\s+(?:these\s+)?\d+\s+checks\s+before)\b", re.IGNORECASE)),
 )
@@ -685,6 +691,9 @@ def simulator_system_prompt() -> str:
         "(d) corporate emoji launch spam, and (e) uncontextualized dry paper snippets.\n"
         "   - Real humans stop for: (a) surprising builds, hacks, or major engineering shifts, (b) crisp falsifications, "
         "benchmark shocks, or urgent human stakes, and (c) bold macro theses or concrete artifacts above the fold.\n"
+        "   - Reward a concrete proof receipt in the opening fold plus open-loop curiosity sustained until the payoff.\n"
+        "   - Scroll past B2C TikTok/Shorts bait like 'wait until the end', 'stop scrolling', "
+        "'nobody is talking about', 'this changes everything', or \"you won't believe\".\n"
         "   - If `three_sec_decision == 'scroll_past'`, clamp `dwell_secs <= 3.0`, `p_bookmark <= 0.02`, "
         "`p_repost <= 0.01`, `p_share_copy_link <= 0.01`, `p_follow <= 0.01`.\n"
         "3. INDEPENDENT MULTI-HEAD ACTION PROBABILITIES (NOT MUTUALLY EXCLUSIVE):\n"
@@ -695,7 +704,8 @@ def simulator_system_prompt() -> str:
         "   - `p_reply`: Genuine conversation reply likelihood.\n"
         "   - `p_quote_debate`: Quote-tweet to debate, add commentary, or amplify a surprising/polarizing point.\n"
         "   - `p_quote_dunk`: Hostile ridicule / calling BS on fake hype, engagement bait, or sloppy claims.\n"
-        "   - `p_share_copy_link`: Copy-link share to friend DM or team chat (`ShareViaCopyLinkWeight = 20.0`).\n"
+        "   - `p_share_copy_link`: One-sentence Slack/Discord 'Send' test (`ShareViaCopyLinkWeight = 20.0`). "
+        "Can a Staff engineer paste the link with one clear sentence explaining why peers should care?\n"
         "   - `p_follow`: Clicking Follow after reading (requires verifiable proof artifacts—benchmarks, repos, playable demos/videos, screenshots, specific numbers—whereas empty hot-takes or impression-bait get near-zero `p_follow` <= 0.01).\n"
         "   - `p_negative`: 'Not interested' / mute / block (spam, promo fluff, insider beef, AI slop, engagement bait).\n"
         "   - `p_ai_smell`: Probability (0.0-1.0) this post reads like an AI-generated / DevRel template rather than a real human typing on X.\n"
@@ -2010,6 +2020,13 @@ async def generate_rewrites(
         "body": body_inst,
         "full": full_inst,
     }.get(stage, "Rewrite the draft to fix the top scroll-past and quote-dunk triggers.")
+
+    if not is_mode_a and voice_mode != "essay" and stage in ("body", "thread"):
+        units, filler = ("posts", "beats") if stage == "thread" else ("beats", "paragraphs")
+        stage_inst += (
+            f" Link {units} with 'but'/'therefore' causality and prune zero-information {filler} "
+            "and setups without a payoff (Chekhov)."
+        )
 
     if stage == "title":
         fmt_constraints = "Return crisp 7-15 word headlines only (zero em-dashes, zero hashtags, max 3 numeric tokens)."

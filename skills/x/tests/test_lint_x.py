@@ -6,12 +6,51 @@ import importlib.util
 import sys
 from pathlib import Path
 
+import pytest
+
 _SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "lint_x.py"
 _SPEC = importlib.util.spec_from_file_location("lint_x", _SCRIPT)
 assert _SPEC and _SPEC.loader
 lint_x = importlib.util.module_from_spec(_SPEC)
 sys.modules["lint_x"] = lint_x
 _SPEC.loader.exec_module(lint_x)
+
+
+@pytest.mark.parametrize("mode", ["post", "quote", "thread", "article"])
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "Wait until the end",
+        "watch till the end",
+        "watch until the end",
+        "STOP  Scrolling",
+        "nobody is talking about",
+        "no one is talking about",
+        "this changes everything",
+        "you won't believe",
+        "you won\u2019t believe",
+    ],
+)
+def test_blocks_b2c_engagement_bait(mode: str, phrase: str) -> None:
+    draft = f"{phrase}! I ran 50 tests."
+    if mode == "thread":
+        draft = f"Your cache hit rate rose to 98%.\n---\n{draft}"
+    result = lint_x.lint_text(draft, mode=mode)
+    assert result["ok"] is False
+    assert any(f"B2C engagement bait ({phrase!r})" in fail for fail in result["fails"])
+
+
+@pytest.mark.parametrize(
+    "draft",
+    [
+        "I measured 0ms wait times in 50 runs. We read until the end of the buffer before we stop the worker.",
+        'I ran 50 parser tests.\n```python\ntext = "stop scrolling"\n```',
+    ],
+)
+def test_allows_technical_proof_and_fenced_code(draft: str) -> None:
+    result = lint_x.lint_text(draft, mode="post")
+    assert result["ok"] is True
+    assert result["fails"] == []
 
 
 def test_natural_first_person_passes_mode_a_post_and_quote() -> None:

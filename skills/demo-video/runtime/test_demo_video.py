@@ -37,6 +37,58 @@ def test_validate_static_fast_path_passes(tmp_path: Path) -> None:
     assert validate_scene.validate(tmp_path) == []
 
 
+def _hold_scene(duration: float = 5.0) -> dict:
+    return {
+        "source_image": "frames2d/source.png",
+        "duration": duration,
+        "keyframes": [
+            {"t": t, "cam": [0, 0, 16], "look": [0, 0, 0], "aperture": 0.35}
+            for t in (0.0, duration)
+        ],
+    }
+
+
+@pytest.mark.parametrize("ui", [
+    {},
+    {"cursor": [{"t": 0, "x": 10, "y": 20}, {"t": 2, "x": 10, "y": 20, "opacity": 1}]},
+    {"tints": [{"t": 0, "color": "#ABCDEF"}, {"t": 2, "color": " #abcdef "}]},
+    {"chapters": [{"end": 5}], "tints": [{"t": 5, "color": "#abcdef"}]},
+])
+def test_validate_rejects_idle_hold(tmp_path: Path, ui: dict) -> None:
+    _write_scene(tmp_path, {**_hold_scene(), **ui})
+    assert validate_scene.validate(tmp_path) == [
+        "Idle hold 0.0s->5.0s lasts 5.00s (> 4.0s max) with zero camera or UI state change (dead frame)"
+    ]
+
+
+@pytest.mark.parametrize("motion", [{"cam": [1, 0, 16]}, {"look": [0, 1, 0]}, {"aperture": 0.5}])
+def test_validate_accepts_camera_motion(tmp_path: Path, motion: dict) -> None:
+    scene = _hold_scene()
+    scene["keyframes"][-1].update(motion)
+    _write_scene(tmp_path, scene)
+    assert validate_scene.validate(tmp_path) == []
+
+
+@pytest.mark.parametrize("ui", [
+    {"clicks": [{"t": 2.5}]},
+    {"clicks": [{"t": 0}]},
+    {"clicks": [{"t": 5}]},
+    {"cursor": [{"t": 0, "x": 10, "y": 20}, {"t": 2, "x": 30, "y": 20}]},
+    {"cursor": [{"t": 0, "x": 10, "y": 20}, {"t": 5, "x": 10, "y": 30}]},
+    {"cursor": [{"t": 0, "x": 10, "y": 20}, {"t": 2, "x": 10, "y": 20, "opacity": 0.5}]},
+    {"chapters": [{"end": 2.5}, {"end": 5}]},
+    {"tints": [{"t": 0, "color": "#abcdef"}, {"t": 2, "color": "#123456"}]},
+])
+def test_validate_accepts_ui_change(tmp_path: Path, ui: dict) -> None:
+    _write_scene(tmp_path, {**_hold_scene(), **ui})
+    assert validate_scene.validate(tmp_path) == []
+
+
+def test_validate_accepts_four_second_idle_hold(tmp_path: Path) -> None:
+    _write_scene(tmp_path, _hold_scene(4.0))
+    assert validate_scene.validate(tmp_path) == []
+
+
 def test_validate_rejects_invalid_surface_and_oob_cue(tmp_path: Path) -> None:
     scene = render.default_fast_path_scene(source_image="frames2d/source.png", surface="crt")
     scene["audio"] = {"cues": [{"t": 99.0, "kind": "click"}]}

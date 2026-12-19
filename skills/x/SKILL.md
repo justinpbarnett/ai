@@ -28,4 +28,4 @@ Load workspace `context/voice.md` / `context/taste/*` if present and [`reference
    python3 <skill-dir>/scripts/lint_x.py --mode <quote|post|thread|article> [--has-media] [--long] <draft-file>
    ```
 2. Prefer charts/cards over dense prose: render Pattern 26 dot-matrix PNGs via `scripts/render_card.py <spec.json> --out <path>` and visually inspect every PNG.
-3. Return final copy in fenced blocks with exact character counts, visual asset path, and the 2-question check (*why save?* / *why follow in 3 seconds?*). Only write drafts/ledger entries on request.
+3. Check `but`/`therefore` beats and the one-sentence "Send" test (FORMULA sections 3 and 5). Return final copy in fenced blocks with exact character counts, visual asset path, and the 2-question check (*why save?* / *why follow in 3 seconds?*). Only write drafts/ledger entries on request.

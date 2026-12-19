@@ -18,7 +18,7 @@ Quick calibration:
 
 ## 1. Three 3-second hook patterns (first 3 lines)
 
-Start about the reader (`you`/`your`) in plain, casual talk, then ground line 2 in what you actually tried:
+In the **first 0-2s**, start about the reader (`you`/`your`) with a verifiable proof receipt before naming the product, ground line 2 in what you tried, and open one concrete question held until the payoff:
 
 1. **Flip a common belief (pattern interrupt)**
    - Pattern: `[Plain claim about what the reader assumes]. I just tried [thing] on [setup] and [what actually happened] ([quick aside]).`
@@ -60,6 +60,7 @@ Never use cheap bookmark bait (`"100 AI tools you MUST save!"`, `"Bookmark this 
   1. **Self-quote** it days later with fresh follow-up data (e.g., adding the control run or V2 results).
   2. **Ship a V2 full edition** turning a breakout insight into a scorecard, vertical deck, or Essai X Article.
 - **`article`:** 800-1,800 words (3rd-5th grade casual prose; `FK <= 6.0` target / `<= 8.0` hard ceiling with tech nouns, `Ease >= 72`, `>= 40%` 1S beats, `P90 <= 60w`, `##` every ~200w, >=1 markdown table/checklist, plus 3 `<= 280`-char companion teasers).
+- For `thread` and `article`, use `setup -> but -> therefore` so each setback changes the situation and drives the next decision.
 
 ## 4. Profile & conversion hygiene (3-second test)
 
@@ -77,3 +78,5 @@ Never use cheap bookmark bait (`"100 AI tools you MUST save!"`, `"Bookmark this 
 6. Is every private repo, client name, local path, IP, secret, and embargo stripped?
 7. Zero emdashes, zero hashtags, zero emojis, zero cheap bookmark bait, zero filler phrases or AI-slop tells?
 8. Why would a stranger save this post, and can they tell in 3 seconds why to follow?
+9. Does every paragraph earn its place? Cut any setup or detail that never pays off.
+10. Can a Staff engineer hit **"Send"** in Slack with the piece and one clear sentence explaining why peers should read it?

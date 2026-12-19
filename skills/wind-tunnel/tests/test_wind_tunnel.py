@@ -803,6 +803,63 @@ def test_paired_panel_patience_ceiling_fix_and_unseen_holdout_seed(tmp_path: Pat
     assert res["history"][-1]["action"] == "no_change"
 
 
+@pytest.mark.parametrize("phrase", [
+    "Wait UNTIL the end", "watch till the end", "watch until the end", "stop   scrolling",
+    "nobody is talking about", "no one is talking about", "this changes everything",
+    "you won't believe", "you won\u2019t believe",
+])
+def test_b2c_engagement_bait_across_drafts(phrase: str) -> None:
+    proof = "I cut p99 latency from 80 ms to 32 ms by batching writes."
+    for fmt, draft in (
+        ("post", proof),
+        ("article", f"# Batching writes\n\n{proof}"),
+        ("thread", f"{proof}\n---\nI replayed the same trace twice."),
+    ):
+        assert wind_tunnel.detect_goodhart_flags(draft, fmt=fmt) == []
+        assert "b2c_engagement_bait" in wind_tunnel.detect_goodhart_flags(f"{draft}\n\n{phrase}", fmt=fmt)
+
+
+def test_simulator_fold_and_send_test() -> None:
+    prompt = wind_tunnel.simulator_system_prompt()
+    fold = prompt.split("2. STRICT NO-LOOKAHEAD")[1].split("3. INDEPENDENT")[0]
+    assert "concrete proof receipt" in fold and "open-loop curiosity" in fold and "payoff" in fold
+    assert "Scroll past B2C TikTok/Shorts bait" in fold
+    for phrase in ("wait until the end", "stop scrolling", "nobody is talking about",
+                   "this changes everything", "you won't believe"):
+        assert phrase in fold
+    share = next(line for line in prompt.splitlines() if "`p_share_copy_link`:" in line)
+    assert "One-sentence Slack/Discord 'Send' test" in share
+    assert "Staff engineer" in share and "one clear sentence" in share
+
+
+@pytest.mark.parametrize("stage,fmt,voice", [
+    ("body", "article", ""), ("body", "long_post", ""), ("body", "article", "story"),
+    ("thread", "thread", ""), ("body", "article", "essay"), ("full", "post", ""),
+])
+def test_rewrite_causality_and_payoff(stage: str, fmt: str, voice: str) -> None:
+    prompts = []
+
+    async def call_fn(**kwargs: Any):
+        prompts.append(kwargs["user_prompt"])
+        return {"candidates": []}, 0.0
+
+    draft = "I batched writes to cut latency."
+    if stage == "thread":
+        draft += "\n---\nThe trace showed a new bottleneck."
+    metrics = dict.fromkeys(("stop_rate", "p_bookmark", "p_quote_dunk", "p_negative", "distribution_index", "raw_score"), 0.0)
+    asyncio.run(wind_tunnel.generate_rewrites(
+        stage, draft, {"metrics": metrics}, lint_feedback="", api_key="", guard=wind_tunnel.SpendGuard(0.1),
+        model="mock", caller=call_fn, n_candidates=1, is_article=fmt == "article", voice_mode=voice, draft_format=fmt,
+    ))
+    instruction = prompts[0].split("INSTRUCTION: ")[1].splitlines()[0]
+    if voice == "essay" or fmt == "post":
+        assert "Chekhov" not in instruction and "causality" not in instruction
+        return
+    assert "'but'/'therefore' causality" in instruction
+    assert "prune zero-information " + ("beats" if stage == "thread" else "paragraphs") in instruction
+    assert "setups without a payoff (Chekhov)" in instruction
+
+
 def test_calibrated_temperature_title_only_and_goodhart_detector() -> None:
     parser = wind_tunnel.build_parser()
     assert parser.parse_args(["diagnose", "a.md"]).temperature == pytest.approx(0.2)

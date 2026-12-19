@@ -11,8 +11,36 @@ from pathlib import Path
 
 MAX_CAM_SPEED = 7.5      # world units/sec between keyframes (blocks whip-pans / zoomies)
 MIN_CHAPTER_SEC = 2.0    # minimum readable hold per chapter
+MAX_IDLE_HOLD_SEC = 4.0
 MIN_WIDE_Z = 14.5        # prevents bezel/KPI clipping on establishing/closing shots
 VALID_SURFACES = {"none", "lcd", "oled"}
+_EPS = 1e-3
+
+
+def _has_state_change(scene: dict, t0: float, t1: float) -> bool:
+    if any(t0 <= float(click["t"]) <= t1 for click in scene.get("clicks", [])):
+        return True
+    if any(t0 < float(ch["end"]) < t1 for ch in scene.get("chapters", []) if "end" in ch):
+        return True
+
+    # Interpolated motion can span the entire hold with both waypoints outside it.
+    cursor = scene.get("cursor", [])
+    for a, b in zip(cursor, cursor[1:]):
+        if float(a["t"]) >= t1 or float(b["t"]) <= t0:
+            continue
+        for key, default in (("x", 960), ("y", 540), ("opacity", 1.0)):
+            if abs(float(a.get(key, default)) - float(b.get(key, default))) > _EPS:
+                return True
+
+    active = None
+    for tint in scene.get("tints", []):
+        t = float(tint["t"])
+        color = tint["color"].strip().lower().lstrip("#")
+        if t <= t0:
+            active = color
+        elif t < t1 and color != active:
+            return True
+    return False
 
 
 def validate(project_dir: Path) -> list[str]:
@@ -80,8 +108,19 @@ def validate(project_dir: Path) -> list[str]:
             if dt <= 0:
                 errors.append(f"Non-increasing keyframe timestamps: {prev['t']} -> {curr['t']}")
                 continue
-            dist = math.dist(prev["cam"], curr["cam"])
-            speed = dist / dt
+            cam_dist = math.dist(prev["cam"], curr["cam"])
+            look_dist = math.dist(prev.get("look", [0.0, 0.0, 0.0]), curr.get("look", [0.0, 0.0, 0.0]))
+            aperture_delta = abs(float(curr.get("aperture", 0.0)) - float(prev.get("aperture", 0.0)))
+            if (
+                dt > MAX_IDLE_HOLD_SEC
+                and max(cam_dist, look_dist, aperture_delta) <= _EPS
+                and not _has_state_change(scene, float(prev["t"]), float(curr["t"]))
+            ):
+                errors.append(
+                    f"Idle hold {prev['t']}s->{curr['t']}s lasts {dt:.2f}s (> {MAX_IDLE_HOLD_SEC}s max) "
+                    "with zero camera or UI state change (dead frame)"
+                )
+            speed = cam_dist / dt
             if speed > MAX_CAM_SPEED:
                 errors.append(
                     f"Camera move {prev['t']}s->{curr['t']}s is too fast ({speed:.1f} u/s > {MAX_CAM_SPEED} u/s); slow down or reduce jump"

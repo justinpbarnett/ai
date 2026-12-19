@@ -50,7 +50,10 @@ Pass `--codec hevc10 --hdr` for 10-bit Rec.2020 PQ HDR, `--bloom 0.15` for subtl
 ### 2. Storyboard deliberate chapters
 
 Plan one distinct feature or state change per chapter before coding:
+- **Open on proof (0-2s)** with a benchmark, terminal, or live mechanic. Let the frame alone establish context and raise a question you answer at the payoff.
+- **Link chapters** with `setup -> but -> therefore`. Let each complication drive the next action and pay off every element you show.
 - **Beat rhythm:** show initial state → deliberate cursor travel → click/trigger → clear visual change → **2.0–4.0s calm hold** so an unfamiliar viewer can read the result.
+- **Eliminate dead frames** by revealing a new detail or state change in every shot and hold within that window.
 - **Persistent cursor:** keep the cursor visible on screen continuously from `t = 0` through `t = duration`, resting smoothly between moves with click rings anchored at the clicked target.
 - **Cinema dolly framing:** move the 3D camera slowly (`<= 7.5 u/s`), settle before clicks, and keep surrounding UI context legible instead of rapid close-up whip-pans.
 - **Output directory:** write generated project files (`app.html`, `scene.json`, `frames2d/`, `<name>.mp4`) into a dedicated demo folder (e.g. `build/demos/<slug>/`) and keep large media/frames out of git unless the user asks to commit them.

@@ -250,6 +250,10 @@ def _process_exited(proc_info: dict[str, Any]) -> bool:
             and not isinstance(proc_info.get("foreground"), dict))
 
 
+def _valid_pid(raw: Any) -> int | None:
+    return raw if type(raw) is int and 0 < raw <= 2**31 - 1 else None
+
+
 def _extract_local_root_pid(proc_info: Any) -> int | None:
     if not isinstance(proc_info, dict) or _remote_process(proc_info) or _process_exited(proc_info):
         return None
@@ -258,8 +262,8 @@ def _extract_local_root_pid(proc_info: Any) -> int | None:
     ancestor = ancestors[-1] if isinstance(ancestors, list) and ancestors else None
     for process in (child, ancestor, foreground):
         if isinstance(process, dict):
-            pid = process.get("pid")
-            if type(pid) is int and 0 < pid <= 2**31 - 1:
+            pid = _valid_pid(process.get("pid"))
+            if pid is not None:
                 return pid
     return None
 
@@ -687,6 +691,7 @@ class BridgeEngine:
         self._defer_notified_keys: set[str] = set()
         self.pending_worker_steers: dict[str, tuple[str, str]] = {}
         self._worker_retry_at: dict[str, float] = {}
+        self._checked_role_pids: dict[str, int] = {}
         self._delivery_failures: dict[str, int] = {}
         self.flush_due_at: float | None = None
         self.delivered_count = 0
@@ -708,6 +713,7 @@ class BridgeEngine:
 
     def _clear_block_runtime_state(self, bid: str) -> None:
         self.last_state.pop(bid, None)
+        self._checked_role_pids.pop(bid, None)
         self._proc_probes.pop(bid, None)
         self.escalations.pop(bid, None)
         self._prompt_stable.pop(bid, None)
@@ -1017,6 +1023,25 @@ class BridgeEngine:
             self.chief_session_id = None
             self.chief_state = "unset"
 
+    def _seed_interactive_role(self, bid: str, meta: BlockMeta) -> None:
+        bus = _bus()
+        active = bus.get_active_session_by_block(bid, db_path=self.bus_db_path)
+        if not active or active["role"] != "interactive" or bus.get_track_meta(bid, db_path=self.bus_db_path):
+            return
+        get_process = getattr(self.client, "get_process", None)
+        if not callable(get_process) or self._block_locality(meta, bid) != "local":
+            return
+        try:
+            proc_info = get_process(meta.session_id, bid)
+        except REX_ERRORS as exc:
+            self.log.debug("Could not get foreground process for %s: %s", bid, exc)
+            return
+        if not isinstance(proc_info, dict) or _remote_process(proc_info):
+            return
+        fg = proc_info.get("foreground")
+        if isinstance(fg, dict) and self._is_chief_owner_pid(bid, _valid_pid(fg.get("pid"))):
+            self._promote_chief_session(bid, meta)
+
     def _seed_worker_states(self) -> None:
         now = self.clock()
         bus = _bus()
@@ -1034,6 +1059,9 @@ class BridgeEngine:
             if self._is_chief(bid, meta):
                 continue
             try:
+                tracked = self._is_tracked_worker(bid, meta)
+                if not tracked and not self.dry_run and self.bus_db_path.exists():
+                    self._seed_interactive_role(bid, meta)
                 if callable(get_record):
                     st, raw_msg = get_record(meta.session_id, bid)
                 else:
@@ -1042,7 +1070,7 @@ class BridgeEngine:
                 if st != "working" or self.last_state.get(bid) != "working":
                     self._proc_probes.pop(bid, None)
                 self.last_state[bid] = st
-                if not self._is_tracked_worker(bid, meta):
+                if not tracked:
                     continue
                 track = bus.get_track_meta(bid, db_path=self.bus_db_path) if self.bus_db_path.exists() else None
                 if track and track.get("track_state") == "stopped" and st in {"done", "error", "idle", "aborted", "unset"}:
@@ -1068,6 +1096,19 @@ class BridgeEngine:
         )
         if not live_topology:
             return
+        if self.bus_db_path.exists():
+            for sess in bus.list_sessions(include_inactive=False, db_path=self.bus_db_path):
+                bid = sess["block_id"]
+                meta = self.topology.get(bid)
+                if meta and (
+                    (meta.window_id and meta.window_id != sess.get("window_id"))
+                    or (meta.window_label and meta.window_label != sess.get("window_label"))
+                    or (meta.session_id and meta.session_id != sess.get("rex_session"))
+                ):
+                    bus.sync_session_metadata(
+                        block_id=bid, window_id=meta.window_id, window_label=meta.window_label,
+                        rex_session=meta.session_id, db_path=self.bus_db_path,
+                    )
         chiefs = bus.list_sessions(role="chief", include_inactive=True, db_path=self.bus_db_path)
         self.known_chief_block_ids.update(s["block_id"] for s in chiefs if s["status"] == "active")
         self._chief_session_ids.update(s["rex_session"] for s in chiefs if s.get("rex_session"))
@@ -1263,24 +1304,55 @@ class BridgeEngine:
                 self._refresh_focus()
             self._prune_stale_pending_alerts()
 
+    def _extract_owner_pid(self, bid: str, meta: BlockMeta, record: dict[str, Any]) -> int | None:
+        if self._block_locality(meta, bid) != "local":
+            return None
+        owner = record.get("owner")
+        return _valid_pid(owner.get("pid")) if isinstance(owner, dict) else None
+
+    def _is_chief_owner_pid(self, bid: str, pid: int | None) -> bool:
+        if pid is None or self._checked_role_pids.get(bid) == pid:
+            return False
+        self._checked_role_pids[bid] = pid
+        return bool(_bus().is_chief_process(pid))
+
+    def _promote_chief_session(self, bid: str, meta: BlockMeta) -> None:
+        _bus().sync_session_metadata(
+            block_id=bid, window_id=meta.window_id, window_label=meta.window_label,
+            rex_session=meta.session_id, role="chief", db_path=self.bus_db_path,
+        )
+        self._remember_chief(bid, meta)
+        self.escalations.pop(bid, None)
+        self.pending_worker_steers.pop(bid, None)
+        self._worker_retry_at.pop(bid, None)
+
     def _touch_program_session(
         self, bid: str, meta: BlockMeta, is_chief: bool, app: str, record: dict[str, Any],
     ) -> None:
         bus = _bus()
         wall_now = self.clock() + self._wall_offset
-        if bus.get_active_session_by_block(bid, db_path=self.bus_db_path) is None:
-            sibling_chief = is_chief and bool(meta.window_id) and any(
+        active = bus.get_active_session_by_block(bid, db_path=self.bus_db_path)
+        track = bus.get_track_meta(bid, db_path=self.bus_db_path) or {}
+        owner_pid = None
+        if active is None or (active["role"] == "interactive" and not track):
+            owner_pid = self._extract_owner_pid(bid, meta, record)
+        if active is None:
+            inferred_chief = not is_chief and not track and self._is_chief_owner_pid(bid, owner_pid)
+            effective_chief = is_chief or inferred_chief
+            sibling_chief = effective_chief and bool(meta.window_id) and any(
                 s.get("window_id") == meta.window_id
                 for s in bus.list_sessions(role="chief", db_path=self.bus_db_path)
             )
-            if not sibling_chief:
-                track = bus.get_track_meta(bid, db_path=self.bus_db_path) or {}
-                if is_chief:
-                    role = "chief"
-                elif track.get("tier") == "neon":
+            if sibling_chief:
+                # The cached PID won't be probed again while the sibling owns this window.
+                self._remember_chief(bid, meta)
+            else:
+                if track.get("tier") == "neon":
                     role = "neon"
+                elif track:
+                    role = "worker"
                 else:
-                    role = "worker" if track else "interactive"
+                    role = "chief" if effective_chief else "interactive"
                 bus.join_session(
                     use_env=False, role=role, harness=app or "unknown", block_id=bid, window_id=meta.window_id,
                     window_label=meta.window_label, rex_session=meta.session_id,
@@ -1292,6 +1364,8 @@ class BridgeEngine:
                     self._record_track_session(meta.session_id, bid)
                 else:
                     self._record_non_track_session(meta.session_id, bid)
+        elif active["role"] == "interactive" and not track and self._is_chief_owner_pid(bid, owner_pid):
+            self._promote_chief_session(bid, meta)
         human_input = record.get("state") == "working" and record.get("msg") == "Working on prompt"
         bus.touch_session_activity(
             block_id=bid, human_input=human_input, now_ts=wall_now, db_path=self.bus_db_path,
@@ -1356,7 +1430,7 @@ class BridgeEngine:
             if status is None:
                 return
             new_state, app, msg, rec = status
-            if is_chief:
+            if is_chief or self._is_chief(bid, meta):
                 self._remember_chief(bid, meta)
                 if bid == self.chief_block_id:
                     self._update_chief_state(new_state)

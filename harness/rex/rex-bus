@@ -602,6 +602,16 @@ def _parents(pid):
         yield pid, args
 
 
+def is_chief_process(pid: int | None) -> bool:
+    if type(pid) is not int or not 0 < pid <= 2**31 - 1:
+        return False
+    for _, args in _parents(pid):
+        if TRANSIENT_SHELL_RE.match(args):
+            continue
+        return bool(CHIEF_AGENT_RE.search(args))
+    return False
+
+
 def _harness_pid():
     initial = pid = os.getppid()
     for parent, args in _parents(pid):
@@ -638,6 +648,30 @@ def touch_session_activity(*, session_id=None, block_id=None, human_input=False,
                 last_human_input_at=CASE WHEN ? THEN ? ELSE last_human_input_at END WHERE session_id=?
         """, (now, human_input, now, row["session_id"]))
         return True
+
+
+@_retry_busy
+def sync_session_metadata(
+    *, block_id: str, window_id: str | None = None, window_label: str | None = None,
+    rex_session: str | None = None, role: str | None = None, db_path=None,
+) -> dict[str, Any] | None:
+    if not block_id:
+        return None
+    if role is not None and role not in VALID_ROLES:
+        raise ValueError(f"Invalid role: {role}")
+    with contextlib.closing(_connect_once(db_path)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = _active_session(conn, block_id=block_id)
+        if row is None:
+            return None
+        promote = row["role"] == "interactive" and role == "chief"
+        fields = (window_id or row["window_id"], window_label or row["window_label"], rex_session or row["rex_session"])
+        if not promote and fields == (row["window_id"], row["window_label"], row["rex_session"]):
+            return None
+        conn.execute("""
+            UPDATE sessions SET window_id=?, window_label=?, rex_session=?, role=? WHERE session_id=?
+        """, (*fields, "chief" if promote else row["role"], row["session_id"]))
+        return _session_dict(conn, _session_by_id(conn, row["session_id"]))
 
 
 def _change_handle(conn, row, name, now):
@@ -683,13 +717,7 @@ def _infer_role(window_label, *, env, pid=None):
     chief_window = env.get("REX_CHIEF_WINDOW", "").strip().lower() or "chief"
     if (window_label or "").strip().lower() == chief_window:
         return "chief"
-    for _, args in _parents(pid):
-        if TRANSIENT_SHELL_RE.match(args):
-            continue
-        if CHIEF_AGENT_RE.search(args):
-            return "chief"
-        break
-    return "interactive"
+    return "chief" if is_chief_process(pid) else "interactive"
 
 
 def _resolve_block_owner(conn, session_id, block_id, pid, now):

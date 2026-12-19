@@ -7,7 +7,6 @@
 
 import argparse
 import json
-import re
 import subprocess
 from functools import partial
 from pathlib import Path
@@ -26,19 +25,23 @@ from lookdev_common import (
     run_claude_json,
     sha256_file,
     spec_json_schema,
+    validate_spec_payload,
+    validate_spec_receipt,
     write_json,
 )
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter
+    )
     parser.add_argument("--oracle", type=Path, action="extend", nargs="+", required=True)
     parser.add_argument("--asset-type", choices=RUBRICS, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--context", help="Project constraints as text or a file path")
-    parser.add_argument("--frames", type=int, default=6)
-    parser.add_argument("--model", default="opus")
-    parser.add_argument("--effort", default="high")
+    parser.add_argument("--frames", type=int, default=6, help="Keyframes per video")
+    parser.add_argument("--model", default="opus", help="Claude model")
+    parser.add_argument("--effort", default="high", help="Claude reasoning effort")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     if args.frames < 1:
@@ -57,39 +60,8 @@ def read_context(value: str | None) -> str:
     return path.read_text(encoding="utf-8") if is_file else value
 
 
-def _validate(value: Any, schema: dict[str, Any], field: str) -> None:
-    """Enforce the subset used by spec_json_schema, including nested records."""
-    match schema["type"]:
-        case "object":
-            if not isinstance(value, dict) or value.keys() != schema["properties"].keys():
-                raise ValueError(f"{field} requires exactly {', '.join(schema['required'])}")
-            for name, rule in schema["properties"].items():
-                _validate(value[name], rule, f"{field}.{name}")
-        case "array":
-            if not isinstance(value, list):
-                raise ValueError(f"{field} must be a list")
-            for i, item in enumerate(value):
-                _validate(item, schema["items"], f"{field}[{i}]")
-        case "string":
-            if not isinstance(value, str) or len(value.strip()) < schema.get("minLength", 0):
-                raise ValueError(f"Invalid text for {field}")
-            if "enum" in schema and value not in schema["enum"]:
-                raise ValueError(f"{field} must be one of {schema['enum']}")
-            if "pattern" in schema and not re.fullmatch(schema["pattern"], value):
-                raise ValueError(f"{field} must use #RRGGBB")
-        case "number":
-            if (
-                type(value) not in (int, float)
-                or not schema["minimum"] <= value <= schema["maximum"]
-            ):
-                raise ValueError(f"{field} must be a number between 0 and 1")
-        case _:
-            raise ValueError(f"Unsupported schema type for {field}")
-
-
 def validate_spec(payload: dict[str, Any], asset_type: str) -> dict[str, Any]:
-    _validate(payload, spec_json_schema(asset_type), "spec")
-    return payload
+    return validate_spec_payload(payload, asset_type)
 
 
 def oracle_records(paths: list[Path]) -> list[dict[str, str]]:
@@ -181,7 +153,9 @@ def main() -> None:
         model=args.model,
         effort=args.effort,
     )
-    write_json(out, {**spec, **metadata})
+    final = {**spec, **metadata}
+    validate_spec_receipt(final, args.asset_type)
+    write_json(out, final)
     print(json.dumps({"out": str(out), "summary": spec["summary"], **metadata}, indent=2))
 
 

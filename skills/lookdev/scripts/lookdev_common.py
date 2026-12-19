@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import subprocess
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -12,6 +13,9 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 EMPTY_MCP_CONFIG = '{"mcpServers":{}}'
+HANDOFF_MAX_BYTES = 16_384
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+RECEIPT_KEYS = {"oracle_files", "oracle_digest", "keyframe_paths"}
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
 
@@ -61,6 +65,33 @@ RUBRICS: dict[str, dict[str, Any]] = {
         ],
     },
 }
+
+
+def is_sha256_hex(value: Any) -> bool:
+    return isinstance(value, str) and bool(SHA256_RE.fullmatch(value))
+
+
+def assert_sha256_hex(value: Any, label: str = "sha256") -> str:
+    if not is_sha256_hex(value):
+        raise ValueError(f"{label} must be a 64-character lowercase SHA-256 hex string")
+    return value
+
+
+def assert_finite_score(value: Any, label: str = "score") -> float:
+    if type(value) not in (int, float) or not 0 <= value <= 10:
+        raise ValueError(f"{label} must be a finite number in [0, 10]")
+    return float(value)
+
+
+def truncate_utf8_bytes(
+    data: bytes, limit: int = HANDOFF_MAX_BYTES, marker: bytes = b"\n[truncated]\n"
+) -> bytes:
+    if limit < 0:
+        raise ValueError("limit must be non-negative")
+    if len(data) <= limit:
+        return data
+    prefix = data[:max(0, limit - len(marker))]
+    return prefix.decode(errors="ignore").encode() + marker[:limit]
 
 
 def sha256_file(path: str | Path) -> str:
@@ -169,7 +200,7 @@ def run_claude_json(*, prompt: str, schema: dict[str, Any], add_dirs: Sequence[s
 
 
 def _rubric(asset_type: str) -> dict[str, Any]:
-    if asset_type not in RUBRICS:
+    if not isinstance(asset_type, str) or asset_type not in RUBRICS:
         raise ValueError(f"Unknown asset_type: {asset_type}")
     return RUBRICS[asset_type]
 
@@ -178,10 +209,7 @@ def compute_weighted_score(asset_type: str, axes: dict[str, Any]) -> float:
     weights = {a["key"]: a["weight"] for a in _rubric(asset_type)["axes"]}
     if not isinstance(axes, dict) or axes.keys() != weights.keys():
         raise ValueError(f"Expected exactly these axes: {', '.join(weights)}")
-    for key, value in axes.items():
-        if type(value) not in (float, int) or not 0 <= value <= 10:
-            raise ValueError(f"{key} must be a finite number in [0, 10]")
-    return round(sum(w * float(axes[k]) for k, w in weights.items()), 4)
+    return round(sum(weight * assert_finite_score(axes[key], key) for key, weight in weights.items()), 4)
 
 
 def format_rubric_text(asset_type: str) -> str:
@@ -210,6 +238,73 @@ def spec_json_schema(asset_type: str) -> dict[str, Any]:
         silhouette_notes=text, structural_components=_array(component), materials=_array(material),
         lighting_and_color=text, motion_notes=_array(text), acceptance_checks=_array(text),
     )
+
+
+def validate_schema(value: Any, schema: dict[str, Any], field: str) -> None:
+    """Enforce the JSON schema subset used by lookdev."""
+    match schema["type"]:
+        case "object":
+            properties = schema["properties"]
+            if not isinstance(value, dict) or value.keys() != properties.keys():
+                raise ValueError(f"{field} requires exactly {', '.join(properties)}")
+            for name, rule in properties.items():
+                validate_schema(value[name], rule, f"{field}.{name}")
+        case "array":
+            if not isinstance(value, list):
+                raise ValueError(f"{field} must be a list")
+            if "maxItems" in schema and len(value) > schema["maxItems"]:
+                raise ValueError(f"{field} allows at most {schema['maxItems']} items")
+            for i, item in enumerate(value):
+                validate_schema(item, schema["items"], f"{field}[{i}]")
+        case "string":
+            if not isinstance(value, str) or len(value.strip()) < schema.get("minLength", 0):
+                raise ValueError(f"Invalid text for {field}")
+            if "enum" in schema and value not in schema["enum"]:
+                raise ValueError(f"{field} must be one of {schema['enum']}")
+            if "pattern" in schema and not re.fullmatch(schema["pattern"], value):
+                raise ValueError(f"{field} must match {schema['pattern']}")
+        case "number":
+            if type(value) is not int and not (type(value) is float and math.isfinite(value)):
+                raise ValueError(f"{field} must be a finite number")
+            if not schema.get("minimum", -math.inf) <= value <= schema.get("maximum", math.inf):
+                raise ValueError(f"{field} is out of range")
+        case "boolean":
+            if not isinstance(value, bool):
+                raise ValueError(f"{field} must be a boolean")
+        case _:
+            raise ValueError(f"Unsupported schema type for {field}")
+
+
+def validate_spec_payload(payload: dict[str, Any], asset_type: str) -> dict[str, Any]:
+    validate_schema(payload, spec_json_schema(asset_type), "spec")
+    return payload
+
+
+def validate_spec_receipt(data: dict[str, Any], asset_type: str | None = None) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise ValueError("Expected a spec object")
+    selected = asset_type or data.get("asset_type")
+    _rubric(selected)
+    validate_spec_payload({k: v for k, v in data.items() if k not in RECEIPT_KEYS}, selected)
+    path = {"type": "string", "minLength": 1}
+    if "oracle_files" in data or "oracle_digest" in data:
+        if "oracle_files" not in data or "oracle_digest" not in data:
+            raise ValueError("oracle_files and oracle_digest must be supplied together")
+        records = data["oracle_files"]
+        record = _object(path=path, kind={"type": "string", "enum": ["image", "video"]},
+                         sha256={"type": "string"})
+        validate_schema(records, _array(record), "oracle_files")
+        if not records:
+            raise ValueError("oracle_files must not be empty")
+        pairs = [
+            (Path(r["path"]).name, assert_sha256_hex(r["sha256"], f"oracle_files[{i}].sha256"))
+            for i, r in enumerate(records)
+        ]
+        if assert_sha256_hex(data["oracle_digest"], "oracle_digest") != digest_file_pairs(pairs):
+            raise ValueError("oracle_digest does not match oracle_files")
+    if "keyframe_paths" in data:
+        validate_schema(data["keyframe_paths"], _array(path), "keyframe_paths")
+    return data
 
 
 def judge_json_schema(asset_type: str) -> dict[str, Any]:

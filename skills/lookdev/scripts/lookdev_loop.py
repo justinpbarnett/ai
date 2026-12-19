@@ -24,10 +24,15 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from lookdev_common import (  # noqa: E402
+    HANDOFF_MAX_BYTES,
     RUBRICS,
+    assert_finite_score,
+    assert_sha256_hex,
     load_json,
     sha256_file,
     sha256_files,
+    truncate_utf8_bytes,
+    validate_spec_receipt,
     write_json,
 )
 from lookdev_common import (  # noqa: E402
@@ -35,6 +40,7 @@ from lookdev_common import (  # noqa: E402
 )
 
 Data = dict[str, Any]
+HANDOFF_TOKENS = ("handoff", "round", "work_dir", "spec", "grid", "judge", "asset_id")
 DEFAULTS = {
     "target_score": 8.8, "min_axis": 8.0, "plateau_delta": 0.2, "rollback_margin": 0.15,
     "max_iters": 5, "video_frames": 6, "git_checkpoint": False, "model": "opus", "effort": "high",
@@ -51,7 +57,12 @@ def captures(cfg: Data, kind: str) -> list[Path]:
 
 
 def configuration() -> Data:
-    parser = argparse.ArgumentParser(description=__doc__, argument_default=argparse.SUPPRESS)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        argument_default=argparse.SUPPRESS,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Command substitution tokens:\n  " + " ".join(f"{{{key}}}" for key in HANDOFF_TOKENS),
+    )
     parser.add_argument("--config", type=Path)
     parser.add_argument("--asset-type", choices=RUBRICS)
     parser.add_argument("--oracle", dest="oracle_paths", action="extend", nargs="+")
@@ -62,7 +73,7 @@ def configuration() -> Data:
         parser.add_argument("--" + name)
     for key, default in DEFAULTS.items():
         options = {"action": "store_true"} if key == "git_checkpoint" else {"type": type(default)}
-        parser.add_argument("--" + key.replace("_", "-"), **options)
+        parser.add_argument("--" + key.replace("_", "-"), help=f"(default: {default})", **options)
     parser.add_argument("--dry-run", action="store_true")
     overrides = vars(parser.parse_args())
     path = overrides.pop("config", None)
@@ -84,7 +95,12 @@ def configuration() -> Data:
     for key in ("max_iters", "video_frames"):
         if type(cfg[key]) is not int or cfg[key] < 1:
             parser.error(f"{key} must be a positive integer")
-    for key in ("target_score", "min_axis", "plateau_delta", "rollback_margin"):
+    try:
+        for key in ("target_score", "min_axis"):
+            cfg[key] = assert_finite_score(cfg[key], key)
+    except ValueError as exc:
+        parser.error(str(exc))
+    for key in ("plateau_delta", "rollback_margin"):
         if type(cfg[key]) not in (int, float) or not math.isfinite(cfg[key]) or cfg[key] < 0:
             parser.error(f"Invalid {key}")
     for key in ("work_dir", "model", "effort", "build_cmd", "gate_cmd", "capture_cmd",
@@ -126,7 +142,7 @@ def shell(cfg: Data, stage: str, tokens: Data) -> subprocess.CompletedProcess[st
             env.pop(key, None)
     if not command:
         return None
-    command = re.sub(r"\{(" + "|".join(tokens) + r")\}",
+    command = re.sub(r"\{(" + "|".join(HANDOFF_TOKENS) + r")\}",
                      lambda m: shlex.quote(str(tokens[m[1]])), command)
     return subprocess.run(command, shell=True, cwd=cfg["base_dir"], env=env, text=True,
                           errors="replace", stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -168,10 +184,8 @@ def handoff(tokens: Data, row: Data, spec: Data) -> None:
     lines.append(f"Spec summary: {spec.get('summary', '')}")
     if "stderr" in row:
         lines.insert(1, row["stderr"])
-    content = "\n\n".join(lines).encode()
-    marker = b"\n[truncated]\n"
-    if len(content) > 16384:
-        content = content[:16384 - len(marker)].decode(errors="ignore").encode() + marker
+    content = truncate_utf8_bytes("\n\n".join(lines).encode(), HANDOFF_MAX_BYTES)
+    assert len(content) <= HANDOFF_MAX_BYTES
     safe(tokens["handoff"]).write_bytes(content)
 
 
@@ -224,6 +238,7 @@ def run(cfg: Data) -> Data:
                "--model", cfg["model"], "--effort", cfg["effort"],
                *(["--context", cfg["context"]] if cfg.get("context") else []))
     reference = load_json(spec)
+    validate_spec_receipt(reference, cfg["asset_type"])
     git = Checkpoints(cfg)
     receipts = {
         "oracle_sha256": sha256_files(cfg["oracle_paths"]), "spec_sha256": sha256_file(spec),
@@ -287,6 +302,11 @@ def run(cfg: Data) -> Data:
         git.restore_commit(commit)
         report["rolled_back_at_exit"] = True
     report.update(best_score=best, best_commit=commit)
+    for key in ("oracle_sha256", "spec_sha256"):
+        assert_sha256_hex(receipts[key], key)
+    for key in ("best_grid_sha256", "best_judge_sha256"):
+        if receipts[key] is not None:
+            assert_sha256_hex(receipts[key], key)
     return write_report(cfg, report)
 
 

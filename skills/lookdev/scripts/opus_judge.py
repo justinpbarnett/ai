@@ -7,7 +7,6 @@
 
 import argparse
 import json
-import math
 import sys
 from functools import partial
 from pathlib import Path
@@ -19,7 +18,9 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from lookdev_common import (  # noqa: E402
     RUBRICS,
+    assert_finite_score,
     assert_not_oracle_output,
+    assert_sha256_hex,
     build_claude_cmd,
     compute_weighted_score,
     format_rubric_text,
@@ -27,6 +28,7 @@ from lookdev_common import (  # noqa: E402
     load_json,
     run_claude_json,
     sha256_file,
+    validate_spec_receipt,
     write_json,
 )
 
@@ -34,21 +36,26 @@ Payload = dict[str, Any]
 
 
 def arguments() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter
+    )
     parser.add_argument("--grid", type=Path, required=True)
     parser.add_argument("--spec", type=Path, required=True)
     parser.add_argument("--asset-type", required=True, choices=RUBRICS)
     parser.add_argument("--prev-judge", type=Path)
-    parser.add_argument("--target-score", type=float, default=8.8)
-    parser.add_argument("--min-axis", type=float, default=8.0)
+    parser.add_argument("--target-score", type=float, default=8.8, help="Required weighted score")
+    parser.add_argument("--min-axis", type=float, default=8.0, help="Minimum score on each axis")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--extra-images", action="extend", nargs="+", type=Path, default=[])
-    parser.add_argument("--model", default="opus")
-    parser.add_argument("--effort", default="high")
+    parser.add_argument("--model", default="opus", help="Claude model")
+    parser.add_argument("--effort", default="high", help="Claude reasoning effort")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    if not all(math.isfinite(score) for score in (args.target_score, args.min_axis)):
-        parser.error("Score thresholds must be finite")
+    try:
+        assert_finite_score(args.target_score, "--target-score")
+        assert_finite_score(args.min_axis, "--min-axis")
+    except ValueError as exc:
+        parser.error(str(exc))
     return args
 
 
@@ -56,8 +63,7 @@ def compact(data: Payload, keys: tuple[str, ...]) -> str:
     return json.dumps({k: data[k] for k in keys if k in data}, separators=(",", ":"))
 
 
-def judging_prompt(args: argparse.Namespace, images: list[Path]) -> str:
-    spec = load_json(args.spec)
+def judging_prompt(args: argparse.Namespace, images: list[Path], spec: Payload) -> str:
     fields = (
         "summary",
         "silhouette_notes",
@@ -135,8 +141,11 @@ def judge(args: argparse.Namespace) -> Payload:
     for image in images:
         if not image.is_file():
             raise FileNotFoundError(image)
-    prompt = judging_prompt(args, images)
+    spec = validate_spec_receipt(load_json(args.spec), args.asset_type)
+    prompt = judging_prompt(args, images, spec)
     digests = {"grid_sha256": sha256_file(args.grid), "spec_sha256": sha256_file(args.spec)}
+    for label, digest in digests.items():
+        assert_sha256_hex(digest, label)
     schema = judge_json_schema(args.asset_type)
     directories = sorted({p.parent for p in images})
     if args.dry_run:

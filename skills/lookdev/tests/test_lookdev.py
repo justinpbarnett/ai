@@ -19,7 +19,22 @@ SCRIPTS = SKILL / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-from lookdev_common import RUBRICS, sha256_files  # noqa: E402
+import deconstruct_oracle  # noqa: E402
+import lookdev_loop  # noqa: E402
+import opus_judge  # noqa: E402
+from lookdev_common import (  # noqa: E402
+    HANDOFF_MAX_BYTES,
+    RUBRICS,
+    assert_finite_score,
+    assert_sha256_hex,
+    compute_weighted_score,
+    is_sha256_hex,
+    judge_json_schema,
+    sha256_files,
+    truncate_utf8_bytes,
+    validate_schema,
+    validate_spec_receipt,
+)
 
 SPEC = {
     "asset_type": "model",
@@ -142,6 +157,95 @@ def video(project):
     return path
 
 
+def test_sha256_hex():
+    valid = "0123456789abcdef" * 4
+    assert is_sha256_hex(valid) and assert_sha256_hex(valid) == valid
+    for bad in (valid.upper(), valid[:-1], "g" * 64, valid + "\n", None, 42, valid.encode()):
+        assert not is_sha256_hex(bad)
+        with pytest.raises(ValueError, match="grid_sha256"):
+            assert_sha256_hex(bad, "grid_sha256")
+
+
+def test_finite_scores():
+    for value in (0, 8.8, 10):
+        result = assert_finite_score(value)
+        assert isinstance(result, float) and result == value
+    for bad in (True, "8", None, float("nan"), float("inf"), -float("inf"), -0.1, 11):
+        with pytest.raises(ValueError, match="score"):
+            assert_finite_score(bad)
+        with pytest.raises(ValueError, match="silhouette_proportions"):
+            compute_weighted_score("model", score(bad)["axes"])
+
+
+def test_schema_constraints():
+    schema = judge_json_schema("model")
+    validate_schema(score(8), schema, "judge")
+    for bad in (
+        {"pass": 1}, {"top_deltas": [DELTA] * 4}, {"top_deltas": [{**DELTA, "axis": "other"}]},
+        {"overall": True}, {"overall": float("nan")}, {"overall": -1}, {"overall": 11},
+    ):
+        with pytest.raises(ValueError, match="judge"):
+            validate_schema({**score(8), **bad}, schema, "judge")
+    with pytest.raises(ValueError, match="number"):
+        validate_schema(float("inf"), {"type": "number"}, "unbounded")
+
+
+def test_truncate_utf8_bytes():
+    data = "船é".encode() * 5000
+    marker = b"\n[truncated]\n"
+    assert HANDOFF_MAX_BYTES == 16_384
+    assert truncate_utf8_bytes(data, len(data)) == data
+    for limit in (*range(32), HANDOFF_MAX_BYTES):
+        result = truncate_utf8_bytes(data, limit)
+        assert len(result) <= limit
+        prefix = data[:max(0, limit - len(marker))].decode(errors="ignore")
+        assert result.decode() == prefix + marker[:limit].decode()
+
+
+@pytest.fixture
+def receipt(project):
+    oracle = project / "ref_oracles/ref.png"
+    return {
+        **SPEC,
+        "oracle_files": [{"path": str(oracle), "kind": "image", "sha256": digest(oracle)}],
+        "oracle_digest": sha256_files([oracle]),
+        "keyframe_paths": ["frame.png"],
+    }
+
+
+def test_spec_receipt(receipt):
+    assert validate_spec_receipt(SPEC) is SPEC
+    assert validate_spec_receipt(receipt, "model") is receipt
+    with pytest.raises(ValueError, match="asset_type"):
+        validate_spec_receipt(receipt, "shader")
+    for key in ("oracle_files", "oracle_digest"):
+        incomplete = receipt.copy()
+        del incomplete[key]
+        with pytest.raises(ValueError, match="oracle_files and oracle_digest"):
+            validate_spec_receipt(incomplete)
+
+
+def test_invalid_spec_fields(receipt):
+    material = {**SPEC["materials"][0], "albedo_hex": "#12345G"}
+    for bad in (
+        {"extra": 1}, {"summary": " "}, {"materials": [material]},
+        {"oracle_files": []}, {"oracle_files": [None]}, {"oracle_digest": "0" * 64},
+        {"oracle_digest": "A" * 64}, {"oracle_digest": "abc"},
+        {"keyframe_paths": "frame.png"}, {"keyframe_paths": [" "]}, {"keyframe_paths": [1]},
+    ):
+        with pytest.raises(ValueError):
+            validate_spec_receipt({**receipt, **bad})
+
+
+def test_invalid_oracle_records(receipt):
+    for bad in (
+        {"extra": 1}, {"kind": "audio"}, {"path": ""}, {"sha256": "A" * 64}, {"sha256": "abc"},
+    ):
+        record = {**receipt["oracle_files"][0], **bad}
+        with pytest.raises(ValueError, match=r"oracle_files\[0\]"):
+            validate_spec_receipt({**receipt, "oracle_files": [record]})
+
+
 def test_grid_geometry_and_headers(project):
     output = project / "grid.png"
     cli(
@@ -225,6 +329,19 @@ def test_spec_receipts_and_claude_permissions(project):
     for call in calls():
         assert_read_only(call)
         assert str(oracle) in flag(call["args"], "-p")
+
+
+def test_deconstruct_checks_receipt_before_write(project, monkeypatch):
+    out = project / "output.json"
+    oracle = project / "ref_oracles/ref.png"
+    monkeypatch.setattr(sys, "argv", [
+        "deconstruct_oracle", "--oracle", str(oracle), "--asset-type", "model", "--out", str(out),
+    ])
+    monkeypatch.setattr(deconstruct_oracle, "digest_file_pairs", lambda pairs: "0" * 64)
+    replies(SPEC)
+    with pytest.raises(ValueError, match="oracle_digest"):
+        deconstruct_oracle.main()
+    assert not out.exists()
 
 
 def test_video_oracle_sends_pngs(project, video):
@@ -371,6 +488,33 @@ def test_retry_exhausted(project):
     replies("broken", "broken again", score(10))
     judge(project, success=False)
     assert len(calls()) == 2
+
+
+@pytest.mark.parametrize("flag_name,value", [("--target-score", 11), ("--min-axis", -1)])
+def test_invalid_judge_threshold(project, flag_name, value):
+    judge(project, flag_name, value, "--dry-run", success=False)
+    assert not calls()
+
+
+def test_judge_rejects_invalid_receipt(project, receipt):
+    receipt["oracle_digest"] = "0" * 64
+    (project / "spec.json").write_text(json.dumps(receipt))
+    judge(project, "--dry-run", success=False)
+    assert not calls()
+
+
+@pytest.mark.parametrize("label", ["grid_sha256", "spec_sha256"])
+def test_judge_checks_hashes_before_opus(project, monkeypatch, label):
+    grid, spec, out = project / "beauty.png", project / "spec.json", project / "judge.json"
+    monkeypatch.setattr(sys, "argv", [
+        "opus_judge", "--grid", str(grid), "--spec", str(spec), "--asset-type", "model",
+        "--out", str(out),
+    ])
+    bad_path = grid if label == "grid_sha256" else spec
+    monkeypatch.setattr(opus_judge, "sha256_file", lambda p: "bad" if p == bad_path else digest(p))
+    with pytest.raises(ValueError, match=label):
+        opus_judge.judge(opus_judge.arguments())
+    assert not out.exists() and not calls()
 
 
 def test_judge_dry_run(project):
@@ -567,6 +711,60 @@ def test_git_rollback_and_checkpoint_exclusions(project):
     tracked = git("ls-files").splitlines()
     assert not any("ref_oracles/" in p or p.startswith(".lookdev/") for p in tracked)
     assert_receipts(project, report)
+
+
+@pytest.mark.parametrize(
+    "label,bad_file",
+    [
+        ("oracle_sha256", None),
+        ("spec_sha256", "spec.json"),
+        ("best_grid_sha256", "grid_round_1.png"),
+        ("best_judge_sha256", "judge_round_1.json"),
+    ],
+)
+def test_loop_checks_hashes_before_report(project, monkeypatch, label, bad_file):
+    path = config(project, work_dir=".", max_iters=1)
+    monkeypatch.setattr(sys, "argv", ["lookdev_loop", "--config", str(path)])
+    cfg = lookdev_loop.configuration()
+    monkeypatch.setattr(lookdev_loop, "sha256_files", lambda paths: "bad" if bad_file is None else "a" * 64)
+    monkeypatch.setattr(lookdev_loop, "sha256_file", lambda p: "bad" if p.name == bad_file else "a" * 64)
+    monkeypatch.setattr(lookdev_loop, "evaluate", lambda *args: score(9))
+    with pytest.raises(ValueError, match=label):
+        lookdev_loop.run(cfg)
+    assert not cfg["report_json"].exists() and not cfg["report_md"].exists()
+
+
+def test_loop_help():
+    help_text = cli("lookdev_loop", "--help").stdout
+    for default in ("8.8", "8.0", "0.2", "0.15", "5", "6"):
+        assert f"(default: {default})" in help_text
+    for token in ("handoff", "round", "work_dir", "spec", "grid", "judge", "asset_id"):
+        assert f"{{{token}}}" in help_text
+
+
+@pytest.mark.parametrize("key,value", [("target_score", 11), ("min_axis", -0.5)])
+def test_loop_rejects_invalid_threshold_before_build(project, key, value):
+    path = config(project, build_cmd="touch started", **{key: value})
+    proc = cli("lookdev_loop", "--config", path, success=False)
+    assert proc.returncode == 2 and key in proc.stderr
+    assert not (project / "started").exists() and not calls()
+
+
+@pytest.mark.parametrize("field", ["oracle_digest", "sha256", "summary"])
+def test_loop_rejects_invalid_saved_spec_before_build(project, receipt, field):
+    if field == "oracle_digest":
+        receipt[field] = "0" * 64
+    elif field == "sha256":
+        receipt["oracle_files"][0][field] = "A" * 64
+    else:
+        del receipt[field]
+    work = work_dir(project)
+    work.mkdir(parents=True)
+    (work / "spec.json").write_text(json.dumps(receipt))
+    path = config(project, build_cmd="touch started", gate_cmd="touch gated")
+    proc = cli("lookdev_loop", "--config", path, success=False)
+    assert field in proc.stderr and not calls()
+    assert not (project / "started").exists() and not (project / "gated").exists()
 
 
 def test_loop_plan_and_missing_oracle(project):

@@ -25,7 +25,9 @@ TITLE_HEIGHT = 52
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter
+    )
     for name in ("oracle", "beauty", "clay"):
         parser.add_argument(
             f"--{name}",
@@ -36,14 +38,14 @@ def parse_args() -> argparse.Namespace:
             default=[],
         )
     parser.add_argument("--video-strip", type=Path, help="Append sampled video frames to beauty")
-    parser.add_argument("--frames", type=int, default=6)
+    parser.add_argument("--frames", type=int, default=6, help="Frames per video")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--title")
     parser.add_argument(
         "--labels", nargs="+", help="Column names in order, separated by commas or spaces"
     )
-    parser.add_argument("--cell-width", type=int, default=512)
-    parser.add_argument("--cell-height", type=int, default=384)
+    parser.add_argument("--cell-width", type=int, default=512, help="Cell width in pixels")
+    parser.add_argument("--cell-height", type=int, default=384, help="Cell height in pixels")
     args = parser.parse_args()
     if args.video_strip:
         if not is_video(args.video_strip):

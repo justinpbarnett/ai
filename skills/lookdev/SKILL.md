@@ -5,21 +5,9 @@ description: Iterative oracle-driven look development for Blender bpy 3D models,
 
 # Lookdev
 
-Keep oracle images, videos, and ephemeral de-render breakdowns under
-`ref_oracles/` as read-only, unshipped inputs. Keep generated specs, sampled
-frames, grids, and judgments in a separate unshipped work directory.
-Reject any output with a `ref_oracles` segment in its raw or resolved path,
-regardless of case. Ship only deterministic procedural code in `bpy`,
-`.gdshader`, or `.tscn` form.
+Keep reference images, videos, and breakdowns under `ref_oracles/` as read-only, unshipped inputs. Put specs, frames, grids, judgments, and handoffs in a separate unshipped `work_dir`. Ship only deterministic procedural `bpy`, `.gdshader`, or `.tscn` code (zero baked reference or GenAI media).
 
-## Run the loop
-
-Set up `lookdev.yaml` using the [adapter contract](references/rubrics.md#adapter-contract).
-Run with the Python below or `uv run python3` in a prepared environment.
-CLI scripts declare PEP 723 dependencies for direct `uv run` execution.
-Keep `CLAUDECODE` and `ANTHROPIC_API_KEY` unset so `claude -p` uses the local
-Claude subscription. [lookdev_common.py](scripts/lookdev_common.py) scrubs
-both variables and supplies the shared schemas, hashes, and scoring rules.
+Configure `lookdev.yaml` per the [adapter contract](references/rubrics.md#adapter-contract), then run:
 
 ```sh
 /Library/Frameworks/Python.framework/Versions/3.13/bin/python3 \
@@ -28,47 +16,22 @@ both variables and supplies the shared schemas, hashes, and scoring rules.
 
 ## Stage 0. Deconstruct
 
-Run [deconstruct_oracle.py](scripts/deconstruct_oracle.py) with the oracle
-paths, asset type, and `--out` spec path. For video, `ffprobe` measures duration
-and `ffmpeg` samples evenly spaced keyframes. Use `--dry-run` to inspect the
-planned reads and digest before invoking Opus.
+Run `scripts/deconstruct_oracle.py` with oracle paths, `--asset-type`, and `--out` (`--dry-run` first to inspect reads and digest). For video, `ffmpeg` samples evenly spaced keyframes. Proceed when `spec.json` satisfies [spec.json](references/rubrics.md#specjson).
 
-Proceed when `spec.json` matches the [spec schema](references/rubrics.md#specjson)
-and records each oracle SHA-256 plus the combined digest.
+## Stage 1. Synthesize and pre-gate
 
-## Stage 1. Synthesize procedural code and run hard pre-gates
-
-Have Neon brief Codex CLI `gpt-6.3-astra` on construction and acceptance
-checks from the spec. Run `build_cmd`, then `gate_cmd` for geometry, shader,
-and compile checks applicable to the asset.
-On failure, send `edit_cmd` a handoff of at most 16 KB with the stderr tail.
-Skip Opus and repeat the checks after the edit.
-
-Proceed when both commands exit zero.
+Have Neon brief Codex CLI `gpt-6.3-astra` from `spec.json` (and prioritized `top_deltas` on later rounds). Run `build_cmd`, then `gate_cmd`. On failure, send `edit_cmd` a UTF-8 handoff (`<=16 KB`) containing the failing step and stderr tail, skip Opus, and re-run `build_cmd` and `gate_cmd`.
 
 ## Stage 2. Compare Beauty plus Clay/Silhouette
 
-Run `capture_cmd` with matched camera angles or timestamps. Use
-[compose_grid.py](scripts/compose_grid.py) to align each reference with
-candidate beauty and clay or silhouette views. For VFX or video, use
-`--video-strip` to append sampled candidate frames to the beauty column.
+Run `capture_cmd` with matched camera angles or timestamps. Run `scripts/compose_grid.py` (`--video-strip` for VFX or video) to produce the `#0B0D10` comparison grid. Verify any `N/A` cells against planned captures.
 
-Proceed when the labeled `#0B0D10` grid shows the intended views in order.
-Check any `N/A` cells against the planned captures.
+## Stage 3. Judge and bound the hill-climb
 
-## Stage 3. Judge with Opus and bound the hill-climb
+Run `scripts/opus_judge.py` or `scripts/lookdev_loop.py` with the [locked rubrics](references/rubrics.md). Use `--git-checkpoint` so regressions past `rollback_margin` revert automatically. Stop on the first outcome:
 
-Run [opus_judge.py](scripts/opus_judge.py) for one grid or
-[lookdev_loop.py](scripts/lookdev_loop.py) for repeated rounds. Use the
-[locked rubrics and judge schema](references/rubrics.md) for the asset type.
-Recompute weighted `overall` from `axes`. With `--git-checkpoint`, roll back
-when `overall` falls below `best_score` by more than `rollback_margin` (default 0.15).
+* `PASS`: `overall >= target_score` and `min(axes) >= min_axis`.
+* `PLATEAU`: two consecutive judged rounds after round 1 with gain `< plateau_delta`.
+* `MAX_ITERS`: configured round limit reached.
 
-Stop on the first applicable outcome.
-
-* `PASS` requires both `overall >= target_score` and `min(axes.values()) >= min_axis`.
-* `PLATEAU` requires two consecutive judged rounds after round 1 with gain `< plateau_delta`.
-* `MAX_ITERS` ends the run at the configured round limit.
-
-Otherwise send the highest priority fixes to the editor and resume at Stage 1.
-Report the outcome, best score, weakest axis, and paths to the supporting grid and judgment.
+Otherwise send the highest-priority `top_deltas` (axis, observation, exact fix; `spec`, `grid`, and `judge` paths, no media) to `edit_cmd` and resume Stage 1 (`build_cmd`, then `gate_cmd`). Report outcome, best score, weakest axis, and grid and judgment paths.

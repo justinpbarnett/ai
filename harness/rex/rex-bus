@@ -38,7 +38,7 @@ BUS_ID_RE = re.compile(r"(?:\brex-bus\s*#|\bbus#)(\d+)\b", re.IGNORECASE)
 
 VALID_ROLES = ("chief", "neon", "worker", "interactive")
 ROLE_PLURALS = {"chiefs": "chief", "neons": "neon", "workers": "worker", "interactives": "interactive"}
-RESERVED_HANDLES = frozenset({*VALID_ROLES, *ROLE_PLURALS, "everyone", "all", "broadcast", "me", "system"})
+RESERVED_HANDLES = frozenset({*VALID_ROLES, *ROLE_PLURALS, "parent", "everyone", "all", "broadcast", "me", "system"})
 HANDLE_RE = re.compile(r"^[a-z][a-z0-9-]{1,31}\Z")
 FENCED_CODE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
 MENTION_RE = re.compile(r"(?:^|[\s(\[])@([a-zA-Z0-9][a-zA-Z0-9._-]*)")
@@ -533,9 +533,13 @@ def _session_dict(conn, row):
     return {**row, "aliases": [a[0] for a in aliases], "auto_close": bool(row["auto_close"])}
 
 
+def _session_by_id(conn, session_id):
+    return conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+
+
 def get_session(session_id, *, db_path=None):
     with contextlib.closing(_connect(db_path)) as conn:
-        return _session_dict(conn, conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone())
+        return _session_dict(conn, _session_by_id(conn, session_id))
 
 
 def get_active_session_by_block(block_id, *, db_path=None):
@@ -550,12 +554,13 @@ def resolve_current_session(*, session_id=None, block_id=None, handle=None, db_p
 def list_sessions(*, role=None, include_inactive=False, db_path=None) -> list[dict[str, Any]]:
     with contextlib.closing(_connect(db_path)) as conn:
         rows = conn.execute("""
-            SELECT s.*,
+            SELECT s.*, p.handle AS resolved_parent_handle,
                 (SELECT COUNT(*) FROM message_mentions mm WHERE mm.session_id=s.session_id
                     AND mm.read_at IS NULL) AS unread_mentions,
                 (SELECT COUNT(*) FROM message_mentions mm WHERE mm.session_id=s.session_id
                     AND mm.read_at IS NULL AND mm.wake_requested=1 AND mm.delivered_at IS NULL) AS pending_wakes
-            FROM sessions s WHERE (? OR s.status='active') AND (? IS NULL OR s.role=?)
+            FROM sessions s LEFT JOIN sessions p ON p.session_id=s.parent_session_id
+            WHERE (? OR s.status='active') AND (? IS NULL OR s.role=?)
             ORDER BY s.handle, s.joined_at
         """, (include_inactive, role, role))
         return [_session_dict(conn, row) for row in rows]
@@ -715,9 +720,49 @@ def _resolve_block_owner(conn, session_id, block_id, pid, now):
     return block_id, current
 
 
+def _parent_fields(row):
+    return (row["parent_session_id"] or "").strip(), (row["parent_handle"] or "").strip()
+
+
+def _env_parent(env):
+    return env.get("REX_PARENT_SESSION_ID", "").strip(), env.get("REX_PARENT_HANDLE", "").strip()
+
+
+def _join_parent(conn, sid, name, parent, parent_id, handle, env, track, previous):
+    ref = (parent or "").strip()
+    if ref:
+        row = _lookup_parent(conn, ref, ref)
+        if row is None:
+            raise ValueError(f"Parent session not found: {parent}")
+        if row["session_id"] == sid:
+            raise ValueError("Cannot set session as its own parent")
+        return row["session_id"], row["handle"]
+
+    parent_id, handle = (parent_id or "").strip(), (handle or "").strip()
+    if not (parent_id or handle):
+        parent_id, handle = _env_parent(env)
+    for source in (track, previous):
+        if source and not (parent_id or handle):
+            parent_id, handle = _parent_fields(source)
+    if parent_id == sid:
+        parent_id = None
+    if handle:
+        owner = _by_handle(conn, handle)
+        if handle.lstrip("@").lower() == name or (owner and owner["session_id"] == sid):
+            handle = None
+        elif owner and not parent_id:
+            parent_id = owner["session_id"]
+    if parent_id and not handle:
+        owner = _session_by_id(conn, parent_id)
+        if owner:
+            handle = owner["handle"]
+    return parent_id or None, handle or None
+
+
 @_retry_busy
 def join_session(*, handle=None, role=None, harness=None, block_id=None, window_id=None, window_label=None,
                  rex_session=None, pid=None, cwd=None, session_id=None, parent_session_id=None, parent_handle=None,
+                 parent: str | None = None,
                  auto_close=None, auto_suffix=False, db_path=None, now_ts=None, use_env: bool = True) -> dict[str, Any]:
     if role is not None and role not in VALID_ROLES:
         raise ValueError(f"Invalid role: {role}")
@@ -752,16 +797,15 @@ def join_session(*, handle=None, role=None, harness=None, block_id=None, window_
             role = previous.get("role", inferred_role) if inferred_role == "interactive" else inferred_role
         if auto_close is None:
             auto_close = env.get("REX_AUTO_CLOSE") == "1" or track.get("auto_close", previous.get("auto_close", 0))
-        parent_session_id = (parent_session_id or env.get("REX_PARENT_SESSION_ID")
-                             or track.get("parent_session_id") or previous.get("parent_session_id"))
-        parent_handle = (parent_handle or env.get("REX_PARENT_HANDLE")
-                         or track.get("parent_handle") or previous.get("parent_handle"))
         if handle is None and current:
             name = current["handle"]
         else:
             base = env.get("REX_TRACK_NAME") or window_label or (Path(cwd).name if cwd and role != "chief" else None) or role
             raw = normalize_provisional_handle(base) if handle is None else handle
             name = _available_handle(conn, raw, sid, auto_suffix or handle is None)
+        parent_session_id, parent_handle = _join_parent(
+            conn, sid, name, parent, parent_session_id, parent_handle, env, track, previous,
+        )
         if current and name != current["handle"]:
             _change_handle(conn, current, name, now)
         conn.execute("""
@@ -907,38 +951,112 @@ def resolve_chief_session(*, focused_block_ids=None, exclude_session_id=None, ex
 
 def _departed(conn, name):
     return conn.execute("""
-        SELECT role FROM sessions WHERE status IN ('left','dead') AND LOWER(handle)=?
+        SELECT * FROM sessions WHERE status IN ('left','dead') AND LOWER(handle)=?
         ORDER BY left_at DESC, rowid DESC LIMIT 1
-    """, (name,)).fetchone()
+    """, (name.strip().lstrip("@").lower(),)).fetchone()
 
 
-def _resolve_target(conn, name, focus, exclude=None):
-    if name == "chief":
+def _lookup_parent(conn, pid, phandle):
+    row = _session_by_id(conn, pid) if pid else None
+    if row is None and phandle:
+        row = _by_handle(conn, phandle) or _departed(conn, phandle)
+    return row
+
+
+def _exclude_set(exclude):
+    return {exclude} if isinstance(exclude, str) else set(exclude or ())
+
+
+def _resolve_session_fallback_row(conn, row, focus, exclude=None, *, fallback_to_chief=False):
+    note = f"[fallback from departed @{row['handle']}]"
+    visited = {row["session_id"]}
+    excluded = _exclude_set(exclude) | visited
+    cur = row
+    while True:
+        nxt = _lookup_parent(conn, *_parent_fields(cur))
+        if nxt is None or nxt["session_id"] in visited:
+            break
+        visited.add(nxt["session_id"])
+        if nxt["status"] == "active" and nxt["session_id"] not in excluded:
+            return nxt, note
+        cur = nxt
+    if fallback_to_chief or row["role"] == "chief" or cur["role"] == "chief":
+        fb = _chief(conn, focus, exclude_session_ids=excluded)
+        if fb is not None:
+            return fb, note
+    return None, ""
+
+
+def _parent_candidates(conn, sender_row, env):
+    if sender_row:
+        yield _parent_fields(sender_row)
+    block = (sender_row["block_id"] if sender_row else "") or env.get("REX_BLOCK", "").strip()
+    if block:
+        track = conn.execute("SELECT * FROM tracks WHERE block_id=?", (block,)).fetchone()
+        if track:
+            yield _parent_fields(track)
+    yield _env_parent(env)
+
+
+def _resolve_sender_parent(
+    conn, sender_session_id, *, use_env=True, focused_block_ids=None,
+) -> tuple[sqlite3.Row | None, str, bool]:
+    env = os.environ if use_env else {}
+    sender_row = _session_by_id(conn, sender_session_id) if sender_session_id else None
+    if not sender_session_id and env.get("REX_BLOCK", "").strip():
+        sender_row = _active_session(conn, block_id=env["REX_BLOCK"].strip())
+
+    for pid, phandle in _parent_candidates(conn, sender_row, env):
+        if not (pid or phandle) or pid == sender_session_id:
+            continue
+        if not pid and sender_row and phandle.lstrip("@").lower() == sender_row["handle"].lower():
+            continue
+        break
+    else:
+        return None, "", False
+
+    row = _lookup_parent(conn, pid, phandle)
+    if row is None:
+        label = phandle.lstrip("@") or pid
+        fb = _chief(conn, focused_block_ids, exclude_session_id=sender_session_id)
+        return fb, f"[fallback from departed @{label}]" if fb is not None else "", True
+    if row["session_id"] == sender_session_id:
+        return None, "", False
+    if row["status"] == "active":
+        return row, "", True
+    fb, note = _resolve_session_fallback_row(
+        conn, row, focused_block_ids, exclude=sender_session_id, fallback_to_chief=True,
+    )
+    return fb, note, True
+
+
+def _resolve_target(conn, name, focus, exclude=None, *, fallback_to_chief=False):
+    if name in ("chief", "parent"):
         return _chief(conn, focus, exclude), ""
     row = _by_handle(conn, name)
-    if not row:
-        departed = _departed(conn, name)
-        if departed and departed["role"] == "chief":
-            return _chief(conn, focus, exclude), f"[fallback from departed @{name}]"
-    return row, ""
+    if row is not None:
+        return row, ""
+    departed = _departed(conn, name)
+    if departed is not None:
+        return _resolve_session_fallback_row(conn, departed, focus, exclude=exclude, fallback_to_chief=fallback_to_chief)
+    return None, ""
 
 
-def resolve_session_or_fallback(target, *, focused_block_ids=None, db_path=None):
+def resolve_session_or_fallback(target, *, focused_block_ids=None, db_path=None, fallback_to_chief=True):
     with contextlib.closing(_connect(db_path)) as conn:
         raw = str(target or "").strip()
         if not raw:
             return None
-        by_id = conn.execute("SELECT * FROM sessions WHERE session_id=?", (raw,)).fetchone()
+        by_id = _session_by_id(conn, raw)
         if by_id is not None:
             if by_id["status"] == "active":
                 return {**_session_dict(conn, by_id), "fallback_note": ""}
-            if by_id["role"] == "chief":
-                fb = _chief(conn, focused_block_ids, exclude_session_id=raw)
-                if fb is not None:
-                    return {**_session_dict(conn, fb), "fallback_note": f"[fallback from departed @{by_id['handle']}]"}
-            return None
-        name = raw.removeprefix("@").lower()
-        row, note = _resolve_target(conn, name, focused_block_ids)
+            row, note = _resolve_session_fallback_row(
+                conn, by_id, focused_block_ids, exclude=raw, fallback_to_chief=fallback_to_chief,
+            )
+        else:
+            name = raw.removeprefix("@").lower()
+            row, note = _resolve_target(conn, name, focused_block_ids, fallback_to_chief=fallback_to_chief)
         if not row:
             return None
         return {**_session_dict(conn, row), "fallback_note": note}
@@ -961,7 +1079,7 @@ def extract_mentions(text: str) -> list[str]:
     return list(mentions)
 
 
-def _mention_targets(conn, token, focus, sender):
+def _mention_targets(conn, token, focus, sender, *, fallback_to_chief=False):
     name = token[1:]
     if name in ("everyone", "all", "broadcast"):
         return conn.execute("""
@@ -970,27 +1088,41 @@ def _mention_targets(conn, token, focus, sender):
         """), ""
     if name in ROLE_PLURALS:
         return conn.execute("SELECT * FROM sessions WHERE role=? AND status='active'", (ROLE_PLURALS[name],)), ""
-    row, note = _resolve_target(conn, name, focus, sender)
+    row, note = _resolve_target(conn, name, focus, sender, fallback_to_chief=fallback_to_chief)
     return [row] if row else [], note
 
 
-def _route_mentions(conn, recipient, summary, body, sender, target_session_id, focus, doorbell,
-                    want_doorbell, bridge, force_wake):
+def _parent_token(parent, note):
+    if note.startswith("[fallback from departed @"):
+        return note.removeprefix("[fallback from departed ").removesuffix("]")
+    return f"@{parent['handle']}" if parent is not None else "@parent"
+
+
+def _route_mentions(conn, clean_to, summary, body, sender, target_session_id, focus, doorbell,
+                    want_doorbell, bridge, force_wake, *, use_env, fallback_to_chief):
     # Resolve in the message's write transaction. A later rename/focus change cannot move its inbox.
+    recipient = clean_to.lower()
+    resolved_to = clean_to
+    parent_row, parent_note, has_parent = (None, "", False) if bridge else _resolve_sender_parent(
+        conn, sender, use_env=use_env, focused_block_ids=focus,
+    )
     tokens = dict.fromkeys(extract_mentions(summary) + extract_mentions(body or ""))
     direct = None
+    departed_override = {}
     if target_session_id:
-        direct = _active_session(conn, target_session_id)
-        if not direct:
-            departed = conn.execute(
-                "SELECT handle, role FROM sessions WHERE session_id=?", (target_session_id,)
-            ).fetchone()
-            if departed and departed["role"] == "chief":
-                tokens["@" + departed["handle"]] = None
-            else:
-                raise ValueError("Target session is not active")
+        target = _session_by_id(conn, target_session_id)
+        if target is None:
+            raise ValueError("Target session is not active")
+        token = "@" + target["handle"]
+        if target["status"] == "active":
+            direct = target
         else:
-            tokens["@" + direct["handle"]] = None
+            if target["role"] != "chief" and not fallback_to_chief:
+                ancestor, _ = _resolve_session_fallback_row(conn, target, focus, exclude=sender)
+                if ancestor is None:
+                    raise ValueError("Target session is not active")
+            departed_override[token] = target
+        tokens[token] = None
     elif recipient.startswith("@"):
         tokens[recipient.rstrip(".")] = None
     elif recipient == "broadcast":
@@ -998,36 +1130,57 @@ def _route_mentions(conn, recipient, summary, body, sender, target_session_id, f
 
     explicit = set(tokens)
     legacy = False
-    if recipient == "chief" and not direct:
-        tokens["@chief"] = None
-        count = conn.execute("SELECT COUNT(*) FROM sessions WHERE status='active' AND role='chief'").fetchone()[0]
-        legacy = want_doorbell and count <= 1 and not (sender and count and not _chief(conn, focus, sender))
-    elif not direct and recipient not in ("main", "broadcast") and not recipient.startswith("@"):
-        if _by_handle(conn, recipient) or _departed(conn, recipient):
-            tokens["@" + recipient] = None
+    if not direct:
+        if recipient == "parent":
+            tokens["@parent"] = None
+        elif recipient == "chief":
+            tokens["@chief"] = None
+            if not has_parent:
+                count = conn.execute("SELECT COUNT(*) FROM sessions WHERE status='active' AND role='chief'").fetchone()[0]
+                legacy = want_doorbell and count <= 1 and not (sender and count and not _chief(conn, focus, sender))
+        elif recipient not in ("main", "broadcast") and not recipient.startswith("@"):
+            if _by_handle(conn, recipient) or _departed(conn, recipient):
+                tokens["@" + recipient] = None
 
-    mentions = []
+        if recipient in ("parent", "@parent") or (has_parent and recipient in ("chief", "@chief")):
+            destination = parent_row if has_parent else _chief(conn, focus, sender)
+            if destination is not None:
+                resolved_to = f"@{destination['handle']}"
+
+    mentions = {}
     deliveries = {}
     for mention in tokens:
         if "." in mention and not _by_handle(conn, mention[1:]) and not _departed(conn, mention[1:]):
             continue
-        targets, note = _mention_targets(conn, mention, focus, sender)
-        entry = {"token": mention}
+        out_token = mention
+        if mention in departed_override:
+            dep = departed_override[mention]
+            fb, note = _resolve_session_fallback_row(
+                conn, dep, focus, exclude=sender, fallback_to_chief=fallback_to_chief or dep["role"] == "chief",
+            )
+            targets = [fb] if fb is not None else []
+        elif has_parent and mention in ("@parent", "@chief"):
+            targets = [parent_row] if parent_row is not None else []
+            note = parent_note
+            out_token = _parent_token(parent_row, note)
+        else:
+            targets, note = _mention_targets(conn, mention, focus, sender, fallback_to_chief=fallback_to_chief)
+
+        entry = mentions.setdefault(out_token, {"token": out_token})
         if note:
             entry["fallback_note"] = note
         if force_wake:
             entry["force"] = True
-        mentions.append(entry)
         if doorbell is not None:
             wake = doorbell
         elif mention in explicit:
             wake = not bridge
         else:
-            wake = mention == "@chief" and want_doorbell and not legacy
+            wake = mention in ("@chief", "@parent") and want_doorbell and not legacy
         for target in targets:
             sid = target["session_id"]
             if sid != sender and (sid not in deliveries or (wake and not deliveries[sid][1])):
-                deliveries[sid] = (mention, wake)
+                deliveries[sid] = (out_token, wake)
 
     # An explicit mention owns delivery for this envelope, including an alertable bare Chief target.
     if legacy and doorbell is None and any(wake for _, wake in deliveries.values()):
@@ -1035,7 +1188,7 @@ def _route_mentions(conn, recipient, summary, body, sender, target_session_id, f
         for sid, (mention, _) in deliveries.items():
             if mention == "@chief":
                 deliveries[sid] = (mention, True)
-    return json.dumps(mentions), deliveries, legacy
+    return resolved_to, json.dumps(list(mentions.values())), deliveries, legacy
 
 
 def _validate_message(to_agent: str, state: str, delivery_policy: str, summary: str) -> tuple[str, str]:
@@ -1155,6 +1308,7 @@ def send_message(
     channel: str = "main",
     focused_block_ids: set[str] | None = None,
     force_wake: bool = False,
+    fallback_to_chief: bool = False,
     use_env: bool = True,
     db_path: Path | None = None,
 ) -> dict[str, Any]:
@@ -1164,9 +1318,10 @@ def send_message(
     if clean_from.lower() == clean_to.lower() and state in {"blocked", "error"}:
         raise ValueError(f"Refusing self-alert message ({clean_from} -> {clean_to}, state={state}).")
     clean_decision = str(needs_decision or "").strip()
+    bridge = clean_from.lower() == "rex-bridge"
     want_doorbell = bool(doorbell) if doorbell is not None else (
-        clean_to.lower() == "chief"
-        and clean_from.lower() not in {"chief", "rex-bridge"}
+        ((clean_to.lower() == "parent" and not bridge)
+         or (clean_to.lower() == "chief" and clean_from.lower() not in {"chief", "rex-bridge"}))
         and (state in ALERTABLE_CHIEF_STATES or bool(clean_decision))
     )
     artifacts_json, hashes_json = _message_artifacts(artifacts)
@@ -1183,12 +1338,13 @@ def send_message(
             existing = _existing_message(conn, completion_id, idempotency_key, db_path)
             if existing is not None:
                 return existing
-            mentions_json, deliveries, legacy = _route_mentions(
-                conn, clean_to.lower(), summary, body, from_session_id, target_session_id, focused_block_ids,
-                doorbell, want_doorbell, clean_from.lower() == "rex-bridge", force_wake,
+            resolved_to, mentions_json, deliveries, legacy = _route_mentions(
+                conn, clean_to, summary, body, from_session_id, target_session_id, focused_block_ids,
+                doorbell, want_doorbell, bridge, force_wake, use_env=use_env and not bridge,
+                fallback_to_chief=fallback_to_chief,
             )
             msg_id = _insert_message(
-                conn, deliveries, ts=ts, from_agent=clean_from, to_agent=clean_to, task_id=_norm_line(task_id),
+                conn, deliveries, ts=ts, from_agent=clean_from, to_agent=resolved_to, task_id=_norm_line(task_id),
                 state=state, summary=clean_summary, body=str(body or ""), artifacts_json=artifacts_json,
                 needs_decision=clean_decision, reply_to=int(reply_to) if reply_to is not None else None,
                 delivery_policy=delivery_policy, idempotency_key=idempotency_key or None,
@@ -1805,6 +1961,36 @@ def _set_mention_wake(msg_id, session_id, wake, db_path):
 
 def request_mention_wake(msg_id, session_id, *, db_path=None) -> bool:
     return _set_mention_wake(msg_id, session_id, True, db_path)
+
+
+def attach_parent_ping(msg_id, parent, *, db_path=None) -> None:
+    """Bind a legacy ping posted before its recipient registered, exactly once."""
+    sid = parent["session_id"]
+    with contextlib.closing(_connect(db_path)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("""
+            SELECT m.* FROM messages m JOIN sessions s ON s.session_id=? AND s.status='active'
+            WHERE m.id=? AND m.read_at IS NULL AND m.from_session_id IS NOT s.session_id
+              AND LOWER(m.to_agent) IN ('chief', 'parent', '@' || LOWER(s.handle))
+              AND NOT EXISTS (SELECT 1 FROM message_mentions WHERE message_id=m.id)
+              AND NOT EXISTS (SELECT 1 FROM doorbell_deliveries WHERE message_id=m.id)
+        """, (sid, msg_id)).fetchone()
+        if row is None:
+            return
+        msg = _row_to_dict(row)
+        note = parent.get("fallback_note", "")
+        token = _parent_token(parent, note)
+        entries = {e["token"]: e for e in msg["mentions"] if e["token"] not in ("@chief", "@parent")}
+        entry = entries.setdefault(token, {"token": token})
+        if note:
+            entry["fallback_note"] = note
+        msg["to_agent"] = "@" + parent["handle"]
+        conn.execute("UPDATE messages SET to_agent=?, mentions_json=? WHERE id=?",
+                     (msg["to_agent"], json.dumps(list(entries.values())), msg_id))
+        conn.execute("INSERT INTO message_mentions(message_id, target_token, session_id) VALUES(?,?,?)",
+                     (msg_id, token, sid))
+        conn.execute("DELETE FROM doorbell_requests WHERE message_id=?", (msg_id,))
+    write_message_mirror(msg, db_path=db_path)
 
 
 def suppress_mention_wake(msg_id, session_id, *, db_path=None) -> bool:
@@ -2441,8 +2627,10 @@ def _presence_command(args):
     elif command == "who":
         for row in result:
             aliases = ", ".join("@" + a for a in row["aliases"])
+            handle = row["resolved_parent_handle"] or row["parent_handle"]
+            parent = f"@{handle.lstrip('@')}" if handle else row["parent_session_id"] or "-"
             print(f"@{row['handle']} {row['role']} {row['status']} {row['block_id']} "
-                  f"unread={row['unread_mentions']} pending={row['pending_wakes']} {aliases}".rstrip())
+                  f"parent={parent} unread={row['unread_mentions']} pending={row['pending_wakes']} {aliases}".rstrip())
     elif command == "leave":
         print(f"@{result['handle']} {result['status']}" if result["left"] else "No active session.")
     else:
@@ -2465,6 +2653,7 @@ def _add_presence_commands(sub) -> None:
     join.add_argument("--pid", type=int)
     join.add_argument("--cwd")
     join.add_argument("--session-id")
+    join.add_argument("--parent", metavar="REF", help="Parent session ID or handle.")
     join.add_argument("--parent-session-id")
     join.add_argument("--parent-handle")
     join.add_argument("--auto-close", action="store_true", default=None)
@@ -2509,7 +2698,8 @@ def _add_message_commands(sub) -> None:
         command.add_argument("--json", action="store_true")
 
     p_send = sub.add_parser("send", help="Send a structured message to an agent or broadcast.")
-    p_send.add_argument("--to", dest="to_agent", required=True, help="Recipient agent (chief, track name, or broadcast).")
+    p_send.add_argument("--to", dest="to_agent", required=True,
+                        help="Recipient agent (parent, chief, track name, or broadcast).")
     p_send.add_argument("--state", choices=VALID_STATES, default="info", help="Envelope state.")
     p_send.add_argument("--summary", required=True, help="Short 1-line summary (<=140 chars).")
     body_grp = p_send.add_mutually_exclusive_group()

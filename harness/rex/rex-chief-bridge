@@ -1538,7 +1538,10 @@ class BridgeEngine:
         """Return the wake recipient and bus arguments for the same inbox."""
         bus = _bus()
         track = bus.get_track_meta(bid, db_path=self.bus_db_path) or {}
-        ref = (track.get("parent_session_id") or track.get("parent_handle") or "").strip()
+        sess = bus.get_active_session_by_block(bid, db_path=self.bus_db_path) or {}
+        parent_id = (track.get("parent_session_id") or sess.get("parent_session_id") or "").strip()
+        parent_handle = (track.get("parent_handle") or sess.get("parent_handle") or "").strip()
+        ref = parent_id or parent_handle
         parent = bus.resolve_session_or_fallback(
             ref, focused_block_ids=self.focused_block_ids, db_path=self.bus_db_path,
         ) if ref else None
@@ -1549,26 +1552,33 @@ class BridgeEngine:
                  "focused_block_ids": self.focused_block_ids}
         # The bus attaches the fallback note when it resolves the original address.
         if parent.get("fallback_note"):
-            if track.get("parent_session_id"):
-                route["target_session_id"] = ref
+            route["fallback_to_chief"] = True
+            if parent_id:
+                route["target_session_id"] = parent_id
             else:
                 route["to_agent"] = f"@{ref.lstrip('@')}"
                 del route["target_session_id"]
         return parent, route
 
+    def _parent_paused(self, parent: dict[str, Any], sender: str) -> bool:
+        scopes = ("all", sender, parent["handle"], f"role:{parent['role']}")
+        return any(self._is_paused(scope) for scope in scopes)
+
     def _request_parent_wake(
         self, parent: dict[str, Any], env: dict[str, Any], route: dict[str, Any],
     ) -> None:
-        scopes = ("all", env["from_agent"], parent["handle"], f"role:{parent['role']}")
-        if self.dry_run or any(self._is_paused(scope) for scope in scopes):
+        if self.dry_run or self._parent_paused(parent, env["from_agent"]):
             return
         bus = _bus()
         sid = parent["session_id"]
         if bus.request_mention_wake(env["id"], sid, db_path=self.bus_db_path):
             return
+        if not env["run_id"]:
+            bus.attach_parent_ping(env["id"], parent, db_path=self.bus_db_path)
+            return
         # A wrapper can win run_id deduplication with a bare Chief envelope.
         # Preserve its completion and point the missing parent inbox at that run.
-        if env["to_agent"] != "chief" or not env["run_id"]:
+        if env["to_agent"] != "chief":
             return
         if any(m["id"] == env["id"] for m in bus.list_inbox(session_id=sid, db_path=self.bus_db_path)):
             return
@@ -1792,11 +1802,15 @@ class BridgeEngine:
             bus_id = bus.extract_bus_id(raw_msg)
         except ValueError:
             return
+        parent, route = self._parent_route(event.block_id)
         if bus_id is not None:
             if not 0 < bus_id <= 2**63 - 1 or self._doorbell_pending_or_sent(bus_id):
                 return
             existing = bus.read_message(bus_id, db_path=self.bus_db_path)
-            if not existing or existing["to_agent"].lower() != "chief" or existing["read_at"]:
+            recipients = {"chief"}
+            if parent:
+                recipients.update(("parent", f"@{parent['handle'].lower()}"))
+            if not existing or existing["to_agent"].lower() not in recipients or existing["read_at"]:
                 return
             if existing["from_session_id"]:
                 source = bus.get_active_session_by_block(event.block_id, db_path=self.bus_db_path)
@@ -1808,6 +1822,9 @@ class BridgeEngine:
                 # Session wakes belong to the mention drain, even with multiple Chiefs.
                 self._drain_bus_chief_doorbells()
                 self._flush_pending_alerts_if_safe()
+                return
+            if parent:
+                self._request_parent_wake(parent, existing, route)
                 return
             sender = existing["from_agent"]
             if self._is_chief_sender(sender) or self._is_paused(sender) or self._is_paused("chief"):
@@ -1826,7 +1843,7 @@ class BridgeEngine:
         tail = capture_tail(event.session_id, event.block_id, 0) if callable(capture_tail) else []
         body = format_alert_body(dataclasses.replace(event, msg=clean_body_msg or event.msg), tail)
         env = bus.send_message(
-            to_agent="chief",
+            **route,
             doorbell=False, use_env=False,
             summary=summary,
             state=state,
@@ -1835,6 +1852,9 @@ class BridgeEngine:
             body=body,
             db_path=self.bus_db_path,
         )
+        if parent:
+            self._request_parent_wake(parent, env, route)
+            return
         if self._is_paused(from_label) or self._is_paused("chief"):
             return
         doorbell = format_doorbell_message(env["id"], from_label, state, summary)
@@ -2284,6 +2304,7 @@ class BridgeEngine:
     def _queue_spooled_ping(self, item: dict[str, Any]) -> bool:
         """Keep a durable retry until the bus confirms delivery or suppression."""
         mid = item.get("bus_id")
+        existing = mid is not None
         bus = _bus()
         db = self.bus_db_path
         bid = item.get("block_id")
@@ -2298,8 +2319,9 @@ class BridgeEngine:
             if not summary or self._is_chief_sender(label):
                 return False
             state = item.get("state")
+            parent, route = self._parent_route(bid) if bid else (None, {"to_agent": "chief"})
             msg = bus.send_message(
-                to_agent="chief", doorbell=False, use_env=False, from_agent=label, task_id=label,
+                **route, doorbell=False, use_env=False, from_agent=label, task_id=label,
                 summary=_short_msg(summary, 120), body=text, idempotency_key=item["idempotency_key"], db_path=db,
                 state=state if state in bus.VALID_STATE_SET else "info",
             )
@@ -2307,9 +2329,22 @@ class BridgeEngine:
             if mid is None:
                 return True
             item.update(bus_id=mid, label=label, text=text or summary)
+            if parent:
+                self._request_parent_wake(parent, msg, route)
+                return not self.dry_run and (
+                    bus.has_pending_mention_wake(mid, db_path=db) or self._parent_paused(parent, label)
+                )
         else:
             msg = bus.read_message(mid, db_path=db)
-        if not msg or msg["to_agent"].lower() != "chief" or msg["read_at"] or item.get("target_session_id"):
+        if not msg or msg["read_at"] or item.get("target_session_id"):
+            return False
+        if msg["to_agent"].lower() != "chief":
+            # Keep a paused spool entry until resume applies the bus's missed-message cutoff.
+            if (bid and not self.dry_run and msg["idempotency_key"]
+                    and item.get("idempotency_key") == msg["idempotency_key"] and item.get("label") == msg["from_agent"]):
+                parent, route = self._parent_route(bid)
+                if parent and msg["to_agent"] == route["to_agent"]:
+                    return self._parent_paused(parent, msg["from_agent"])
             return False
         if bus.has_message_mentions(mid, db_path=db):
             # Direct pings can include other silent mentions in their body.
@@ -2317,6 +2352,11 @@ class BridgeEngine:
             if (not item.get("text") or item.get("idempotency_key") != (msg["idempotency_key"] or f"doorbell:{mid}")
                     or item.get("label") != msg["from_agent"]):
                 return False
+        elif bid and existing:
+            parent, route = self._parent_route(bid)
+            if parent:
+                self._request_parent_wake(parent, msg, route)
+                return bus.has_pending_mention_wake(mid, db_path=db)
         sender = msg["from_agent"]
         if mid in self.delivered_bus_ids or bus.is_doorbell_sent(mid, db_path=db):
             return False

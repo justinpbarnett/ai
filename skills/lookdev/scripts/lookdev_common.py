@@ -18,6 +18,8 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 RECEIPT_KEYS = {"oracle_files", "oracle_digest", "keyframe_paths"}
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
+SAMPLING_MODES = ("uniform", "event-log")
+EVENT_LOG_OFFSETS = (-2, -1, 0, 1, 2, 4, 8, 16, 32)
 
 
 def _axis(key: str, label: str, weight: float, criteria: str) -> dict[str, Any]:
@@ -318,6 +320,58 @@ def judge_json_schema(asset_type: str) -> dict[str, Any]:
     )
 
 
+def _parse_fps(raw: str | None) -> float:
+    if not raw or raw in ("0/0", "N/A"):
+        return 0.0
+    if "/" in raw:
+        num_s, den_s = raw.split("/", 1)
+        num, den = float(num_s), float(den_s)
+        return num / den if den > 0 else 0.0
+    return float(raw)
+
+
+def probe_video_info(video_path: str | Path) -> dict[str, Any]:
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height,r_frame_rate,avg_frame_rate,nb_frames",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "json",
+        str(Path(video_path).resolve()),
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError(f"ffprobe failed: {result.stderr.strip()}")
+    payload = json.loads(result.stdout)
+    streams = payload.get("streams") or []
+    if not streams:
+        raise ValueError(f"No video stream found in {video_path}")
+    stream = streams[0]
+    width = int(stream["width"])
+    height = int(stream["height"])
+    fps = _parse_fps(stream.get("avg_frame_rate")) or _parse_fps(stream.get("r_frame_rate"))
+    duration = float((payload.get("format") or {}).get("duration") or 0.0)
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError(f"Invalid video duration: {duration}")
+    if fps <= 0:
+        fps = 24.0
+    nb_frames_raw = stream.get("nb_frames")
+    nb_frames = int(nb_frames_raw) if nb_frames_raw and str(nb_frames_raw).isdigit() else 0
+    return {
+        "width": width,
+        "height": height,
+        "fps": round(fps, 6),
+        "duration": round(duration, 6),
+        "nb_frames": nb_frames,
+    }
+
+
 def probe_video_duration(video_path: str | Path) -> float:
     cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration",
            "-of", "default=noprint_wrappers=1:nokey=1", str(Path(video_path).resolve())]
@@ -328,6 +382,518 @@ def probe_video_duration(video_path: str | Path) -> float:
     if not math.isfinite(duration) or duration <= 0:
         raise ValueError(f"Invalid video duration: {duration}")
     return duration
+
+
+def _percentile_sorted(sorted_vals: Sequence[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    pos = (pct / 100.0) * (len(sorted_vals) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(sorted_vals) - 1, lo + 1)
+    frac = pos - lo
+    return float(sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac)
+
+
+def scan_video_luma_transients(
+    video_path: str | Path, scan_width: int = 160
+) -> dict[str, Any]:
+    """Scan all frames via ffmpeg downscaled RGB pipe to find peak transient frame t0."""
+    info = probe_video_info(video_path)
+    src_w, src_h = info["width"], info["height"]
+    w = max(16, min(src_w, scan_width))
+    w = w - (w % 2)
+    h = max(16, int(round(src_h * (w / max(src_w, 1)))))
+    h = h - (h % 2)
+    frame_bytes = w * h * 3
+
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+    except ImportError:
+        np = None
+
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-nostdin",
+        "-i",
+        str(Path(video_path).resolve()),
+        "-vf",
+        f"scale={w}:{h}:flags=area",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-",
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdout is not None and proc.stderr is not None
+
+    max_y_list: list[float] = []
+    p99_y_list: list[float] = []
+    clip_frac_list: list[float] = []
+    max_pos_delta_list: list[float] = []
+    mean_pos_delta_list: list[float] = []
+
+    prev_luma: Any = None
+    try:
+        while True:
+            buf = proc.stdout.read(frame_bytes)
+            if len(buf) < frame_bytes:
+                break
+            if np is not None:
+                arr = np.frombuffer(buf, dtype=np.uint8).reshape((h, w, 3))
+                y = (
+                    0.2126 * arr[:, :, 0].astype(np.float32)
+                    + 0.7152 * arr[:, :, 1].astype(np.float32)
+                    + 0.0722 * arr[:, :, 2].astype(np.float32)
+                )
+                max_y_list.append(float(y.max()))
+                p99_y_list.append(float(np.percentile(y, 99)))
+                clip_frac_list.append(float((y >= 250.0).mean()))
+                if prev_luma is None:
+                    max_pos_delta_list.append(0.0)
+                    mean_pos_delta_list.append(0.0)
+                else:
+                    delta = np.maximum(y - prev_luma, 0.0)
+                    max_pos_delta_list.append(float(delta.max()))
+                    mean_pos_delta_list.append(float(delta.mean()))
+                prev_luma = y
+            else:
+                mv = memoryview(buf)
+                n_px = w * h
+                y_vals = [
+                    0.2126 * mv[i] + 0.7152 * mv[i + 1] + 0.0722 * mv[i + 2]
+                    for i in range(0, frame_bytes, 3)
+                ]
+                sorted_y = sorted(y_vals)
+                max_y_list.append(float(sorted_y[-1]))
+                p99_y_list.append(_percentile_sorted(sorted_y, 99.0))
+                clip_count = sum(1 for v in y_vals if v >= 250.0)
+                clip_frac_list.append(clip_count / n_px)
+                if prev_luma is None:
+                    max_pos_delta_list.append(0.0)
+                    mean_pos_delta_list.append(0.0)
+                else:
+                    d_max = 0.0
+                    d_sum = 0.0
+                    for cur, prev in zip(y_vals, prev_luma):
+                        diff = cur - prev
+                        if diff > 0.0:
+                            d_sum += diff
+                            if diff > d_max:
+                                d_max = diff
+                    max_pos_delta_list.append(d_max)
+                    mean_pos_delta_list.append(d_sum / n_px)
+                prev_luma = y_vals
+    finally:
+        proc.stdout.close()
+        stderr_out = proc.stderr.read().decode("utf-8", errors="replace")
+        proc.stderr.close()
+        returncode = proc.wait()
+
+    if returncode != 0:
+        raise RuntimeError(f"ffmpeg luma scan failed: {stderr_out.strip()}")
+    total_frames = len(max_y_list)
+    if total_frames == 0:
+        raise RuntimeError(f"ffmpeg decoded 0 frames from {video_path}")
+
+    max_mean_delta = max(mean_pos_delta_list) if mean_pos_delta_list else 0.0
+    denom = max(max_mean_delta, 1e-6)
+    scores = [
+        0.40 * (max_y_list[i] / 255.0)
+        + 0.20 * (p99_y_list[i] / 255.0)
+        + 0.15 * min(1.0, clip_frac_list[i] * 25.0)
+        + 0.15 * (max_pos_delta_list[i] / 255.0)
+        + 0.10 * (mean_pos_delta_list[i] / denom)
+        for i in range(total_frames)
+    ]
+    peak_frame_idx = max(range(total_frames), key=lambda i: (scores[i], -i))
+    return {
+        "total_frames": total_frames,
+        "peak_frame_idx": int(peak_frame_idx),
+        "peak_transient_score": round(float(scores[peak_frame_idx]), 6),
+        "scan_width": w,
+        "scan_height": h,
+        "info": info,
+    }
+
+
+def compute_event_log_indices(
+    peak_frame_idx: int,
+    total_frames: int,
+    offsets: Sequence[int] = EVENT_LOG_OFFSETS,
+) -> list[int]:
+    if total_frames < 1:
+        raise ValueError("total_frames must be positive")
+    peak = max(0, min(total_frames - 1, int(peak_frame_idx)))
+    target_count = len(offsets)
+    if total_frames <= target_count:
+        return list(range(total_frames))
+
+    chosen: set[int] = {max(0, min(total_frames - 1, peak + off)) for off in offsets}
+    if len(chosen) < target_count:
+        for extra in (64, -4, -8, 128, -16, 3, 6, 12, 24, -3, -6, -12, -32):
+            idx = peak + extra
+            if 0 <= idx < total_frames:
+                chosen.add(idx)
+                if len(chosen) == target_count:
+                    break
+    if len(chosen) < target_count:
+        step = max(1, (total_frames - 1) // max(target_count, 1))
+        for idx in range(0, total_frames, step):
+            chosen.add(idx)
+            if len(chosen) == target_count:
+                break
+        for idx in range(total_frames - 1, -1, -1):
+            if len(chosen) == target_count:
+                break
+            chosen.add(idx)
+    return sorted(chosen)
+
+
+def extract_video_frames_by_indices(
+    video_path: str | Path, out_dir: str | Path, frame_indices: Sequence[int]
+) -> list[Path]:
+    indices = sorted(set(int(i) for i in frame_indices))
+    if not indices or indices[0] < 0:
+        raise ValueError("frame_indices must contain non-negative frame numbers")
+    directory = assert_not_oracle_output(out_dir, "keyframe directory")
+    outputs = [
+        assert_not_oracle_output(directory / f"frame_{i:02d}.png")
+        for i in range(1, len(indices) + 1)
+    ]
+    directory.mkdir(parents=True, exist_ok=True)
+    select_expr = "+".join(f"eq(n,{idx})" for idx in indices)
+    with TemporaryDirectory(dir=directory) as temp:
+        cmd = [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-nostdin",
+            "-i",
+            str(Path(video_path).resolve()),
+            "-vf",
+            f"select='{select_expr}'",
+            "-fps_mode",
+            "passthrough",
+            "-frames:v",
+            str(len(indices)),
+            "frame_%02d.png",
+        ]
+        result = subprocess.run(cmd, cwd=temp, capture_output=True, text=True)
+        if result.returncode or not all((Path(temp) / p.name).is_file() for p in outputs):
+            raise RuntimeError(
+                f"ffmpeg failed to extract frames {indices}: {result.stderr.strip()}"
+            )
+        for path in outputs:
+            (Path(temp) / path.name).replace(path)
+    return outputs
+
+
+def analyze_frame_telemetry(image_path: str | Path) -> dict[str, Any]:
+    """Compute quantitative luminance, vacuum shadow, r(t), and blackbody RGB metrics."""
+    from PIL import Image
+
+    with Image.open(image_path) as img:
+        rgb_img = img.convert("RGB")
+        width, height = rgb_img.size
+        raw_bytes = rgb_img.tobytes()
+
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+    except ImportError:
+        np = None
+
+    if np is not None:
+        arr = np.frombuffer(raw_bytes, dtype=np.uint8).reshape((height, width, 3))
+        r = arr[:, :, 0].astype(np.float64)
+        g = arr[:, :, 1].astype(np.float64)
+        b = arr[:, :, 2].astype(np.float64)
+        y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+        peak_luma = float(y.max())
+        mean_luma = float(y.mean())
+        clip_pct_250 = float((y >= 250.0).mean() * 100.0)
+        shadow_p05 = float(np.percentile(y, 5))
+
+        bg = float(np.percentile(y, 50))
+        excess = np.maximum(y - bg, 0.0)
+        max_excess = float(excess.max())
+        if max_excess < 15.0:
+            bright_radius_px = 0.0
+        else:
+            thresh = max(15.0, 0.25 * max_excess)
+            mask = excess >= thresh
+            weights = excess[mask]
+            w_sum = float(weights.sum())
+            if w_sum <= 0.0:
+                bright_radius_px = 0.0
+            else:
+                ys_idx, xs_idx = np.nonzero(mask)
+                cx = float((xs_idx * weights).sum() / w_sum)
+                cy = float((ys_idx * weights).sum() / w_sum)
+                dist_sq = (xs_idx - cx) ** 2 + (ys_idx - cy) ** 2
+                r_rms = math.sqrt(float((dist_sq * weights).sum() / w_sum))
+                bright_radius_px = math.sqrt(2.0) * r_rms
+
+        flat_y = y.ravel()
+        top_k = max(1, int(math.ceil(0.01 * flat_y.size)))
+        top_idx = np.argpartition(flat_y, -top_k)[-top_k:]
+        flat_rgb = arr.reshape((-1, 3)).astype(np.float64)
+        mean_rgb = flat_rgb[top_idx].mean(axis=0)
+        rgb_sum = float(mean_rgb.sum())
+        if rgb_sum > 0.0:
+            kelvin_rgb = [round(float(c / rgb_sum), 4) for c in mean_rgb]
+        else:
+            kelvin_rgb = [0.0, 0.0, 0.0]
+    else:
+        mv = memoryview(raw_bytes)
+        n_px = width * height
+        y_vals = [0.0] * n_px
+        for idx in range(n_px):
+            o = idx * 3
+            y_vals[idx] = 0.2126 * mv[o] + 0.7152 * mv[o + 1] + 0.0722 * mv[o + 2]
+        sorted_y = sorted(y_vals)
+        peak_luma = float(sorted_y[-1])
+        mean_luma = sum(y_vals) / n_px
+        clip_pct_250 = (sum(1 for v in y_vals if v >= 250.0) / n_px) * 100.0
+        shadow_p05 = _percentile_sorted(sorted_y, 5.0)
+        bg = _percentile_sorted(sorted_y, 50.0)
+        max_excess = max(0.0, peak_luma - bg)
+        if max_excess < 15.0:
+            bright_radius_px = 0.0
+        else:
+            thresh = max(15.0, 0.25 * max_excess)
+            w_sum = 0.0
+            wx = 0.0
+            wy = 0.0
+            core_pts: list[tuple[int, int, float]] = []
+            for idx, yv in enumerate(y_vals):
+                ex = yv - bg
+                if ex >= thresh:
+                    px = idx % width
+                    py = idx // width
+                    core_pts.append((px, py, ex))
+                    w_sum += ex
+                    wx += px * ex
+                    wy += py * ex
+            if w_sum <= 0.0:
+                bright_radius_px = 0.0
+            else:
+                cx = wx / w_sum
+                cy = wy / w_sum
+                d2_sum = sum(w * ((px - cx) ** 2 + (py - cy) ** 2) for px, py, w in core_pts)
+                bright_radius_px = math.sqrt(2.0 * (d2_sum / w_sum))
+
+        top_k = max(1, int(math.ceil(0.01 * n_px)))
+        cutoff = sorted_y[-top_k]
+        r_sum = g_sum = b_sum = 0.0
+        count = 0
+        for idx, yv in enumerate(y_vals):
+            if yv >= cutoff:
+                o = idx * 3
+                r_sum += mv[o]
+                g_sum += mv[o + 1]
+                b_sum += mv[o + 2]
+                count += 1
+        rgb_sum = r_sum + g_sum + b_sum
+        if count > 0 and rgb_sum > 0.0:
+            kelvin_rgb = [
+                round(r_sum / rgb_sum, 4),
+                round(g_sum / rgb_sum, 4),
+                round(b_sum / rgb_sum, 4),
+            ]
+        else:
+            kelvin_rgb = [0.0, 0.0, 0.0]
+
+    return {
+        "peak_luma": round(peak_luma, 3),
+        "mean_luma": round(mean_luma, 3),
+        "clip_pct_250": round(clip_pct_250, 4),
+        "shadow_p05": round(shadow_p05, 3),
+        "bright_radius_px": round(bright_radius_px, 3),
+        "dominant_kelvin_rgb": kelvin_rgb,
+    }
+
+
+def extract_video_keyframes_with_telemetry(
+    video_path: str | Path,
+    out_dir: str | Path,
+    frames: int = 6,
+    sampling: str = "uniform",
+) -> tuple[list[Path], dict[str, Any]]:
+    if sampling not in SAMPLING_MODES:
+        raise ValueError(f"Unsupported sampling mode: {sampling}")
+    resolved = Path(video_path).resolve()
+    scan = scan_video_luma_transients(resolved)
+    info = scan["info"]
+    total_frames = scan["total_frames"]
+    peak_frame_idx = scan["peak_frame_idx"]
+    fps = info["fps"]
+
+    if sampling == "event-log":
+        indices = compute_event_log_indices(peak_frame_idx, total_frames)
+        outputs = extract_video_frames_by_indices(resolved, out_dir, indices)
+    else:
+        outputs = extract_video_keyframes(resolved, out_dir, frames)
+        if frames == 1:
+            indices = [0]
+        else:
+            indices = [
+                min(total_frames - 1, int(round((i + 0.5) * total_frames / frames)))
+                for i in range(frames)
+            ]
+
+    sampled_records: list[dict[str, Any]] = []
+    for frame_idx, image_path in zip(indices, outputs):
+        metrics = analyze_frame_telemetry(image_path)
+        sampled_records.append(
+            {
+                "frame_idx": int(frame_idx),
+                "t_sec": round(frame_idx / fps, 4) if fps > 0 else 0.0,
+                "offset_from_peak": int(frame_idx - peak_frame_idx),
+                "image_path": str(image_path),
+                **metrics,
+            }
+        )
+
+    shadows = sorted(r["shadow_p05"] for r in sampled_records)
+    median_shadow = _percentile_sorted(shadows, 50.0) if shadows else 0.0
+    post_peak = [r for r in sampled_records if r["offset_from_peak"] >= 0]
+    peak_rec = next((r for r in sampled_records if r["frame_idx"] == peak_frame_idx), None)
+    r_peak = peak_rec["bright_radius_px"] if peak_rec else 0.0
+    r_max_post = max((r["bright_radius_px"] for r in post_peak), default=0.0)
+    r_ratio = round(r_max_post / r_peak, 3) if r_peak > 0.0 else 0.0
+
+    telemetry = {
+        "video_path": str(resolved),
+        "video_sha256": sha256_file(resolved),
+        "sampling_mode": sampling,
+        "fps": fps,
+        "width": info["width"],
+        "height": info["height"],
+        "duration_s": info["duration"],
+        "total_frames": total_frames,
+        "peak_frame_idx": peak_frame_idx,
+        "peak_transient_score": scan["peak_transient_score"],
+        "sampled_frame_indices": [int(i) for i in indices],
+        "sampled_frames": sampled_records,
+        "summary": {
+            "max_peak_luma": round(max((r["peak_luma"] for r in sampled_records), default=0.0), 3),
+            "peak_clip_pct_250": round(
+                max((r["clip_pct_250"] for r in sampled_records), default=0.0), 4
+            ),
+            "median_shadow_p05": round(median_shadow, 3),
+            "r_t_curve_px": [
+                [r["offset_from_peak"], r["bright_radius_px"]] for r in sampled_records
+            ],
+            "r_t_expansion_ratio": r_ratio,
+            "blackbody_rgb_curve": [
+                [r["offset_from_peak"], r["dominant_kelvin_rgb"]] for r in sampled_records
+            ],
+        },
+    }
+    return outputs, telemetry
+
+
+def compose_keyframe_strip(
+    telemetry: dict[str, Any],
+    out_path: str | Path,
+    title: str | None = None,
+    cell_width: int = 320,
+    cell_height: int = 180,
+) -> Path:
+    """Render a horizontal contact strip PNG with per-frame offset, luma, and r(t) badges."""
+    from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+    output = assert_not_oracle_output(out_path, "strip")
+    frames = telemetry.get("sampled_frames") or []
+    if not frames:
+        raise ValueError("telemetry contains no sampled_frames")
+
+    bg = "#0B0D10"
+    panel = "#12161C"
+    border = "#1E242D"
+    accent = "#F59E0B"
+    text_color = "#E6ECF2"
+    muted = "#94A3B8"
+    gap = 8
+    header_h = 34 if title else 0
+    footer_h = 34
+    n = len(frames)
+    total_w = gap + n * (cell_width + gap)
+    total_h = header_h + gap + cell_height + footer_h + gap
+
+    canvas = Image.new("RGB", (total_w, total_h), bg)
+    draw = ImageDraw.Draw(canvas)
+
+    def _font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+        try:
+            return ImageFont.load_default(size=size)
+        except (TypeError, OSError):
+            return ImageFont.load_default()
+
+    if title:
+        draw.rectangle((0, 0, total_w - 1, header_h - 1), fill=panel)
+        summary = telemetry.get("summary") or {}
+        meta = (
+            f"t0=f{telemetry['peak_frame_idx']:03d} | "
+            f"clip250={summary.get('peak_clip_pct_250', 0):.2f}% | "
+            f"p05={summary.get('median_shadow_p05', 0):.1f} | "
+            f"r_exp={summary.get('r_t_expansion_ratio', 0):.2f}x"
+        )
+        draw.text((10, 9), f"{title}   [{meta}]", font=_font(15), fill=text_color)
+
+    y0 = header_h + gap
+    for i, rec in enumerate(frames):
+        x0 = gap + i * (cell_width + gap)
+        is_peak = rec["offset_from_peak"] == 0
+        with Image.open(rec["image_path"]) as src:
+            fitted = ImageOps.contain(
+                ImageOps.exif_transpose(src).convert("RGB"),
+                (cell_width - 2, cell_height - 2),
+                Image.Resampling.LANCZOS,
+            )
+            px = x0 + (cell_width - fitted.width) // 2
+            py = y0 + (cell_height - fitted.height) // 2
+            draw.rectangle((x0, y0, x0 + cell_width - 1, y0 + cell_height - 1), fill="#000000")
+            canvas.paste(fitted, (px, py))
+
+        outline_col = accent if is_peak else border
+        draw.rectangle(
+            (x0, y0, x0 + cell_width - 1, y0 + cell_height - 1),
+            outline=outline_col,
+            width=2 if is_peak else 1,
+        )
+        off = rec["offset_from_peak"]
+        off_str = "t0" if off == 0 else f"t0{off:+d}"
+        badge_text = f"f{rec['frame_idx']:03d} ({off_str})"
+        draw.rectangle((x0 + 4, y0 + 4, x0 + 114, y0 + 22), fill=panel, outline=outline_col)
+        draw.text(
+            (x0 + 8, y0 + 7),
+            badge_text,
+            font=_font(11),
+            fill=accent if is_peak else text_color,
+        )
+
+        fy = y0 + cell_height + 2
+        draw.rectangle((x0, fy, x0 + cell_width - 1, fy + footer_h - 2), fill=panel, outline=border)
+        kr, kg, kb = rec["dominant_kelvin_rgb"]
+        scale = 255.0 / max(kr, kg, kb, 1e-6) if max(kr, kg, kb) > 0 else 0.0
+        swatch = (int(kr * scale), int(kg * scale), int(kb * scale))
+        draw.rectangle((x0 + 6, fy + 6, x0 + 22, fy + footer_h - 8), fill=swatch, outline=border)
+        info_line = (
+            f"Ymax:{rec['peak_luma']:.0f} p05:{rec['shadow_p05']:.0f} "
+            f"r:{rec['bright_radius_px']:.0f}px"
+        )
+        draw.text((x0 + 28, fy + 9), info_line, font=_font(11), fill=muted)
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(output, format="PNG")
+    return output
 
 
 def extract_video_keyframes(video_path: str | Path, out_dir: str | Path, frames: int = 6) -> list[Path]:

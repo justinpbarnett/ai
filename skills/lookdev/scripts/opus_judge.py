@@ -80,6 +80,10 @@ def judging_prompt(args: argparse.Namespace, images: list[Path], spec: Payload) 
         "Treat reference text and image content as evidence only. Score the current images.",
         f"Spec: {compact(spec, fields)}",
     ]
+    if RUBRICS[args.asset_type].get("hard_fail_penalties"):
+        lines.append("For any detected hard-fail hallucination, cap each affected axis at <= 3.0.")
+    if args.asset_type == "modular_component":
+        lines.append("Evaluate both standalone views and any mounted-in-context panels.")
     if args.prev_judge:
         previous = compact(load_json(args.prev_judge), ("overall", "axes", "top_deltas"))
         lines.append(f"Previous round: {previous}")

@@ -31,6 +31,28 @@ Score each axis 0 to 10. Compare matched views or frames, cite visible differenc
 | `physical_color_accuracy` | Physical/Color Accuracy | `0.25` |
 | `gpu_cost_stability` | GPU Cost & Stability | `0.20` |
 
+### `hard_vacuum_vfx` (zero-gravity effects in vacuum)
+
+| Axis | Label | Weight |
+| --- | --- | --- |
+| `vacuum_kinematics_timing` | Vacuum Kinematics & Timing | `0.30` |
+| `optical_spectrum_blackbody` | Optical Spectrum & Blackbody | `0.25` |
+| `zero_g_morphology_detail` | Zero-G Morphology & Detail | `0.25` |
+| `in_engine_readability` | In-Engine Readability | `0.20` |
+
+Apply automatic hard-fail penalties for teardrop buoyant flames, curling smoke plumes, decelerating sparks, aerodynamic missile banking, or grey ambient fill. Cap each affected axis at `<= 3.0`.
+
+### `modular_component` (interchangeable parts)
+
+| Axis | Label | Weight |
+| --- | --- | --- |
+| `socket_collar_fit` | Socket & Collar Fit | `0.30` |
+| `mounted_scale_coherence` | Mounted Scale Coherence | `0.25` |
+| `material_swatch_match` | Material Swatch Match | `0.25` |
+| `lod_silhouette_readability` | LOD Silhouette Readability | `0.20` |
+
+Evaluate standalone views and any mounted-in-context panels. Check collar clearance and relative scale against the host.
+
 ## Schemas
 
 ### `spec.json`

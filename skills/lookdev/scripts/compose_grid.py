@@ -6,11 +6,17 @@
 """Compose aligned oracle, beauty, and optional clay views into a comparison PNG."""
 
 import argparse
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from lookdev_common import check_media_output, extract_video_keyframes, is_image, is_video
 from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from lookdev_common import check_media_output, extract_video_keyframes, is_image, is_video  # noqa: E402
 
 BACKGROUND = "#0B0D10"
 PANEL = "#12161C"
@@ -24,11 +30,18 @@ HEADER_HEIGHT = 40
 TITLE_HEIGHT = 52
 
 
+def context_panel(value: str) -> tuple[str, Path]:
+    label, _, path = value.partition("=")
+    if not label.strip() or not path.strip():
+        raise argparse.ArgumentTypeError("expected a non-empty LABEL=PATH")
+    return label, Path(path)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
-    for name in ("oracle", "beauty", "clay"):
+    for name in ("oracle", "beauty", "clay", "mounted-image"):
         parser.add_argument(
             f"--{name}",
             type=Path,
@@ -37,6 +50,8 @@ def parse_args() -> argparse.Namespace:
             required=name == "oracle",
             default=[],
         )
+    parser.add_argument("--context-panel", type=context_panel, action="append", default=[],
+                        metavar="LABEL=PATH", help="Append a labeled context column")
     parser.add_argument("--video-strip", type=Path, help="Append sampled video frames to beauty")
     parser.add_argument("--frames", type=int, default=6, help="Frames per video")
     parser.add_argument("--out", required=True, type=Path)
@@ -72,8 +87,9 @@ def expand_media(paths: list[Path], directory: Path, frames: int) -> list[Path]:
     return images
 
 
-def column_labels(values: list[str] | None, count: int) -> list[str]:
-    labels = list(HEADERS[:count])
+def column_labels(values: list[str] | None, defaults: list[str]) -> list[str]:
+    labels = defaults.copy()
+    count = len(labels)
     if values:
         joined = " ".join(values)
         custom = joined.split(",") if "," in joined else values
@@ -161,11 +177,18 @@ def compose(
 
 def main() -> None:
     args = parse_args()
-    out = check_media_output(args.out, args.oracle + args.beauty + args.clay, "grid")
     sources = [args.oracle, args.beauty]
     if args.clay:
         sources.append(args.clay)
-    labels = column_labels(args.labels, len(sources))
+    defaults = list(HEADERS[:len(sources)])
+    if args.mounted_image:
+        sources.append(args.mounted_image)
+        defaults.append("MOUNTED CONTEXT")
+    for label, path in args.context_panel:
+        sources.append([path])
+        defaults.append(label)
+    out = check_media_output(args.out, [p for column in sources for p in column], "grid")
+    labels = column_labels(args.labels, defaults)
     out.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out.parent) as temp:
         columns = [

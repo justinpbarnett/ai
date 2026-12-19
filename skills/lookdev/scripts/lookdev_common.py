@@ -66,6 +66,36 @@ RUBRICS: dict[str, dict[str, Any]] = {
                   "Check aliasing, flicker, and measured GPU cost where supplied."),
         ],
     },
+    "hard_vacuum_vfx": {
+        "description": "Zero-gravity effects in hard vacuum",
+        "axes": [
+            _axis("vacuum_kinematics_timing", "Vacuum Kinematics & Timing", 0.30,
+                  "Track ballistic ejecta and expansion speed against frame times."),
+            _axis("optical_spectrum_blackbody", "Optical Spectrum & Blackbody", 0.25,
+                  "Compare peak emission, color shift during radiative cooling, and shadow levels."),
+            _axis("zero_g_morphology_detail", "Zero-G Morphology & Detail", 0.25,
+                  "Inspect radial symmetry, fragment breakup, and absence of buoyancy."),
+            _axis("in_engine_readability", "In-Engine Readability", 0.20,
+                  "Check gameplay-scale contrast, flash duration, and recovery of detail."),
+        ],
+        "hard_fail_penalties": [
+            "teardrop buoyant flames", "curling smoke plumes", "decelerating sparks",
+            "aerodynamic missile banking", "grey ambient fill",
+        ],
+    },
+    "modular_component": {
+        "description": "Modular components in standalone views and mounted-in-context panels",
+        "axes": [
+            _axis("socket_collar_fit", "Socket & Collar Fit", 0.30,
+                  "Inspect mounting alignment, gaps, and intersections at the collar."),
+            _axis("mounted_scale_coherence", "Mounted Scale Coherence", 0.25,
+                  "Compare proportions to the host and adjacent modules."),
+            _axis("material_swatch_match", "Material Swatch Match", 0.25,
+                  "Compare albedo, roughness, and highlights to matched swatches."),
+            _axis("lod_silhouette_readability", "LOD Silhouette Readability", 0.20,
+                  "Check outline continuity and identifying details across LODs."),
+        ],
+    },
 }
 
 
@@ -217,6 +247,8 @@ def compute_weighted_score(asset_type: str, axes: dict[str, Any]) -> float:
 def format_rubric_text(asset_type: str) -> str:
     rubric = _rubric(asset_type)
     lines = [f"{a['key']} ({a['weight']:.2f}) {a['label']}: {a['criteria']}" for a in rubric["axes"]]
+    if penalties := rubric.get("hard_fail_penalties"):
+        lines.append("Automatic hard-fail penalties (cap affected axis at <= 3.0): " + ", ".join(penalties))
     return "\n".join([rubric["description"], *lines])
 
 

@@ -827,7 +827,7 @@ def test_documented_rubrics_match_runtime():
     text = (SKILL / "references/rubrics.md").read_text()
     tables = {}
     for section in re.split(r"(?m)^#{1,3} ", text):
-        if match := re.match(r"`(model|vfx|shader)`", section):
+        if match := re.match(r"`(model|vfx|shader|hard_vacuum_vfx|modular_component)`", section):
             asset = match[1]
             assert asset not in tables
             rows = [line for line in section.splitlines() if line.startswith("|")]
@@ -836,7 +836,7 @@ def test_documented_rubrics_match_runtime():
             for line in rows[2:]:
                 key, _, weight = [cell.strip(" `") for cell in line.strip("|").split("|")]
                 tables[asset].append((key, float(weight)))
-    assert set(tables) == {"model", "vfx", "shader"}
+    assert set(tables) == {"model", "vfx", "shader", "hard_vacuum_vfx", "modular_component"}
     assert tables == {
         asset: [(axis["key"], axis["weight"]) for axis in rubric["axes"]]
         for asset, rubric in RUBRICS.items()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import runpy
 import subprocess
 import sys
@@ -140,7 +141,7 @@ def test_chief_tiered_dispatch_rules_and_wakeup_tier() -> None:
         "2 consecutive mutating/build dispatches on the same repo",
         "rex-spawn-track --tier neon --anchor <repo>",
         "Kairos pin-and-steer canvas",
-        "--keep-open --notify-chief --handoff-file",
+        "--notify-chief --handoff-file",
         'Model="flash"',
         '"flash_lite"',
         'Model="pro"',
@@ -154,6 +155,13 @@ def test_chief_tiered_dispatch_rules_and_wakeup_tier() -> None:
         "OpenAI API",
     ):
         assert required in dispatch, f"Missing dispatch rule token {required!r} in chief/agent.md"
+    default_spawn = (
+        "rex-spawn-track --tier neon --anchor <tag> --repo <path> --notify-chief --handoff-file brief.md"
+    )
+    assert f"`{default_spawn}`" in dispatch
+    for command in re.findall(r"`(rex-spawn-track[^`]+)`", body):
+        if "--tier neon" in command and "--handoff-file" in command:
+            assert "--keep-open" not in command, command
     _assert_project_session_rules(dispatch)
     reads, builds = dispatch.split("2. ", 1)
     assert 'Model="flash"' in reads and "astra-exec" not in reads

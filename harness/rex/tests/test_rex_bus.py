@@ -4,6 +4,8 @@ import ast
 import base64
 import concurrent.futures
 import contextlib
+import fcntl
+import hashlib
 import json
 import os
 import select
@@ -11,6 +13,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +47,41 @@ def _register_workers(engine, *block_ids):
     db_path = bus_mod.init_db(engine.bus_db_path)
     for bid in block_ids:
         bus_mod.set_track_meta(bid, db_path=db_path)
+
+
+def test_delivery_lock_bounded_pool(tmp_path: Path) -> None:
+    db_path = tmp_path / "bus.db"
+    for index in range(50):
+        with bus_mod.delivery_lock(f"worker-{index}", db_path=db_path):
+            pass
+    locks = set(tmp_path.glob(f".{db_path.name}.*.lock"))
+    assert 0 < len(locks) <= 16
+    assert locks <= {tmp_path / f".{db_path.name}.delivery.{slot:02d}.lock" for slot in range(16)}
+
+
+def test_delivery_lock_timeout(tmp_path: Path) -> None:
+    db_path = tmp_path / "bus.db"
+    recipient = "Worker"
+    slot = int.from_bytes(hashlib.sha256(recipient.lower().encode()).digest()[:4], "big") % 16
+    lock_path = tmp_path / f".{db_path.name}.delivery.{slot:02d}.lock"
+    with lock_path.open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        for timeout in (0.15, 0):
+            start = time.monotonic()
+            with pytest.raises(TimeoutError) as error:
+                with bus_mod.delivery_lock(recipient, db_path=db_path, timeout=timeout):
+                    pytest.fail("acquired a contended lock")
+            assert timeout <= time.monotonic() - start < (1.0 if timeout else 0.1)
+            assert str(error.value) == f"Timed out acquiring delivery lock for {recipient!r} after {timeout:.2f}s"
+    with bus_mod.delivery_lock(recipient, db_path=db_path, timeout=0):
+        pass
+
+
+@pytest.mark.parametrize("timeout", [-1, float("nan"), float("inf")])
+def test_delivery_lock_invalid_timeout(tmp_path: Path, timeout: float) -> None:
+    with pytest.raises(ValueError, match="timeout must be a non-negative finite number"):
+        with bus_mod.delivery_lock("worker", db_path=tmp_path / "bus.db", timeout=timeout):
+            pass
 
 
 def test_rex_bus_wal_mode_and_concurrent_writes(tmp_path: Path) -> None:
@@ -1970,6 +2008,20 @@ def test_long_fences_ignore_shorter_runs_and_escaped_mentions(marker):
     text = "@before \\@escaped\n" + fence + "lang\n" + (marker * 3 + "\n@inside\n") * 20_000
     assert bus_mod.extract_mentions(text) == ["@before"]
     assert bus_mod.extract_mentions(text + fence + "\n@after") == ["@before", "@after"]
+
+
+def test_control_status_excludes_closed_stopped_tracks():
+    bus_mod.transition_track("b:open", "open-lbl", "stopped")
+    bus_mod.transition_track("b:closed", "closed-lbl", "stopped")
+    bus_mod.close_track("b:closed")
+    assert bus_mod.is_paused("closed-lbl") == (True, "stopped")
+    bus_mod.set_pause("all", paused=True, reason="maintenance")
+    status = bus_mod.get_control_status()
+    assert status["global_paused"] is True
+    assert {row["scope"]: row["reason"] for row in status["paused_scopes"]} == {
+        "all": "maintenance",
+        "open-lbl": "stopped",
+    }
 
 
 def test_pause_scope_and_closed_label_reuse():

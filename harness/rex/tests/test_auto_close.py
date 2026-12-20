@@ -6,6 +6,7 @@ import logging
 import sqlite3
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -263,7 +264,7 @@ def test_bridge_auto_close_captures_tail_even_without_prior_osc_done(tmp_path: P
     client = _AutoCloseFakeClient(
         {"block:chief": "idle", "block:w1": "unset"},
         tails={"block:w1": ["pytest finished: 12 passed"]},
-        procs={"block:w1": {"foreground": None, "child": None, "last_exit": {"exit_code": 0}}},
+        procs={"block:w1": {"foreground": None, "child": None, "last_exit": None}},
     )
     eng = bridge_mod.BridgeEngine(
         chief_target="chief",
@@ -273,6 +274,8 @@ def test_bridge_auto_close_captures_tail_even_without_prior_osc_done(tmp_path: P
     )
     eng.refresh_topology(seed_states=True)
 
+    assert not client.closed_blocks
+    client.procs["block:w1"]["last_exit"] = {"exit_code": 0}
     eng.handle_ndjson_line(_exit_ev("session:1", "block:w1", 0))
     assert client.closed_blocks == [("session:1", "block:w1")]
     msgs = bus_mod.list_inbox(for_agent="chief", db_path=db_path)
@@ -280,6 +283,135 @@ def test_bridge_auto_close_captures_tail_even_without_prior_osc_done(tmp_path: P
     assert msgs[0]["from_agent"] == "worker-one"
     assert msgs[0]["state"] == "done"
     assert "pytest finished: 12 passed" in msgs[0]["body"]
+
+
+def _sweep_client(db: Path, states: dict[str, str]) -> _AutoCloseFakeClient:
+    topology = {}
+    for bid in states:
+        label = bid.removeprefix("block:")
+        topology[bid] = bridge_mod.BlockMeta("session:1", "work", f"window:{label}", label, bid)
+        bus_mod.set_track_meta(
+            bid, anchor=label, run_id=f"run-{label}", auto_close=label != "interactive", db_path=db,
+        )
+    # Even a stale auto-close flag must never override a live Chief role.
+    bus_mod.join_session(block_id="block:chief", role="chief", handle="lead", use_env=False, db_path=db)
+    return _AutoCloseFakeClient(states, topology_map=topology)
+
+
+@pytest.mark.parametrize("path", ["seed", "reconcile"])
+def test_bridge_recovers_missed_exits_only_with_confirmed_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str,
+) -> None:
+    db = tmp_path / "bus.db"
+    states = {
+        "block:done": "done", "block:idle": "idle", "block:unset": "clear",
+        "block:failed": "done", "block:unknown": "idle", "block:boolean": "unset",
+        "block:interactive": "done", "block:chief": "idle",
+    }
+    for state in ("error", "stopped", "aborted"):
+        states[f"block:{state}"] = state
+        states[f"block:prior-{state}"] = "idle"
+    client = _sweep_client(db, states)
+    client.tails["block:idle"] = ["finished while disconnected"]
+    for state in ("error", "stopped", "aborted"):
+        bus_mod.transition_track(f"block:prior-{state}", f"prior-{state}", state, db_path=db)
+    client.procs.update({
+        "block:done": {"last_exit": 0},
+        "block:failed": {"last_exit": {"exit_code": 1}},
+        "block:unknown": {"last_exit": None},
+        "block:boolean": {"last_exit": False},
+    })
+    eng = bridge_mod.BridgeEngine(
+        chief_target="chief", client=client, inbox_path=tmp_path / "inbox.jsonl", bus_db_path=db,
+    )
+    eng.refresh_topology(seed_states=path == "seed")
+    if path == "reconcile":
+        with monkeypatch.context() as patch:
+            patch.setattr(bus_mod, "peek_next_queued_for_agent", lambda *args, **kwargs: {"id": 1})
+            for bid, state in states.items():
+                eng._reconcile_live_state(bid, eng.topology[bid], state)
+        assert not eng.closed_block_ids.keys() & eng.pending_worker_steers.keys()
+        eng.pending_worker_steers.clear()
+
+    expected = [("session:1", f"block:{state}") for state in ("done", "idle", "unset")]
+    assert client.closed_blocks == expected
+    messages = bus_mod.list_inbox(for_agent="chief", db_path=db)
+    assert any("finished while disconnected" in message["body"] for message in messages)
+    eng.maybe_flush()
+    assert client.closed_blocks == expected
+    assert eng.auto_closed_count == 3
+
+
+@pytest.mark.parametrize("state", ["error", "stopped", "aborted"])
+def test_late_exit_does_not_overwrite_failed_track(tmp_path: Path, state: str) -> None:
+    db = tmp_path / "bus.db"
+    bid = "block:w1"
+    client = _sweep_client(db, {bid: "idle", "block:chief": "idle"})
+    bus_mod.transition_track(bid, "w1", state, db_path=db)
+    eng = bridge_mod.BridgeEngine(
+        chief_target="chief", client=client, inbox_path=tmp_path / "inbox.jsonl", bus_db_path=db,
+    )
+    eng.refresh_topology()
+    eng.handle_ndjson_line(_exit_ev("session:1", bid, 0))
+    eng.maybe_flush()
+    assert not client.closed_blocks
+    assert bus_mod.get_track_meta(bid, db_path=db)["track_state"] == state
+
+
+def test_bridge_retries_lingering_local_child_by_run_id_after_grace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [100.0]
+    db = tmp_path / "bus.db"
+    bid = "block:local"
+    client = _sweep_client(db, {
+        bid: "working", "block:working": "working", "block:chief": "idle", "block:interactive": "done",
+        "block:remote": "done", "block:remote-proc": "idle", "block:foreground": "done",
+    })
+    client.topology_map["block:remote"].host = "remote-host"
+    for block in client.states:
+        client.procs[block] = {"child": {"pid": 123}, "foreground": None, "last_exit": {"exit_code": 0}}
+    client.procs["block:remote-proc"]["remote"] = True
+    client.procs["block:foreground"]["foreground"] = {"name": "shell"}
+    eng = bridge_mod.BridgeEngine(
+        chief_target="chief", client=client, inbox_path=tmp_path / "inbox.jsonl", bus_db_path=db,
+        clock=lambda: now[0], auto_close_linger_grace_seconds=5, stale_working_timeout=0,
+    )
+    probes = Mock(wraps=client.get_process)
+    monkeypatch.setattr(client, "get_process", probes)
+    reap = Mock()
+    monkeypatch.setattr(spawn_mod, "reap_block_processes", reap)
+    eng.refresh_topology(seed_states=True)
+    eng.handle_ndjson_line(_exit_ev("session:1", bid, 0))
+    assert eng._auto_close_pending_since[bid] == 100
+    now[0] = 104.9
+    probes.side_effect = RuntimeError("temporary RPC failure")
+    eng.maybe_flush()
+    probes.side_effect = None
+    assert not client.closed_blocks
+    reap.assert_not_called()
+    assert eng.next_timeout(cap=5) == pytest.approx(0.1)
+
+    # A survivor keeps the original deadline, but does not spin the event loop.
+    now[0] = 105
+    probes.reset_mock()
+    eng.maybe_flush()
+    reap.assert_called_once_with({}, run_id="run-local")
+    assert probes.call_args_list.count(call("session:1", bid)) == 2
+    assert not client.closed_blocks
+    assert eng.next_timeout(cap=5) == 2
+
+    def clear_child(info: dict, *, run_id: str) -> None:
+        client.procs[bid]["child"] = None
+
+    reap.side_effect = clear_child
+    now[0] = 107
+    probes.reset_mock()
+    eng.maybe_flush()
+    assert reap.call_args_list == [call({}, run_id="run-local")] * 2
+    assert probes.call_args_list.count(call("session:1", bid)) == 2
+    assert client.closed_blocks == [("session:1", bid)]
+    assert bid not in eng._auto_close_pending_since
 
 
 def test_prune_dead_sweeps_only_exited_non_chief_tabs(

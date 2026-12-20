@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -34,6 +36,8 @@ VALID_POLICY_SET: frozenset[str] = frozenset(VALID_POLICIES)
 SUMMARY_MAX = 140
 DOORBELL_SUMMARY_MAX = 120
 MAX_QUERY_LIMIT = 2000
+DELIVERY_LOCK_SLOTS = 16
+DEFAULT_DELIVERY_LOCK_TIMEOUT = 15.0
 BUS_ID_RE = re.compile(r"(?:\brex-bus\s*#|\bbus#)(\d+)\b", re.IGNORECASE)
 
 VALID_ROLES = ("chief", "neon", "worker", "interactive")
@@ -1833,20 +1837,37 @@ def get_control_status(*, db_path: Path | None = None) -> dict[str, Any]:
         rows = conn.execute("SELECT scope, reason, updated_at, paused_at FROM control WHERE paused = 1 ORDER BY scope ASC").fetchall()
         scopes = [dict(r) for r in rows]
         scopes.extend(dict(r) for r in conn.execute("""
-            SELECT window_label AS scope, paused_reason AS reason, updated_at FROM tracks WHERE paused_reason!=''
+            SELECT window_label AS scope, paused_reason AS reason, updated_at FROM tracks
+            WHERE paused_reason!='' AND track_state != 'closed'
         """))
     return {"global_paused": any(s["scope"] == "all" for s in scopes), "paused_scopes": scopes}
 
 
 @contextlib.contextmanager
-def delivery_lock(recipient: str, *, db_path=None):
+def delivery_lock(recipient: str, *, db_path=None, timeout: float = DEFAULT_DELIVERY_LOCK_TIMEOUT):
     """Serialize PTY injections without holding a database write transaction."""
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ValueError("timeout must be a non-negative finite number")
     path = Path(db_path or default_db_path())
     path.parent.mkdir(parents=True, exist_ok=True)
-    key = hashlib.sha256(recipient.lower().encode()).hexdigest()[:24]
-    with path.with_name(f".{path.name}.{key}.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+    slot = int.from_bytes(hashlib.sha256(recipient.lower().encode()).digest()[:4], "big") % DELIVERY_LOCK_SLOTS
+    lock_path = path.with_name(f".{path.name}.delivery.{slot:02d}.lock")
+    with lock_path.open("a") as lock:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if not isinstance(exc, BlockingIOError) and exc.errno not in (errno.EAGAIN, errno.EACCES):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out acquiring delivery lock for {recipient!r} after {timeout:.2f}s") from exc
+                time.sleep(min(0.05, max(0.005, deadline - time.monotonic())))
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def mark_delivered(msg_id: int, *, db_path: Path | None = None) -> bool:

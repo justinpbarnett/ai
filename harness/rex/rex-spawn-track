@@ -845,7 +845,7 @@ def _completion_snippet(
             anchor, "Completed (exit 0)", state="done", dedup_recent=not remote
         )
         err_cmd += "; " + _ping_snippet(anchor, "Failed", state="error", shell_msg_expr='"Failed (exit $rc)"')
-    hold = ' && printf "\\n[glassbox] Failed (exit %s) — press Enter to close\\n" "$rc" && { read -r _ </dev/tty 2>/dev/null || sleep 86400; }' if should_hold else ""
+    hold = ' && printf "\\n[glassbox] Failed (exit %s) — press Enter to close\\n" "$rc" && { read -r _ </dev/tty 2>/dev/null || true; }' if should_hold else ""
     return f'if [ "$rc" -eq 0 ]; then {done_cmd}; else {err_cmd}{hold}; fi'
 
 
@@ -2087,6 +2087,29 @@ def _safe_to_prune_session(
         return False
 
 
+def _reap_local_window(sid: str, win: dict[str, Any], *, bus_db_path: Path | None = None) -> None:
+    """Reap local workers while their terminal blocks are still available."""
+    bus = _bus()
+    for layer in win.get("layers") or []:
+        for block in layer.get("blocks") or []:
+            bid = str(block.get("block_id") or "")
+            if not bid or block.get("creator_name") != "com.superlogical.terminal":
+                continue
+            proc_info = {}
+            with contextlib.suppress(*OPERATION_ERRORS):
+                proc_info = _run_json(_rex_cmd(None, "block", "call", "-s", sid, "-b", bid, "process")) or {}
+            run_id = ""
+            with contextlib.suppress(*OPERATION_ERRORS):
+                if (bus_db_path or bus.default_db_path()).exists():
+                    track = bus.get_track_meta(bid, db_path=bus_db_path)
+                    run_id = _stop_run_id((track or {}).get("run_id"))
+            if run_id or any(
+                isinstance(proc, dict) and (proc.get("pid") or proc.get("name"))
+                for proc in (proc_info.get("child"), proc_info.get("foreground"))
+            ):
+                reap_block_processes(proc_info, run_id=run_id)
+
+
 def _sweep_windows(
     hosts: list[str | None],
     *,
@@ -2133,6 +2156,8 @@ def _sweep_windows(
                     skipped.append({**entry, "reason": reason})
                     continue
                 if not dry_run:
+                    if not host:
+                        _reap_local_window(sid, win, bus_db_path=bus_db_path)
                     _run_text(_rex_cmd(host, "window", "close", "-s", sid, wid))
                     closed_ids.add(wid)
                 closed.append(entry)

@@ -389,7 +389,7 @@ def test_monkeypatched_io_probe_receives_bus_exclusions(make_engine, monkeypatch
     assert not alerts()
 
 
-ESTABLISHED = "p99\nf3\nau\ntIPv4\nPTCP\nn127.0.0.1:10->127.0.0.1:20\nTST=ESTABLISHED\nTQR=0\n"
+ESTABLISHED = "p99\nf3\nau\ntIPv4\nPTCP\nn127.0.0.1:10->127.0.0.1:20\nTST=ESTABLISHED\nTQR=0\nTQS=0\n"
 
 
 def test_default_io_probe_tracks_a_quiet_worker_across_timeouts(make_engine, monkeypatch):
@@ -420,6 +420,89 @@ def mock_io_commands(monkeypatch, output, *, ps="99 S+\n", lsof_rc=0):
     ])
     monkeypatch.setattr(bridge.subprocess, "run", run)
     return run
+
+
+@pytest.fixture
+def quiet_tcp_worker(make_engine, monkeypatch):
+    engine = make_engine()
+    engine.stale_working_timeout = 600
+    engine._wall_offset = 0
+    monkeypatch.setattr(bridge, "_read_ps_table", lambda: {99: (1, 0.0)})
+    engine._probe_workers(10)
+    mock_io_commands(monkeypatch, ESTABLISHED)
+    engine._probe_workers(610)
+    assert bus.get_track_meta(BID)["last_heartbeat_at"] == 610
+    assert not alerts()
+    return engine
+
+
+def test_frozen_tcp_socket_grants_only_one_stall_window(quiet_tcp_worker, monkeypatch):
+    engine = quiet_tcp_worker
+    assert engine._tcp_idle_probes[BID] == (99, frozenset({("99", "3", "127.0.0.1:10->127.0.0.1:20", "0", "0")}))
+    mock_io_commands(monkeypatch, ESTABLISHED)
+    engine._probe_workers(1210)
+    track = bus.get_track_meta(BID)
+    assert track["last_heartbeat_at"] == 610
+    assert track["unresponsive"]
+    assert len(alerts()) == 1
+
+
+@pytest.mark.parametrize("change", ["wake", "blocked", "closed", "remote", "root"])
+def test_tcp_baseline_is_scoped_to_continuous_local_work(quiet_tcp_worker, change):
+    engine = quiet_tcp_worker
+    assert BID in engine._tcp_idle_probes
+    if change == "wake":
+        assert engine.detect_host_wake(20, 1)
+    elif change == "blocked":
+        engine.handle_ndjson_line(bus_status_ev(SID, BID, "blocked"))
+    elif change == "closed":
+        engine._mark_block_closed(BID)
+    elif change == "remote":
+        engine.topology[BID].host = "remote-box"
+        engine._probe_workers(640)
+    else:
+        engine.client.procs[BID] = {"child": {"pid": 100}}
+        engine._probe_workers(640)
+    assert BID not in engine._tcp_idle_probes
+
+
+@pytest.mark.parametrize("before,after", [
+    ("TQR=0", "TQR=9"), ("TQS=0", "TQS=4"), (":20", ":21"), ("f3", "f5"),
+])
+def test_tcp_changes_grant_another_window(quiet_tcp_worker, monkeypatch, before, after):
+    engine = quiet_tcp_worker
+    changed = ESTABLISHED.replace(before, after)
+    mock_io_commands(monkeypatch, changed)
+    engine._probe_workers(1210)
+    assert bus.get_track_meta(BID)["last_heartbeat_at"] == 1210
+    assert not alerts()
+    mock_io_commands(monkeypatch, changed)
+    engine._probe_workers(1810)
+    assert len(alerts()) == 1
+
+
+@pytest.mark.parametrize("progress", ["file", "output", "cpu", "pid"])
+def test_progress_resets_frozen_tcp_grace(quiet_tcp_worker, monkeypatch, tmp_path, progress):
+    engine = quiet_tcp_worker
+    descriptors = ESTABLISHED
+    if progress == "file":
+        path = tmp_path / "result"
+        path.write_text("progress")
+        descriptors += f"f4\naw\ntREG\nn{path}\n"
+    elif progress == "output":
+        engine.client.tails[BID].append("progress")
+    elif progress == "cpu":
+        monkeypatch.setattr(bridge, "_read_ps_table", lambda: {99: (1, 1.0)})
+    else:
+        monkeypatch.setattr(bridge, "_read_ps_table", lambda: {99: (1, 0.0), 100: (99, 0.0)})
+    mock_io_commands(monkeypatch, descriptors)
+    engine._probe_workers(1210)
+    assert BID not in engine._tcp_idle_probes
+    assert bus.get_track_meta(BID)["last_heartbeat_at"] == 1210
+    mock_io_commands(monkeypatch, ESTABLISHED)
+    engine._probe_workers(1810)
+    assert bus.get_track_meta(BID)["last_heartbeat_at"] == 1810
+    assert not alerts()
 
 
 @pytest.mark.parametrize("rc", [0, 1])

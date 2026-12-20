@@ -300,6 +300,81 @@ def test_spawn_track_auto_close_flag(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     assert "--keep-open" not in remote_cmd
     assert "Failed (exit" in remote_cmd[-1]
     assert "read -r _" in remote_cmd[-1]
+    assert "sleep 86400" not in remote_cmd[-1]
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_completion_hold_tolerates_missing_tty(remote: bool) -> None:
+    snippet = spawn_mod._completion_snippet(
+        "worker", "pytest", notify_chief=False, remote=remote, should_hold=True,
+    )
+    assert "read -r _ </dev/tty 2>/dev/null || true" in snippet
+    assert "sleep 86400" not in snippet
+
+
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("auto_close", [False, True])
+@pytest.mark.parametrize("hold_on_error", [False, True])
+def test_wrapped_shell_never_sleeps_on_failure(remote: bool, auto_close: bool, hold_on_error: bool) -> None:
+    wrapper = spawn_mod.build_wrapped_shell(
+        ["false"], anchor="worker", app="pytest", auto_close=auto_close, hold_on_error=hold_on_error,
+        remote_worktree=("/tmp/repo", "/tmp/worker", "worker") if remote else None,
+    )
+    assert "sleep 86400" not in wrapper
+    assert ("read -r _ </dev/tty 2>/dev/null || true" in wrapper) is hold_on_error
+
+
+@pytest.mark.parametrize("flag", ["--cleanup", "--prune"])
+def test_sweep_reaps_only_before_local_close(monkeypatch: pytest.MonkeyPatch, flag: str) -> None:
+    bus_mod.set_track_meta("block:worker", run_id="run-1")
+    window = {
+        "window_id": "window:done",
+        "label": "finished",
+        "layers": [{"blocks": [{"block_id": "block:worker", "creator_name": "com.superlogical.terminal"}]}],
+    }
+    proc = {"last_exit": {"exit_code": 0}, "child": None, "foreground": None}
+    events = []
+
+    def fake_run_json(cmd: list[str]) -> Any:
+        if "ls" in cmd:
+            return {"sessions": [{"session_id": "session:1", "label": "work"}]}
+        if "inspect" in cmd:
+            return {"windows": [window]}
+        if "program_status" in cmd:
+            return {"records": [{"state": "done"}]}
+        assert cmd[-7:] == ["block", "call", "-s", "session:1", "-b", "block:worker", "process"]
+        return proc
+
+    monkeypatch.setattr(spawn_mod, "_run_json", fake_run_json)
+    monkeypatch.setattr(spawn_mod, "_run_text", lambda cmd: events.append(cmd) or "")
+    monkeypatch.setattr(spawn_mod, "reap_block_processes", lambda info, *, run_id: events.append((info, run_id)))
+
+    assert spawn_mod.main([flag, "--dry-run"]) == 0
+    assert events == []
+    close = ["window", "close", "-s", "session:1", "window:done"]
+    assert spawn_mod.main([flag, "--host", "devbox"]) == 0
+    assert events == [["rex", "-S", "devbox", *close]]
+    events.clear()
+    assert spawn_mod.main([flag]) == 0
+    assert events == [(proc, "run-1"), ["rex", *close]]
+
+
+def test_reap_local_window_without_bus(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    db_path = tmp_path / "missing.db"
+    terminal = {"creator_name": "com.superlogical.terminal"}
+    window = {"layers": [
+        {"blocks": [terminal, {**terminal, "block_id": "child"}, {**terminal, "block_id": "idle"}]},
+        {"blocks": [{**terminal, "block_id": "foreground"}]},
+    ]}
+    processes = {"child": {"child": {"pid": 123}}, "idle": {"last_exit": 0}, "foreground": {"foreground": {"pid": 456}}}
+    reaped = []
+    monkeypatch.setattr(spawn_mod, "_run_json", lambda cmd: processes[cmd[-2]])
+    monkeypatch.setattr(spawn_mod, "reap_block_processes", lambda info, *, run_id: reaped.append((info, run_id)))
+    monkeypatch.setattr(spawn_mod._bus(), "get_track_meta", lambda *a, **kw: pytest.fail("bus is absent"))
+
+    spawn_mod._reap_local_window("session:1", window, bus_db_path=db_path)
+    assert reaped == [(processes["child"], ""), (processes["foreground"], "")]
+    assert not db_path.exists()
 
 
 def test_cleanup_done_strict_safety_guards(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -3,7 +3,10 @@ import json
 import os
 import runpy
 import shutil
+import signal
 import subprocess
+import time
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -427,6 +430,44 @@ def test_input_errors_cd_and_summary_fallback(tmp_path):
     timeout = invoke("--prompt", "Fix", "--timeout", "0.1", DELAY="5", LAST="", OUT="")
     assert timeout["status"] == "error" and timeout["exit_code"] == 124
     assert "timed out" in timeout["summary"]
+
+
+@pytest.mark.parametrize("ignore_term", [False, True], ids=["term", "kill"])
+def test_headless_timeout_reaps_process_group(tmp_path, ignore_term):
+    pid_file = tmp_path / "pids"
+    (tmp_path / "codex").write_text(f"""#!/usr/bin/env python3
+import os, signal, subprocess, time
+from pathlib import Path
+
+# An ignored signal survives exec. Restore the default for the parent alone.
+if {ignore_term}:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+child = subprocess.Popen(["sleep", "60"])
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+Path("pids").write_text(f"{{os.getpid()}} {{child.pid}}")
+time.sleep(60)
+""")
+    try:
+        data = invoke("--timeout", "1", "--prompt", "hang")
+        assert data["exit_code"] == 124
+        assert "timed out" in data["summary"].lower()
+        parent, grandchild = map(int, pid_file.read_text().split())
+        deadline = time.monotonic() + 2
+        for pid in (parent, grandchild):
+            with suppress(ProcessLookupError):
+                while time.monotonic() < deadline:
+                    os.kill(pid, 0)
+                    time.sleep(0.05)
+                # An orphan may remain a zombie until the system reaps it.
+                state = subprocess.run(["ps", "-p", str(pid), "-o", "stat="], capture_output=True, text=True, timeout=3)
+                if not state.stdout.strip():
+                    os.kill(pid, 0)
+                assert state.stdout.strip().startswith("Z"), (pid, state)
+    finally:
+        if pid_file.exists():
+            for pid in map(int, pid_file.read_text().split()):
+                with suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
 
 
 @pytest.mark.parametrize("inherited", [None, "", "   ", " session:probe "])

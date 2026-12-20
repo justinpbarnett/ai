@@ -10,10 +10,13 @@ import json
 import os
 import re
 import shlex
+import signal
 import sqlite3
 import subprocess
 import sys
+import time
 import uuid
+from collections import defaultdict, deque
 from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
@@ -1558,26 +1561,260 @@ def peek_target(target: str, *, host: str | None, lines: int, session: str | Non
     }
 
 
+def _stop_run_id(value: Any) -> str:
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._:-]+", value) else ""
+
+
+def _stop_roots(info: Any) -> tuple[set[int], set[int]]:
+    """Return local worker roots and login shells that must survive the stop."""
+    if not isinstance(info, dict) or info.get("remote") is True or info.get("host", "local") != "local":
+        return set(), set()
+
+    def pid_of(proc: Any) -> int | None:
+        pid = proc.get("pid") if isinstance(proc, dict) else None
+        return pid if type(pid) is int and 1 < pid <= 2**31 - 1 else None
+
+    def login(proc: Any) -> bool:
+        return isinstance(proc, dict) and (
+            proc.get("user_id") == 0
+            or any(os.path.basename(str(proc.get(key))) == "login" for key in ("name", "path"))
+        )
+
+    roots, shells = set(), set()
+    child, foreground = info.get("child"), info.get("foreground")
+    if login(child):
+        ancestors = info.get("ancestors")
+        if isinstance(ancestors, list):
+            shells.update(pid for proc in ancestors if (pid := pid_of(proc)))
+        if pid := pid_of(child):
+            shells.add(pid)
+    elif pid := pid_of(child):
+        roots.add(pid)
+    if (pid := pid_of(foreground)) and not login(foreground) and pid not in shells:
+        roots.add(pid)
+    return roots, shells
+
+
+class _StopProcess(NamedTuple):
+    ppid: int
+    pgid: int
+    uid: int
+    comm: str
+
+
+def _ps_lines(*args: str) -> list[str]:
+    return subprocess.run(
+        ["ps", *args], text=True, errors="replace", capture_output=True, timeout=3,
+        env={**os.environ, "LC_ALL": "C"}, check=True,
+    ).stdout.split("\n")
+
+
+def _ps_commands(*args: str) -> dict[int, str]:
+    commands = {}
+    for line in _ps_lines(*args, "-o", "pid=,command="):
+        fields = line.split(None, 1)
+        if len(fields) == 2 and fields[0].isdecimal():
+            commands[int(fields[0])] = fields[1]
+    return commands
+
+
+def _run_processes(run_id: str, commands: dict[int, str], owned: set[int]) -> set[int]:
+    if not run_id:
+        return set()
+    matches = set()
+    if sys.platform.startswith("linux") and os.access("/proc/self/environ", os.R_OK):
+        marker = f"REX_RUN_ID={run_id}".encode("utf-8")
+        for pid in owned:
+            with contextlib.suppress(OSError):
+                if marker in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0"):
+                    matches.add(pid)
+        return matches
+
+    # BSD ps appends the environment to argv. Never search the prompt or a
+    # command that changed between the two samples.
+    token = re.compile(rf"(?<!\S)REX_RUN_ID={re.escape(run_id)}(?!\S)")
+    for pid, line in _ps_commands("eww", "-x").items():
+        command = commands.get(pid)
+        if pid in owned and command and line.startswith(command):
+            tail = line[len(command):]
+            if tail and tail[0].isspace() and token.search(tail):
+                matches.add(pid)
+    return matches
+
+
+def _protected_command(comm: str, command: str) -> bool:
+    if "Rex Server.app/Contents/MacOS/rex" in comm or "Rex.app/Contents/MacOS/Rex" in comm:
+        return True
+    critical = {"rex", "rex-server", "rex-chief-bridge", "launchd", "login"}
+    argv = command.split(None, 2)
+    executable = os.path.basename(argv[0]).lower() if argv else ""
+    if os.path.basename(comm).lower() in critical or executable in critical:
+        return True
+    # Only the immediate script argument is authoritative, never -c/-- text.
+    return (executable.startswith("python") and len(argv) > 1 and not argv[1].startswith("-")
+            and os.path.basename(argv[1]) in {"rex-chief-bridge", "rex-server"})
+
+
+def _stop_snapshot() -> dict[int, _StopProcess]:
+    table = {}
+    for line in _ps_lines("-axww", "-o", "pid=,ppid=,pgid=,uid=,stat=,comm="):
+        fields = line.split(None, 5)
+        if len(fields) != 6 or fields[4].startswith("Z"):
+            continue
+        with contextlib.suppress(ValueError):
+            pid, ppid, pgid, uid = map(int, fields[:4])
+            if 0 < pid <= 2**31 - 1 and 0 <= pgid <= 2**31 - 1:
+                table[pid] = _StopProcess(ppid, pgid, uid, fields[5])
+    return table
+
+
+class _StopTargets:
+    """Refresh identities and group safety before each round of signals."""
+
+    def __init__(self, roots: set[int], shells: set[int], run_id: str):
+        self.roots: dict[int, str | None] = dict.fromkeys(roots)
+        self.shells = shells
+        self.run_id = run_id
+        self.pids: dict[int, tuple[int, str]] = {}
+        self.pgids: set[int] = set()
+
+    def refresh(self) -> None:
+        table = _stop_snapshot()
+        commands = _ps_commands("-xww")
+        uid = os.getuid()
+        protected = {0, 1}
+        pid = os.getpid()
+        while pid not in protected:
+            protected.add(pid)
+            if pid not in table:
+                break
+            pid = table[pid].ppid
+        protected.update(self.shells)
+        protected.add(os.getpgrp())
+        for pid, proc in table.items():
+            if proc.uid != uid or proc.uid == 0 or _protected_command(proc.comm, commands.get(pid, "")):
+                protected.add(pid)
+        protected_groups = {0, 1, os.getpid(), os.getpgrp()} | {table[p].pgid for p in protected if p in table}
+        eligible = table.keys() - protected
+        self.roots = {
+            p: table[p].comm for p, comm in self.roots.items()
+            if p in eligible and (comm is None or comm == table[p].comm)
+        }
+        seeds = self.roots.keys() | _run_processes(self.run_id, commands, eligible)
+        children = defaultdict(list)
+        for pid in eligible:
+            proc = table[pid]
+            children[proc.ppid].append(pid)
+            if pid in self.pids:
+                if self.pids[pid] == (proc.pgid, proc.comm):
+                    seeds.add(pid)
+            elif proc.pgid in self.pgids and proc.pgid not in protected_groups:
+                seeds.add(pid)
+
+        # Keep detached children even if their parent exits during the grace period.
+        self.pids = {}
+        pending = deque(seeds)
+        while pending:
+            pid = pending.popleft()
+            if pid not in self.pids:
+                proc = table[pid]
+                self.pids[pid] = (proc.pgid, proc.comm)
+                pending.extend(children[pid])
+        self.pgids = {pgid for pgid, _ in self.pids.values() if pgid > 1} - protected_groups
+
+    def wait(self, seconds: float) -> None:
+        deadline = time.monotonic() + seconds
+        while True:
+            self.refresh()
+            remaining = deadline - time.monotonic()
+            if not self.pids or remaining <= 0:
+                return
+            time.sleep(min(0.05, remaining))
+
+
+def reap_block_processes(
+    proc_info: Any, *, run_id: str = "", settle_seconds: float = 0.15,
+    grace_seconds: float = 0.5, kill_grace_seconds: float = 0.5,
+) -> dict[str, Any]:
+    """After Escape, terminate remaining local workers and verify their exit."""
+    roots, shells = _stop_roots(proc_info)
+    targets = _StopTargets(roots, shells, _stop_run_id(run_id))
+    signaled, groups, killed = set(), set(), set()
+    report: dict[str, Any] = {}
+    try:
+        if roots or targets.run_id:
+            targets.refresh()
+        if targets.pids and settle_seconds > 0:
+            time.sleep(settle_seconds)
+            targets.refresh()
+        for sig, grace in ((signal.SIGTERM, grace_seconds), (signal.SIGKILL, kill_grace_seconds)):
+            if not targets.pids:
+                break
+            sent_groups = set()
+            for pgid in sorted(targets.pgids):
+                with contextlib.suppress(OSError):
+                    os.killpg(pgid, sig)
+                    sent_groups.add(pgid)
+            groups.update(sent_groups)
+            for pid, (pgid, _) in sorted(targets.pids.items()):
+                if pgid not in sent_groups:
+                    try:
+                        os.kill(pid, sig)
+                    except OSError:
+                        continue
+                signaled.add(pid)
+                if sig == signal.SIGKILL:
+                    killed.add(pid)
+            targets.wait(grace)
+    except (OSError, subprocess.SubprocessError) as exc:
+        report["reap_error"] = str(exc)
+    return {
+        **report,
+        "reaped_pids": sorted(signaled - targets.pids.keys()),
+        "killed_pgids": sorted(groups),
+        "sigkilled_pids": sorted(killed),
+        "survivors": sorted(targets.pids),
+    }
+
+
 def stop_target(
     target: str, *, session: str | None = None, host: str | None = None, turn_epoch: int | None = None, bus_db_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Reject an unverifiable turn before sending a single interrupt to the resolved block."""
+    """Interrupt the verified turn, then reap any remaining local workers."""
     sid, _, _, label, bid = _resolve_target(target, host=host, session=session)
     if host and turn_epoch is not None:
         return {"stopped": False, "reason": "remote_epoch_unavailable", "block_id": bid}
 
-    def interrupt():
-        _run_text(_rex_cmd(host, "send-key", "-s", sid, "-b", bid, "escape"), timeout=3)
-
+    escape = _rex_cmd(host, "send-key", "-s", sid, "-b", bid, "escape")
     if host:
-        interrupt()
+        _run_text(escape, timeout=3)
         return {"stopped": True, "block_id": bid}
     bus = _bus()
+    proc_info = {}
+    interrupt_error = None
+
+    def interrupt():
+        nonlocal proc_info, interrupt_error
+        with contextlib.suppress(*OPERATION_ERRORS):
+            proc_info = _run_json(_rex_cmd(None, "block", "call", "-s", sid, "-b", bid, "process"))
+        try:
+            _run_text(escape, timeout=3)
+        except OPERATION_ERRORS as exc:
+            if not _stop_roots(proc_info)[0]:
+                meta = bus.get_track_meta(bid, db_path=bus_db_path) or {}
+                if not _stop_run_id(meta.get("run_id")):
+                    raise
+            interrupt_error = str(exc)
+
     with bus.delivery_lock(label or bid, db_path=bus_db_path):
         result = bus.transition_track(
             bid, label or bid, "stopped", origin="user_stop", reason="user_stop",
             expected_epoch=turn_epoch, interrupt=interrupt, db_path=bus_db_path,
         )
+        if result.get("stopped"):
+            result.update(reap_block_processes(proc_info, run_id=_stop_run_id(result.get("run_id"))))
+            if interrupt_error is not None:
+                result["interrupt_error"] = interrupt_error
     return {"block_id": bid, **result}
 
 

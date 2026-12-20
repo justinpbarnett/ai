@@ -78,6 +78,10 @@ def scan_python_security_ast(source: str, *, filename: str = "<snippet>") -> lis
     basename = Path(filename).name
 
     for node in ast.walk(tree):
+        if basename == "rex-spawn-track" and isinstance(node, ast.FunctionDef) and node.name == "stop_target":
+            if not any(isinstance(sub, ast.Call) and _call_name(sub) == "reap_block_processes" for sub in ast.walk(node)):
+                violations.append(f"{basename}:{node.lineno}: stop_target missing reap_block_processes")
+
         if isinstance(node, ast.FunctionDef) and node.name == "_osc_snippet":
             for sub in ast.walk(node):
                 if isinstance(sub, ast.JoinedStr):
@@ -160,6 +164,8 @@ def test_static_ast_guard_catches_negative_samples_and_clears_production() -> No
         "subprocess.run(['git', 'status'], timeout=10)\n"
     )
     assert scan_python_security_ast(safe, filename="safe.py") == []
+    escape_only = "def stop_target():\n    _run_text(['rex', 'send-key', 'escape'])"
+    assert "missing reap_block_processes" in " ".join(scan_python_security_ast(escape_only, filename="rex-spawn-track"))
 
     bad_samples = {
         "os.kill(0, 0)": "raw os.kill",

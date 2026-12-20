@@ -61,7 +61,12 @@ _FILLER = _phrases(
     "without further ado|let's dive in|it's worth noting|it is worth noting|it is important to note|"
     "it's important to note|it should be noted|please note that|in today's fast-paced|at its core|"
     "due to the fact that|at this point in time|in order to|as per my last email|going forward|"
-    "moving forward|at the end of the day"
+    "moving forward|at the end of the day|has the ability to|have the ability to|"
+    "the future looks bright|exciting times ahead|the real question is"
+)
+_EMOJI = re.compile(
+    r"[\U0001F300-\U0001FAFF\u2600-\u26FF\u2700-\u27BF]"
+    r"(?:\uFE0F|\u200D[\U0001F300-\U0001FAFF\u2600-\u26FF\u2700-\u27BF\uFE0F]*)*"
 )
 _CERTAINLY = re.compile(r"(?:^\s*|[.!?]\s+)(certainly\s*[!,])", re.I)
 _FLAG = re.compile(r"(?:^|(?<=[\s(\[]))--?[A-Za-z][\w-]*(?:=[^\s)\],;]+)?")
@@ -84,14 +89,24 @@ def scan_ai_slop(text: str) -> list[dict]:
 def _scan_phrases(prose: str) -> list[dict]:
     prose = _FLAG.sub("flag", prose.replace("\u2019", "'"))
     hits = []
-    for rule, pattern in (("AI_SLOP", _SLOP), ("AI_FILLER", _FILLER), ("AI_FILLER", _CERTAINLY)):
+    for rule, pattern in (
+        ("AI_SLOP", _SLOP),
+        ("AI_FILLER", _FILLER),
+        ("AI_FILLER", _CERTAINLY),
+        ("DECORATIVE_EMOJI", _EMOJI),
+    ):
         offset, line = 0, 1
         for match in pattern.finditer(prose):
             group = match.lastindex or 0
             line += prose.count("\n", offset, match.start(group))
             offset = match.start(group)
             phrase = " ".join(match[group].split())
-            hits.append(_violation(rule, phrase, line, f"Remove or rewrite '{phrase}'."))
+            message = (
+                "Remove decorative emoji."
+                if rule == "DECORATIVE_EMOJI"
+                else f"Remove or rewrite '{phrase}'."
+            )
+            hits.append(_violation(rule, phrase, line, message))
     return hits
 
 

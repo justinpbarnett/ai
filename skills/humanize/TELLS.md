@@ -1,40 +1,32 @@
 # The tell catalogue
 
-29 AI writing tells (distilled from WikiProject AI Cleanup). Flag every match and apply its fix.
+Semantic and structural AI writing tells (see `outbound-lint` for mechanical slop, filler, and typography checks). Fix every match:
 
 ## Content
-1. **Inflated significance** (*serves as, testament, pivotal/crucial/vital, evolving landscape, indelible mark*) → State the concrete fact.
-2. **Inflated notability** (*independent coverage, leading expert, active social presence*) → Quote/cite what was actually said.
-3. **Superficial "-ing" tail** (*highlighting/underscoring/reflecting/fostering/showcasing…*) → Cut tacked-on profundity or state real intent.
-4. **Promotional fluff** (*boasts, vibrant, rich heritage, nestled, groundbreaking, stunning*) → Use specific facts.
-5. **Vague attribution** (*industry reports, observers note, experts argue*) → Name the source from the draft, or delete the claim.
-6. **"Challenges & future prospects"** (*Despite its… faces challenges, Future Outlook*) → Replace with concrete events/plans.
+1. Inflated significance (*serves as, testament, pivotal, evolving landscape*) -> state concrete facts.
+2. Inflated notability (*independent coverage, leading expert*) -> quote or cite what was said.
+3. Superficial `-ing` tails (*highlighting/underscoring/fostering...*) -> cut tacked-on profundity or state intent.
+4. Promotional fluff (*boasts, vibrant, groundbreaking, stunning*) -> use specific facts.
+5. Vague attribution (*industry reports, observers note*) -> name the source or drop the claim.
+6. "Challenges & future prospects" -> concrete events and plans.
 
 ## Language & grammar
-7. **AI vocabulary** (*additionally, align with, crucial, delve, emphasizing, enduring, enhance, fostering, garner, interplay, intricate, key, landscape, pivotal, showcase, tapestry, testament, underscore, vibrant*) → Plain words.
-8. **Copula avoidance** (*serves/stands/marks/represents/boasts/features [a]*) → *is* or *has*.
-9. **Negative parallelism** (*"Not only… but…", "It's not just about…", "…no guessing"*) → State what it *is*.
-10. **Rule of three** (padded triads) → Keep only real items.
-11. **Elegant variation** (*protagonist / main character / hero* for one subject) → Repeat the clear noun or pronoun.
-12. **False ranges** (*"from X to Y"* when not a real scale) → List plainly.
-13. **Hidden actors** (passive voice/subjectless fragments) → Active voice when actor is known.
+7. AI vocabulary (*crucial, delve, interplay, intricate, landscape, showcase, tapestry, underscore*) -> plain words.
+8. Copula avoidance (*serves/stands/marks/represents/boasts [a]*) -> *is* or *has*.
+9. Negative parallelism (*"Not only... but...", "It's not just about..."*) -> state what it is.
+10. Rule of three (padded triads) -> keep only real items.
+11. Elegant variation (synonym-cycling one subject) -> repeat the clear noun or pronoun.
+12. False ranges (*"from X to Y"* with no real scale) -> list plainly.
+13. Hidden actors (passive/subjectless fragments) -> active voice when actor is known.
 
-## Style
-14. **Em dashes** (overused `—`) → Commas, periods, or parentheses.
-15. **Mechanical boldface** (mid-prose terms/acronyms) → Drop unnecessary bolding.
-16. **Inline-header lists** (`- **Label:** generic restatement`) → Normal prose or plain bullets.
-17. **Title-case headings** → Sentence case.
-18. **Decorative emojis** (`🚀`, `💡`, `✅`) → Remove.
-19. **Curly quotes** (`“...”`) → Straight quotes unless style requires otherwise.
-
-## Chatbot & filler
-20. **Chat wrappers** (*I hope this helps, Certainly!, Here is a…*) → Strip completely.
-21. **Cutoff disclaimers** (*as of [date], while details are limited*) → State verified facts or omit.
-22. **Sycophancy** (*Great question!, You're absolutely right!*) → Cut praise; answer directly.
-23. **Filler phrases** (*in order to* → *to*; *due to the fact that* → *because*; *at this point in time* → *now*; *has the ability to* → *can*; *it is important to note* → cut).
-24. **Stacked hedges** (*could potentially possibly might*) → One honest hedge (*may*) or plain statement.
-25. **Generic upbeat endings** (*the future looks bright, exciting times ahead*) → End on concrete facts or next steps.
-26. **Corporate clichés** (*cross-functional, data-driven, best-in-class, end-to-end, real-time, value-add, mission-critical*) → Concrete specifics.
-27. **Authority throat-clearing** (*the real question is, at its core, in reality, fundamentally*) → State the point directly.
-28. **Signposting** (*let's dive in, without further ado*) → Start with substance.
-29. **Fragmented headers** (one-line restatement right under a heading) → Delete the redundant summary line.
+## Style & filler
+14. Mechanical boldface (mid-prose terms/acronyms) -> drop unnecessary bolding.
+15. Title-case headings -> sentence case.
+16. Stacked hedges (*could potentially possibly*) -> one honest hedge or plain statement.
+17. Authority throat-clearing (*at its core, in reality, fundamentally*) -> state the point directly.
+18. Signposting (*let's dive in, without further ado*) -> start with substance.
+19. Generic upbeat endings (*exciting times ahead*) -> end on facts or next steps.
+20. Cutoff disclaimers (*as of [date], while details are limited*) -> verified facts or omit.
+21. Sycophancy & chat wrappers (*Great question!, I hope this helps*) -> strip completely.
+22. Fragmented headers (redundant 1-line summary under heading) -> delete the summary line.
+23. Typography & layout (em/en dashes, curly quotes, decorative emojis, inline-header lists) -> plain ASCII, straight quotes, normal prose.

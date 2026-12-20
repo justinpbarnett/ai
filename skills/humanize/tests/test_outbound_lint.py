@@ -108,12 +108,39 @@ def test_buzzwords(phrase):
         "Here's what you need to know",
         "Please let me know if you have any questions",
         "At the end of the day",
+        "has the ability to",
+        "have the ability to",
+        "the future looks bright",
+        "exciting times ahead",
+        "the real question is",
         "Certainly!",
         "Sure. Certainly, I can.",
     ],
 )
 def test_filler(phrase):
     assert rules(phrase) == {"AI_FILLER"}
+
+
+def test_decorative_emoji():
+    text = "Ship 🚀\nIdea 💡\nDone ✅"
+    expected = [
+        {
+            "rule": "DECORATIVE_EMOJI",
+            "code": "DECORATIVE_EMOJI",
+            "match": emoji,
+            "line": line,
+            "message": "Remove decorative emoji.",
+        }
+        for line, emoji in enumerate("🚀💡✅", start=1)
+    ]
+    assert lint.lint_text(text, channel="slack")["violations"] == expected
+    assert lint.scan_ai_slop(text) == expected
+
+
+def test_decorative_emoji_exemptions():
+    text = "Use `🚀` → https://example.com/💡\n```\n✅\n```"
+    assert not rules(text)
+    assert not lint.scan_ai_slop(text)
 
 
 def test_normalized_apostrophe_and_line_numbers():

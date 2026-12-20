@@ -62,7 +62,8 @@ def _parse_tools(raw_tools: Any) -> list[str]:
 
 def test_claude_subagent_frontmatter_models_and_tools() -> None:
     agent_files = sorted(AGENTS_DIR.glob("*.md"))
-    assert [p.name for p in agent_files] == ["builder.md", "sweeper.md"]
+    assert [p.name for p in agent_files] == ["sweeper.md"]
+    assert not (AGENTS_DIR / "builder.md").exists(), "builder.md is retired; Codex Astra owns implementation"
 
     parsed: dict[str, tuple[dict[str, Any], str]] = {}
     for path in agent_files:
@@ -81,14 +82,6 @@ def test_claude_subagent_frontmatter_models_and_tools() -> None:
     assert not (sweeper_tools & MUTATING_OR_EXEC_TOOLS)
     assert "Read" in sweeper_tools and "Grep" in sweeper_tools and "Glob" in sweeper_tools
     assert "read-only" in sweeper_body.lower()
-
-    builder_fm, builder_body = parsed["builder"]
-    builder_tools = set(_parse_tools(builder_fm["tools"]))
-    assert builder_fm["model"] == "sonnet"
-    assert {"Read", "Edit", "Write", "Grep", "Glob", "Bash"} <= builder_tools
-    assert "2 failed" in builder_body
-    assert "Opus/Fable" in builder_body
-    assert "verification command" in builder_body.lower()
 
 
 def test_claude_agents_no_personal_machine_paths() -> None:
@@ -117,7 +110,7 @@ def test_claude_agents_symlink_and_installer_wiring(tmp_path: Path, monkeypatch:
         assert installed_agents.is_symlink()
         assert installed_agents.resolve() == AGENTS_DIR.resolve()
         assert (installed_agents / "sweeper.md").is_file()
-        assert (installed_agents / "builder.md").is_file()
+        assert not (installed_agents / "builder.md").exists()
     finally:
         if str(REPO_ROOT) in sys.path:
             sys.path.remove(str(REPO_ROOT))
@@ -129,4 +122,4 @@ def test_claude_agents_symlink_and_installer_wiring(tmp_path: Path, monkeypatch:
         assert live_agents.is_symlink(), f"Expected symlink at {live_agents}"
         assert live_agents.resolve() == AGENTS_DIR.resolve()
         assert (live_agents / "sweeper.md").is_file()
-        assert (live_agents / "builder.md").is_file()
+        assert not (live_agents / "builder.md").exists()

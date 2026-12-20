@@ -1,7 +1,7 @@
 ---
 name: shrink
-description: Iteratively shrink code bloat, complexity, and redundant tests behind deterministic keep/revert gates.
-argument-hint: "[target path|repo|package] [audit only | prod only | --max-iters N]"
+description: Canonical code-simplification and refactoring engine. Iteratively shrinks code bloat, complexity, comment noise, layout sprawl, and redundant tests behind deterministic keep/revert gates (replaces legacy /refactor).
+argument-hint: "[target path|repo|package|concern] [audit only | prod only | --max-iters N]"
 disable-model-invocation: true
 ---
 

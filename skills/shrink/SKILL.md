@@ -9,6 +9,8 @@ disable-model-invocation: true
 
 Drive every scan, gate, and mutation check with `python3 <skill-dir>/scripts/shrink_engine.py` (invoked from this skill's directory; language-agnostic with first-class support for Go, Python, C#/.NET, Vue/Svelte, TS/JS/TSX, PHP, Rust, C/C++, and Shell). Design for **deep modules**: shrink the **interface**, apply the **deletion test**, keep **locality** tight, and require two **adapters** to earn a **seam**. Keep every shrink commit strictly behavior-preserving.
 
+**Model & Effort Routing (Empirically Verified):** Prefer single-context `gpt-6.3-astra` (`effort: "persistent"`) with a **hard stop cap (`<=45-60m` wall clock or `<=2` compactions)** for deep structural AST reduction, or `Gemini 4 Neon` (`high`) when conserving Codex quota; avoid fixed `gpt-6.3-astra` (`high`) for aggressive targets (it stalls early). Always verify readability (`>120ch` line bloat and real AST node reduction, not line-packing).
+
 ## Step 0 — Target, Branch & Baseline
 
 1. **Resolve target** from arguments (explicit path, `./<name>`, `../<name>`, `~/dev/<name>`, or `cwd`); track repo root and optional focus path.

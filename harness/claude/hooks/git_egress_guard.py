@@ -9,7 +9,7 @@ import sys
 import time
 from collections import deque
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -25,7 +25,9 @@ CONFIG_KEY = re.compile(
     re.I | re.S,
 )
 SCP = re.compile(r"^(?:[^@/\s]+@)?(\[[^\]]+\]|[^:/\s]+):")
-ASSIGN = re.compile(r"([a-zA-Z_]\w*)\+?=(.*)", re.S)
+ASSIGN = re.compile(r"([a-zA-Z_]\w*)(\+?=)(.*)", re.S)
+VAR_REF = re.compile(r"\$(?:([a-zA-Z_]\w*)|\{([a-zA-Z_]\w*)\})")
+SHELL_BINS = {"sh", "bash", "zsh", "dash", "ksh"}
 
 
 class Denied(Exception):
@@ -125,6 +127,10 @@ class Context:
     cwd: str | None
     git_dir: str | None = None
     config_override: bool = False
+    vars: dict[str, str] = field(default_factory=dict)
+
+    def copy(self) -> "Context":
+        return replace(self, vars=dict(self.vars))
 
     def cd(self, path: str) -> None:
         if not path or "$" in path or any(c in path for c in "*?[") or path == "-":
@@ -280,17 +286,66 @@ class Guard:
         elif subcommand == "push":
             self.push(ctx, args)
 
-    def assign(self, ctx: Context, name: str, value: str) -> None:
+    def expand_vars(self, text: str, ctx: Context) -> str:
+        def sub(match: re.Match[str]) -> str:
+            key = match.group(1) or match.group(2)
+            if key in ctx.vars:
+                return ctx.vars[key]
+            if key in self.env:
+                return self.env[key]
+            return match.group(0)
+
+        return VAR_REF.sub(sub, text)
+
+    def assign(self, ctx: Context, name: str, op: str, value: str) -> None:
         if name in POLICY_KEYS:
             raise Denied(f"Inline changes to {name} are blocked.")
         if config_env(name):
             ctx.config_override = True
+        resolved = self.expand_vars(value, ctx)
+        if op == "+=":
+            prev = ctx.vars.get(name, self.env.get(name, ""))
+            resolved = prev + resolved
+        ctx.vars[name] = resolved
         if name == "GIT_DIR":
-            ctx.git_dir = self.expand(value)
+            ctx.git_dir = self.expand(resolved)
 
-    def simple(self, words: list[str], outer: Context) -> None:
+    def _is_stdin_shell(self, words: list[str], outer: Context) -> bool:
         args = deque(words)
-        ctx = replace(outer)
+        ctx = outer.copy()
+        while args:
+            word = args.popleft()
+            if match := ASSIGN.fullmatch(word):
+                self.assign(ctx, *match.groups())
+                continue
+            word = self.expand_vars(word, ctx)
+            cmd = os.path.basename(word)
+            if cmd in {"!", "{", "if", "then", "while", "until", "do", "else", "elif", "fi", "done"}:
+                continue
+            if cmd in WRAPPERS:
+                if not self.unwrap(cmd, args, ctx):
+                    return False
+                continue
+            if cmd not in SHELL_BINS:
+                return False
+            while args and args[0].startswith(("-", "+")):
+                opt = args.popleft()
+                if opt == "--":
+                    break
+                if opt in {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}:
+                    if args:
+                        args.popleft()
+                    continue
+                if opt.startswith("-") and not opt.startswith("--") and "c" in opt:
+                    return False
+                if opt == "-s":
+                    return True
+            return not args or args[0] == "-"
+        return False
+
+    def simple(self, words: list[str], outer: Context, *, stdin_scripts: list[str] | None = None) -> None:
+        args = deque(words)
+        ctx = outer.copy()
         while args:
             word = args.popleft()
             if match := ASSIGN.fullmatch(word):
@@ -298,7 +353,9 @@ class Guard:
                 if not args:
                     outer.git_dir = ctx.git_dir
                     outer.config_override = ctx.config_override
+                    outer.vars.update(ctx.vars)
                 continue
+            word = self.expand_vars(word, ctx)
             cmd = os.path.basename(word)
             if cmd in {"!", "{", "if", "then", "while", "until", "do", "else", "elif", "fi", "done"}:
                 continue
@@ -312,7 +369,7 @@ class Guard:
             if cmd in WRAPPERS:
                 if cmd in {"env", "sudo", "nohup", "xargs"}:
                     # Changes made in an external wrapper cannot affect the parent shell.
-                    outer = replace(ctx)
+                    outer = ctx.copy()
                 if not self.unwrap(cmd, args, ctx):
                     return
                 continue
@@ -320,10 +377,12 @@ class Guard:
                 while args and args[0] in {"-L", "-P", "-e", "-n", "--"}:
                     args.popleft()
                 default = self.env.get("HOME", "") if cmd == "cd" else ""
-                path = args[0] if args else default
+                path = self.expand_vars(args[0], ctx) if args else default
                 ctx.cd(self.expand(path))
                 outer.cwd = ctx.cwd
-            elif cmd in {"sh", "bash", "zsh"}:
+            elif cmd in SHELL_BINS:
+                had_c = False
+                read_stdin = False
                 while args and args[0].startswith(("-", "+")):
                     opt = args.popleft()
                     if opt == "--":
@@ -331,16 +390,23 @@ class Guard:
                     if opt in {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}:
                         take(args, opt)
                     elif opt.startswith("-") and not opt.startswith("--") and "c" in opt:
-                        Shell(self, take(args, opt)).run(ctx)
+                        had_c = True
+                        Shell(self, take(args, opt)).run(ctx.copy())
                         break
+                    elif opt == "-s":
+                        read_stdin = True
+                if not had_c and (read_stdin or not args or args[0] == "-") and stdin_scripts:
+                    for script in stdin_scripts:
+                        Shell(self, script).run(ctx.copy())
             elif cmd == "eval":
                 if args and args[0] == "--":
                     args.popleft()
-                Shell(self, " ".join(args)).run(ctx)
+                Shell(self, " ".join(self.expand_vars(a, ctx) for a in args)).run(ctx)
                 outer.cwd, outer.git_dir = ctx.cwd, ctx.git_dir
                 outer.config_override = ctx.config_override
+                outer.vars.update(ctx.vars)
             elif cmd == "git":
-                self.git(ctx, args)
+                self.git(ctx, deque(self.expand_vars(a, ctx) for a in args))
             return
 
     def unwrap(self, cmd: str, args: deque[str], ctx: Context) -> bool:
@@ -437,7 +503,7 @@ class Shell:
         if self.text[self.i] != "`":
             # $(...), <(...) and >(...) have their own shell and quoting state.
             self.i += 2
-            self.run(replace(ctx), nested=True)
+            self.run(ctx.copy(), nested=True)
             return
         self.i += 1
         body = []
@@ -445,7 +511,7 @@ class Shell:
             c = self.text[self.i]
             self.i += 1
             if c == "`":
-                Shell(self.guard, "".join(body)).run(replace(ctx))
+                Shell(self.guard, "".join(body)).run(ctx.copy())
                 return
             if c == "\\" and self.text[self.i : self.i + 1] in ("\\", "$", "`"):
                 c = self.text[self.i]
@@ -487,7 +553,7 @@ class Shell:
             raise ShellSyntaxError
         return "".join(parts), quoted
 
-    def heredoc(self, ctx: Context, delimiter: str, quoted: bool, tabs: bool) -> None:
+    def heredoc(self, ctx: Context, delimiter: str, quoted: bool, tabs: bool) -> str:
         start = self.i
         while self.i < len(self.text):
             end = self.text.find("\n", self.i)
@@ -495,8 +561,9 @@ class Shell:
                 end = len(self.text)
             line = self.text[self.i : end]
             if (line.lstrip("\t") if tabs else line) == delimiter:
+                raw_body = self.text[start : self.i]
                 if not quoted:
-                    body = Shell(self.guard, self.text[start : self.i])
+                    body = Shell(self.guard, raw_body)
                     while body.i < len(body.text):
                         if body.text[body.i] == "\\":
                             body.i += 2
@@ -505,13 +572,14 @@ class Shell:
                         else:
                             body.i += 1
                 self.i = end + 1
-                return
+                return raw_body
             self.i = end + 1
         raise ShellSyntaxError
 
     def run(self, ctx: Context, *, nested: bool = False) -> None:
-        words = []
-        pending = []
+        words: list[str] = []
+        pending: list[tuple[str, bool, bool, list[str], Context]] = []
+        stdin_scripts: list[str] = []
         while self.i < len(self.text):
             c = self.text[self.i]
             if c in " \t":
@@ -535,7 +603,10 @@ class Shell:
                 while self.i < len(self.text) and self.text[self.i] in " \t":
                     self.i += 1
                 if op in {"<<", "<<-"}:
-                    pending.append((*self.word(ctx, delimiter=True), op == "<<-"))
+                    pending.append((*self.word(ctx, delimiter=True), op == "<<-", words, ctx.copy()))
+                elif op == "<<<":
+                    hs_word, _ = self.word(ctx)
+                    stdin_scripts.append(hs_word)
                 elif self.text.startswith(("<(", ">("), self.i):
                     self.expansion(ctx)
                 else:
@@ -543,13 +614,16 @@ class Shell:
             elif c in ";&|\n()":
                 self.i += 1
                 if c == "\n":
-                    for doc in pending:
-                        self.heredoc(ctx, *doc)
+                    for delim, quoted, tabs, cmd_words, cmd_ctx in pending:
+                        body_text = self.heredoc(ctx, delim, quoted, tabs)
+                        if self.guard._is_stdin_shell(cmd_words, cmd_ctx):
+                            Shell(self.guard, body_text).run(cmd_ctx.copy())
                     pending.clear()
-                self.guard.simple(words, ctx)
+                self.guard.simple(words, ctx, stdin_scripts=stdin_scripts)
                 words = []
+                stdin_scripts = []
                 if c == "(":
-                    self.run(replace(ctx), nested=True)
+                    self.run(ctx.copy(), nested=True)
                 if c == ")":
                     if nested:
                         return
@@ -561,7 +635,7 @@ class Shell:
                 words.append(word)
         if nested or pending:
             raise ShellSyntaxError
-        self.guard.simple(words, ctx)
+        self.guard.simple(words, ctx, stdin_scripts=stdin_scripts)
 
 
 def evaluate_command(

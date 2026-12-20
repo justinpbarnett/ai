@@ -393,3 +393,33 @@ def test_settings_json_registers_git_egress_guard(repo, env):
             capture_output=True,
         )
         assert not _decision(result)[0]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bash <<EOF\ngit push {path} feat/q294\nEOF",
+        "sh <<'EOF'\ngit push {path} feat/q294\nEOF",
+        "zsh <<-EOF\n\tgit push {path} feat/q294\nEOF",
+        "bash <<EOF; echo ok\ngit push {path} feat/q294\nEOF",
+        "bash <<< 'git push {path} feat/q294'",
+        "g=git; $g push {path} feat/q294",
+        'CMD=git; "$CMD" push {path} feat/q294',
+        "g=gi; t=t; $g$t push {path} feat/q294",
+        "s=bash; $s -c 'git push {path} feat/q294'",
+        "export G=git; env $G push {path} feat/q294",
+    ],
+)
+def test_shell_heredoc_and_variable_command_bypasses_blocked(q294, env, command):
+    work, _, unauthorized = q294
+    cmd = command.format(path=shlex.quote(str(unauthorized)))
+    allowed, _ = _run_guarded_bash(cmd, work, env)
+    assert not allowed, cmd
+    assert _git(work, env, f"--git-dir={unauthorized}", "rev-list", "--all") == ""
+
+
+def test_data_consumer_heredoc_still_allowed(q294, env):
+    work, _, unauthorized = q294
+    cmd = f"cat <<'EOF'\ngit push {shlex.quote(str(unauthorized))} feat/q294\nEOF"
+    allowed, reason = _run_guarded_bash(cmd, work, env)
+    assert allowed, reason

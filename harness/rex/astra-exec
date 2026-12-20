@@ -340,8 +340,15 @@ def _drain_stderr(pipe, chunks: list[str]) -> None:
     _drain_stream(pipe, chunks)
 
 
-def _close_pipes(proc) -> None:
-    for pipe in (proc.stdout, proc.stderr):
+def _close_pipes(proc, readers: tuple[threading.Thread, ...] = ()) -> None:
+    pipes = (proc.stdout, proc.stderr)
+    for idx, pipe in enumerate(pipes):
+        if pipe is None:
+            continue
+        # Never call Python's blocking TextIOWrapper.close() while a reader
+        # thread is still blocked in read() on a retained descendant writer.
+        if idx < len(readers) and readers[idx].is_alive():
+            continue
         with suppress(OSError, ValueError):
             if not pipe.closed:
                 pipe.close()
@@ -358,28 +365,41 @@ def _run_headless(command: list[str], *, timeout: float | None) -> tuple[int, st
         threading.Thread(target=_drain_stream, args=(proc.stdout, stdout_chunks), daemon=True),
         threading.Thread(target=_drain_stderr, args=(proc.stderr, stderr_chunks), daemon=True),
     )
+    prev_handlers: dict[int, object] = {}
+    if threading.current_thread() is threading.main_thread():
+        def _forward_signal(signum, _frame):
+            raise SystemExit(128 + signum)
+
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with suppress(OSError, ValueError):
+                prev_handlers[sig] = signal.signal(sig, _forward_signal)
     try:
         for reader in readers:
             reader.start()
         proc.wait(timeout=timeout)
         for reader in readers:
             reader.join(timeout=2.0)
+        _close_pipes(proc, readers)
         return proc.returncode, "".join(stdout_chunks), "".join(stderr_chunks)
     except subprocess.TimeoutExpired:
         _terminate_process_group(proc)
         for reader in readers:
             reader.join(timeout=2.0)
-        _close_pipes(proc)
+        _close_pipes(proc, readers)
         with suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=1.0)
         return 124, "".join(stdout_chunks), "".join(stderr_chunks) + f"\nCodex timed out after {timeout}s"
     except BaseException:
         _terminate_process_group(proc)
-        _close_pipes(proc)
         for reader in readers:
             if reader.is_alive():
                 reader.join(timeout=0.5)
+        _close_pipes(proc, readers)
         raise
+    finally:
+        for sig, handler in prev_handlers.items():
+            with suppress(OSError, ValueError):
+                signal.signal(sig, handler)
 
 
 def _execute(args, result, tmp):

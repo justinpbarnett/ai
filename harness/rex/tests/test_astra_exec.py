@@ -5,6 +5,7 @@ import runpy
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -468,6 +469,97 @@ time.sleep(60)
             for pid in map(int, pid_file.read_text().split()):
                 with suppress(ProcessLookupError):
                     os.kill(pid, signal.SIGKILL)
+
+
+def test_wrapper_sigterm_terminates_detached_child_group(tmp_path):
+    pid_file = tmp_path / "child_pid"
+    (tmp_path / "codex").write_text(f"""#!/usr/bin/env python3
+import os, time
+from pathlib import Path
+Path({str(pid_file)!r}).write_text(str(os.getpid()))
+time.sleep(60)
+""")
+    os.chmod(tmp_path / "codex", 0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+    proc = subprocess.Popen(
+        [sys.executable, str(CLI), "--repo", str(tmp_path), "--prompt", "hang", "--json"],
+        cwd=tmp_path, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    child_pid = None
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not pid_file.exists():
+            time.sleep(0.05)
+        assert pid_file.exists(), "detached child did not start"
+        child_pid = int(pid_file.read_text().strip())
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=5.0)
+        assert rc == 143
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            state = subprocess.run(["ps", "-p", str(child_pid), "-o", "stat="], capture_output=True, text=True, timeout=3)
+            assert state.stdout.strip().startswith("Z"), f"child {child_pid} survived SIGTERM to wrapper"
+    finally:
+        with suppress(Exception):
+            proc.kill()
+        if child_pid:
+            with suppress(ProcessLookupError):
+                os.kill(child_pid, signal.SIGKILL)
+
+
+def test_timeout_cleanup_does_not_hang_on_retained_stdout_writer(tmp_path, monkeypatch):
+    import importlib.machinery
+    import importlib.util
+
+    loader = importlib.machinery.SourceFileLoader("astra_exec_pipe_test", str(CLI))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+
+    r_fd, w_fd = os.pipe()
+    extra_r = os.fdopen(r_fd, "r", encoding="utf-8", errors="replace")
+    extra_w = os.fdopen(w_fd, "w", encoding="utf-8")
+    r2, w2 = os.pipe()
+    stderr_r = os.fdopen(r2, "r", encoding="utf-8")
+    stderr_w = os.fdopen(w2, "w", encoding="utf-8")
+    try:
+        orig_popen = subprocess.Popen
+
+        class FakePopen:
+            def __init__(self, *a, **kw):
+                self._p = orig_popen([sys.executable, "-c", "import time; time.sleep(5)"], start_new_session=True)
+                self.pid = self._p.pid
+                self.stdout = extra_r
+                self.stderr = stderr_r
+
+            def poll(self):
+                return self._p.poll()
+
+            def wait(self, timeout=None):
+                return self._p.wait(timeout=timeout)
+
+            @property
+            def returncode(self):
+                return self._p.returncode
+
+        monkeypatch.setattr(mod.subprocess, "Popen", FakePopen)
+        t0 = time.monotonic()
+        code, _, err = mod._run_headless(["codex"], timeout=0.2)
+        elapsed = time.monotonic() - t0
+        assert code == 124
+        assert "timed out" in err.lower()
+        assert elapsed < 5.5, f"_run_headless hung ({elapsed:.1f}s) on retained writer"
+    finally:
+        with suppress(Exception):
+            extra_w.close()
+        with suppress(Exception):
+            stderr_w.close()
 
 
 @pytest.mark.parametrize("inherited", [None, "", "   ", " session:probe "])

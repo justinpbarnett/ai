@@ -51,6 +51,13 @@ SPEC = {
     "lighting_and_color": "Cool light",
     "motion_notes": [],
     "acceptance_checks": ["Check fin spacing"],
+    "cross_view_topology": {
+        "views_observed": ["side", "top"],
+        "split_planes": [],
+        "slots_and_enclosures": [],
+        "aft_enclosures": "",
+        "conflicts_resolved": [],
+    },
 }
 DELTA = {"axis": "silhouette_proportions", "observation": "Long nose", "exact_fix": "Shorten by 5%"}
 SECRETS = ("CLAUDECODE", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY")
@@ -182,6 +189,10 @@ def test_finite_scores():
 def test_schema_constraints():
     schema = judge_json_schema("model")
     validate_schema(score(8), schema, "judge")
+    missing = score(8)
+    del missing["spec_conflicts"]
+    with pytest.raises(ValueError, match="missing required fields: spec_conflicts"):
+        validate_schema(missing, schema, "judge")
     for bad in (
         {"pass": 1}, {"top_deltas": [DELTA] * 4}, {"top_deltas": [{**DELTA, "axis": "other"}]},
         {"overall": True}, {"overall": float("nan")}, {"overall": -1}, {"overall": 11},
@@ -392,6 +403,7 @@ def score(value, asset="model"):
         "notes": "scored",
         "top_deltas": [DELTA],
         "clay_findings": ["Check fins"],
+        "spec_conflicts": [],
     }
 
 

@@ -13,6 +13,12 @@ Score each axis 0 to 10. Compare matched views or frames, cite visible differenc
 | `material_surface_response` | Material/Surface Response | `0.25` |
 | `in_engine_readability` | In-Engine Readability | `0.20` |
 
+Mandatory pre-scoring checks
+
+1. **Oracle Image Outranks `spec.json` (`SPEC_DRIFT`)**. Compare Candidate Beauty and Clay/Silhouette directly against the Oracle Image before reading the spec. If the spec contradicts the image, put `spec_drift: true` in `notes`, cite the conflict in `top_deltas` and `clay_findings`, score against the image and cap `silhouette_proportions <= 5.5`.
+2. **Cross-View 3D Consistency Check**. Verify the same 3D orientation in Side Profile (`F01`) and Dorsal Plan (`F02`). A vertical port/starboard trench in plan should leave the side profile closed.
+3. **Bilateral Silhouette & Tail/Bow Alignment Check**. Compare port and starboard stern/bow contours, especially tails flanking engines, against the oracle in Clay/Silhouette. An obvious tail mismatch or broken alignment caps `silhouette_proportions <= 6.0`. Apply the lower cap when both checks trigger.
+
 ### `vfx` (beams, plumes, explosions, particles)
 
 | Axis | Label | Weight |
@@ -52,6 +58,12 @@ Apply automatic hard-fail penalties for teardrop buoyant flames, curling smoke p
 | `lod_silhouette_readability` | LOD Silhouette Readability | `0.20` |
 
 Evaluate standalone views and any mounted-in-context panels. Check collar clearance and relative scale against the host.
+
+Mandatory pre-scoring checks
+
+1. **Oracle Image Outranks `spec.json` (`SPEC_DRIFT`)**. Compare Candidate Beauty and Clay/Silhouette directly against the Oracle Image before reading the spec. If the spec contradicts the image, put `spec_drift: true` in `notes`, cite the conflict in `top_deltas` and `clay_findings`, score against the image and cap `lod_silhouette_readability <= 5.5`.
+2. **Cross-View 3D Consistency Check**. Verify the same 3D orientation in Side Profile (`F01`) and Dorsal Plan (`F02`). A vertical port/starboard trench in plan should leave the side profile closed.
+3. **Bilateral Silhouette & Tail/Bow Alignment Check**. Compare port and starboard stern/bow contours, especially tails flanking engines, against the oracle in Clay/Silhouette. An obvious tail mismatch or broken alignment caps `lod_silhouette_readability <= 6.0`. Apply the lower cap when both checks trigger.
 
 ## Schemas
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.11"
-# dependencies = []
+# dependencies = ["pillow"]
 # ///
 """Check modular GLB geometry, sockets, LODs, and measured frame cost without Blender."""
 
@@ -19,10 +19,16 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from lookdev_common import check_media_output, load_json, write_json  # noqa: E402
+from lookdev_common import (  # noqa: E402
+    analyze_candidate_telemetry,
+    check_media_output,
+    load_json,
+    write_json,
+)
 
 IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
 AXES = range(3)
+INDEX_FORMATS = {5121: "<B", 5123: "<H", 5125: "<I"}
 
 
 def arguments() -> argparse.Namespace:
@@ -38,6 +44,14 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--max-lod0-tris", type=int, default=250000, help="Triangle limit")
     parser.add_argument("--fps-target", type=float, default=120.0, help="Minimum average FPS")
     parser.add_argument("--metrics-json", type=Path)
+    parser.add_argument("--telemetry-image", type=Path, action="append", default=[])
+    parser.add_argument("--oracle-image", type=Path, default=None)
+    parser.add_argument("--image-mirror-check", choices=("lr", "tb"), default=None)
+    parser.add_argument("--border-alpha-max", type=float, default=None)
+    parser.add_argument("--shadow-p05-max", type=float, default=None)
+    parser.add_argument("--min-peak-luma", type=float, default=None)
+    parser.add_argument("--min-silhouette-iou", type=float, default=None)
+    parser.add_argument("--max-mirror-diff", type=float, default=None)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--pivot-tol", type=float, default=0.05, help="Pivot tolerance in meters")
     parser.add_argument(
@@ -51,6 +65,14 @@ def arguments() -> argparse.Namespace:
     )
     parser.add_argument(
         "--bbox-drift-tol", type=float, default=0.05, help="Relative bounds tolerance"
+    )
+    parser.add_argument(
+        "--check-symmetry", choices=("x", "z"), default=None,
+        help="Check bilateral symmetry across the world x=0 or z=0 plane",
+    )
+    parser.add_argument(
+        "--symmetry-tol", type=float, default=0.03,
+        help="Relative imbalance tolerance (lateral distances use the full bbox span)",
     )
     parser.add_argument("--max-materials", type=int, default=16, help="Material limit per LOD")
     return parser.parse_args()
@@ -219,7 +241,7 @@ def position_bounds(doc: dict, binary: memoryview, accessor: dict) -> tuple[list
     return low, high
 
 
-def inspect_glb(path: Path) -> tuple[dict, dict]:
+def inspect_glb(path: Path, *, allow_unsupported_indices: bool = False) -> tuple[dict, dict]:
     doc, binary = read_glb(path)
     low, high = [math.inf] * 3, [-math.inf] * 3
     triangles = 0
@@ -245,7 +267,8 @@ def inspect_glb(path: Path) -> tuple[dict, dict]:
                     high[axis] = max(high[axis], value)
             accessor = doc["accessors"][uint(primitive.get("indices", index))]
             if "indices" in primitive and "bufferView" in accessor:
-                accessor_span(doc, binary, accessor, 1)
+                if not allow_unsupported_indices or accessor.get("componentType") in INDEX_FORMATS:
+                    accessor_span(doc, binary, accessor, 1)
             count = uint(accessor["count"])
             mode = uint(primitive.get("mode", 4))
             if mode == 4:
@@ -270,6 +293,161 @@ def inspect_glb(path: Path) -> tuple[dict, dict]:
         "size": size,
         "center": center,
     }, positions
+
+
+def symmetry_meshes(doc: dict, binary: memoryview, axis: str):
+    """Yield each primitive in (symmetry, longitudinal, up) world coordinates."""
+    order = (0, 2, 1) if axis == "x" else (2, 0, 1)
+    for node, world in world_nodes(doc):
+        if "mesh" not in node:
+            continue
+        for primitive in doc["meshes"][uint(node["mesh"])]["primitives"]:
+            accessor = doc["accessors"][uint(primitive["attributes"]["POSITION"])]
+            if (
+                accessor.get("componentType") != 5126
+                or accessor.get("type") != "VEC3"
+                or "sparse" in accessor
+                or "bufferView" not in accessor
+            ):
+                raise ValueError("Symmetry requires dense float32 VEC3 POSITION with a bufferView")
+            offset, stride = accessor_span(doc, binary, accessor, 3)
+            vertices = []
+            for i in range(uint(accessor["count"])):
+                x, y, z = struct.unpack_from("<3f", binary, offset + i * stride)
+                point = tuple(
+                    world[12 + j] + (world[j] * x + world[4 + j] * y + world[8 + j] * z)
+                    for j in order
+                )
+                if not all(map(math.isfinite, point)):
+                    raise ValueError("Non-finite world POSITION")
+                vertices.append(point)
+            yield primitive, vertices
+
+
+def symmetry_triangles(doc: dict, binary: memoryview, primitive: dict, vertices: list):
+    mode = primitive.get("mode", 4)
+    if mode not in (4, 5, 6):
+        return
+    points = iter(vertices)
+    if "indices" in primitive:
+        accessor = doc["accessors"][uint(primitive["indices"])]
+        fmt = INDEX_FORMATS.get(accessor.get("componentType"))
+        if not fmt or "bufferView" not in accessor or "sparse" in accessor:
+            return
+        offset, stride = accessor_span(doc, binary, accessor, 1)
+        points = (
+            vertices[struct.unpack_from(fmt, binary, offset + i * stride)[0]]
+            for i in range(uint(accessor["count"]))
+        )
+    if mode == 4:
+        yield from zip(points, points, points)
+        return
+    # Winding does not affect area. Keep the first point fixed for fans.
+    a, b = next(points, None), next(points, None)
+    for c in points:
+        yield a, b, c
+        if mode == 5:
+            a = b
+        b = c
+
+
+def triangle_area(a: tuple, b: tuple, c: tuple) -> float:
+    x, y, z = (b[i] - a[i] for i in AXES)
+    u, v, w = (c[i] - a[i] for i in AXES)
+    return 0.5 * math.hypot(y * w - z * v, z * u - x * w, x * v - y * u)
+
+
+def symmetry_side(points: list, area: float) -> dict:
+    if not math.isfinite(area):
+        raise ValueError("Non-finite world surface area")
+    count = len(points)
+    return {
+        "count": count,
+        "max_extent": max((abs(p[0]) for p in points), default=0.0),
+        "centroid_sym": math.fsum(abs(p[0]) for p in points) / count if count else 0.0,
+        "centroid_long": math.fsum(p[1] for p in points) / count if count else 0.0,
+        "centroid_up": math.fsum(p[2] for p in points) / count if count else 0.0,
+        "surface_area": area,
+    }
+
+
+def check_symmetry(path: Path, axis: str, tol: float, report: dict) -> None:
+    doc, binary = read_glb(path)
+    meshes = list(symmetry_meshes(doc, binary, axis))
+    vertices = [point for _, points in meshes for point in points]
+    min_sym, min_long, min_up = [min(p[i] for p in vertices) for i in AXES]
+    max_sym, max_long, max_up = [max(p[i] for p in vertices) for i in AXES]
+    span, long_span, up_span = vector(
+        [max_sym - min_sym, max_long - min_long, max_up - min_up], 3, "symmetry spans"
+    )
+    long_axis = "z" if axis == "x" else "x"
+    offset = abs(min_sym + max_sym)
+    if span <= 1e-6:
+        ratio = 0.0 if offset <= 1e-6 else math.inf
+    else:
+        ratio = offset / span
+    slices = {}
+    report["checks"]["symmetry"] = {
+        "axis": axis,
+        "longitudinal_axis": long_axis,
+        "tol": tol,
+        "bbox_center_offset_ratio": ratio if math.isfinite(ratio) else None,
+        "slices": slices,
+    }
+    if ratio > tol and not math.isclose(ratio, tol, rel_tol=1e-12):
+        report["violations"].append(
+            f"Symmetry {axis} bbox center offset ratio {ratio:g} exceeds tolerance {tol:g} "
+            f"for {axis} bounds [{min_sym:g}, {max_sym:g}]"
+        )
+
+    labels = ("aft", "mid", "bow")
+    edges = (min_long, min_long + long_span / 3, max_long - long_span / 3, max_long)
+    eps = max(1e-6, span * 1e-4)
+
+    def slice_index(longitudinal: float) -> int:
+        if long_span <= 1e-6:
+            return 1
+        return int(longitudinal >= edges[1]) + int(longitudinal >= edges[2])
+
+    sides = [([], []) for _ in labels]
+    areas = [[0.0, 0.0] for _ in labels]
+    for point in vertices:
+        s, longitudinal, _ = point
+        if abs(s) > eps:
+            sides[slice_index(longitudinal)][s > 0].append(point)
+    for primitive, points in meshes:
+        for a, b, c in symmetry_triangles(doc, binary, primitive, points):
+            s = (a[0] + b[0] + c[0]) / 3
+            if abs(s) > eps:
+                longitudinal = (a[1] + b[1] + c[1]) / 3
+                areas[slice_index(longitudinal)][s > 0] += triangle_area(a, b, c)
+
+    for i, label in enumerate(labels):
+        neg, pos = (symmetry_side(points, area) for points, area in zip(sides[i], areas[i]))
+        low, high = edges[i : i + 2]
+        stats = {"range": [low, high], "neg": neg, "pos": pos}
+        slices[label] = stats
+        scales = {
+            "count": neg["count"] + pos["count"],
+            "max_extent": max(span, 1e-6),
+            "centroid_sym": max(span, 1e-6),
+            "surface_area": neg["surface_area"] + pos["surface_area"],
+        }
+        if neg["count"] and pos["count"]:
+            if up_span > 1e-6:
+                scales["centroid_up"] = up_span
+            if long_span > 1e-6:
+                scales["centroid_long"] = long_span
+        for key, scale in scales.items():
+            metric = f"{key}_imbalance"
+            value = abs(neg[key] - pos[key]) / scale if scale else 0.0
+            stats[metric] = value
+            if value > tol and not math.isclose(value, tol, rel_tol=1e-12):
+                report["violations"].append(
+                    f"Symmetry {axis} {label} {long_axis}=[{low:g}, {high:g}] "
+                    f"{metric} {value:g} exceeds tolerance {tol:g} "
+                    f"(neg={neg[key]:g}, pos={pos[key]:g})"
+                )
 
 
 def required_sockets(path: Path | None, positions: dict) -> list[str]:
@@ -321,7 +499,7 @@ def check_module(args: argparse.Namespace, base: dict, report: dict) -> None:
 def check_lods(args: argparse.Namespace, report: dict) -> None:
     lods = report["lods"]
     violations = report["violations"]
-    base, positions = inspect_glb(args.glb)
+    base, positions = inspect_glb(args.glb, allow_unsupported_indices=bool(args.check_symmetry))
     lods["lod0"] = base
     if base["triangles"] > args.max_lod0_tris:
         violations.append(f"LOD0 triangles exceed budget of {args.max_lod0_tris}")
@@ -385,6 +563,24 @@ def check_performance(args: argparse.Namespace, report: dict) -> None:
             report["violations"].append(f"fps_avg must be at least {args.fps_target:g}")
 
 
+def check_image_telemetry(args: argparse.Namespace, report: dict) -> None:
+    fractions = ("border_alpha_max", "min_silhouette_iou", "max_mirror_diff")
+    thresholds = {}
+    for key in (*fractions, "shadow_p05_max", "min_peak_luma"):
+        value = getattr(args, key)
+        if value is None:
+            continue
+        if not finite(value) or value < 0 or (key in fractions and value > 1):
+            raise ValueError(f"Invalid --{key.replace('_', '-')}")
+        thresholds[key] = value
+    result = analyze_candidate_telemetry(
+        args.telemetry_image, oracle_path=args.oracle_image, mirror_axis=args.image_mirror_check,
+        **thresholds,
+    )
+    report["checks"]["image_telemetry"] = result
+    report["violations"].extend(result["violations"])
+
+
 def main() -> int:
     args = arguments()
     report = {
@@ -401,6 +597,7 @@ def main() -> int:
     try:
         if args.out:
             inputs = [args.glb, args.lod1, args.lod2, args.sockets_spec, args.metrics_json]
+            inputs.extend([args.oracle_image, *args.telemetry_image])
             out = check_media_output(args.out, [p for p in inputs if p], "report")
         for key in (
             "max_lod0_tris",
@@ -416,10 +613,17 @@ def main() -> int:
             if not finite(value) or value < 0 or (key == "fps_target" and value == 0):
                 raise ValueError(f"Invalid --{key.replace('_', '-')}")
             report["checks"][key] = value
+        if not finite(args.symmetry_tol) or args.symmetry_tol < 0:
+            raise ValueError("Invalid --symmetry-tol")
         check_lods(args, report)
+        if args.check_symmetry:
+            check_symmetry(args.glb, args.check_symmetry, args.symmetry_tol, report)
         if args.metrics_json:
             check_performance(args, report)
+        if args.telemetry_image:
+            check_image_telemetry(args, report)
     except (
+        ImportError,
         OSError,
         ValueError,
         RuntimeError,

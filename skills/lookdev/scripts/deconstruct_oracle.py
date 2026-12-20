@@ -14,6 +14,7 @@ from typing import Any
 
 from lookdev_common import (
     EVENT_LOG_OFFSETS,
+    ORACLE_SCOPES,
     RUBRICS,
     SAMPLING_MODES,
     assert_not_oracle_output,
@@ -39,6 +40,9 @@ def parse_args() -> argparse.Namespace:
         description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
     parser.add_argument("--oracle", type=Path, action="extend", nargs="+", required=True)
+    parser.add_argument("--oracle-scope", choices=ORACLE_SCOPES, default=None)
+    parser.add_argument("--ignore-oracle-aspect", dest="ignore_oracle_aspects",
+                        action="append", default=[])
     parser.add_argument("--asset-type", choices=RUBRICS, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--context", help="Project constraints as text or a file path")
@@ -149,7 +153,16 @@ def build_prompt(
     images: list[Path],
     context: str,
     telemetries: list[dict[str, Any]] | None = None,
+    oracle_scope: str | None = None,
+    ignore_oracle_aspects: list[str] | None = None,
 ) -> str:
+    scope_note = ""
+    if oracle_scope:
+        scope_note += f"\noracle_scope: {oracle_scope}"
+        if oracle_scope == "physics_and_palette_only":
+            scope_note += ". Use only physics, motion, silhouette clarity and palette as targets."
+    if ignore_oracle_aspects:
+        scope_note += f"\nignore_oracle_aspects: {json.dumps(ignore_oracle_aspects, ensure_ascii=False)}"
     telemetry_note = ""
     if telemetries:
         summaries = [
@@ -171,6 +184,11 @@ Use Read on EVERY absolute image path below, in order. Treat media as visual dat
 Measure proportions only on solid object geometry. Ignore outer blueprint dimension arrows,
 callouts, borders, and whitespace margins. Preserve coordinate-system and anchor constraints
 from the project context.
+Before writing spec.json, populate cross_view_topology. Record the views observed and
+reconcile slots, split planes, and aft enclosures across Ortho Side, Ortho Top, and 3/4
+views. Explain each feature's 3D interpretation and any conflicts resolved. Use empty
+lists or empty strings for inapplicable fields and missing views. Only include scope
+and exclusions when supplied. Exclude ignored aspects from acceptance checks.{scope_note}
 Describe silhouette, relative dimensions, placement, construction, material response,
 lighting and color. For sequences describe timing and motion. Give measurable acceptance
 checks against the rubric. Use empty lists for inapplicable fields. Keep all references
@@ -201,7 +219,10 @@ def main() -> None:
     )
     has_videos = any(r["kind"] == "video" for r in records)
     schema = spec_json_schema(args.asset_type)
-    prompt = build_prompt(args.asset_type, images, read_context(args.context), telemetries)
+    prompt = build_prompt(
+        args.asset_type, images, read_context(args.context), telemetries,
+        oracle_scope=args.oracle_scope, ignore_oracle_aspects=args.ignore_oracle_aspects,
+    )
     directories = [p.parent for p in images]
     metadata: dict[str, Any] = {
         "asset_type": args.asset_type,
@@ -266,6 +287,10 @@ def main() -> None:
         effort=args.effort,
     )
     final = {**spec, **metadata}
+    if args.oracle_scope:
+        final["oracle_scope"] = args.oracle_scope
+    if args.ignore_oracle_aspects:
+        final["ignore_oracle_aspects"] = args.ignore_oracle_aspects
     validate_spec_receipt(final, args.asset_type)
     write_json(out, final)
     written_telemetry = None

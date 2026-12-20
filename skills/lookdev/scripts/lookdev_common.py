@@ -9,8 +9,12 @@ import re
 import subprocess
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from statistics import correlation, median
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from PIL import Image
 
 EMPTY_MCP_CONFIG = '{"mcpServers":{}}'
 HANDOFF_MAX_BYTES = 16_384
@@ -19,7 +23,14 @@ RECEIPT_KEYS = {"oracle_files", "oracle_digest", "keyframe_paths"}
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
 SAMPLING_MODES = ("uniform", "event-log")
+ORACLE_SCOPES = ("full_match", "physics_and_palette_only")
 EVENT_LOG_OFFSETS = (-2, -1, 0, 1, 2, 4, 8, 16, 32)
+HARD_VACUUM_TELEMETRY_DEFAULTS = {
+    "border_alpha_max": 0.0,
+    "shadow_p05_max": 12.0,
+    "min_r_expansion": 1.0,
+    "max_r_decel_drop": 0.15,
+}
 
 
 def _axis(key: str, label: str, weight: float, criteria: str) -> dict[str, Any]:
@@ -253,7 +264,18 @@ def format_rubric_text(asset_type: str) -> str:
 
 
 def _object(**fields: Any) -> dict[str, Any]:
-    return {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
+    return _object_with_optional(fields, {})
+
+
+def _object_with_optional(
+    required_fields: dict[str, Any], optional_fields: dict[str, Any]
+) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {**required_fields, **optional_fields},
+        "required": list(required_fields),
+        "additionalProperties": False,
+    }
 
 
 def _array(items: dict[str, Any], **limits: int) -> dict[str, Any]:
@@ -267,11 +289,25 @@ def spec_json_schema(asset_type: str) -> dict[str, Any]:
     component = _object(name=text, proportion=text, placement=text, construction=text)
     material = _object(name=text, albedo_hex=dict(text, pattern="^#[0-9a-fA-F]{6}$"),
                        roughness=unit, metallic=unit, notes=text)
-    return _object(
+    topology_entry = _object(
+        feature=text, ortho_side=text, ortho_top=text, three_quarter=text,
+        split_plane=text, reconciled_3d_interpretation=text,
+    )
+    cross_view_topology = _object(
+        views_observed=_array(text), split_planes=_array(topology_entry),
+        slots_and_enclosures=_array(topology_entry), aft_enclosures=text,
+        conflicts_resolved=_array(text),
+    )
+    required = dict(
         asset_type=dict(text, enum=[asset_type]), summary=dict(text, minLength=1),
         silhouette_notes=text, structural_components=_array(component), materials=_array(material),
         lighting_and_color=text, motion_notes=_array(text), acceptance_checks=_array(text),
+        cross_view_topology=cross_view_topology,
     )
+    return _object_with_optional(required, {
+        "oracle_scope": dict(text, enum=list(ORACLE_SCOPES)),
+        "ignore_oracle_aspects": _array(text),
+    })
 
 
 def validate_schema(value: Any, schema: dict[str, Any], field: str) -> None:
@@ -279,10 +315,17 @@ def validate_schema(value: Any, schema: dict[str, Any], field: str) -> None:
     match schema["type"]:
         case "object":
             properties = schema["properties"]
-            if not isinstance(value, dict) or value.keys() != properties.keys():
-                raise ValueError(f"{field} requires exactly {', '.join(properties)}")
-            for name, rule in properties.items():
-                validate_schema(value[name], rule, f"{field}.{name}")
+            required = set(schema.get("required", properties))
+            if not isinstance(value, dict):
+                raise ValueError(f"{field} must be an object")
+            if missing := required - value.keys():
+                raise ValueError(f"{field} missing required fields: {', '.join(sorted(missing))}")
+            if schema.get("additionalProperties", True) is False:
+                if extra := value.keys() - properties.keys():
+                    raise ValueError(f"{field} unexpected fields: {', '.join(sorted(extra))}")
+            for name, item in value.items():
+                if name in properties:
+                    validate_schema(item, properties[name], f"{field}.{name}")
         case "array":
             if not isinstance(value, list):
                 raise ValueError(f"{field} must be a list")
@@ -318,8 +361,10 @@ def validate_spec_receipt(data: dict[str, Any], asset_type: str | None = None) -
     if not isinstance(data, dict):
         raise ValueError("Expected a spec object")
     selected = asset_type or data.get("asset_type")
-    _rubric(selected)
-    validate_spec_payload({k: v for k, v in data.items() if k not in RECEIPT_KEYS}, selected)
+    schema = spec_json_schema(selected)
+    # Only saved receipts may predate cross-view reconciliation.
+    schema["required"].remove("cross_view_topology")
+    validate_schema({k: v for k, v in data.items() if k not in RECEIPT_KEYS}, schema, "spec")
     path = {"type": "string", "minLength": 1}
     if "oracle_files" in data or "oracle_digest" in data:
         if "oracle_files" not in data or "oracle_digest" not in data:
@@ -348,7 +393,8 @@ def judge_json_schema(asset_type: str) -> dict[str, Any]:
     delta = _object(axis=dict(text, enum=keys), observation=text, exact_fix=text)
     return _object(
         overall=score, axes=_object(**dict.fromkeys(keys, score)), **{"pass": {"type": "boolean"}},
-        top_deltas=_array(delta, maxItems=3), clay_findings=_array(text), notes=text,
+        top_deltas=_array(delta, maxItems=3), clay_findings=_array(text),
+        spec_conflicts=_array(text), notes=text,
     )
 
 
@@ -749,6 +795,250 @@ def analyze_frame_telemetry(image_path: str | Path) -> dict[str, Any]:
         "bright_radius_px": round(bright_radius_px, 3),
         "dominant_kelvin_rgb": kelvin_rgb,
     }
+
+
+def _border_bytes(channel: "Image.Image", border_px: int) -> bytes:
+    """Sample a single-channel border, counting each corner only once."""
+    width, height = channel.size
+    if border_px < 1:
+        raise ValueError("border_px must be positive")
+    if 2 * border_px >= min(width, height):
+        return channel.tobytes()
+    right, bottom = width - border_px, height - border_px
+    return b"".join(channel.crop(box).tobytes() for box in (
+        (0, 0, width, border_px), (0, bottom, width, height),
+        (0, border_px, border_px, bottom), (right, border_px, width, bottom),
+    ))
+
+
+def _foreground_image(
+    image_path: str | Path, alpha_thresh: int = 16, luma_delta: float = 16.0,
+) -> tuple["Image.Image", bool]:
+    from PIL import Image, ImageOps
+
+    with Image.open(image_path) as source:
+        image = ImageOps.exif_transpose(source)
+        alpha = image.getchannel("A") if "A" in image.getbands() else None
+        transparent = alpha is not None and alpha.getextrema()[0] < 255
+        if transparent:
+            mask = alpha.point(lambda a: 255 if a > alpha_thresh else 0)
+        else:
+            luma = image.convert("RGB").convert("L", (0.2126, 0.7152, 0.0722, 0))
+            # Estimate the background at the perimeter even for tightly framed subjects.
+            background = median(_border_bytes(luma, 1))
+            cutoff = (background if background > 1 else 0) + luma_delta
+            mask = luma.point(lambda y: 255 if y > cutoff else 0)
+    return mask, transparent
+
+
+def _fit_mask(mask: "Image.Image", size: tuple[int, int] | None) -> "Image.Image":
+    from PIL import Image, ImageOps
+
+    if size and size != mask.size:
+        return ImageOps.pad(mask, size, method=Image.Resampling.NEAREST, color=0)
+    return mask
+
+
+def _mask_rows(mask: "Image.Image") -> Any:
+    try:
+        import numpy as np
+    except ImportError:
+        pixels = mask.tobytes()
+        return [list(map(bool, pixels[i:i + mask.width]))
+                for i in range(0, len(pixels), mask.width)]
+    return np.asarray(mask, dtype=bool)
+
+
+def extract_foreground_mask(
+    image_path: str | Path, size: tuple[int, int] | None = None, alpha_thresh: int = 16,
+    luma_delta: float = 16.0,
+) -> tuple[Any, bool, int, int]:
+    mask, transparent = _foreground_image(image_path, alpha_thresh, luma_delta)
+    mask = _fit_mask(mask, size)
+    return _mask_rows(mask), transparent, mask.width, mask.height
+
+
+def _mask_counts(mask_a, mask_b) -> tuple[int, int]:
+    if not len(mask_a) or not len(mask_b):
+        populated = mask_a if len(mask_a) else mask_b
+        return 0, sum(bool(pixel) for row in populated for pixel in row)
+    try:
+        import numpy as np
+    except ImportError:
+        intersection = union = 0
+        for row_a, row_b in zip(mask_a, mask_b, strict=True):
+            for a, b in zip(row_a, row_b, strict=True):
+                intersection += bool(a and b)
+                union += bool(a or b)
+        return intersection, union
+    a, b = np.asarray(mask_a, dtype=bool), np.asarray(mask_b, dtype=bool)
+    if a.shape != b.shape:
+        raise ValueError("Masks must have the same dimensions")
+    return int(np.count_nonzero(a & b)), int(np.count_nonzero(a | b))
+
+
+def compute_mask_iou(mask_a, mask_b) -> float:
+    intersection, union = _mask_counts(mask_a, mask_b)
+    return intersection / union if union else 1.0
+
+
+def compute_mirror_diff(mask, axis: str = "lr") -> float:
+    if axis not in ("lr", "tb"):
+        raise ValueError("mirror axis must be lr or tb")
+    if axis == "tb":
+        flipped = mask[::-1]
+    elif getattr(mask, "ndim", None) == 2:
+        flipped = mask[:, ::-1]
+    else:
+        flipped = [row[::-1] for row in mask]
+    intersection, union = _mask_counts(mask, flipped)
+    return (union - intersection) / union if union else 0.0
+
+
+def render_silhouette_diff_image(
+    oracle_path: str | Path, candidate_path: str | Path, width: int, height: int,
+) -> tuple["Image.Image", float]:
+    from PIL import Image, ImageChops, ImageFilter, ImageOps
+
+    size = (width, height)
+    oracle = _fit_mask(_foreground_image(oracle_path)[0], size)
+    candidate = _fit_mask(_foreground_image(candidate_path)[0], size)
+    iou = compute_mask_iou(_mask_rows(oracle), _mask_rows(candidate))
+
+    def contour(mask: Image.Image) -> Image.Image:
+        padded = ImageOps.expand(mask, border=1, fill=0)
+        interior = padded.filter(ImageFilter.MinFilter(3)).crop((1, 1, width + 1, height + 1))
+        return ImageChops.subtract(mask, interior)
+
+    overlay = Image.new("RGB", size, "#0B0D10")
+    overlap = ImageChops.darker(oracle, candidate)
+    overlay.paste("#34D399", mask=overlap.point(lambda v: v * 0.18))
+    a, b = contour(oracle), contour(candidate)
+    overlay.paste("#00D4FF", mask=a)
+    overlay.paste("#FF6B00", mask=b)
+    overlay.paste("#34D399", mask=ImageChops.darker(a, b))
+    return overlay, iou
+
+
+def compute_border_alpha_metrics(image_path: str | Path, border_px: int = 2) -> dict[str, Any]:
+    """Report the fraction of border pixels with nonzero alpha for transparent sprites."""
+    from PIL import Image
+
+    with Image.open(image_path) as image:
+        has_alpha = "A" in image.getbands()
+        alpha = image.getchannel("A") if has_alpha else None
+        transparent = alpha is not None and alpha.getextrema()[0] < 255
+        border = _border_bytes(alpha, border_px) if has_alpha else b""
+    return {
+        "has_alpha": has_alpha,
+        "is_transparent": transparent,
+        "border_alpha_clip": (len(border) - border.count(0)) / len(border) if transparent else 0.0,
+        "border_alpha_max": max(border, default=0),
+    }
+
+
+def compute_r_front_metrics(
+    video_telemetry: dict[str, Any], decel_tol: float = 0.15,
+) -> dict[str, Any]:
+    summary = video_telemetry.get("summary", {})
+    curve = sorted((t, r) for t, r in summary.get("r_t_curve_px", []) if t >= 0)
+    offsets = [t for t, _ in curve]
+    radii = [r for _, r in curve]
+    # Uniform samples can miss t0. Use the first measured post-peak radius as baseline.
+    ratio = summary.get("r_t_expansion_ratio", 0.0)
+    if radii and radii[0] > 0:
+        ratio = max(radii) / radii[0]
+    linearity = None
+    if len(curve) >= 3 and len(set(offsets)) > 1 and len(set(radii)) > 1:
+        linearity = correlation(offsets, radii)
+    drops = [(a - b) / max(a, 1e-6) for a, b in zip(radii, radii[1:])]
+    return {
+        "r_t_expansion_ratio": ratio,
+        "r_linearity": linearity,
+        "max_decel_drop": max([0.0, *drops]),
+        "decel_drop_count": sum(drop > decel_tol for drop in drops),
+    }
+
+
+def analyze_candidate_telemetry(
+    image_paths: Sequence[str | Path], *,
+    video_telemetry: dict[str, Any] | None = None,
+    oracle_path: str | Path | None = None,
+    mirror_axis: str | None = None,
+    border_alpha_max: float | None = None,
+    shadow_p05_max: float | None = None,
+    min_peak_luma: float | None = None,
+    min_r_expansion: float | None = None,
+    max_r_decel_drop: float | None = None,
+    min_silhouette_iou: float | None = None,
+    max_mirror_diff: float | None = None,
+) -> dict[str, Any]:
+    """Gate luminance and expansion across the sequence and shape at its worst frame."""
+    if mirror_axis not in (None, "lr", "tb"):
+        raise ValueError("mirror axis must be lr or tb")
+    oracle = None
+    size = None
+    if oracle_path and is_image(oracle_path):
+        oracle, _, width, height = extract_foreground_mask(oracle_path)
+        size = (width, height)
+    frames = []
+    for path in image_paths:
+        frame = {
+            "image_path": str(path),
+            **analyze_frame_telemetry(path),
+            **compute_border_alpha_metrics(path),
+        }
+        if oracle is not None or mirror_axis:
+            mask, _ = _foreground_image(path)
+            if mirror_axis:
+                # Measure at native resolution so letterboxing cannot introduce asymmetry.
+                frame["mirror_diff"] = compute_mirror_diff(_mask_rows(mask), mirror_axis)
+            if oracle is not None:
+                frame["silhouette_iou"] = compute_mask_iou(oracle, _mask_rows(_fit_mask(mask, size)))
+        frames.append(frame)
+
+    sprites = [f for f in frames if f["is_transparent"]]
+    video_summary = (video_telemetry or {}).get("summary", {})
+    summary: dict[str, Any] = {
+        "max_peak_luma": max(
+            (f["peak_luma"] for f in frames), default=video_summary.get("max_peak_luma")
+        ),
+        "median_shadow_p05": (
+            median(f["shadow_p05"] for f in frames) if frames else video_summary.get("median_shadow_p05")
+        ),
+        "max_border_alpha_clip": max((f["border_alpha_clip"] for f in sprites), default=0.0),
+    }
+    if frames and oracle is not None:
+        summary["silhouette_iou"] = min(f["silhouette_iou"] for f in frames)
+    if frames and mirror_axis:
+        summary["mirror_axis"] = mirror_axis
+        summary["mirror_diff"] = max(f["mirror_diff"] for f in frames)
+    if video_telemetry is not None:
+        summary["r_front"] = compute_r_front_metrics(
+            video_telemetry, decel_tol=0.15 if max_r_decel_drop is None else max_r_decel_drop
+        )
+
+    violations = []
+    front = summary.get("r_front", {})
+    for name, minimum, maximum in (
+        ("max_border_alpha_clip", None, border_alpha_max if sprites else None),
+        ("median_shadow_p05", None, shadow_p05_max),
+        ("max_peak_luma", min_peak_luma, None),
+        ("r_t_expansion_ratio", min_r_expansion, None),
+        ("max_decel_drop", None, max_r_decel_drop),
+        ("silhouette_iou", min_silhouette_iou, None),
+        ("mirror_diff", None, max_mirror_diff),
+    ):
+        if minimum is None and maximum is None:
+            continue
+        value = summary.get(name, front.get(name))
+        if value is None or not math.isfinite(value):
+            violations.append(f"{name} unavailable for configured threshold")
+        elif minimum is not None and value < minimum:
+            violations.append(f"{name} {value:g} below minimum {minimum:g}")
+        elif maximum is not None and value > maximum:
+            violations.append(f"{name} {value:g} exceeds maximum {maximum:g}")
+    return {"pass": not violations, "violations": violations, "frames": frames, "summary": summary}
 
 
 def extract_video_keyframes_with_telemetry(

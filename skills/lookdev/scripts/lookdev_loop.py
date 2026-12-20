@@ -56,7 +56,7 @@ DEFAULTS = {
     "max_iters": 5, "video_frames": 6, "git_checkpoint": False, "model": "opus", "effort": "high",
     "cell_width": 1024, "cell_height": 768,
     "silhouette_diff": False, "judge_auto_extra_images": True, "telemetry_gate": False,
-    "editable_files": [],
+    "locked_renderer": False, "editable_files": [],
 }
 STRING_KEYS = (
     "base_dir", "work_dir", "asset_id", "build_cmd", "gate_cmd", "smoke_cmd", "capture_cmd",
@@ -410,6 +410,8 @@ def evaluate(cfg: Data, tokens: Data, previous: Path | None) -> Data:
         extras.extend(["--editable-file", path])
     if cfg.get("oracle_scope"):
         extras.extend(["--oracle-scope", cfg["oracle_scope"]])
+    if cfg.get("locked_renderer"):
+        extras.append("--locked-renderer")
     script(cfg, "opus_judge", "--grid", tokens["grid"], "--spec", tokens["spec"],
            "--asset-type", cfg["asset_type"], "--out", safe(tokens["judge"]),
            "--target-score", cfg["target_score"], "--min-axis", cfg["min_axis"],

@@ -47,6 +47,11 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--editable-files", action="extend", nargs="+", default=[])
     parser.add_argument("--editable-file", dest="editable_file", action="append", default=[])
     parser.add_argument("--oracle-scope", choices=ORACLE_SCOPES, default=None)
+    parser.add_argument(
+        "--locked-renderer",
+        action="store_true",
+        help="Renderer, world lighting, and cameras are immutable; score only asset geometry/materials",
+    )
     parser.add_argument("--candidate-telemetry", type=Path, default=None)
     parser.add_argument("--target-score", type=float, default=8.8, help="Required weighted score")
     parser.add_argument("--min-axis", type=float, default=8.0, help="Minimum score on each axis")
@@ -150,6 +155,15 @@ def judging_prompt(args: argparse.Namespace, images: list[Path], spec: Payload) 
         lines.append(f"Editable files: {json.dumps([str(path) for path in editable])}")
         lines.append("Every top_deltas[].exact_fix must reference a real path from this list "
                      "verbatim. Do not invent file paths.")
+    if getattr(args, "locked_renderer", False):
+        lines.append(
+            "LOCKED RENDERER: The evaluation renderer, world backdrop, scene lights, and "
+            "camera angles are read-only and outside the editable asset. Score ONLY asset "
+            "geometry, proportions, materials, UVs, and stencils. Never deduct axis scores "
+            "or spend top_deltas requesting changes to world background color/gradient, "
+            "extra studio lights, or camera angle/mirroring; note any framing or lighting "
+            "mismatch strictly inside notes."
+        )
     lines.append(
         "Return JSON with numeric axes, overall, notes, and at most 3 concrete engineering "
         "top_deltas ordered by impact. Give each an axis key, observation and exact_fix. "

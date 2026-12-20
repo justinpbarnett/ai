@@ -18,6 +18,7 @@ Mandatory pre-scoring checks
 1. **Oracle Image Outranks `spec.json` (`SPEC_DRIFT`)**. Compare Candidate Beauty and Clay/Silhouette directly against the Oracle Image before reading the spec. If the spec contradicts the image, put `spec_drift: true` in `notes`, cite the conflict in `top_deltas` and `clay_findings`, score against the image and cap `silhouette_proportions <= 5.5`.
 2. **Cross-View 3D Consistency Check**. Verify the same 3D orientation in Side Profile (`F01`) and Dorsal Plan (`F02`). A vertical port/starboard trench in plan should leave the side profile closed.
 3. **Bilateral Silhouette & Tail/Bow Alignment Check**. Compare port and starboard stern/bow contours, especially tails flanking engines, against the oracle in Clay/Silhouette. An obvious tail mismatch or broken alignment caps `silhouette_proportions <= 6.0`. Apply the lower cap when both checks trigger.
+4. **Locked Renderer Separation (`--locked-renderer`)**. When the evaluation renderer, world backdrop, lights, or cameras are read-only, score ONLY asset geometry, proportions, materials, UVs, and stencils. Record any camera or backdrop mismatch inside `notes` without deducting axis scores or consuming `top_deltas` slots.
 
 ### `vfx` (beams, plumes, explosions, particles)
 
@@ -79,6 +80,6 @@ Local fields: `asset_type`, `target_score`, `min_axis`, `min_axis_score`, `raw_l
 
 ## Adapter contract
 
-One asset per `lookdev.yaml`. Required: `asset_id`, `asset_type`, `oracle_paths`, `build_cmd`, `gate_cmd`, `capture_cmd`, `beauty_glob` or `beauty_paths` (or `video_strip`), and `astra_brief_cmd` or `edit_cmd`. Optional (see `scripts/lookdev_loop.py --help` for full flags): `clay_glob`/`clay_paths`, `target_score` (`8.8`), `min_axis` (`8.0`), `max_iters` (`5`), `plateau_delta` (`0.2`), `rollback_margin` (`0.15`), `work_dir`, `context`, `title`, `labels`, `video_strip`, `video_frames`, `git_checkpoint`, `base_dir`, `cell_width`, `cell_height`, `judge_extra_images`.
+One asset per `lookdev.yaml`. Required: `asset_id`, `asset_type`, `oracle_paths`, `build_cmd`, `gate_cmd`, `capture_cmd`, `beauty_glob` or `beauty_paths` (or `video_strip`), and `astra_brief_cmd` or `edit_cmd`. Optional (see `scripts/lookdev_loop.py --help` for full flags): `clay_glob`/`clay_paths`, `target_score` (`8.8`), `min_axis` (`8.0`), `max_iters` (`5`), `plateau_delta` (`0.2`), `rollback_margin` (`0.15`), `locked_renderer` (`false`), `work_dir`, `context`, `title`, `labels`, `video_strip`, `video_frames`, `git_checkpoint`, `base_dir`, `cell_width`, `cell_height`, `judge_extra_images`.
 
 Handoffs are UTF-8, max 16 KB (`16,384` bytes), no embedded media. Identify asset, round, failing step + stderr tail (or `overall`, `axes`, prioritized `top_deltas`), and local `spec`/`grid`/`judge` paths. Tokens: `{handoff}`, `{round}`, `{work_dir}`, `{spec}`, `{grid}`, `{judge}`, `{asset_id}`.

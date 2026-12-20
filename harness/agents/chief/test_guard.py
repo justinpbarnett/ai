@@ -124,7 +124,7 @@ def test_dev_loop_skips_research_and_unrelated_agents(state_file):
     prompt = "Implement a feature in ~/dev/app"
     assert _dispatch(prompt) == {"decision": "allow"}
     before = state_file.read_bytes()
-    for agent in ("research", "other", ""):
+    for agent in ("research", "neon-lead", "other", ""):
         for _ in range(5):
             assert _dispatch(prompt, agent) == {"decision": "allow"}
         assert _dispatch("Launch rex-spawn-track --tier neon", agent) == {"decision": "allow"}
@@ -133,10 +133,9 @@ def test_dev_loop_skips_research_and_unrelated_agents(state_file):
     assert _dispatch(prompt)["decision"] == "deny"
 
 
-@pytest.mark.parametrize("agent", ["worker", "neon-lead"])
-def test_dev_loop_limits_mutations_and_preserves_streak_on_checks(agent, state_file):
+def test_dev_loop_limits_mutations_and_preserves_streak_on_checks(state_file):
     assert _dispatch("Fix ~/dev/app/src/main.py", "worker") == {"decision": "allow"}
-    assert _dispatch("Build in `/work/dev/app`", "neon-lead") == {"decision": "allow"}
+    assert _dispatch("Build in `/work/dev/app`", "worker") == {"decision": "allow"}
     before = state_file.read_bytes()
     for check in (
         "Read-only lookup. Do not edit or commit.", "Readonly. Don't write files.",
@@ -147,10 +146,10 @@ def test_dev_loop_limits_mutations_and_preserves_streak_on_checks(agent, state_f
         "Read-only: check the latest commit and build logs", "git log -1 to get the commit hash",
         "Run pytest -q tests/test_build.py", "Inspect ~/dev/build/fix.py",
     ):
-        assert _dispatch(f"In ~/dev/app: {check}", agent) == {"decision": "allow"}, check
+        assert _dispatch(f"In ~/dev/app: {check}", "worker") == {"decision": "allow"}, check
     assert state_file.read_bytes() == before
     for action in ("Edit files and run pytest", "Refactor the code after git diff", "Run pytest and fix failures"):
-        result = _dispatch(f"{action} in ~/dev/app", agent)
+        result = _dispatch(f"{action} in ~/dev/app", "worker")
         assert result["decision"] == "deny"
         assert "Dev-loop auto-eject" in result["reason"]
         assert "rex-spawn-track --tier neon --anchor app" in result["reason"]

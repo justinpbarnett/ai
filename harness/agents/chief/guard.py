@@ -316,7 +316,7 @@ def _record_dispatch(session: str, repo: str | None) -> bool:
 def _dispatch_denial(args: dict[str, Any], payload: dict[str, Any]) -> str | None:
     agent = args.get("TypeName") or args.get("typeName") or args.get("type_name") or ""
     prompt = args.get("Prompt") or args.get("prompt") or ""
-    if agent not in ("neon-lead", "worker") or not isinstance(prompt, str):
+    if agent != "worker" or not isinstance(prompt, str):
         return None
 
     session = str(payload.get("conversationId") or "default")

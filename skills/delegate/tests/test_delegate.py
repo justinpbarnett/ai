@@ -53,7 +53,7 @@ def test_delegate_skill_contract_and_typography(monkeypatch: pytest.MonkeyPatch)
     assert "description:" in fm_raw
     assert body.strip()
 
-    assert len(raw_bytes) <= 2500, f"SKILL.md bloated ({len(raw_bytes)} bytes > 2500)"
+    assert len(raw_bytes) <= 2150, f"SKILL.md bloated ({len(raw_bytes)} bytes > 2150)"
     assert len(text.splitlines()) <= 40, f"SKILL.md too many lines ({len(text.splitlines())} > 40)"
 
     for bad_char in ("\u2014", "\u2013", "\u2018", "\u2019", "\u201c", "\u201d"):
@@ -63,6 +63,11 @@ def test_delegate_skill_contract_and_typography(monkeypatch: pytest.MonkeyPatch)
     import outbound_prose
 
     assert outbound_prose.scan_ai_typography(text) == []
+
+    assert 'TypeName="worker"' in text
+    assert 'Model="pro"' in text
+    assert "Section 2" in text
+    assert "neon-lead" not in text
 
     for token in REQUIRED_TOKENS:
         assert token in text, f"Missing required operational token {token!r} in SKILL.md"

@@ -17,9 +17,8 @@ CHIEF_DIR = Path(__file__).resolve().parent
 AGENTS_DIR = CHIEF_DIR.parent
 REPO_ROOT = AGENTS_DIR.parent.parent
 NATIVE_DIR = AGENTS_DIR / "chief-native"
-AGENT_NAMES = ("chief", "chief-native", "neon-lead", "worker", "research")
+AGENT_NAMES = ("chief", "chief-native", "worker", "research")
 CHIEF_MD = CHIEF_DIR / "agent.md"
-NEON_LEAD_MD = AGENTS_DIR / "neon-lead" / "agent.md"
 WORKER_MD = AGENTS_DIR / "worker" / "agent.md"
 RESEARCH_MD = AGENTS_DIR / "research" / "agent.md"
 RESEARCH_GUARD = RESEARCH_MD.with_name("guard.py")
@@ -135,7 +134,8 @@ def test_chief_tiered_dispatch_rules_and_wakeup_tier() -> None:
         'TypeName="research"',
         "/fanout",
         "rex-spawn-track --status",
-        'TypeName="neon-lead"',
+        "/delegate",
+        "$delegate",
         "rex-spawn-track --tier neon",
         "Dev-Loop Auto-Eject",
         "2 consecutive mutating/build dispatches on the same repo",
@@ -167,7 +167,9 @@ def test_chief_tiered_dispatch_rules_and_wakeup_tier() -> None:
     assert 'Model="flash"' in reads and "astra-exec" not in reads
     assert "flash" not in builds.lower()
     focused, large = builds.split("3. ", 1)
-    assert 'TypeName="neon-lead"' in focused and 'Model="pro"' in focused
+    assert "neon-lead" not in body
+    assert "/delegate" in focused and "$delegate" in focused
+    assert 'TypeName="worker"' in focused and 'Model="pro"' in focused
     assert "astra-exec" in focused and "independent diff/test audit" in focused
     assert "rex-spawn-track --tier neon" in large and "astra-exec --mode rex --worktree" in large
 
@@ -192,8 +194,10 @@ def test_chief_cross_family_routing_is_lean_and_dash_free(monkeypatch: pytest.Mo
     non_empty = [line for line in section.strip().splitlines() if line.strip()]
     assert 3 <= len(non_empty) <= 4, f"Expected 3-4 lean cross-family bullets, got {len(non_empty)}"
 
+    assert "neon-lead" not in section
     for token in (
-        "neon-lead",
+        "worker",
+        "/delegate",
         "--tier neon",
         "--tier astra-fast",
         "--tier astra",
@@ -218,37 +222,14 @@ def test_chief_cross_family_routing_is_lean_and_dash_free(monkeypatch: pytest.Mo
     assert hits == [], f"Unexpected AI typography / prose dash in Cross-Family Routing: {hits}"
 
 
-def test_neon_lead_contract(monkeypatch: pytest.MonkeyPatch) -> None:
-    worker, _ = _parse_frontmatter(WORKER_MD)
-    lead, body = _parse_frontmatter(NEON_LEAD_MD)
-    assert lead["name"] == "neon-lead"
-    assert lead["mainAgent"] is False and lead["subagent"] is True
-    assert lead["inheritMcp"] is True and lead["inheritCustomizations"] is True
-    assert lead["commandExecutionPolicy"] == "auto" and "model" not in lead
-    assert lead["tools"] == worker["tools"]
-    _assert_project_session_rules(body.split("## Execution", 1)[1].split("\n## ", 1)[0])
-    assert len(NEON_LEAD_MD.read_text().splitlines()) <= 65
-    for token in (
-        'Model="pro"', "gpt-6.3-astra", "astra-exec --json --handoff-file",
-        "astra-exec --mode rex --worktree --notify-chief --handoff-file",
-        "--fast", "--tier astra-fast", "16384", "16KB", "180K", "272K",
-        "QUOTA_PAUSED", "75", "OpenAI API", "OPENAI_API_KEY", "CODEX_API_KEY",
-        "/fanout best-of-n", "/fanout evolve", "deepseek/deepseek-v4.1-flash-1214",
-        "61.1%", "$0.003/M",
-        "<=2", "git diff", "independent", "audit", "oracle", "tests", "linters",
-        "merge", "send_message", "10 lines", "Decision / Blocker",
-        "--effort", 'service_tier="fast"', "--tier opus", "read-only oracle", "reward_hack",
-    ):
-        assert token in body
-
-    catalog = body.split("## Astra Thinking Levels (--effort)", 1)[1].split("|", 1)[0]
-    for effort in ("low", "medium", "high", "xhigh", "max", "ultra", "persistent"):
-        assert f"`{effort}`" in catalog
-
-    monkeypatch.syspath_prepend(REPO_ROOT / "harness" / "lib")
-    import outbound_prose
-
-    assert outbound_prose.scan_ai_typography(body) == []
+def test_neon_lead_retired() -> None:
+    retired = AGENTS_DIR / "neon-lead"
+    assert not retired.exists()
+    assert not retired.is_symlink()
+    links = tomllib.loads(HARNESSES_TOML.read_text(encoding="utf-8"))["antigravity"]["symlinks"]
+    for key, value in links.items():
+        assert "neon-lead" not in key
+        assert "neon-lead" not in value
 
 
 def test_research_agent_matches_worker_schema_and_is_strictly_readonly() -> None:
@@ -409,6 +390,9 @@ def test_antigravity_agents_harnesses_toml_and_symlinks(tmp_path: Path, monkeypa
         fake_home.mkdir()
         monkeypatch.setenv("HOME", str(fake_home))
         install_mod.configure_harness("antigravity", agy_cfg, uninstall=False, dry_run=False)
+        retired = fake_home / ".gemini/config/agents/neon-lead"
+        assert not retired.exists()
+        assert not retired.is_symlink()
         for name in AGENT_NAMES:
             dest = fake_home / ".gemini" / "config" / "agents" / name
             assert dest.is_symlink()
@@ -420,6 +404,9 @@ def test_antigravity_agents_harnesses_toml_and_symlinks(tmp_path: Path, monkeypa
     # Also validate live machine wiring when ~/.gemini/config exists outside minimal CI.
     live_agents = real_home / ".gemini" / "config" / "agents"
     if live_agents.exists() and not (REPO_ROOT / ".git").is_file():
+        retired = live_agents / "neon-lead"
+        assert not retired.exists()
+        assert not retired.is_symlink()
         for name in AGENT_NAMES:
             dest = live_agents / name
             assert dest.is_symlink(), f"Expected symlink at {dest}"
@@ -510,7 +497,7 @@ def test_astra_default_and_worker_contract():
     dispatch = chief.split("### Mode B Wakeup Protocol", 1)[0]
     assert 'Model="flash_lite"' not in dispatch
     assert "flash worker" not in dispatch.lower()
-    assert 'TypeName="neon-lead"' in dispatch and "--tier local" in dispatch
+    assert 'TypeName="worker"' in dispatch and "/delegate" in dispatch and "--tier local" in dispatch
     worker, body = _parse_frontmatter(WORKER_MD)
     assert worker["name"] == "worker"
     assert worker["mainAgent"] is False and worker["subagent"] is True
@@ -560,7 +547,7 @@ def test_astra_mode_and_agya_end_to_end(tmp_path, monkeypatch):
     check_profile("astra", "chief")
     assert not state.exists()
     link_count = len(AGENT_NAMES) + 3
-    assert link_count == 8
+    assert link_count == 7
     assert list(status()["symlinks"].values()) == ["missing"] * link_count
     for selection, agent in (("native", "chief-native"), ("astra", "chief")):
         assert agent in subprocess.check_output([mode, selection], text=True)

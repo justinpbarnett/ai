@@ -2,7 +2,7 @@
 
 ## Install from the checkout you plan to keep
 
-Put `~/.local/bin` on your PATH. From the repo root, install the five agent profiles and link the three commands.
+Put `~/.local/bin` on your PATH. From the repo root, install the four agent profiles and link the three commands.
 
 ```sh
 ./install.sh antigravity
@@ -29,7 +29,7 @@ For one session use `agy --agent chief` or `agy --agent chief-native`. In the TU
 
 ## Run an Astra brief
 
-Focused and medium builds follow `chief -> neon-lead -> astra-exec`. Neon Lead writes the brief, runs parallel workers and independently checks their diffs and tests before merging.
+Focused and medium builds follow `chief -> worker (/delegate) -> astra-exec`. The worker follows the `$delegate` brief, runs parallel Astra workers and independently checks their diffs and tests before merging.
 
 ```sh
 astra-exec --json --prompt "Fix the failing parser test and rerun it"

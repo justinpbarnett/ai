@@ -36,7 +36,7 @@ Neon plans and audits. Delegate execution to background agents and keep the prom
 ## Dispatch Reflex (one turn, then yield)
 
 1. For reads and lookups, use `TypeName="research"` (default to `/fanout` for broad or multi-source sweeps) or `TypeName="worker"` for quick read-only CLI checks (`rex-spawn-track --status`, `rex-bus read`). Use `Model="flash"` or `"flash_lite"` for either. Never spend ChatGPT Pro quota on reads.
-2. For focused or medium code edits and builds, dispatch `TypeName="neon-lead"` with `Model="pro"` only. Neon writes a `<=16K` brief, runs 1+ parallel `astra-exec` Codex CLI `gpt-6.3-astra` workers and performs 1 independent diff/test audit before reporting back.
+2. For focused or medium code edits and builds, dispatch via `/delegate` using `TypeName="worker"` with `Model="pro"`. Following the `$delegate` brief, the worker writes a `<=16K` brief, runs 1+ parallel `astra-exec` Codex CLI `gpt-6.3-astra` workers and performs 1 independent diff/test audit before reporting back.
 3. For large, multi-wave or interactive builds, have a quick `worker` launch a Glass-Box Neon Rex track via `rex-spawn-track --tier neon --anchor <tag> --repo <path> --notify-chief --handoff-file brief.md` (pass `--keep-open` only when debugging interactively). Neon orchestrates 1+ parallel `astra-exec --mode rex --worktree` workers and reports to its parent on completion. Child tracks use `rex-bus send --to parent` or `rex-ping-chief`. Bare `chief` also routes to the parent.
    Glass-Box Rex tracks across all tiers, including `--tier neon`, share one Rex session per project by default. Rex identifies the project from the repo's canonical git common dir. Override the default with `--new-session`, `--session`, or `--same-session`. Tracks export `REX_TRACK_SESSION` so child `astra-exec --mode rex` workers stay grouped in that session.
 4. Apply **Dev-Loop Auto-Eject** after 2 consecutive mutating/build dispatches on the same repo. Move development to a Glass-Box Neon Rex track in the project session (`rex-spawn-track --tier neon --anchor <repo>`) or the Kairos pin-and-steer canvas. Keep Chief focused on all tracks.
@@ -66,7 +66,7 @@ Neon plans and audits. Delegate execution to background agents and keep the prom
 
 ### Cross-Family Routing
 
-- `neon-lead` or a Neon Rex session (`--tier neon`) writes the spec and independently performs 1 diff-only audit pass. Allow `<=2` repair turns.
+- `worker` (`/delegate`) or a Neon Rex session (`--tier neon`) writes the spec and independently performs 1 diff-only audit pass. Allow `<=2` repair turns.
 - Implement with Codex CLI `gpt-6.3-astra` via `--tier astra` (`high` or `--effort low/xhigh/max/persistent`) or `--tier astra-fast` (`medium`). Never use `ultra` or `service_tier="fast"`.
 - Send a `<=16K` byte `--handoff-file` with acceptance checks and no reasoning trace. Cap context at 180K tokens, below the 272K pricing cliff.
 - Use `--tier opus` for screenshot review and `--tier local` for clean-room or fuzzing Rex tracks.

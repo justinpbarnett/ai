@@ -16,7 +16,12 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from lookdev_common import check_media_output, extract_video_keyframes, is_image, is_video  # noqa: E402
+from lookdev_common import (  # noqa: E402
+    check_media_output,
+    extract_video_keyframes,
+    is_image,
+    is_video,
+)
 
 BACKGROUND = "#0B0D10"
 PANEL = "#12161C"
@@ -59,8 +64,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--labels", nargs="+", help="Column names in order, separated by commas or spaces"
     )
-    parser.add_argument("--cell-width", type=int, default=512, help="Cell width in pixels")
-    parser.add_argument("--cell-height", type=int, default=384, help="Cell height in pixels")
+    parser.add_argument("--cell-width", type=int, default=1024, help="Cell width in pixels")
+    parser.add_argument("--cell-height", type=int, default=768, help="Cell height in pixels")
     args = parser.parse_args()
     if args.video_strip:
         if not is_video(args.video_strip):

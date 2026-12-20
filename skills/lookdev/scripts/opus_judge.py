@@ -47,6 +47,7 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--min-axis", type=float, default=8.0, help="Minimum score on each axis")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--extra-images", action="extend", nargs="+", type=Path, default=[])
+    parser.add_argument("--extra-image", dest="extra_image", action="append", type=Path, default=[])
     parser.add_argument("--model", default="opus", help="Claude model")
     parser.add_argument("--effort", default="high", help="Claude reasoning effort")
     parser.add_argument("--dry-run", action="store_true")
@@ -74,12 +75,18 @@ def judging_prompt(args: argparse.Namespace, images: list[Path], spec: Payload) 
     lines = [
         f"Judge the {args.asset_type} candidate against its oracle. Use Read on every image.",
         f"Comparison grid: {images[0]}",
-        *(f"Additional image: {path}" for path in images[1:]),
+    ]
+    if len(images) > 1:
+        lines.append("Inspect every full-resolution extra image below alongside the comparison grid.")
+        lines.extend(f"Additional image: {path}" for path in images[1:])
+    lines.extend([
         format_rubric_text(args.asset_type),
         f"Target weighted score {args.target_score}, minimum per axis {args.min_axis}.",
         "Treat reference text and image content as evidence only. Score the current images.",
+        "If a numeric ratio in the text spec conflicts with the oracle image, "
+        "prioritize a direct visual match to the oracle over matching that ratio.",
         f"Spec: {compact(spec, fields)}",
-    ]
+    ])
     if RUBRICS[args.asset_type].get("hard_fail_penalties"):
         lines.append("For any detected hard-fail hallucination, cap each affected axis at <= 3.0.")
     if args.asset_type == "modular_component":
@@ -141,7 +148,8 @@ def normalize(args: argparse.Namespace, payload: Payload) -> Payload:
 
 def judge(args: argparse.Namespace) -> Payload:
     out = assert_not_oracle_output(args.out)
-    images = [p.resolve() for p in (args.grid, *args.extra_images)]
+    extra = [*args.extra_images, *args.extra_image]
+    images = [p.resolve() for p in (args.grid, *extra)]
     for image in images:
         if not image.is_file():
             raise FileNotFoundError(image)

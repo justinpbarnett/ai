@@ -41,9 +41,19 @@ from lookdev_common import (  # noqa: E402
 
 Data = dict[str, Any]
 HANDOFF_TOKENS = ("handoff", "round", "work_dir", "spec", "grid", "judge", "asset_id")
+TOKEN_PATTERN = re.compile(r"\{(" + "|".join(HANDOFF_TOKENS) + r")\}")
 DEFAULTS = {
     "target_score": 8.8, "min_axis": 8.0, "plateau_delta": 0.2, "rollback_margin": 0.15,
     "max_iters": 5, "video_frames": 6, "git_checkpoint": False, "model": "opus", "effort": "high",
+    "cell_width": 1024, "cell_height": 768,
+}
+STRING_KEYS = (
+    "base_dir", "work_dir", "asset_id", "build_cmd", "gate_cmd", "capture_cmd",
+    "edit_cmd", "astra_brief_cmd", "beauty_glob", "clay_glob", "video_strip", "title", "context",
+)
+CONFIG_KEYS = {
+    *DEFAULTS, *STRING_KEYS, "asset_type", "oracle_paths", "beauty_paths", "clay_paths",
+    "labels", "judge_extra_images",
 }
 
 
@@ -56,7 +66,7 @@ def captures(cfg: Data, kind: str) -> list[Path]:
     return sorted({safe(p, kind).resolve() for p in paths})
 
 
-def configuration() -> Data:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=__doc__,
         argument_default=argparse.SUPPRESS,
@@ -65,33 +75,67 @@ def configuration() -> Data:
     )
     parser.add_argument("--config", type=Path)
     parser.add_argument("--asset-type", choices=RUBRICS)
-    parser.add_argument("--oracle", dest="oracle_paths", action="extend", nargs="+")
-    for name in [
-        "work-dir", "asset-id", "build-cmd", "gate-cmd", "capture-cmd",
-        "edit-cmd", "beauty-glob", "clay-glob", "video-strip",
-    ]:
-        parser.add_argument("--" + name)
+    for kind in ("oracle", "beauty", "clay"):
+        parser.add_argument("--" + kind, dest=kind + "_paths", action="extend", nargs="+")
+    parser.add_argument("--label", dest="labels", action="append")
+    parser.add_argument("--judge-extra-image", dest="judge_extra_images", action="append")
+    for key in STRING_KEYS:
+        parser.add_argument("--" + key.replace("_", "-"))
     for key, default in DEFAULTS.items():
         options = {"action": "store_true"} if key == "git_checkpoint" else {"type": type(default)}
         parser.add_argument("--" + key.replace("_", "-"), help=f"(default: {default})", **options)
     parser.add_argument("--dry-run", action="store_true")
+    return parser
+
+
+def git_root(*options: str, cwd: Path | None = None) -> Path | None:
+    try:
+        root = subprocess.check_output(
+            ["git", *options, "rev-parse", "--show-toplevel"], cwd=cwd,
+            stderr=subprocess.DEVNULL, text=True,
+        ).strip()
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        return None
+    return Path(root).resolve() if root else None
+
+
+def configuration() -> Data:
+    parser = build_parser()
     overrides = vars(parser.parse_args())
     path = overrides.pop("config", None)
-    base = path.resolve().parent if path else Path.cwd()
     data = {}
     if path:
         loader = json.loads if path.suffix.lower() == ".json" else yaml.safe_load
         data = loader(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         parser.error("Expected a configuration mapping")
+    if "base_dir" in overrides:
+        if not overrides["base_dir"].strip():
+            parser.error("Expected a non-empty string for base_dir")
+        base = Path(overrides["base_dir"]).expanduser().resolve()
+    elif "base_dir" in data:
+        if not isinstance(data["base_dir"], str) or not data["base_dir"].strip():
+            parser.error("Expected a non-empty string for base_dir")
+        base = Path(data["base_dir"])
+        if path:
+            base = path.resolve().parent / base
+        base = base.expanduser().resolve()
+    elif path:
+        parent = path.resolve().parent
+        base = git_root("-C", str(parent)) or parent
+    else:
+        base = Path.cwd().resolve()
     cfg = {**DEFAULTS, **data, **overrides, "base_dir": base}
     asset = cfg.get("asset_id")
     if not isinstance(asset, str) or not asset.strip() or cfg.get("asset_type") not in RUBRICS:
         parser.error("Provide asset_id and a valid asset_type")
-    for key in ("oracle_paths", "beauty_paths", "clay_paths", "labels"):
+    for key in ("oracle_paths", "beauty_paths", "clay_paths", "labels", "judge_extra_images"):
         items = cfg.get(key, [])
-        if not isinstance(items, list) or not all(isinstance(p, str) and p for p in items):
-            parser.error(f"{key} must be a list of strings")
+        if not isinstance(items, list) or not all(isinstance(p, str) and p.strip() for p in items):
+            parser.error(f"{key} must be a list of non-empty strings")
+    for key in ("cell_width", "cell_height"):
+        if type(cfg[key]) is not int or cfg[key] < 3:
+            parser.error(f"{key} must be an integer of at least 3 pixels")
     for key in ("max_iters", "video_frames"):
         if type(cfg[key]) is not int or cfg[key] < 1:
             parser.error(f"{key} must be a positive integer")
@@ -142,8 +186,7 @@ def shell(cfg: Data, stage: str, tokens: Data) -> subprocess.CompletedProcess[st
             env.pop(key, None)
     if not command:
         return None
-    command = re.sub(r"\{(" + "|".join(HANDOFF_TOKENS) + r")\}",
-                     lambda m: shlex.quote(str(tokens[m[1]])), command)
+    command = TOKEN_PATTERN.sub(lambda m: shlex.quote(str(tokens[m[1]])), command)
     return subprocess.run(command, shell=True, cwd=cfg["base_dir"], env=env, text=True,
                           errors="replace", stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
@@ -154,6 +197,10 @@ class Checkpoints:
         self.paths = [".", ":(exclude,glob,icase)**/ref_oracles/**"]
         self.baseline: str | None = None
         if cfg["git_checkpoint"]:
+            root = git_root(cwd=self.base)
+            if root is None:
+                return
+            self.base = root
             try:
                 self.baseline = self.git("rev-parse", "HEAD")
             except subprocess.CalledProcessError:
@@ -190,7 +237,8 @@ def handoff(tokens: Data, row: Data, spec: Data) -> None:
 
 
 def evaluate(cfg: Data, tokens: Data, previous: Path | None) -> Data:
-    grid = ["--oracle", *cfg["oracle_paths"], "--frames", cfg["video_frames"]]
+    grid = ["--oracle", *cfg["oracle_paths"], "--frames", cfg["video_frames"],
+            "--cell-width", cfg["cell_width"], "--cell-height", cfg["cell_height"]]
     for kind in ("beauty", "clay"):
         if files := captures(cfg, kind):
             grid.extend(["--" + kind, *files])
@@ -201,19 +249,47 @@ def evaluate(cfg: Data, tokens: Data, previous: Path | None) -> Data:
     if cfg.get("labels"):
         grid.extend(["--labels", *cfg["labels"]])
     script(cfg, "compose_grid", *grid, "--out", safe(tokens["grid"]))
+    extras = []
+    for template in cfg.get("judge_extra_images", []):
+        name = TOKEN_PATTERN.sub(lambda m: str(tokens[m[1]]), template)
+        path = (cfg["base_dir"] / name).resolve()
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        extras.extend(["--extra-image", path])
     script(cfg, "opus_judge", "--grid", tokens["grid"], "--spec", tokens["spec"],
            "--asset-type", cfg["asset_type"], "--out", safe(tokens["judge"]),
            "--target-score", cfg["target_score"], "--min-axis", cfg["min_axis"],
-           "--model", cfg["model"], "--effort", cfg["effort"],
+           "--model", cfg["model"], "--effort", cfg["effort"], *extras,
            *(["--prev-judge", previous] if previous else []))
     return load_json(tokens["judge"])
+
+
+def stderr_tail(stderr: str) -> str:
+    error = stderr.encode()
+    tail = error[-12000:].decode(errors="ignore")
+    return ("[truncated]\n" if len(error) > 12000 else "") + tail
+
+
+def run_stages(cfg: Data, tokens: Data, previous: Path | None) -> Data:
+    for stage in ("build", "gate"):
+        result = shell(cfg, stage, tokens)
+        if result and result.returncode:
+            return {"status": stage + "_failed", "stderr": stderr_tail(result.stderr)}
+    capture = shell(cfg, "capture", tokens)
+    if capture and capture.returncode:
+        raise RuntimeError(f"Capture failed: {capture.stderr[-2000:]}")
+    return {
+        **evaluate(cfg, tokens, previous), "status": "judged",
+        "grid": str(tokens["grid"]), "judge": str(tokens["judge"]),
+    }
 
 
 def write_report(cfg: Data, report: Data) -> Data:
     write_json(safe(cfg["report_json"]), report)
     lines = [f"# {cfg['asset_id']} · {report['status']}", ""]
-    if rnd := report["best_round"]:
-        best = report["rounds"][rnd - 1]
+    rnd = report["best_round"]
+    best = report["rounds"][rnd - 1] if rnd else None
+    if best and best.get("axes"):
         weakest = min(best["axes"], key=best["axes"].get)
         lines.extend([
             f"Round {rnd} scored {best['overall']}. Its weakest axis was "
@@ -226,7 +302,8 @@ def write_report(cfg: Data, report: Data) -> Data:
         lines.append(f"- Round {row['round']} · {row['status']} {row.get('overall', '')}".rstrip())
     lines.extend(["", "## Receipts", *(f"- {k}: `{v}`" for k, v in report["receipts"].items())])
     safe(cfg["report_md"]).write_text("\n".join([*lines, *report["warnings"]]) + "\n", encoding="utf-8")
-    return {k: report[k] for k in ("asset_id", "status", "best_score", "best_round", "best_commit")}
+    keys = ("asset_id", "status", "stop_reason", "best_score", "best_round", "best_commit")
+    return {k: report[k] for k in keys}
 
 
 def run(cfg: Data) -> Data:
@@ -248,71 +325,80 @@ def run(cfg: Data) -> Data:
                                   "plateau_delta", "max_iters", "rollback_margin")}
     report.update(status="MAX_ITERS", rounds=[], warnings=[], receipts=receipts,
                   best_round=None, baseline_commit=git.baseline, rolled_back_at_exit=False)
+    report["stop_reason"] = report["status"]
     best: float | None = None
     last: float | None = None
     previous: Path | None = None
     commit: str | None = None
     streak = 0
-    for rnd in range(1, cfg["max_iters"] + 1):
-        tokens = {
-            "round": rnd, "work_dir": work, "asset_id": cfg["asset_id"], "spec": spec,
-            "grid": safe(work / f"grid_round_{rnd}.png"), "judge": safe(work / f"judge_round_{rnd}.json"),
-            "handoff": safe(work / f"round_{rnd}_handoff.md"),
-        }
-        row: Data = {"round": rnd, "rolled_back": False}
-        report["rounds"].append(row)
-        for stage in ("build", "gate"):
-            result = shell(cfg, stage, tokens)
-            if result and result.returncode:
-                error = result.stderr.encode()
-                tail = error[-12000:].decode(errors="ignore")
-                row.update(status=stage + "_failed", stderr=("[truncated]\n" if len(error) > 12000 else "") + tail)
-                break
-        else:
-            capture = shell(cfg, "capture", tokens)
-            if capture and capture.returncode:
-                raise RuntimeError(f"Capture failed: {capture.stderr[-2000:]}")
-            row.update(evaluate(cfg, tokens, previous), status="judged",
-                       grid=str(tokens["grid"]), judge=str(tokens["judge"]))
-            previous, last = tokens["judge"], row["overall"]
-            if best is not None:
-                row["gain"] = round(last - best, 4)
-                streak = streak + 1 if row["gain"] < cfg["plateau_delta"] else 0
-            row["low_gain_streak"] = streak
-            if best is None or last > best:
-                best, report["best_round"] = last, rnd
-                commit = git.checkpoint_commit(f"lookdev {cfg['asset_id']} round {rnd} score {best}")
-                receipts.update(best_grid_sha256=sha256_file(tokens["grid"]),
-                                best_judge_sha256=sha256_file(previous), best_commit=commit)
-            elif commit and last < best - cfg["rollback_margin"]:
-                row.update(rolled_back=True, rollback_to=commit)
-                report["warnings"].append(f"Round {rnd} regressed, restored {commit}")
-                git.restore_commit(commit)
-            if row["pass"] or streak >= 2:
-                report["status"] = "PASS" if row["pass"] else "PLATEAU"
-                break
-            if rnd == cfg["max_iters"]:
-                break
-        handoff(tokens, row, reference)
-        if rnd < cfg["max_iters"]:
-            edit = shell(cfg, "edit", tokens)
-            if edit and edit.returncode:
-                raise RuntimeError(f"Edit failed: {edit.stderr[-2000:]}")
-    if commit and best is not None and last is not None and last < best - cfg["rollback_margin"]:
-        git.restore_commit(commit)
-        report["rolled_back_at_exit"] = True
-    report.update(best_score=best, best_commit=commit)
-    for key in ("oracle_sha256", "spec_sha256"):
-        assert_sha256_hex(receipts[key], key)
-    for key in ("best_grid_sha256", "best_judge_sha256"):
-        if receipts[key] is not None:
+    try:
+        for rnd in range(1, cfg["max_iters"] + 1):
+            tokens = {
+                "round": rnd, "work_dir": work, "asset_id": cfg["asset_id"], "spec": spec,
+                "grid": safe(work / f"grid_round_{rnd}.png"), "judge": safe(work / f"judge_round_{rnd}.json"),
+                "handoff": safe(work / f"round_{rnd}_handoff.md"),
+            }
+            row: Data = {"round": rnd, "rolled_back": False}
+            report["rounds"].append(row)
+            row.update(run_stages(cfg, tokens, previous))
+            if row["status"] == "judged":
+                previous, last = tokens["judge"], row["overall"]
+                if best is not None:
+                    row["gain"] = round(last - best, 4)
+                    streak = streak + 1 if row["gain"] < cfg["plateau_delta"] else 0
+                row["low_gain_streak"] = streak
+                if best is None or last > best:
+                    best, report["best_round"] = last, rnd
+                    commit = git.checkpoint_commit(f"lookdev {cfg['asset_id']} round {rnd} score {best}")
+                    receipts.update(best_grid_sha256=sha256_file(tokens["grid"]),
+                                    best_judge_sha256=sha256_file(previous), best_commit=commit)
+                elif commit and last < best - cfg["rollback_margin"]:
+                    row.update(rolled_back=True, rollback_to=commit)
+                    report["warnings"].append(f"Round {rnd} regressed, restored {commit}")
+                    git.restore_commit(commit)
+                if row["pass"] or streak >= 2:
+                    report["status"] = report["stop_reason"] = "PASS" if row["pass"] else "PLATEAU"
+                    break
+                if rnd == cfg["max_iters"]:
+                    break
+            handoff(tokens, row, reference)
+            if rnd < cfg["max_iters"]:
+                edit = shell(cfg, "edit", tokens)
+                if edit and edit.returncode:
+                    row.update(edit_failed=True, edit_returncode=edit.returncode,
+                               edit_stderr=stderr_tail(edit.stderr))
+                    report["status"] = report["stop_reason"] = "EDIT_FAILED"
+                    report["warnings"].append(f"Round {rnd} edit failed (exit {edit.returncode})")
+                    break
+    except Exception as exc:
+        report["status"] = report["stop_reason"] = "ERROR"
+        report["error"] = str(exc)
+        if report["rounds"]:
+            report["rounds"][-1].setdefault("status", "error")
+        raise
+    finally:
+        regressed = best is not None and last is not None and last < best - cfg["rollback_margin"]
+        if commit and (report["status"] == "EDIT_FAILED" or (report["status"] != "ERROR" and regressed)):
+            git.restore_commit(commit)
+            report["rolled_back_at_exit"] = True
+            if report["status"] == "EDIT_FAILED":
+                report["warnings"].append(f"Restored best checkpoint {commit} after edit failure")
+        report.update(best_score=best, best_commit=commit, stop_reason=report["status"])
+        for key in ("oracle_sha256", "spec_sha256"):
             assert_sha256_hex(receipts[key], key)
-    return write_report(cfg, report)
+        for key in ("best_grid_sha256", "best_judge_sha256"):
+            if receipts[key] is not None:
+                assert_sha256_hex(receipts[key], key)
+        summary = write_report(cfg, report)
+    return summary
 
 
 if __name__ == "__main__":
     try:
         config = configuration()
-        print(json.dumps(config if config.get("dry_run") else run(config), default=str, indent=2))
+        result = config if config.get("dry_run") else run(config)
+        print(json.dumps(result, default=str, indent=2))
+        if result.get("status") == "EDIT_FAILED":
+            raise SystemExit(1)
     except (ValueError, TypeError, OSError, RuntimeError, subprocess.CalledProcessError, yaml.YAMLError) as exc:
         sys.exit(f"lookdev_loop: {exc}")

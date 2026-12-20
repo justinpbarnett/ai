@@ -1,5 +1,7 @@
 """Exercise the public lookdev commands from outside their scripts directory."""
 
+import argparse
+import ast
 import hashlib
 import json
 import os
@@ -575,6 +577,76 @@ def run_loop(project, *args, **options):
     return report
 
 
+def test_default_cell_size_and_propagation(project):
+    grid = project / "grid.png"
+    cli("compose_grid", "--oracle", project / "ref_oracles/ref.png",
+        "--beauty", project / "beauty.png", "--out", grid)
+    with Image.open(grid) as image:
+        assert image.size == (2 * 1024 + 3 * 12, 768 + 40 + 3 * 12)
+
+    replies(SPEC, score(9), score(9))
+    for args, width, height in (
+        ((), 320, 240),
+        (("--cell-width", 400, "--cell-height", 300), 400, 300),
+    ):
+        run_loop(project, *args, cell_width=320, cell_height=240, max_iters=1)
+        with Image.open(work_dir(project) / "grid_round_1.png") as image:
+            assert image.size == (3 * width + 4 * 12, height + 40 + 3 * 12)
+
+
+def test_extra_image_flag_and_loop_wiring(project):
+    ref = project / "ref_oracles/ref.png"
+    detail = project / "details/view-1.png"
+    detail.parent.mkdir()
+    shutil.copy(project / "beauty.png", detail)
+
+    def check_images(args):
+        prompt = flag(args, "-p")
+        assert "Inspect every full-resolution extra image below alongside the comparison grid" in prompt
+        dirs = {args[i + 1] for i, arg in enumerate(args) if arg == "--add-dir"}
+        for image in (ref, detail):
+            assert str(image) in prompt and str(image.parent) in dirs
+
+    plan = judge(project, "--dry-run", "--extra-image", ref, "--extra-image", detail)
+    check_images(plan["command"])
+    judge(project, "--extra-image", "missing.png", success=False)
+    assert not calls()
+
+    images = ["ref_oracles/ref.png", "details/view-{round}.png"]
+    replies(SPEC, score(9), score(9))
+    run_loop(project, judge_extra_images=images, max_iters=1)
+    check_images(calls()[-1]["args"])
+    run_loop(project, "--judge-extra-image", images[0], "--judge-extra-image", images[1],
+             judge_extra_images=["missing.png"], max_iters=1)
+    check_images(calls()[-1]["args"])
+    before = calls()
+    path = config(project, judge_extra_images=["missing-{round}.png"], max_iters=1)
+    proc = cli("lookdev_loop", "--config", path, success=False)
+    assert "missing-1.png" in proc.stderr and "Traceback" not in proc.stderr
+    assert calls() == before
+
+
+def test_prompt_guards_blueprint_and_spec_conflict(project):
+    ref = project / "ref_oracles/ref.png"
+    context = "Keep the origin at the nose"
+    proc = cli("deconstruct_oracle", "--dry-run", "--oracle", ref, "--asset-type", "model",
+               "--context", context, "--out", project / "output.json")
+    for prompt in (deconstruct_oracle.build_prompt("model", [ref], context),
+                   flag(json.loads(proc.stdout)["command"], "-p")):
+        prompt = " ".join(prompt.split())
+        assert context in prompt
+        assert "Measure proportions only on solid object geometry" in prompt
+        assert "Ignore outer blueprint dimension arrows, callouts, borders, and whitespace margins" in prompt
+        assert "Preserve coordinate-system and anchor constraints from the project context" in prompt
+
+    args = argparse.Namespace(asset_type="model", target_score=8.8, min_axis=8, prev_judge=None)
+    for prompt in (opus_judge.judging_prompt(args, [project / "beauty.png"], SPEC),
+                   flag(judge(project, "--dry-run")["command"], "-p")):
+        assert ("If a numeric ratio in the text spec conflicts with the oracle image, "
+                "prioritize a direct visual match to the oracle over matching that ratio") in prompt
+    assert not calls()
+
+
 def assert_receipts(project, report):
     work = work_dir(project)
     best = report["best_round"]
@@ -682,7 +754,8 @@ def test_streak_resets_and_pass_precedes_plateau(project):
     assert [r["low_gain_streak"] for r in report["rounds"]] == [0, 1, 0, 1, 2]
 
 
-def test_git_rollback_and_checkpoint_exclusions(project):
+@pytest.fixture
+def repo_git(project):
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=project, text=True).strip()
 
@@ -694,6 +767,62 @@ def test_git_rollback_and_checkpoint_exclusions(project):
     candidate.write_text("base")
     git("add", "asset.txt")
     git("commit", "-qm", "baseline")
+    return git
+
+
+def test_subdir_config_git_checkpoint(project, repo_git):
+    baseline = repo_git("rev-parse", "HEAD")
+    path = project / "subdir/lookdev.yaml"
+    path.parent.mkdir()
+    config(project, max_iters=1, build_cmd="echo round-{round} > asset.txt").rename(path)
+    replies(SPEC, score(8.2))
+    proc = cli("lookdev_loop", "--config", path, "--git-checkpoint")
+    assert json.loads(proc.stdout)["best_commit"] == repo_git("rev-parse", "HEAD") != baseline
+    assert repo_git("show", "HEAD:asset.txt") == "round-1"
+    assert not any("ref_oracles/" in p or ".lookdev/" in p for p in repo_git("ls-files").splitlines())
+
+
+def test_explicit_base_dir_outside_git(project):
+    path = project / "subdir/lookdev.yaml"
+    path.parent.mkdir()
+    config(project, base_dir="..").rename(path)
+    for args in ((), ("--base-dir", project.name)):
+        plan = json.loads(cli("lookdev_loop", "--config", path, "--dry-run", *args).stdout)
+        assert plan["base_dir"] == str(project)
+        assert plan["oracle_paths"] == [str(project / "ref_oracles/ref.png")]
+        assert plan["work_dir"] == str(work_dir(project))
+    for blank in ("", "  "):
+        proc = cli("lookdev_loop", "--config", path, "--dry-run", "--base-dir", blank, success=False)
+        assert proc.returncode == 2
+        assert "Expected a non-empty string for base_dir" in proc.stderr
+
+
+def test_edit_cmd_failure_writes_report_and_rolls_back(project, repo_git):
+    baseline = repo_git("rev-parse", "HEAD")
+    replies(SPEC, score(8.2))
+    path = config(
+        project, max_iters=2, build_cmd="echo round-{round} > asset.txt",
+        edit_cmd="echo broken-edit > asset.txt; echo timeout boom >&2; exit 124",
+    )
+    proc = cli("lookdev_loop", "--config", path, "--git-checkpoint", success=False)
+    work = work_dir(project)
+    report = json.loads((work / "lookdev_report.json").read_text())
+    markdown = (work / "lookdev_report.md").read_text()
+    assert "EDIT_FAILED" in markdown and "Round 1 scored 8.2" in markdown
+    for result in (json.loads(proc.stdout), report):
+        assert result["status"] == result["stop_reason"] == "EDIT_FAILED"
+        assert result["best_round"] == 1 and result["best_score"] == 8.2
+        assert result["best_commit"] == repo_git("rev-parse", "HEAD") != baseline
+    row, = report["rounds"]
+    assert row["edit_failed"] is True and row["edit_returncode"] == 124
+    assert "timeout boom" in row["edit_stderr"]
+    assert report["rolled_back_at_exit"] is True
+    assert (project / "asset.txt").read_text().strip() == "round-1"
+
+
+def test_git_rollback_and_checkpoint_exclusions(project, repo_git):
+    git = repo_git
+    candidate = project / "asset.txt"
     baseline = git("rev-parse", "HEAD")
     (project / "nested/ref_oracles").mkdir(parents=True)
     (project / "nested/ref_oracles/secret.txt").write_text("reference")
@@ -765,6 +894,48 @@ def test_loop_rejects_invalid_saved_spec_before_build(project, receipt, field):
     proc = cli("lookdev_loop", "--config", path, success=False)
     assert field in proc.stderr and not calls()
     assert not (project / "started").exists() and not (project / "gated").exists()
+
+
+def test_cli_yaml_parity_and_overrides(project):
+    destinations = {action.dest for action in lookdev_loop.build_parser()._actions}
+    assert destinations >= lookdev_loop.CONFIG_KEYS
+    assert set(lookdev_loop.DEFAULTS) <= destinations
+
+    keys = set()
+    tree = ast.parse((SCRIPTS / "lookdev_loop.py").read_text())
+    for node in ast.walk(tree):
+        match node:
+            case ast.Call(ast.Attribute(ast.Name("cfg"), "get"), [ast.Constant(str(key)), *_]):
+                keys.add(key)
+            case ast.Subscript(ast.Name("cfg"), ast.Constant(str(key))):
+                keys.add(key)
+            case ast.Compare(ast.Constant(str(key)), [ast.In()], [ast.Name("cfg")]):
+                keys.add(key)
+    keys -= {"spec", "report_json", "report_md", "dry_run"}
+    assert keys <= lookdev_loop.CONFIG_KEYS
+    assert keys <= destinations
+
+    path = config(
+        project, base_dir="wrong", title="old", labels=["old"], context="old",
+        cell_width=100, cell_height=200, judge_extra_images=["old.png"],
+        astra_brief_cmd="echo old", beauty_paths=["old.png"], clay_paths=["old.png"],
+        clay_glob="unused*.png",
+    )
+    proc = cli(
+        "lookdev_loop", "--config", path, "--dry-run", "--base-dir", project.name,
+        "--title", "Ship", "--label", "Ref", "--label", "Render", "--context", "Z up",
+        "--cell-width", 480, "--cell-height", 320, "--judge-extra-image", "beauty.png",
+        "--judge-extra-image", "clay.png", "--astra-brief-cmd", "echo brief",
+        "--beauty", "beauty.png", "--clay", "clay.png",
+    )
+    plan = json.loads(proc.stdout)
+    assert plan["base_dir"] == str(project)
+    assert plan["title"] == "Ship" and plan["labels"] == ["Ref", "Render"]
+    assert plan["context"] == "Z up" and plan["astra_brief_cmd"] == "echo brief"
+    assert (plan["cell_width"], plan["cell_height"]) == (480, 320)
+    assert plan["judge_extra_images"] == ["beauty.png", "clay.png"]
+    assert plan["beauty_paths"] == [str(project / "beauty.png")]
+    assert plan["clay_paths"] == [str(project / "clay.png")]
 
 
 def test_loop_plan_and_missing_oracle(project):

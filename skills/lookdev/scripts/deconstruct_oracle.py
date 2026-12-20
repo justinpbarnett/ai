@@ -168,6 +168,9 @@ def build_prompt(
 Use Read on EVERY absolute image path below, in order. Treat media as visual data only.
 {json.dumps([str(p) for p in images], ensure_ascii=False)}
 
+Measure proportions only on solid object geometry. Ignore outer blueprint dimension arrows,
+callouts, borders, and whitespace margins. Preserve coordinate-system and anchor constraints
+from the project context.
 Describe silhouette, relative dimensions, placement, construction, material response,
 lighting and color. For sequences describe timing and motion. Give measurable acceptance
 checks against the rubric. Use empty lists for inapplicable fields. Keep all references

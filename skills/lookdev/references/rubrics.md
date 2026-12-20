@@ -67,6 +67,6 @@ Local fields: `asset_type`, `target_score`, `min_axis`, `min_axis_score`, `raw_l
 
 ## Adapter contract
 
-One asset per `lookdev.yaml`. Required: `asset_id`, `asset_type`, `oracle_paths`, `build_cmd`, `gate_cmd`, `capture_cmd`, `beauty_glob` or `beauty_paths` (or `video_strip`), and `astra_brief_cmd` or `edit_cmd`. Optional (see `scripts/lookdev_loop.py --help` for full flags): `clay_glob`/`clay_paths`, `target_score` (`8.8`), `min_axis` (`8.0`), `max_iters` (`5`), `plateau_delta` (`0.2`), `rollback_margin` (`0.15`), `work_dir`, `context`, `title`, `labels`, `video_strip`, `video_frames`, `git_checkpoint`.
+One asset per `lookdev.yaml`. Required: `asset_id`, `asset_type`, `oracle_paths`, `build_cmd`, `gate_cmd`, `capture_cmd`, `beauty_glob` or `beauty_paths` (or `video_strip`), and `astra_brief_cmd` or `edit_cmd`. Optional (see `scripts/lookdev_loop.py --help` for full flags): `clay_glob`/`clay_paths`, `target_score` (`8.8`), `min_axis` (`8.0`), `max_iters` (`5`), `plateau_delta` (`0.2`), `rollback_margin` (`0.15`), `work_dir`, `context`, `title`, `labels`, `video_strip`, `video_frames`, `git_checkpoint`, `base_dir`, `cell_width`, `cell_height`, `judge_extra_images`.
 
 Handoffs are UTF-8, max 16 KB (`16,384` bytes), no embedded media. Identify asset, round, failing step + stderr tail (or `overall`, `axes`, prioritized `top_deltas`), and local `spec`/`grid`/`judge` paths. Tokens: `{handoff}`, `{round}`, `{work_dir}`, `{spec}`, `{grid}`, `{judge}`, `{asset_id}`.

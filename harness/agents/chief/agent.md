@@ -66,10 +66,10 @@ Neon plans and audits. Delegate execution to background agents and keep the prom
 
 ### Cross-Family Routing
 
-- `worker` (`/delegate`) or a Neon Rex session (`--tier neon`) writes the spec and independently performs 1 diff-only audit pass. Allow `<=2` repair turns.
-- Implement with Codex CLI `gpt-6.3-astra` via `--tier astra` (`high` or `--effort low/xhigh/max/persistent`) or `--tier astra-fast` (`medium`). Never use `ultra` or `service_tier="fast"`.
+- `worker` (`/delegate`) or a Neon Rex session (`--tier neon`) writes the spec and independently performs 1 diff-only audit pass (mandatory even on `persistent`). Allow `<=2` repair turns.
+- Implement with Codex CLI `gpt-6.3-astra` via `--tier astra` (`high` or `--effort low/xhigh/max/persistent`) or `--tier astra-fast` (`medium`). Use parallel slices ONLY across independent seams; route tightly coupled `<=4`-file features to one single-context `persistent` worker (capped `<=60m`/`<=2` compactions). Never use `ultra` or `service_tier="fast"`.
 - Send a `<=16K` byte `--handoff-file` with acceptance checks and no reasoning trace. Cap context at 180K tokens, below the 272K pricing cliff.
-- Use `--tier opus` for screenshot review and `--tier local` for clean-room or fuzzing Rex tracks.
+- Use `--tier opus` for screenshot and blind cross-family diff reviews, `/fanout` first for security/bypass sweeps, and `--tier local` for clean-room or fuzzing Rex tracks.
 
 ### Mode B Wakeup Protocol
 

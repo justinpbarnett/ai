@@ -43,4 +43,4 @@ Build and pass the ground-truth harness before writing rewrite code:
 - **Output parity:** exact, statistical, or SSIM check against captured baseline outputs.
 - **Benchmark delta:** reproducible before/after latency, RAM, or USD on real inputs.
 - **Safety & guards:** ASan/UBSan or `-race` clean under fuzz/boundary inputs, plus a class-level lint or CI guard.
-- **Isolated build:** route heavy builds with a `<=16K` floor/spec/oracle brief in an isolated worktree and a 1-pass independent diff audit.
+- **Isolated build:** route tightly coupled `<=4`-file rewrites to one single-context `gpt-6.3-astra` `persistent` worker (`<=16K` floor/spec/oracle brief, capped `<=60m`/`<=2` compactions) and reserve parallel worktree slices for truly independent seams; always close with a 1-pass blind cross-family (Opus/Neon) diff audit. Use `/fanout` first for security/bypass or multi-file breadth sweeps.

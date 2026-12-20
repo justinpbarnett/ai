@@ -22,6 +22,8 @@ from pathlib import Path
 
 SPAWN_BIN = Path(__file__).resolve().with_name("rex-spawn-track")
 QUOTA_PAUSED_EXIT_CODE = 75
+DEFAULT_PERSISTENT_TIMEOUT_SECONDS = 3600.0
+DEFAULT_PERSISTENT_MAX_COMPACTIONS = 2
 SCRUBBED_ENV_KEYS = ("OPENAI_API_KEY", "CODEX_API_KEY")
 
 
@@ -112,8 +114,13 @@ def _parse_args(argv):
     parser.add_argument("--parent", help="Parent session handle or session_id for child routing")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--timeout", type=float, metavar="SEC", help="Time limit for headless Codex")
+    parser.add_argument("--timeout", type=float, metavar="SEC", help="Time limit for headless Codex (0 disables; persistent defaults to 3600s)")
+    parser.add_argument("--max-compactions", type=int, default=None, metavar="N", help="Compaction cap for headless Codex (0 disables; persistent defaults to 2)")
     args = parser.parse_args(argv)
+    if args.timeout is not None and args.timeout < 0:
+        parser.error("--timeout must be >= 0.")
+    if args.max_compactions is not None and args.max_compactions < 0:
+        parser.error("--max-compactions must be >= 0.")
     if args.mode == "rex" and args.cd:
         parser.error("--cd cannot be combined with --mode rex.")
     if args.same_session and args.session:
@@ -330,10 +337,40 @@ def _terminate_process_group(proc: "subprocess.Popen[str]", *, grace_seconds: fl
         proc.wait(timeout=1.0)
 
 
-def _drain_stream(pipe, chunks: list[str]) -> None:
+def _is_compaction_line(line: str) -> bool:
+    if "compaction" not in line and "compacted" not in line:
+        return False
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return False
+    if not isinstance(event, dict):
+        return False
+    if event.get("type") in {"compacted", "context_compaction"}:
+        return True
+    item = event.get("item")
+    return isinstance(item, dict) and item.get("type") == "context_compaction"
+
+
+def _drain_stream(
+    pipe,
+    chunks: list[str],
+    *,
+    max_compactions: int | None = None,
+    compaction_hit: threading.Event | None = None,
+    on_cap: object = None,
+) -> None:
     # Cleanup may close the pipe while the reader is still running.
+    compactions = 0
     with suppress(OSError, ValueError), pipe:
-        chunks.extend(pipe)
+        for line in pipe:
+            chunks.append(line)
+            if max_compactions and _is_compaction_line(line):
+                compactions += 1
+                if compactions > max_compactions and compaction_hit is not None and not compaction_hit.is_set():
+                    compaction_hit.set()
+                    if callable(on_cap):
+                        on_cap()
 
 
 def _drain_stderr(pipe, chunks: list[str]) -> None:
@@ -354,15 +391,30 @@ def _close_pipes(proc, readers: tuple[threading.Thread, ...] = ()) -> None:
                 pipe.close()
 
 
-def _run_headless(command: list[str], *, timeout: float | None) -> tuple[int, str, str]:
+def _run_headless(
+    command: list[str],
+    *,
+    timeout: float | None,
+    max_compactions: int | None = None,
+) -> tuple[int, str, str]:
     proc = subprocess.Popen(
         command, env=_scrub_env(), text=True, errors="replace",
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
     )
     stdout_chunks: list[str] = []
     stderr_chunks: list[str] = []
+    compaction_hit = threading.Event()
     readers = (
-        threading.Thread(target=_drain_stream, args=(proc.stdout, stdout_chunks), daemon=True),
+        threading.Thread(
+            target=_drain_stream,
+            args=(proc.stdout, stdout_chunks),
+            kwargs={
+                "max_compactions": max_compactions,
+                "compaction_hit": compaction_hit,
+                "on_cap": lambda: _terminate_process_group(proc),
+            },
+            daemon=True,
+        ),
         threading.Thread(target=_drain_stderr, args=(proc.stderr, stderr_chunks), daemon=True),
     )
     prev_handlers: dict[int, object] = {}
@@ -380,6 +432,12 @@ def _run_headless(command: list[str], *, timeout: float | None) -> tuple[int, st
         for reader in readers:
             reader.join(timeout=2.0)
         _close_pipes(proc, readers)
+        if compaction_hit.is_set():
+            return (
+                124,
+                "".join(stdout_chunks),
+                "".join(stderr_chunks) + f"\nCodex exceeded max_compactions ({max_compactions})",
+            )
         return proc.returncode, "".join(stdout_chunks), "".join(stderr_chunks)
     except subprocess.TimeoutExpired:
         _terminate_process_group(proc)
@@ -434,7 +492,17 @@ def _execute(args, result, tmp):
         )
         code, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
     else:
-        code, stdout, stderr = _run_headless(result.command, timeout=args.timeout)
+        if args.timeout is None:
+            eff_timeout = DEFAULT_PERSISTENT_TIMEOUT_SECONDS if result.effort == "persistent" else None
+        else:
+            eff_timeout = None if args.timeout == 0 else args.timeout
+        if args.max_compactions is None:
+            eff_max_comp = DEFAULT_PERSISTENT_MAX_COMPACTIONS if result.effort == "persistent" else None
+        else:
+            eff_max_comp = None if args.max_compactions == 0 else args.max_compactions
+        code, stdout, stderr = _run_headless(
+            result.command, timeout=eff_timeout, max_compactions=eff_max_comp,
+        )
     last = last_message.read_text(encoding="utf-8").strip() if last_message.is_file() else ""
     parsed_out = _parse_stream(stdout)
     if last:

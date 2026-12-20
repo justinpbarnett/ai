@@ -19,11 +19,11 @@ Adversarial full-repo fuzzing, remediation, and permanent class-level prevention
 
 Read [AXES.md](AXES.md). Combine **active fuzzing** (isolated temp dirs/mocked services: boundary values, malformed encodings, injection/traversal, races, partial-write faults, native fuzzers & static scanners) with a **4-axis static sweep** (`Bugs`, `Security`, `Reliability/Perf`, `Architecture`):
 
-- For repos with `> 10` files, drive the 4-axis static sweep through sibling `/fanout` (`--panel diverse-3 --disprove-model auto --waves 2 --blackboard-limit 12` using `AXES.md`):
+- **Always run `/fanout` first for security, bypass, and guardrail sweeps regardless of repo size** (OpenAI's standard cyber classifier blocks or self-censors Codex `persistent` on bypass detection even on small 3-file targets):
   ```bash
   python3 <skill-dir>/scripts/fuzz_proof.py sweep-cmd --glob "src/**/*.py" --panel diverse-3 --waves 2 --blackboard-limit 12 --budget-usd 0.20 --run
   ```
-- Otherwise fan out read-only subagents (one per axis) or audit sequentially. Log `file:line`, failure mode, severity, and **bug class**.
+- Confirm surviving `/fanout` security candidates with targeted `astra-exec --effort high` reproducer tests. Optionally layer a capped (`<=60m`/`<=2` compactions) single-context `gpt-6.3-astra` `persistent` defensive pass strictly for deep non-security reliability/lifecycle/data-integrity bugs, and filter its findings through a blind cross-family Opus severity check before editing. Log `file:line`, failure mode, severity, and **bug class**.
 
 ## 3. Reproduce Red & Plan by Bug Class
 

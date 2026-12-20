@@ -9,6 +9,8 @@ Run an iterative multi-agent competition where independent competitors build rea
 
 Skip this skill for single-file edits, trivial bug fixes, or tasks with one deterministic solution.
 
+**Fast Path (`/kaggle-lite` Vertical Mode):** When a task has a strong deterministic oracle (tests, profiler, geometry/pixel gates) and tightly coupled cross-file invariants, prefer **1 single-context `gpt-6.3-astra` `persistent` worker (capped `<=45-60m` / `<=2` compactions)** + **1 blind cross-family Opus/Neon judge** + **1 targeted polish turn** over a full `N=3` multi-round bake-off. Reserve full `N=2-4` horizontal `/kaggle` strictly for ambiguous UI/creative/architecture exploration where genuine cross-family diversity beats vertical depth.
+
 ## 1. Lock the Competition Spec
 
 Before spawning any competitor, lock five concrete inputs:

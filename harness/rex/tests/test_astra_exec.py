@@ -562,6 +562,35 @@ def test_timeout_cleanup_does_not_hang_on_retained_stdout_writer(tmp_path, monke
             stderr_w.close()
 
 
+def test_persistent_default_caps_and_live_max_compactions_cutoff(tmp_path):
+    (tmp_path / "codex").write_text("""#!/usr/bin/env python3
+import json, sys, time
+for idx in range(5):
+    print(json.dumps({"type": "item.completed", "item": {"type": "context_compaction", "id": f"c{idx}"}}), flush=True)
+    time.sleep(0.05)
+time.sleep(30)
+""")
+    os.chmod(tmp_path / "codex", 0o755)
+    t0 = time.monotonic()
+    data = invoke("--effort", "persistent", "--prompt", "long task")
+    elapsed = time.monotonic() - t0
+    assert data["status"] == "error"
+    assert data["exit_code"] == 124
+    assert "max_compactions (2)" in data["summary"]
+    assert elapsed < 5.0
+
+    # Explicit --max-compactions 0 disables the compaction cutoff.
+    (tmp_path / "codex").write_text("""#!/usr/bin/env python3
+import json
+for idx in range(4):
+    print(json.dumps({"type": "item.completed", "item": {"type": "context_compaction", "id": f"c{idx}"}}), flush=True)
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "id": "m1", "phase": "final_answer", "text": "done"}}), flush=True)
+""")
+    os.chmod(tmp_path / "codex", 0o755)
+    ok = invoke("--effort", "persistent", "--max-compactions", "0", "--prompt", "ok")
+    assert ok["status"] == "ok" and ok["exit_code"] == 0 and ok["summary"] == "done"
+
+
 @pytest.mark.parametrize("inherited", [None, "", "   ", " session:probe "])
 def test_rex_session_forwarding(sibling, monkeypatch, inherited):
     if inherited is None:

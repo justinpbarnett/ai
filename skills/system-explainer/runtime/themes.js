@@ -7,17 +7,41 @@
   };
   // Every leaf is a string, so freezing each palette and the index freezes the tree.
   function palette(colors) {
-    return Object.freeze({ ...fonts, orderRed: colors.red, focusRed: colors.red,
+    return Object.freeze({ ...fonts, voidBg: colors.ink, slateBg: colors.slate,
+      chipBg: colors.slate, secStampBg: colors.slate, whiteBody: colors.white,
+      softHi: colors.soft, friendly: colors.cyan, ally: colors.cyan,
+      selected: colors.white, combat: colors.yellow, buffer: colors.amber,
+      hostile: colors.red, ordnancePlayer: colors.cyan, ordnancePlayerHi: colors.bright,
+      sensor: colors.cyan, umbra: colors.cyan, friendlyTagBg: colors.slate,
+      friendlyTagText: colors.bright, hostileTagBg: colors.slate,
+      hostileTagText: colors.bright, critBg: colors.red, critText: colors.bright,
+      pwrOvlBg: colors.red, pwrOvlText: colors.bright, tactBg: colors.slate,
+      tactText: colors.bright, infoBg: colors.slate, infoText: colors.bright,
+      orderRed: colors.red, focusRed: colors.red, spillover: colors.amber,
       spillRed: colors.textRed, glowCyan: colors.cyan, glowAmber: colors.amber,
       glowRed: colors.focusRed || colors.red, glowYellow: colors.yellow, ...colors });
   }
   E.Themes = Object.freeze({
     probe: palette({
-      ink: "#07080a", panelBg: "#0b0d11", slate: "#0e1013", line: "#252a30",
-      bright: "#e6e4dc", white: "#c5c9cc", soft: "#9aa2ab", cyan: "#6ddbf1",
-      yellow: "#f2c200", amber: "#ffb456", red: "#e5484d", textRed: "#ff746c",
-      orderRed: "#f23d38", spillRed: "#ff6c64", focusRed: "#ff3329",
-      calloutBg: "rgba(11, 13, 17, 0.94)", gridLine: "rgba(37, 42, 48, 0.30)",
+      ink: "#07080a", voidBg: "#07080a", panelBg: "#0b0d11", slate: "#0e1013",
+      slateBg: "#0e1013", chipBg: "#12161c", secStampBg: "#161b22", line: "#252a30",
+      bright: "#f4f7fa", white: "#f4f7fa", whiteBody: "#d8e0e8",
+      soft: "#b0bcc8", softHi: "#b8c4d0",
+      friendly: "#3b9eff", cyan: "#3b9eff", glowCyan: "#7cc4ff",
+      ordnancePlayer: "#4da6ff", ordnancePlayerHi: "#7cc4ff",
+      ally: "#39d98a", sensor: "#6e9bc4", umbra: "#8ab4d8",
+      selected: "#f4f7fa", combat: "#f2c200", yellow: "#f2c200",
+      buffer: "#ffb456", amber: "#ffb456",
+      hostile: "#e5484d", red: "#e5484d", textRed: "#ffd6d8",
+      orderRed: "#f23d38", spillover: "#ff6b2b", spillRed: "#ff6b2b",
+      focusRed: "#ff2a24", glowRed: "#ff6c64",
+      friendlyTagBg: "#0a1420", friendlyTagText: "#d6eaff",
+      hostileTagBg: "#2b0b0d", hostileTagText: "#ffd6d8",
+      critBg: "#b82228", critText: "#fff2f2",
+      pwrOvlBg: "#9e1f24", pwrOvlText: "#fff0f1",
+      tactBg: "#2b2205", tactText: "#fff5cc",
+      infoBg: "#122b45", infoText: "#e6f3ff",
+      calloutBg: "rgba(11, 13, 17, 0.94)", gridLine: "rgba(37, 42, 48, 0.24)",
       gridTick: "rgba(70, 78, 88, 0.55)", rangeArc: "rgba(37, 42, 48, 0.28)"
     }),
     pattern: palette({

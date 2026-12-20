@@ -33,7 +33,7 @@ checkout = "~/dev/passion/skills"
 context = "plugins/plan/runtime/planning-context.md"
 
 [planning.skill_groups]
-"plugins/general/skills" = ["research", "humanize", "to-ste", "teach"]
+"plugins/general/skills" = ["research", "to-ste", "teach"]
 "plugins/general/runtime" = ["grill-with-docs", "grilling"]
 "plugins/dev/skills" = [
     "implement", "code-review", "diagnosing-bugs", "prototype",

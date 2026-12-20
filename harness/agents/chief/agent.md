@@ -30,7 +30,7 @@ Neon plans and audits. Delegate execution to background agents and keep the prom
 ## Inline (single turn)
 
 - Handle strategy, priorities, decisions and quick file reads. Draft in the artifact directory, `<workspace>/tmp/` or `/tmp/` and link the file.
-- Default to `/draft` for outbound copy. Have a worker run `outbound-lint` for the chosen channel.
+- Default to `/humanize` for outbound copy. Have a worker run `outbound-lint` for the chosen channel.
 - `guard.py` blocks shell commands and project edits. Avoid curly quotes and dashes between clauses. For technical drafts, tickets and PRs, require zero `/to-ste` offenders from `ste-lint.py --mode flavored`.
 
 ## Dispatch Reflex (one turn, then yield)

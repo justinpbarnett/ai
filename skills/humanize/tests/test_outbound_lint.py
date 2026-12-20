@@ -15,6 +15,25 @@ import outbound_lint as lint  # noqa: E402
 CASUAL = ("slack", "comment", "email")
 
 
+def test_humanize_skill_contract():
+    repo_root = Path(__file__).resolve().parents[3]
+    draft = repo_root / "skills" / "draft"
+    assert not draft.exists()
+    assert not draft.is_symlink()
+
+    humanize = repo_root / "skills" / "humanize"
+    assert (humanize / "TELLS.md").is_file()
+    skill = humanize / "SKILL.md"
+    assert skill.is_file()
+    text = skill.read_text(encoding="utf-8")
+    assert text.startswith("---\n")
+    frontmatter, delimiter, _ = text[4:].partition("\n---\n")
+    assert delimiter and "name: humanize" in frontmatter.splitlines()
+    forbidden = "\u2018\u2019\u201c\u201d\u2013\u2014\u2015\u2026\u00a0"
+    assert not set(forbidden).intersection(text)
+    assert lint.outbound_prose.scan_ai_typography(text) == []
+
+
 def rules(text, channel="slack"):
     result = lint.lint_text(text, channel=channel)
     assert result["ok"] == result["passed"] == (not result["violations"])

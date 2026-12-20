@@ -27,7 +27,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _load_outbound_lint() -> Any:
-    mod_path = _REPO_ROOT / "skills" / "draft" / "scripts" / "outbound_lint.py"
+    mod_path = _REPO_ROOT / "skills" / "humanize" / "scripts" / "outbound_lint.py"
     if not mod_path.is_file():
         raise FileNotFoundError(f"Missing outbound linter: {mod_path}")
     spec = importlib.util.spec_from_file_location("_dev_ai_outbound_lint", mod_path)

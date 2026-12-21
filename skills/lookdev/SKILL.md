@@ -7,7 +7,7 @@ description: Oracle-driven look development for Blender bpy 3D models, modular G
 
 Keep reference media in read-only unshipped `ref_oracles/`. Put specs, frames, grids, judgments, and handoffs in a separate unshipped `work_dir`. Ship only deterministic procedural `bpy`, GPU VFX (`taichi` CUDA), `.gdshader`, or `.tscn` code (zero GenAI media baked into assets).
 
-Route Blender `bpy` builds/renders and GPU `FLIP` VFX/plumes (`references/gpu-vfx-pipeline.md`) to `omarchy` via `rex-bus claim omarchy-gpu` / `omarchy_gpu_exec.sh`; never launch Blender or Godot locally on macOS.
+Route Blender `bpy` builds/renders and GPU `FLIP` VFX/plumes (`references/gpu-vfx-pipeline.md`) to `omarchy`, serializing GPU access via `flock` on `omarchy` (check `nvidia-smi` free VRAM first); never launch Blender or Godot locally on macOS.
 
 ## Execution Path by Asset Class
 

@@ -11,7 +11,7 @@
 
 ## Multi-Agent GPU Coordination
 - Check `nvidia-smi` free VRAM first.
-- Acquire `rex-bus claim omarchy-gpu --ttl 240` before launching any GPU bake on `omarchy` and always execute `rex-bus release omarchy-gpu` in a `finally` / `EXIT` trap block.
+- Serialize concurrent GPU bakes on `omarchy` with `flock /tmp/omarchy-gpu.lock` so co-resident GPU workloads stay intact.
 
 ## Physics Regimes
 - `--regime hard-vacuum`: enforce `gravity = 0`, `buoyancy = 0`, supersonic radial/ballistic expansion, non-decelerating spall/sparks, Stefan-Boltzmann blackbody cooling (`12000K -> 4500K -> 1800K`), and zero curling air smoke.

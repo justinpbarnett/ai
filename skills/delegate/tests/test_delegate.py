@@ -12,7 +12,7 @@ import pytest
 SKILL_DIR = Path(__file__).resolve().parents[1]
 SKILL_MD = SKILL_DIR / "SKILL.md"
 REPO_ROOT = SKILL_DIR.parents[1]
-REX_DIR = REPO_ROOT / "harness" / "rex"
+CODEX_DIR = REPO_ROOT / "harness" / "codex"
 
 REQUIRED_TOKENS = (
     "delegate_task",
@@ -23,8 +23,6 @@ REQUIRED_TOKENS = (
     "high",
     "gpt-6.3-astra",
     "astra-exec",
-    "rex-spawn-track",
-    "kairos-discord dispatch",
     "QUOTA_PAUSED",
     "<=16 KB",
     "<=2",
@@ -74,8 +72,7 @@ def test_delegate_skill_contract_and_typography(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_runtime_enforces_handoff_limit_quota_exit_and_env_scrubbing() -> None:
-    astra_exec = _load_script_module("delegate_test_astra_exec", REX_DIR / "astra-exec")
-    rex_spawn = astra_exec.spawn
+    astra_exec = _load_script_module("delegate_test_astra_exec", CODEX_DIR / "astra-exec")
 
     assert astra_exec.QUOTA_PAUSED_EXIT_CODE == 75
     assert set(astra_exec.SCRUBBED_ENV_KEYS) >= {"OPENAI_API_KEY", "CODEX_API_KEY"}
@@ -86,7 +83,7 @@ def test_runtime_enforces_handoff_limit_quota_exit_and_env_scrubbing() -> None:
     assert "CODEX_API_KEY" not in scrubbed
     assert scrubbed["PATH"] == "/usr/bin"
 
-    assert rex_spawn.HANDOFF_MAX_BYTES == 16 * 1024
-    assert rex_spawn._guard_handoff_size("x" * (16 * 1024), label="Brief") is None
+    assert astra_exec.HANDOFF_MAX_BYTES == 16 * 1024
+    assert astra_exec._guard_handoff_size("x" * (16 * 1024), label="Brief") is None
     with pytest.raises(ValueError, match="16 KB"):
-        rex_spawn._guard_handoff_size("x" * (16 * 1024 + 1), label="Brief")
+        astra_exec._guard_handoff_size("x" * (16 * 1024 + 1), label="Brief")

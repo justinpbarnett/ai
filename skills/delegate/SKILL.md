@@ -10,8 +10,7 @@ description: Hand off builds, refactors, or multi-file tasks asynchronously to a
 1. Scope minimally (`<=30s`) into a `<=16 KB` brief (targets, invariants, checks; no reasoning traces).
 2. Dispatch async by runtime:
    - **T3 Code (`delegate_task`):** Call `orchestrator_capabilities` for `Gemini 4 Neon` (`high`) and `gpt-6.3-astra`; launch `delegate_task` (`mode: "async"`, `isolation: "worktree"`).
-   - **Antigravity CLI / Rex:** `invoke_subagent(TypeName="worker", Model="pro")` (Section 2 brief) for focused/medium builds; `rex-spawn-track --tier neon --anchor <slug> --repo <path> --worktree --notify-chief --handoff-file <brief.md>` for multi-wave builds.
-   - **Kairos Discord (`$KAIROS_DISCORD_SOCK` set):** `kairos-discord dispatch --parent-channel "$KAIROS_CHANNEL_ID" --name <slug> --harness neon --worktree --prompt-file <brief.md>` (via `"$KAIROS_BIN"` if set).
+   - **Antigravity CLI:** `invoke_subagent(TypeName="worker", Model="pro")` (Section 2 brief) driving headless `astra-exec --worktree`.
 3. Confirm in 1-2 lines (target, worktree/thread, goal) and yield.
 
 ## 2. Orchestrator Brief Contract

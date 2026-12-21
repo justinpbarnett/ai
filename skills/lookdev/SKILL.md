@@ -31,7 +31,7 @@ Video sampling defaults to `event-log` for `vfx` and `hard_vacuum_vfx`, and `uni
 
 ## Stage 1. Synthesize & Geometry Gate
 
-Route headless Blender `bpy` builds and renders to `omarchy`, and route `vfx`, `hard_vacuum_vfx`, and fluids/plumes/volumetrics to headless GPU `FLIP` (`taichi` CUDA) on `omarchy` per [the GPU VFX pipeline](references/gpu-vfx-pipeline.md). Coordinate `omarchy` GPU access via `rex-bus claim omarchy-gpu` / `omarchy_gpu_exec.sh` so macOS never launches Blender or Godot directly.
+Route headless Blender `bpy` builds and renders to `omarchy`, and route `vfx`, `hard_vacuum_vfx`, and fluids/plumes/volumetrics to headless GPU `FLIP` (`taichi` CUDA) on `omarchy` per [the GPU VFX pipeline](references/gpu-vfx-pipeline.md). Serialize `omarchy` GPU access via `flock` on `omarchy` (check `nvidia-smi` free VRAM first) so macOS never launches Blender or Godot directly.
 
 ### 3D Models: Single-Context Direct Synthesis (Default)
 

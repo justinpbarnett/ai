@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Run a bounded Astra brief through Codex CLI or launch a Rex track."""
+"""Run a bounded Astra brief through headless Codex CLI."""
 
 import argparse
-import importlib.machinery
-import importlib.util
+import contextlib
 import json
 import os
 import re
@@ -20,25 +19,174 @@ from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-SPAWN_BIN = Path(__file__).resolve().with_name("rex-spawn-track")
 QUOTA_PAUSED_EXIT_CODE = 75
 DEFAULT_PERSISTENT_TIMEOUT_SECONDS = 3600.0
 DEFAULT_PERSISTENT_MAX_COMPACTIONS = 2
 SCRUBBED_ENV_KEYS = ("OPENAI_API_KEY", "CODEX_API_KEY")
+PREFERRED_ASTRA_MODEL = "gpt-6.3-astra"
+DEFAULT_ASTRA_MODEL = "gpt-6.2-astra"
+ASTRA_MODEL_RE = re.compile(r"^gpt-(\d+(?:\.\d+)*)-astra$")
+ASTRA_EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
+HANDOFF_MAX_BYTES = 16 * 1024
+SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+_BIDI_RE = re.compile(r"[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+_GIT_REF_RE = re.compile(r"[^:~^?*\[\\]+")
 
 
-def _load_spawn():
-    loader = importlib.machinery.SourceFileLoader("rex_spawn_track", str(SPAWN_BIN))
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    assert spec is not None
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
+def _guard_handoff_size(text: str, *, label: str, force: bool = False) -> str | None:
+    size = len(text.encode("utf-8"))
+    if size <= HANDOFF_MAX_BYTES:
+        return None
+    msg = (
+        f"{label} is {size} bytes (exceeds {HANDOFF_MAX_BYTES}-byte / 16 KB handoff ceiling; "
+        "trim the brief or pass --force)."
+    )
+    if not force:
+        raise ValueError(msg)
+    warning = f"Warning: {msg}"
+    print(warning, file=sys.stderr)
+    return warning
 
 
-spawn = _load_spawn()
-ASTRA_EFFORT_LEVELS = spawn.ASTRA_EFFORT_LEVELS
-HANDOFF_MAX_BYTES = spawn.HANDOFF_MAX_BYTES
+def _read_handoff_file(raw_path: str, *, force: bool = False) -> tuple[Path, str, int, str | None]:
+    path = Path(raw_path).expanduser()
+    if not path.is_file():
+        raise ValueError(f"Handoff file not found: {path}")
+    text = path.read_text(encoding="utf-8")
+    if not text.strip():
+        raise ValueError(f"Handoff file is empty: {path}")
+    size = len(text.encode("utf-8"))
+    warning = _guard_handoff_size(text, label=f"Handoff file {path}", force=force)
+    return (path, text, size, warning)
+
+
+def _astra_version_key(slug: str) -> tuple[int, ...] | None:
+    match = ASTRA_MODEL_RE.fullmatch(slug)
+    if not match:
+        return None
+    return tuple(int(part) for part in match.group(1).split("."))
+
+
+def _reject_json_constant(val: str):
+    raise ValueError(f"Invalid JSON numeric constant '{val}'")
+
+
+def resolve_astra_model(*, models_cache_path: Path | None = None) -> str:
+    env_model = os.environ.get("ASTRA_MODEL", "").strip()
+    if env_model:
+        return env_model
+    cache_path = models_cache_path
+    if cache_path is None:
+        codex_home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
+        cache_path = codex_home / "models_cache.json"
+    if cache_path.is_file():
+        with contextlib.suppress(OSError, ValueError, TypeError):
+            data = json.loads(cache_path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+            raw_models = data.get("models") if isinstance(data, dict) else None
+            if isinstance(raw_models, list):
+                candidates: list[tuple[tuple[int, ...], str]] = []
+                for entry in raw_models:
+                    if not isinstance(entry, dict):
+                        continue
+                    if entry.get("supported_in_api") is False or entry.get("visibility") == "hide":
+                        continue
+                    slug = str(entry.get("slug") or entry.get("id") or "").strip()
+                    if slug == PREFERRED_ASTRA_MODEL:
+                        return PREFERRED_ASTRA_MODEL
+                    ver = _astra_version_key(slug)
+                    if ver is not None:
+                        candidates.append((ver, slug))
+                if candidates:
+                    return max(candidates, key=lambda item: item[0])[1]
+    return DEFAULT_ASTRA_MODEL
+
+
+def _slug(text: str) -> str:
+    return SAFE_RE.sub("-", text).strip("-._") or "track"
+
+
+def _validate_git_ref(raw: object, flag_name: str) -> str:
+    if (
+        not isinstance(raw, str)
+        or not raw
+        or raw.startswith("-")
+        or re.search(r"\s", raw)
+        or _CONTROL_RE.search(raw)
+        or _BIDI_RE.search(raw)
+        or not _GIT_REF_RE.fullmatch(raw)
+        or raw == "@"
+        or ".." in raw
+        or "@{" in raw
+        or raw.endswith(".")
+        or any(not part or part.startswith(".") or part.endswith(".lock") for part in raw.split("/"))
+    ):
+        raise ValueError(f"Invalid {flag_name} ref")
+    return raw
+
+
+def _run_git(args: list[str], *, timeout: int = 30) -> str:
+    proc = subprocess.run(
+        ["git", *args], env=_scrub_env(), text=True, errors="replace",
+        capture_output=True, timeout=timeout, check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"Command failed: git {' '.join(args)}")
+    return proc.stdout
+
+
+def _resolve_external_git_common_dir(target_dir: str) -> str | None:
+    base = Path(target_dir).expanduser()
+    if not base.is_dir():
+        return None
+    proc = subprocess.run(
+        ["git", "-C", str(base), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        env=_scrub_env(), text=True, errors="replace", capture_output=True, timeout=30, check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    resolved_base = base.resolve()
+    resolved_common = (resolved_base / proc.stdout.strip()).resolve()
+    return None if resolved_common.is_relative_to(resolved_base) else str(resolved_common)
+
+
+def _local_worktree_paths(repo: str, anchor: str, *, preview: bool = False) -> tuple[Path, Path]:
+    root = Path(repo).expanduser()
+    try:
+        root = Path(_run_git(["-C", str(root), "rev-parse", "--show-toplevel"]).strip())
+    except RuntimeError:
+        if not preview:
+            raise
+    return root, root.parent / f"{root.name}.worktrees" / _slug(anchor)
+
+
+def _ensure_local_worktree(repo: str, anchor: str, branch: str | None) -> str:
+    target_branch = _validate_git_ref(branch if branch is not None else f"track/{_slug(anchor)}", "--branch")
+    repo_root, wt_path = _local_worktree_paths(repo, anchor)
+    if wt_path.exists():
+        check = subprocess.run(
+            ["git", "-C", str(wt_path), "rev-parse", "--is-inside-work-tree"],
+            env=_scrub_env(), capture_output=True, timeout=30, check=False,
+        )
+        if check.returncode == 0:
+            return str(wt_path)
+    wt_path.parent.mkdir(parents=True, exist_ok=True)
+    has_branch = subprocess.run(
+        ["git", "-C", str(repo_root), "show-ref", "--verify", "--quiet", "--", f"refs/heads/{target_branch}"],
+        env=_scrub_env(), timeout=30, check=False,
+    ).returncode == 0
+    args = ["--", str(wt_path), target_branch] if has_branch else ["-b", target_branch, "--", str(wt_path)]
+    _run_git(["-C", str(repo_root), "worktree", "add", *args])
+    return str(wt_path)
+
+
+def _codex_sandbox_opts() -> list[str]:
+    return ["-s", "workspace-write"]
+
+
+def _codex_add_dir_opts(*, target_dir: str) -> list[str]:
+    common_dir = _resolve_external_git_common_dir(target_dir)
+    return ["--add-dir", common_dir] if common_dir else []
 CODEX_EVENT_TYPES = {
     "thread.started", "turn.started", "turn.completed", "turn.failed", "error",
     "item.started", "item.updated", "item.completed",
@@ -75,7 +223,7 @@ def _scrub_env(source: Mapping[str, str] | None = None) -> dict[str, str]:
 
 @dataclass
 class Result:
-    model: str = field(default_factory=spawn.resolve_astra_model)
+    model: str = field(default_factory=resolve_astra_model)
     effort: str = "high"
     target_dir: str | None = None
     worktree: str | None = None
@@ -93,15 +241,11 @@ class Parser(argparse.ArgumentParser):
 
 def _parse_args(argv):
     parser = Parser(description=__doc__)
-    parser.add_argument("--mode", choices=("headless", "rex"), default="headless")
+    parser.add_argument("--mode", choices=("headless",), default="headless")
     parser.add_argument("--repo", type=Path, default=Path("."))
     parser.add_argument("--cd", type=Path, help="Override the headless working directory")
     parser.add_argument("--worktree", action="store_true")
     parser.add_argument("--anchor")
-    parser.add_argument("--session", help="Rex session ID or label")
-    placement = parser.add_mutually_exclusive_group()
-    placement.add_argument("--new-session", action="store_true")
-    placement.add_argument("--same-session", action="store_true")
     parser.add_argument("--branch")
     effort = parser.add_mutually_exclusive_group()
     effort.add_argument("--effort", choices=ASTRA_EFFORT_LEVELS, default=None)
@@ -110,8 +254,6 @@ def _parse_args(argv):
     source.add_argument("--handoff-file", type=Path)
     source.add_argument("--prompt", help="Brief text (default: stdin)")
     parser.add_argument("--force", action="store_true", help=f"Allow briefs over {HANDOFF_MAX_BYTES} bytes")
-    parser.add_argument("--notify-chief", "--notify-parent", action="store_true", dest="notify_chief")
-    parser.add_argument("--parent", help="Parent session handle or session_id for child routing")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--timeout", type=float, metavar="SEC", help="Time limit for headless Codex (0 disables; persistent defaults to 3600s)")
@@ -121,63 +263,24 @@ def _parse_args(argv):
         parser.error("--timeout must be >= 0.")
     if args.max_compactions is not None and args.max_compactions < 0:
         parser.error("--max-compactions must be >= 0.")
-    if args.mode == "rex" and args.cd:
-        parser.error("--cd cannot be combined with --mode rex.")
-    if args.same_session and args.session:
-        parser.error("--same-session and --session cannot be combined.")
     return args
 
 
 def _brief(args):
     if args.handoff_file:
-        return spawn._read_handoff_file(str(args.handoff_file), force=args.force)[1]
+        return _read_handoff_file(str(args.handoff_file), force=args.force)[1]
     text = args.prompt
     if text is None and not sys.stdin.isatty():
         text = sys.stdin.read()
     if not text or not text.strip():
         raise ValueError("Provide a non-empty --prompt, --handoff-file or stdin brief")
-    spawn._guard_handoff_size(text, label="Astra brief", force=args.force)
+    _guard_handoff_size(text, label="Astra brief", force=args.force)
     return text
 
 
-def _rex_command(args, repo, anchor, effort, brief, tmp):
-    placement = []
-    if args.new_session:
-        placement.append("--new-session")
-        if args.session:
-            placement.extend(["--session", args.session])
-    elif args.same_session:
-        placement.append("--same-session")
-    else:
-        target_session = (args.session or os.environ.get("REX_TRACK_SESSION", "")).strip()
-        if target_session:
-            placement.extend(["--session", target_session])
-    handoff = args.handoff_file
-    if handoff:
-        handoff = handoff.expanduser().resolve()
-    elif args.dry_run:
-        handoff = Path("<temp>/brief.md")
-    else:
-        handoff = tmp / "brief.md"
-        handoff.write_text(brief, encoding="utf-8")
-    tier = "astra-fast" if effort == "medium" else "astra"
-    return [
-        str(SPAWN_BIN), "--anchor", anchor, "--repo", repo,
-        *(["--worktree"] if args.worktree else []),
-        *(["--branch", args.branch] if args.branch else []),
-        *placement,
-        "--tier", tier,
-        *(["--effort", effort] if effort not in {"medium", "high"} else []),
-        "--handoff-file", str(handoff),
-        *(["--parent", args.parent] if args.parent else []),
-        *(["--notify-chief"] if args.notify_chief else []),
-        *(["--force"] if args.force else []),
-    ]
-
-
 def _codex_command(result, last_message, brief):
-    sandbox, _ = spawn._codex_sandbox_opts([])
-    add_dirs = spawn._codex_add_dir_opts([], target_dir=result.target_dir, allow_git_probe=True)
+    sandbox = _codex_sandbox_opts()
+    add_dirs = _codex_add_dir_opts(target_dir=result.target_dir)
     return [
         "codex", "exec", "-m", result.model, "-c", f'model_reasoning_effort="{result.effort}"',
         "-C", result.target_dir, *sandbox, *add_dirs, "--json", "--output-last-message", str(last_message),
@@ -463,46 +566,34 @@ def _run_headless(
 def _execute(args, result, tmp):
     brief = _brief(args)
     repo = str(args.repo.expanduser().resolve())
-    rex = args.mode == "rex"
-    anchor = spawn._slug(args.anchor or f"astra-{os.getpid()}-{uuid.uuid4().hex[:8]}")
+    anchor = _slug(args.anchor or f"astra-{os.getpid()}-{uuid.uuid4().hex[:8]}")
     if args.worktree:
-        with _spawn_git_env():
-            if rex or args.dry_run:
-                result.worktree = str(spawn._local_worktree_paths(repo, anchor, preview=True)[1])
-            else:
-                result.worktree = spawn._ensure_local_worktree(repo, anchor, args.branch)
+        if args.dry_run:
+            result.worktree = str(_local_worktree_paths(repo, anchor, preview=True)[1])
+        else:
+            result.worktree = _ensure_local_worktree(repo, anchor, args.branch)
     result.target_dir = result.worktree or repo
-    if not rex and args.cd:
+    if args.cd:
         result.target_dir = str(args.cd.expanduser().resolve())
 
     last_message = tmp / "last_message.txt"
-    if rex:
-        result.command = _rex_command(args, repo, anchor, result.effort, brief, tmp)
-    else:
-        with _spawn_git_env():
-            result.command = _codex_command(result, last_message, brief)
+    result.command = _codex_command(result, last_message, brief)
     if args.dry_run:
         result.status = "dry_run"
         result.exit_code = 0
         return
 
-    if rex:
-        proc = subprocess.run(
-            result.command, env=_scrub_env(), text=True, capture_output=True, check=False, timeout=None,
-        )
-        code, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
+    if args.timeout is None:
+        eff_timeout = DEFAULT_PERSISTENT_TIMEOUT_SECONDS if result.effort == "persistent" else None
     else:
-        if args.timeout is None:
-            eff_timeout = DEFAULT_PERSISTENT_TIMEOUT_SECONDS if result.effort == "persistent" else None
-        else:
-            eff_timeout = None if args.timeout == 0 else args.timeout
-        if args.max_compactions is None:
-            eff_max_comp = DEFAULT_PERSISTENT_MAX_COMPACTIONS if result.effort == "persistent" else None
-        else:
-            eff_max_comp = None if args.max_compactions == 0 else args.max_compactions
-        code, stdout, stderr = _run_headless(
-            result.command, timeout=eff_timeout, max_compactions=eff_max_comp,
-        )
+        eff_timeout = None if args.timeout == 0 else args.timeout
+    if args.max_compactions is None:
+        eff_max_comp = DEFAULT_PERSISTENT_MAX_COMPACTIONS if result.effort == "persistent" else None
+    else:
+        eff_max_comp = None if args.max_compactions == 0 else args.max_compactions
+    code, stdout, stderr = _run_headless(
+        result.command, timeout=eff_timeout, max_compactions=eff_max_comp,
+    )
     last = last_message.read_text(encoding="utf-8").strip() if last_message.is_file() else ""
     parsed_out = _parse_stream(stdout)
     if last:

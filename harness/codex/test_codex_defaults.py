@@ -15,18 +15,18 @@ import pytest
 CODEX_DIR = Path(__file__).resolve().parent
 DEFAULTS_TOML = CODEX_DIR / "defaults.toml"
 LEGACY_CONFIG_TOML = CODEX_DIR / "config.toml"
-SPAWN_SCRIPT = CODEX_DIR.parent / "rex" / "rex-spawn-track"
+ASTRA_EXEC_SCRIPT = CODEX_DIR / "astra-exec"
 
 
-def _load_spawn_module() -> ModuleType:
-    existing = sys.modules.get("rex_spawn_track")
+def _load_astra_exec_module() -> ModuleType:
+    existing = sys.modules.get("codex_astra_exec")
     if existing is not None:
         return existing
-    loader = importlib.machinery.SourceFileLoader("rex_spawn_track", str(SPAWN_SCRIPT))
-    spec = importlib.util.spec_from_loader("rex_spawn_track", loader)
+    loader = importlib.machinery.SourceFileLoader("codex_astra_exec", str(ASTRA_EXEC_SCRIPT))
+    spec = importlib.util.spec_from_loader("codex_astra_exec", loader)
     assert spec is not None
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["rex_spawn_track"] = mod
+    sys.modules["codex_astra_exec"] = mod
     loader.exec_module(mod)
     return mod
 
@@ -68,15 +68,15 @@ def test_live_codex_config_upgraded_and_preserves_user_sections() -> None:
         assert parsed.get("model") in available, (
             f"Live {live_cfg} model {parsed.get('model')!r} missing/disabled in {live_cache}"
         )
-        spawn_mod = _load_spawn_module()
-        assert parsed.get("model") == spawn_mod.resolve_astra_model(models_cache_path=live_cache)
+        astra_mod = _load_astra_exec_module()
+        assert parsed.get("model") == astra_mod.resolve_astra_model(models_cache_path=live_cache)
 
 
 def test_codex_models_cache_63_and_62_fallback(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    spawn_mod = _load_spawn_module()
-    monkeypatch.delenv("REX_ASTRA_MODEL", raising=False)
+    astra_mod = _load_astra_exec_module()
+    monkeypatch.delenv("ASTRA_MODEL", raising=False)
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
 
     cache_path = tmp_path / "models_cache.json"
@@ -92,10 +92,10 @@ def test_codex_models_cache_63_and_62_fallback(
         encoding="utf-8",
     )
     defaults_cfg = tomllib.loads(DEFAULTS_TOML.read_text(encoding="utf-8"))
-    assert spawn_mod.resolve_astra_model() == "gpt-6.3-astra" == defaults_cfg["model"]
+    assert astra_mod.resolve_astra_model() == "gpt-6.3-astra" == defaults_cfg["model"]
 
     cache_path.write_text(
         json.dumps({"models": [{"slug": "gpt-6.2-astra", "visibility": "list", "supported_in_api": True}]}),
         encoding="utf-8",
     )
-    assert spawn_mod.resolve_astra_model() == "gpt-6.2-astra"
+    assert astra_mod.resolve_astra_model() == "gpt-6.2-astra"

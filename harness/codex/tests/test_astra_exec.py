@@ -12,15 +12,20 @@ from pathlib import Path
 
 import pytest
 
-from rex_fixtures import snapshot_index
-
 CLI = Path(__file__).resolve().parents[1] / "astra-exec"
-SPAWN = CLI.with_name("rex-spawn-track")
 EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 KEYS = ("OPENAI_API_KEY", "CODEX_API_KEY")
 FIELDS = {
     "status", "exit_code", "model", "effort", "target_dir", "worktree", "command", "summary", "quota_paused"
 }
+
+
+def snapshot_index(repo: Path) -> None:
+    (repo / "README.md").write_text("init\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
 
 FAKE_CHILD = '''#!/usr/bin/env python3
 import json, os, sys, time
@@ -52,24 +57,10 @@ def fake_children(tmp_path, monkeypatch):
     cache = tmp_path / ".codex/models_cache.json"
     cache.parent.mkdir()
     cache.write_text(json.dumps({"models": [{"slug": "gpt-6.3-astra"}]}))
-    for name in ("codex", "rex"):
+    for name in ("codex",):
         path = tmp_path / name
         path.write_text(FAKE_CHILD)
         path.chmod(0o755)
-
-
-@pytest.fixture
-def sibling(tmp_path):
-    # Import the real helpers, but record any attempt to launch the sibling CLI.
-    shutil.copy(CLI, tmp_path)
-    script = tmp_path / SPAWN.name
-    script.write_text(
-        "#!/usr/bin/env python3\nimport runpy\n"
-        f"if __name__ != '__main__':\n    globals().update(runpy.run_path({str(SPAWN)!r}))\n"
-        f"else:\n    exec({FAKE_CHILD!r})\n"
-    )
-    script.chmod(0o755)
-    return tmp_path / CLI.name
 
 
 def invoke(*args, cli=CLI, stdin="", **env):
@@ -111,25 +102,23 @@ def test_headless_scrubs_keys_and_captures_summary(tmp_path, flags, effort):
 
 
 def test_astra_effort_catalog():
-    source = SPAWN.read_text()
+    source = CLI.read_text()
     levels = next(
         node.value for node in ast.parse(source).body
         if isinstance(node, ast.AnnAssign) and ast.unparse(node.target) == "ASTRA_EFFORT_LEVELS"
     )
     assert ast.literal_eval(levels) == EFFORTS
     assert "service_tier" not in source
-    assert "service_tier" not in CLI.read_text()
 
 
-@pytest.mark.parametrize("mode", ["headless", "rex"])
 @pytest.mark.parametrize("flags", [
     *(("--effort", value) for value in ("continuous", "minimal", "none", "bogus", "ultrafast")),
     ("--fast", "--effort", "low"),
     ("--fast", "--effort", "medium"),
     ("--effort", "high", "--fast"),
 ])
-def test_invalid_or_conflicting_effort_never_launches(sibling, mode, flags):
-    data = invoke("--mode", mode, *flags, "--prompt", "Fix", cli=sibling)
+def test_invalid_or_conflicting_effort_never_launches(flags):
+    data = invoke(*flags, "--prompt", "Fix")
     assert data["status"] == "error" and data["exit_code"] == 1
     assert "--effort" in data["summary"]
     assert data["command"] == [] and not Path("calls").exists()
@@ -358,61 +347,20 @@ class TestQuotaDetection:
         assert result["exit_code"] == expected and result["summary"] == "Done"
 
 
-@pytest.mark.parametrize("mode", ["headless", "rex"])
-def test_handoff_ceiling_in_bytes(mode, sibling):
-    flags = ("--mode", mode, "--worktree")
+def test_handoff_ceiling_in_bytes():
+    flags = ("--worktree",)
     brief = "é" * 8192
     over = brief + "!"
-    result = invoke(*flags, "--prompt", over, cli=sibling)
+    result = invoke(*flags, "--prompt", over)
     assert result["status"] == "error" and "16384" in result["summary"]
-    assert invoke(*flags, "--dry-run", stdin=brief, cli=sibling)["status"] == "dry_run"
-    forced = invoke(*flags, "--dry-run", "--force", stdin=over, cli=sibling)
+    assert invoke(*flags, "--dry-run", stdin=brief)["status"] == "dry_run"
+    forced = invoke(*flags, "--dry-run", "--force", stdin=over)
     assert forced["status"] == "dry_run"
-    if mode == "rex":
-        assert forced["command"][-1] == "--force"
     assert not Path("calls").exists()
 
 
-@pytest.mark.parametrize("effort", EFFORTS)
-def test_rex_dry_run_exact_command(tmp_path, sibling, effort):
-    file = tmp_path / "brief.md"
-    file.write_text("Fix")
-    data = invoke(
-        "--mode", "rex", "--dry-run", "--anchor", "TEST-SMOKE", "--effort", effort, "--worktree",
-        "--branch", "test", "--notify-chief", "--handoff-file", file, cli=sibling,
-    )
-    assert data["status"] == "dry_run" and data["exit_code"] == 0 and data["quota_paused"] is False
-    assert data["effort"] == effort
-    tier_args = {
-        "medium": ["--tier", "astra-fast"],
-        "high": ["--tier", "astra"],
-    }.get(effort, ["--tier", "astra", "--effort", effort])
-    assert data["command"] == [
-        str(tmp_path / SPAWN.name), "--anchor", "TEST-SMOKE", "--repo", str(tmp_path), "--worktree",
-        "--branch", "test", *tier_args, "--handoff-file", str(file), "--notify-chief",
-    ]
-    assert not Path("calls").exists() and not Path(data["worktree"]).exists()
-
-
-@pytest.mark.parametrize(("flags", "tier_args"), [
-    (["--fast"], ["--tier", "astra-fast"]),
-    (["--effort", "persistent"], ["--tier", "astra", "--effort", "persistent"]),
-    (["--effort", "low"], ["--tier", "astra", "--effort", "low"]),
-])
-def test_rex_launch_scrub_and_temporary_brief(sibling, flags, tier_args):
-    data = invoke("--mode", "rex", *flags, stdin="Fix this", cli=sibling)
-    assert data["status"] == "ok" and data["summary"] == "progress"
-    (child,) = calls()
-    assert child["keys"] == [] and child["brief"] == "Fix this"
-    assert child["argv"] == data["command"][1:]
-    assert child["argv"][1].startswith("astra-")
-    assert child["argv"][4:-1] == [*tier_args, "--handoff-file"]
-    assert not Path(child["argv"][-1]).exists()
-
-
-@pytest.mark.parametrize("mode", ["headless", "rex"])
-def test_unique_automatic_worktrees(mode):
-    previews = [invoke("--mode", mode, "--dry-run", "--worktree", "--prompt", "Fix") for _ in range(2)]
+def test_unique_automatic_worktrees():
+    previews = [invoke("--dry-run", "--worktree", "--prompt", "Fix") for _ in range(2)]
     assert previews[0]["worktree"] != previews[1]["worktree"]
     for data in previews:
         assert Path(data["worktree"]).name.startswith("astra-")
@@ -589,38 +537,3 @@ print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "i
     os.chmod(tmp_path / "codex", 0o755)
     ok = invoke("--effort", "persistent", "--max-compactions", "0", "--prompt", "ok")
     assert ok["status"] == "ok" and ok["exit_code"] == 0 and ok["summary"] == "done"
-
-
-@pytest.mark.parametrize("inherited", [None, "", "   ", " session:probe "])
-def test_rex_session_forwarding(sibling, monkeypatch, inherited):
-    if inherited is None:
-        monkeypatch.delenv("REX_TRACK_SESSION", raising=False)
-    else:
-        monkeypatch.setenv("REX_TRACK_SESSION", inherited)
-    invoke("--mode", "rex", "--prompt", "work", cli=sibling)
-    cmd = calls()[0]["argv"]
-    if inherited and inherited.strip():
-        assert cmd[cmd.index("--session") + 1] == "session:probe"
-    else:
-        assert "--session" not in cmd
-
-
-@pytest.mark.parametrize("flags,expected", [
-    ([], ["--session", "session:neon"]),
-    (["--session", "other"], ["--session", "other"]),
-    (["--same-session"], ["--same-session"]),
-    (["--new-session"], ["--new-session"]),
-    (["--new-session", "--session", "job"], ["--new-session", "--session", "job"]),
-])
-def test_rex_session_placement(flags, expected):
-    data = invoke("--mode", "rex", "--prompt", "work", "--dry-run", *flags, REX_TRACK_SESSION=" session:neon ")
-    cmd = data["command"]
-    start = cmd.index(expected[0])
-    assert cmd[start:start + len(expected)] == expected
-    assert cmd.count("--session") == expected.count("--session")
-
-
-@pytest.mark.parametrize("flags", [("--new-session",), ("--session", "job")])
-def test_conflicting_rex_sessions(flags):
-    data = invoke("--mode", "rex", "--prompt", "work", "--same-session", *flags)
-    assert data["exit_code"] != 0 and not Path("calls").exists()

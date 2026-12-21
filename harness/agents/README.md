@@ -7,13 +7,14 @@ Put `~/.local/bin` on your PATH. From the repo root, install the four agent prof
 ```sh
 ./install.sh antigravity
 mkdir -p ~/.local/bin
-ln -s "$PWD/harness/rex/astra-exec" ~/.local/bin/
+ln -s "$PWD/harness/codex/astra-exec" ~/.local/bin/
+ln -s "$PWD/harness/codex/codex-quota-watch" ~/.local/bin/
 ln -s "$PWD/harness/agents/astra-mode" ~/.local/bin/
 ln -s "$PWD/harness/agents/agya" ~/.local/bin/
 astra-mode status
 ```
 
-Sign in to Codex CLI with ChatGPT Pro. Rex tracks also need the Rex CLI.
+Sign in to Codex CLI with ChatGPT Pro.
 
 ## Choose a profile
 
@@ -29,16 +30,15 @@ For one session use `agy --agent chief` or `agy --agent chief-native`. In the TU
 
 ## Run an Astra brief
 
-Focused and medium builds follow `chief -> worker (/delegate) -> astra-exec`. The worker follows the `$delegate` brief, runs parallel Astra workers and independently checks their diffs and tests before merging.
+In T3 Code, prefer `delegate_task` (`isolation: "worktree"`) directly. Outside T3 Code, focused and medium builds follow `chief -> worker (/delegate) -> astra-exec`.
 
 ```sh
 astra-exec --json --prompt "Fix the failing parser test and rerun it"
 astra-exec --fast --handoff-file brief.md --dry-run
-astra-exec --mode rex --anchor parser --worktree --handoff-file brief.md --notify-chief
+astra-exec --worktree --anchor parser --handoff-file brief.md --json
 ```
 
-Use headless mode for focused edits under two minutes. For longer or parallel jobs, Rex reports the launch. Check the pane for completion or use `--notify-parent` (alias for `--notify-chief`). Rex tracks report to their parent first. Only unparented top-level sessions report to the primary Chief by default.
-The model resolver prefers `gpt-6.3-astra`. High effort is the default. Use `--fast` for medium.
+The model resolver prefers `gpt-6.3-astra`. High effort is the default. Use `--fast` for medium, or `--effort persistent` for tightly coupled `<=4`-file changes (capped at `60m` / `2` compactions by default).
 Keep briefs within 16384 bytes. With no prompt or file, pipe the brief on stdin.
 
 If you see `QUOTA_PAUSED` (exit `75`), stop retries. Run `astra-mode native` and relaunch with `agya`, or wait for Pro quota to reset. Switch back with `astra-mode astra`. Never supply paid API keys as a fallback.

@@ -81,67 +81,31 @@ def test_chief_frontmatter_and_hooks_integrity() -> None:
 
 
 @pytest.mark.parametrize("path", [CHIEF_MD, NATIVE_DIR / "agent.md"])
-def test_chief_tracks_runs_in_kairos(path, monkeypatch):
+def test_chief_uses_t3_code_without_retired_surfaces(path, monkeypatch):
     monkeypatch.syspath_prepend(REPO_ROOT / "harness" / "lib")
     import outbound_prose
 
     text = path.read_text(encoding="utf-8")
     assert "flight-board.md" not in text.lower() and "flight board" not in text.lower()
-    assert "Kairos" in text and "http://127.0.0.1:8797" in text
+    assert "kairos" not in text.lower() and "127.0.0.1:8797" not in text
+    assert "rex-bus" not in text and "rex-canvas" not in text and "rex-spawn-track" not in text
+    assert "T3 Code" in text
     assert outbound_prose.scan_ai_typography(text) == []
-    if path == CHIEF_MD:
-        plane = text.split("## Kairos Plane and Rex Panes", 1)[1]
-        for token in ("automatic", "read-only", "bus.db", "Needs you", "<=5"):
-            assert token in plane
 
 
-def test_chief_shared_chat(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.syspath_prepend(REPO_ROOT / "harness" / "lib")
-    import outbound_prose
-
-    lines = CHIEF_MD.read_text(encoding="utf-8").splitlines()
-    start = lines.index("### Shared Chat")
-    end = lines.index("### Cross-Family Routing")
-    section = "\n".join(lines[start:end]).rstrip()
-    assert 4 <= len(section.splitlines()) <= 6
-    assert section.count("\n- ") == 3
-    for token in (
-        "rex-bus rename <slug>",
-        "rex-bus who",
-        'rex-bus say "@<handle> ..."',
-        "@chiefs",
-        "@everyone",
-        "rex-bus tail",
-    ):
-        assert token in section
-    assert outbound_prose.scan_ai_typography(section) == []
-
-
-def _assert_project_session_rules(section: str) -> None:
-    for token in (
-        "one Rex session per project", "canonical git common dir",
-        "--new-session", "--session", "--same-session", "REX_TRACK_SESSION",
-    ):
-        assert token in section
-
-
-def test_chief_tiered_dispatch_rules_and_wakeup_tier() -> None:
+def test_chief_tiered_dispatch_rules_and_completion() -> None:
     assert len(CHIEF_MD.read_text().splitlines()) <= 78
     _, body = _parse_frontmatter(CHIEF_MD)
-    dispatch = body.split("## Dispatch Reflex (one turn, then yield)", 1)[1].split("## Kairos Plane and Rex Panes", 1)[0]
+    dispatch = body.split("## Dispatch Reflex (one turn, then yield)", 1)[1].split("### Cross-Family Routing", 1)[0]
     for required in (
         'TypeName="worker"',
         'TypeName="research"',
         "/fanout",
-        "rex-spawn-track --status",
         "/delegate",
-        "$delegate",
-        "rex-spawn-track --tier neon",
+        "delegate_task",
         "Dev-Loop Auto-Eject",
         "2 consecutive mutating/build dispatches on the same repo",
-        "rex-spawn-track --tier neon --anchor <repo>",
-        "Kairos pin-and-steer canvas",
-        "--notify-chief --handoff-file",
+        "T3 Code worktree thread",
         'Model="flash"',
         '"flash_lite"',
         'Model="pro"',
@@ -155,30 +119,14 @@ def test_chief_tiered_dispatch_rules_and_wakeup_tier() -> None:
         "OpenAI API",
     ):
         assert required in dispatch, f"Missing dispatch rule token {required!r} in chief/agent.md"
-    default_spawn = (
-        "rex-spawn-track --tier neon --anchor <tag> --repo <path> --notify-chief --handoff-file brief.md"
-    )
-    assert f"`{default_spawn}`" in dispatch
-    for command in re.findall(r"`(rex-spawn-track[^`]+)`", body):
-        if "--tier neon" in command and "--handoff-file" in command:
-            assert "--keep-open" not in command, command
-    _assert_project_session_rules(dispatch)
     reads, builds = dispatch.split("2. ", 1)
     assert 'Model="flash"' in reads and "astra-exec" not in reads
     assert "flash" not in builds.lower()
-    focused, large = builds.split("3. ", 1)
     assert "neon-lead" not in body
-    assert "/delegate" in focused and "$delegate" in focused
-    assert 'TypeName="worker"' in focused and 'Model="pro"' in focused
-    assert "astra-exec" in focused and "independent diff/test audit" in focused
-    assert "rex-spawn-track --tier neon" in large and "astra-exec --mode rex --worktree" in large
+    assert "/delegate" in builds and "astra-exec" in builds and "independent diff/test audit" in builds
 
-    # Mode B wakeup reads should route to flash_lite rather than heavier tiers.
-    wakeup_section = body.split("### Mode B Wakeup Protocol", 1)[1]
-    assert 'Model="flash_lite"' in wakeup_section
-    assert 'Model="flash"' not in wakeup_section
-    assert 'Model="pro"' not in wakeup_section
-    assert "rex-bus read <ID> --mark-read" in wakeup_section
+    completion_section = body.split("### Completion Protocol", 1)[1]
+    assert "six lines" in completion_section
 
     # Outbound copy hygiene & /to-ste rule must be documented inline for Chief.
     inline_section = body.split("## Inline (single turn)", 1)[1].split("## Dispatch Reflex", 1)[0]
@@ -190,7 +138,7 @@ def test_chief_tiered_dispatch_rules_and_wakeup_tier() -> None:
 def test_chief_cross_family_routing_is_lean_and_dash_free(monkeypatch: pytest.MonkeyPatch) -> None:
     _, body = _parse_frontmatter(CHIEF_MD)
     assert "### Cross-Family Routing" in body
-    section = body.split("### Cross-Family Routing", 1)[1].split("### Mode B Wakeup Protocol", 1)[0]
+    section = body.split("### Cross-Family Routing", 1)[1].split("### Completion Protocol", 1)[0]
     non_empty = [line for line in section.strip().splitlines() if line.strip()]
     assert 3 <= len(non_empty) <= 4, f"Expected 3-4 lean cross-family bullets, got {len(non_empty)}"
 
@@ -198,18 +146,13 @@ def test_chief_cross_family_routing_is_lean_and_dash_free(monkeypatch: pytest.Mo
     for token in (
         "worker",
         "/delegate",
-        "--tier neon",
-        "--tier astra-fast",
-        "--tier astra",
-        "--effort",
+        "delegate_task",
         'service_tier="fast"',
-        "--tier opus",
-        "--tier local",
+        "Opus",
         "gpt-6.3-astra",
         "180K",
         "272K",
         "<=16K",
-        "--handoff-file",
         "1 diff-only audit pass",
         "<=2",
     ):
@@ -457,20 +400,9 @@ def test_shared_agents_skills_profile_preserves_siblings(tmp_path: Path, monkeyp
             sys.path.remove(str(REPO_ROOT))
 
 
-def test_chief_and_skill_expose_rex_canvas_trigger_table() -> None:
-    _, body = _parse_frontmatter(CHIEF_MD)
-    for prim in ("| `pr` |", "| `approve` |", "| `fleet` |", "| `decide` |", "| `audit` |"):
-        assert prim in body, f"Missing rex-canvas trigger row {prim!r} in chief/agent.md"
-
-    skill_md = REPO_ROOT / "skills" / "rex-canvas" / "SKILL.md"
-    assert skill_md.is_file(), "Missing skills/rex-canvas/SKILL.md"
-    text = skill_md.read_text(encoding="utf-8")
-    lines = text.splitlines()
-    assert len(lines) <= 35, f"skills/rex-canvas/SKILL.md must be <=35 lines, got {len(lines)}"
-    for prim in ("| `pr` |", "| `approve` |", "| `fleet` |", "| `decide` |", "| `audit` |"):
-        assert prim in text
-    assert "\u2014" not in text and "\u2013" not in text
-    assert " - " not in text and " -- " not in text
+def test_rex_canvas_skill_archived() -> None:
+    assert not (REPO_ROOT / "skills" / "rex-canvas").exists()
+    assert (REPO_ROOT / "archive" / "skills" / "rex-canvas" / "SKILL.md").is_file()
 
 
 def test_native_chief_reuses_guard_and_requires_native_workers():
@@ -494,17 +426,16 @@ def test_native_chief_reuses_guard_and_requires_native_workers():
 
 def test_astra_default_and_worker_contract():
     _, chief = _parse_frontmatter(CHIEF_MD)
-    dispatch = chief.split("### Mode B Wakeup Protocol", 1)[0]
-    assert 'Model="flash_lite"' not in dispatch
+    dispatch = chief.split("### Completion Protocol", 1)[0]
     assert "flash worker" not in dispatch.lower()
-    assert 'TypeName="worker"' in dispatch and "/delegate" in dispatch and "--tier local" in dispatch
+    assert 'TypeName="worker"' in dispatch and "/delegate" in dispatch
     worker, body = _parse_frontmatter(WORKER_MD)
     assert worker["name"] == "worker"
     assert worker["mainAgent"] is False and worker["subagent"] is True
     assert "model" not in worker
     assert worker["commandExecutionPolicy"] == "auto"
     assert "run_command" in worker["tools"]
-    for token in ("astra-exec", "gpt-6.3-astra", "--mode rex", "--worktree", "QUOTA_PAUSED", "native-only"):
+    for token in ("astra-exec", "gpt-6.3-astra", "--worktree", "QUOTA_PAUSED", "native-only"):
         assert token in dispatch and token in body
     assert "75" in body and "OpenAI API" in body
 
@@ -560,7 +491,7 @@ def test_astra_mode_and_agya_end_to_end(tmp_path, monkeypatch):
         (agents / name).symlink_to(AGENTS_DIR / name)
     local_bin = tmp_path / ".local/bin"
     local_bin.mkdir(parents=True)
-    for script in (mode, launcher, AGENTS_DIR.parent / "rex/astra-exec"):
+    for script in (mode, launcher, AGENTS_DIR.parent / "codex/astra-exec"):
         (local_bin / script.name).symlink_to(script)
     assert list(status()["symlinks"].values()) == ["ok"] * link_count
     (agents / "chief").unlink()

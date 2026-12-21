@@ -29,7 +29,7 @@ def symlinks():
     names = (*PROFILES.values(), "worker", "research")
     links = {CONFIG / "agents" / name: AGENTS / name for name in names}
     local_bin = Path.home() / ".local/bin"
-    links[local_bin / "astra-exec"] = AGENTS.parent / "rex/astra-exec"
+    links[local_bin / "astra-exec"] = AGENTS.parent / "codex/astra-exec"
     for name in ("astra-mode", "agya"):
         links[local_bin / name] = AGENTS / name
     return {str(path): link_health(path, target) for path, target in links.items()}

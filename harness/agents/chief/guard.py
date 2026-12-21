@@ -6,7 +6,7 @@ decision to stdout:
 - `run_command`: always deny (redirect to `worker` subagent)
 - edit_file / write_file: block flight-board.md and restrict drafts to
   artifactDirectoryPath, <workspace>/tmp/ or /tmp/
-- invoke_subagent: redirect repeated development on one repo to Rex or Kairos
+- invoke_subagent: redirect repeated development on one repo to T3 Code worktrees
 - all other tools: allow
 """
 
@@ -218,15 +218,10 @@ def _validate_outbound_draft(
     return None
 
 
-KAIROS_URL = "http://127.0.0.1:8797"
 DEV_LOOP_TTL = 1800.0
 _REPO = re.compile(r"""(?:(?:/[^/\s"'\x60()\[\]]+)+|~)/dev/([A-Za-z0-9._-]+)""")
-_REX_LAUNCH = re.compile(
-    r"\brex-spawn-track\b(?![^;\n\x60]*--(?:status|peek)\b)|--tier(?:=|\s+)neon\b|--new-session\b"
-)
-_KAIROS_STEER = re.compile(
-    r"\bkairos\b[:\s]+(?:(?:to|for|live)\s+)?(?:steer(?:ing)?|pin(?:ning)?|canvas|plane)\b"
-    r"|\b(?:steer(?:ing)?|pin(?:ning)?|canvas|plane)\b[^.!?\n]{0,60}\bkairos\b",
+_T3_EJECT = re.compile(
+    r"\b(?:delegate_task|t3_thread_launch|workspaceStrategy)\b|\bT3\s+Code\b",
     re.IGNORECASE,
 )
 _VERB = (
@@ -323,10 +318,7 @@ def _dispatch_denial(args: dict[str, Any], payload: dict[str, Any]) -> str | Non
     without_urls = re.sub(r"https?://\S+", "", prompt, flags=re.IGNORECASE)
     # Repo and file names such as kairos, build or fix are not instructions.
     instructions = re.sub(r"""~?/[^\s"'\x60()\[\]]+""", " ", without_urls)
-    eject = (
-        _REX_LAUNCH.search(without_urls) or _KAIROS_STEER.search(instructions)
-        or re.search(r"\b127\.0\.0\.1:8797\b", prompt)
-    )
+    eject = bool(_T3_EJECT.search(without_urls))
     repo = None if eject else _target_repo(without_urls, payload)
     if not eject and (not repo or not _is_mutating(instructions)):
         return None
@@ -336,17 +328,17 @@ def _dispatch_denial(args: dict[str, Any], payload: dict[str, Any]) -> str | Non
     except OSError:
         if eject:
             return None
-        return f"Cannot update Chief's dev-loop state. Launch an isolated Rex session or steer via Kairos ({KAIROS_URL})."
+        return "Cannot update Chief's dev-loop state. Move this track to an isolated T3 Code worktree thread."
     return (
         f"Dev-loop auto-eject: 2 consecutive mutating dispatches already ran on repo '{repo}'. "
-        f"Launch a Glass-Box Neon Rex track in the project session (rex-spawn-track --tier neon --anchor {repo}) "
-        f"or steer via Kairos ({KAIROS_URL}) instead of turning Chief into an in-the-loop dev session."
+        "Move development to an isolated T3 Code worktree thread (delegate_task or t3_thread_launch) "
+        "instead of turning Chief into an in-the-loop dev session."
     )
 
 
 def _write_denial(name: str, args: dict[str, Any], payload: dict[str, Any]) -> str | None:
     denied = EDIT_FILE_DENY_REASON if name == "edit_file" else WRITE_FILE_DENY_REASON
-    retired = f"flight-board.md is retired. Track runs in Kairos ({KAIROS_URL})."
+    retired = "flight-board.md is retired. Track active runs in T3 Code."
     raw = args.get("Path") if args.get("Path") is not None else args.get("path")
     if not isinstance(raw, str) or not raw.strip():
         return denied

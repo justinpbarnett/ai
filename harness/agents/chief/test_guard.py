@@ -100,18 +100,18 @@ def test_allows_orchestration_and_readonly_tools(tool_name: str) -> None:
     "/var/artifacts/conv-123/flight-board.md", "tmp/flight-board.md",
     "/tmp/flight-board.md", "flight-board.md", "/workspace/project/flight-board.md",
 ])
-def test_retired_board_redirects_to_kairos(tool, path):
+def test_retired_board_redirects_to_t3_code(tool, path):
     for key in ("Path", "path"):
         result = guard.evaluate(_payload(tool, {key: path}))
         assert result["decision"] == "deny"
-        assert "Kairos" in result["reason"] and "http://127.0.0.1:8797" in result["reason"]
+        assert "T3 Code" in result["reason"]
 
 
 def test_retired_board_cannot_be_edited_through_an_alias(tmp_path):
     alias = tmp_path / "alias.md"
     alias.symlink_to(tmp_path / "flight-board.md")
     result = guard.evaluate(_payload("edit_file", {"Path": str(alias)}, artifact_dir=str(tmp_path)))
-    assert result["decision"] == "deny" and "Kairos" in result["reason"]
+    assert result["decision"] == "deny" and "T3 Code" in result["reason"]
 
 
 def _dispatch(prompt, agent="worker", session="conv-123", workspaces=None):
@@ -152,18 +152,14 @@ def test_dev_loop_limits_mutations_and_preserves_streak_on_checks(state_file):
         result = _dispatch(f"{action} in ~/dev/app", "worker")
         assert result["decision"] == "deny"
         assert "Dev-loop auto-eject" in result["reason"]
-        assert "rex-spawn-track --tier neon --anchor app" in result["reason"]
-        assert "http://127.0.0.1:8797" in result["reason"]
+        assert "T3 Code worktree thread" in result["reason"]
     assert state_file.read_bytes() == before
 
 
 @pytest.mark.parametrize("eject", [
-    "Launch rex-spawn-track", "Launch /opt/bin/rex-spawn-track --anchor app",
-    "Launch rex-spawn-track --tier neon --anchor app",
-    "Launch --tier neon --new-session", "Launch --tier=neon",
-    "Launch --new-session", "Open http://127.0.0.1:8797", "Steer via Kairos",
-    "Use the Kairos pin-and-steer canvas", "Pin this run in Kairos",
-    "Use Kairos for pinning", "Open the Kairos live steering plane",
+    "Use delegate_task with isolation worktree",
+    "Launch a T3 Code worktree thread",
+    "Call t3_thread_launch with workspaceStrategy",
 ])
 def test_dev_loop_eject_resets_only_current_session(eject):
     prompt = "Build in ~/dev/app"
@@ -221,7 +217,7 @@ def test_unavailable_state_blocks_mutations_but_allows_eject(state_file):
     state_file.mkdir()
     blocked = _dispatch("Build in ~/dev/app")
     assert blocked["decision"] == "deny" and "state" in blocked["reason"]
-    assert _dispatch("Steer via Kairos") == {"decision": "allow"}
+    assert _dispatch("Move to T3 Code") == {"decision": "allow"}
     assert _dispatch("Run pytest in ~/dev/app") == {"decision": "allow"}
 
 

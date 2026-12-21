@@ -101,3 +101,12 @@ def test_review_gate_fail_fast_and_blind_opus_repair_brief(tmp_path: Path) -> No
     repair_md = Path(report["repair_brief"])
     assert repair_md.is_file()
     assert "Breaks invariant" in repair_md.read_text()
+
+    # 4. Repair round > 1 escalates immediately with exit 4 (mechanical cap)
+    esc_out = tmp_path / "escalate.json"
+    esc_proc = subprocess.run(
+        [sys.executable, str(SCRIPT), "review", "--repo", str(repo), "--base", "HEAD", "--gate-cmd", "true", "--repair-round", "2", "--out", str(esc_out)],
+        capture_output=True, text=True, check=False,
+    )
+    assert esc_proc.returncode == 4
+    assert json.loads(esc_out.read_text())["status"] == "escalate"

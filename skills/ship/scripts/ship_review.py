@@ -112,6 +112,15 @@ def build_repair_brief(review: dict[str, object], gate_cmd: str) -> str:
 
 
 def run_review(args: argparse.Namespace) -> int:
+    if args.repair_round > 1:
+        payload = {
+            "status": "escalate",
+            "reason": f"Repair cycle limit (1) exceeded (repair_round={args.repair_round}); escalate to user.",
+        }
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(payload, indent=2))
+        return 4
     repo = Path(args.repo).expanduser().resolve()
     diff_cmd = ["git", "-C", str(repo), "diff", args.base]
     if args.paths:
@@ -241,6 +250,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rev.add_argument("--model", default="opus")
     p_rev.add_argument("--claude-bin", default="claude")
     p_rev.add_argument("--timeout", type=int, default=300)
+    p_rev.add_argument("--repair-round", type=int, default=0, help="Current repair round (0=initial, 1=final repair; >1 escalates)")
     p_rev.add_argument("--dry-run", action="store_true")
     p_rev.add_argument("paths", nargs="*")
 

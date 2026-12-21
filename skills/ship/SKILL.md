@@ -1,40 +1,29 @@
 ---
 name: ship
-description: Automated build-verify-repair loop. Routes coupled <=4-file work to single-context capped persistent Astra (independent seams to parallel high), gates with local tests, runs a mandatory blind Opus diff audit, and triggers at most 1 repair turn before returning a verified diff.
+description: Automated build-verify-repair loop: routes coupled <=4-file work to capped persistent Astra (independent seams to parallel high), gates with local tests, runs blind Opus diff audit, and allows <=1 repair turn.
 argument-hint: "[--base <ref>] [--gate-cmd '<cmd>'] <task brief>"
 ---
 
 # Ship
 
-One-command default engineering loop replacing manual `implement -> code-review -> repair` handoffs. Empirically calibrated from 6 controlled workflow experiments: single-context `persistent` beats disjoint slicing on coupled features (`8.0` vs `6.0`), while mandatory blind cross-family Opus review eliminates correlated blind-spot HIGH bugs (`0` vs `1`).
+One-command default engineering loop replacing manual `implement -> code-review -> repair` handoffs. Single-context `persistent` beats disjoint slicing on coupled features, while mandatory blind cross-family Opus review eliminates correlated blind-spot HIGH bugs.
+
+Drive classification and blind diff review with `python3 <skill-dir>/scripts/ship_review.py` (see `--help`).
 
 ## 1. Route by Seam Coupling
 
-Run `python3 <skill-dir>/scripts/ship_review.py classify --files <paths...>` (or inspect the target scope):
+Run `ship_review.py classify --files <paths...>`:
+- **Coupled `<=4` files sharing state/invariants:** 1 single-context `gpt-6.3-astra` `persistent` worker (capped `<=60m` / `<=2` compactions via `astra-exec`, or `high` for fast turnaround).
+- **Independent seams (`>=3` disjoint directories):** Parallel `gpt-6.3-astra` `high`/`medium` worktrees.
+- **Single-file fix (`<2m`):** 1 `gpt-6.3-astra` `high` worker.
 
-- **Tightly coupled `<=4` files sharing state/invariants:** 1 single-context Codex `gpt-6.3-astra` worker with `reasoningEffort: "persistent"` (capped by `astra-exec` at `<=60m` / `<=2` compactions; or `high` when speed beats depth).
-- **Truly independent subsystem seams (`>=3` disjoint modules):** Parallel Codex `gpt-6.3-astra` `high`/`medium` workers in isolated worktrees.
-- **Small single-file fix (`<2 min`):** 1 `gpt-6.3-astra` `high` worker.
+Never rely on Codex `persistent` alone for security/bypass audits (use `~/dev/raven` for deep security sweeps or `/fanout` first for inline guardrail checks).
 
-Never use Codex `persistent` alone for security/bypass audits (defer deep security sweeps to `~/dev/raven` or run `/fanout` first for inline guardrail checks).
+## 2. Build, Gate & Blind Opus Audit
 
-## 2. Build & Deterministic Gate
+Implement in an isolated worktree/branch, then run `ship_review.py review --repo . --base <ref> --gate-cmd "<cmd>" --out tmp/ship_review.json`. The script fails fast on red local checks (exit `1`), pipes only the raw unified diff to blind `claude -p --model opus`, and writes a SHA-256 `proof_receipt` plus `tmp/ship_review.repair.md` on blockers (exit `3`).
 
-Implement the change in an isolated worktree (or target branch) and pass the exact local test/lint gate (`--gate-cmd`). Do not call the blind reviewer until deterministic checks exit `0`.
+## 3. Bounded 1-Turn Repair & Escalation
 
-## 3. Mandatory Blind Cross-Family Opus Audit
-
-Run the deterministic gate + blind Opus diff reviewer (`--dry-run` first if verifying flags):
-
-```bash
-python3 <skill-dir>/scripts/ship_review.py review \
-  --repo . --base HEAD --gate-cmd "pytest -q" \
-  --out tmp/ship_review.json
-```
-
-`ship_review.py` strips agent identity/traces, sends only the unified diff to local `claude -p --model opus`, and emits `tmp/ship_review.json` (with `proof_receipt` SHA-256) plus `tmp/ship_review.repair.md` whenever `high_bugs` is non-empty or `ship_ready` is `false`.
-
-## 4. Bounded 1-Turn Repair & Return
-
-- If `ship_ready: true` and `len(high_bugs) == 0`: stop and report commit/worktree, gate output, blind Opus score, and `proof_receipt`.
-- Otherwise: feed `tmp/ship_review.repair.md` back to the **same** implementation thread for **1 targeted repair turn**, re-run `ship_review.py review`, and halt after `<=1` repair cycle (escalate any remaining blocker to the user).
+- **Exit `0` (`ship_ready: true`, `0` HIGH bugs):** Report worktree/commit, gate output, blind Opus score, and `proof_receipt`.
+- **Exit `3` (blockers found):** Send `tmp/ship_review.repair.md` back to the same thread for **1 repair turn**, then re-run `ship_review.py review --repair-round 1`. Escalate any remaining blocker to the user (never loop past 1 repair).

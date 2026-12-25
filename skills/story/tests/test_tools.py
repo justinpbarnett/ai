@@ -1,0 +1,148 @@
+import csv
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from blind import FIELDS, pack, score
+from check import check
+
+
+class ReadingTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.manifest = root / "trials.json"
+        self.out = root / "trial"
+        self.key = self.out / "key.json"
+        cases = []
+        for n in range(5):
+            item = {"id": f"secret-id-{n}", "brief": "Plain prompt."}
+            for who in ("candidate", "control"):
+                path = root / f"{who}_{n}.txt"
+                path.write_text(
+                    f"{n} prose {'left' if who == 'candidate' else 'right'}",
+                    encoding="utf-8",
+                )
+                item[who] = path.name
+            cases.append(item)
+        self.manifest.write_text(json.dumps(cases), encoding="utf-8")
+
+    def ballots(self, respond):
+        files = sorted(self.out.glob("sheet-*/votes.csv"))
+        for f in files:
+            page = f.with_name("read.txt").read_text().split("========  ")[1:]
+            with f.open("r", newline="") as stream:
+                entries = list(csv.DictReader(stream))
+            self.assertEqual(len(entries), len(page))
+            with f.open("w", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=FIELDS)
+                writer.writeheader()
+                for row, item in zip(entries, page):
+                    self.assertTrue(item.startswith(row["ticket"]))
+                    self.assertNotIn("secret-id", item)
+                    self.assertNotIn("candidate", item)
+                    self.assertNotIn("control_", item)
+                    self.assertIn("Plain prompt.", item)
+                    first = item.split("\n\nA\n\n")[1].split("\n\nB\n\n")[0]
+                    row["choice"], row["recognized"] = respond(first)
+                    writer.writerow(row)
+        return files
+
+    def test_order_and_scoring(self):
+        pack(self.manifest, self.out, "preference", 4, seed=81)
+        choices = []
+
+        def vote(first):
+            choices.append(first)
+            return ("A" if "left" in first else "B", "no")
+
+        paths = self.ballots(vote)
+        self.assertEqual(len(set(choices)), 10)
+        self.assertTrue(all(choices.count(c) == 2 for c in set(choices)))
+        tally = score(self.key, paths)
+        self.assertEqual(tally["unrecognized"]["candidate"], 20)
+        self.assertEqual(tally["unrecognized"]["control"], 0)
+
+    def test_mirrored_reads_and_recognition(self):
+        pack(self.manifest, self.out, "origin", 2, mirror=True, seed=81)
+
+        def vote(first):
+            if first.startswith("0"):
+                return ("A", "yes" if "right" in first else "no")
+            if first.startswith("1"):
+                return ("A", "no")
+            return ("A" if "right" in first else "B", "no")
+
+        tally = score(self.key, self.ballots(vote))
+        self.assertEqual(tally["ballots"], 20)
+        self.assertEqual(tally["excluded_as_recognized"], 2)
+        self.assertEqual(
+            tally["unrecognized"], {"human": 6, "generated": 0, "changed": 2}
+        )
+
+    def test_ties_and_failures(self):
+        pack(self.manifest, self.out, "preference", 1)
+        tally = score(
+            self.key,
+            self.ballots(lambda s: ("tie" if s.startswith("0") else "neither", "no")),
+        )
+        self.assertEqual(tally["unrecognized"]["neither"], 4)
+        self.assertEqual(tally["unrecognized"]["tie"], 1)
+        with self.assertRaises(FileExistsError):
+            pack(self.manifest, self.out, "origin", 2)
+
+    def test_invalid_returns(self):
+        pack(self.manifest, self.out, "origin", 2)
+        files = self.ballots(lambda _: ("a", "no"))
+        for bad in [files[:1], files + files]:
+            with self.assertRaises(ValueError):
+                score(self.key, bad)
+        for response in [("tie", "no"), ("", "no"), ("B", "maybe"), ("neither", "yes")]:
+            with self.assertRaises(ValueError):
+                score(self.key, self.ballots(lambda _, r=response: r))
+
+    def test_recognition_can_skip(self):
+        pack(self.manifest, self.out, "origin", 1)
+        tally = score(self.key, self.ballots(lambda _: ("skip", "yes")))
+        self.assertEqual(tally["excluded_as_recognized"], 5)
+        self.assertFalse(any(tally["unrecognized"].values()))
+        with self.assertRaises(ValueError):
+            score(self.key, self.ballots(lambda _: ("skip", "no")))
+
+    def test_same_passage(self):
+        rows = json.loads(self.manifest.read_text())
+        rows[0]["control"] = rows[0]["candidate"]
+        self.manifest.write_text(json.dumps(rows))
+        with self.assertRaises(ValueError):
+            pack(self.manifest, self.out, "preference", 2)
+        self.assertFalse(self.out.exists())
+
+
+class ConstraintTest(unittest.TestCase):
+    def test_locked_text_and_range(self):
+        text = "  No go.\n“It’s me.”\nBirch.\n"
+        self.assertEqual(
+            check(
+                text,
+                minimum=5,
+                maximum=5,
+                first="No go.",
+                last="Birch.",
+                keep=["It’s me."],
+            ),
+            (5, []),
+        )
+        _, problems = check(
+            text, maximum=4, first="No, go.", last="birch.", keep=["It's me."]
+        )
+        self.assertEqual(len(problems), 4)
+        self.assertTrue(check(text, minimum=8)[1])
+        self.assertTrue(check(" \n")[1])
+
+
+if __name__ == "__main__":
+    unittest.main()

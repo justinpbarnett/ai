@@ -1,0 +1,44 @@
+# Testing fiction
+
+When the writer wants to choose between drafts, help them choose. Use a larger experiment only when it serves the task. Keep exercises and abandoned trials private and separate from the work. An experiment for a series needn't become part of that series.
+
+## Define the decision first
+
+Use the smallest piece that can actually show the effect. A first line tests an invitation. It tells you little about carrying a middle or rewarding a second listen.
+
+- **Premise or plan.** Can someone say what the principal characters do and why, where their plans meet and how the ending becomes possible? Check a private outline by trying to draft its hardest transition. Compare a proposal to a proposal, a pre-draft plan to a plan, and a synopsis to a completed work. See [examples from working writers](writers.md#short-and-long-forms).
+- **Short story.** Read the complete piece when testing closure. Ask what changed for the reader, what felt omitted and where attention wandered. Try removing the last paragraph.
+- **Novel or series.** Sample an opening, an ordinary middle chapter, a return after a gap and a payoff. Check the actual intervening decisions. Change one early fact and locate the scenes it affects. See if book two can disappear without changing book three.
+- **Voice.** Ask a reader what the teller cares about, then what the person across the room would have noticed instead. Compare several unrelated outputs. Look for repeated settings, explanations, favorite gestures, joke shapes and endings.
+- **Audio.** Use the same narrator, speed, level and treatment on both samples. Ask where the listener wanted to rewind and why. After a break, ask what they remember unprompted. Keep the listening result separate from a text judgment.
+- **Edit.** Compare with the input and with leaving it alone. Did the stated problem go away? What did the edit damage? Check protected language with [check.py](../scripts/check.py) and inspect meaning by hand.
+
+## Run one experiment
+
+1. Save the present instructions, an ordinary strong prompt, briefs and model settings. Set aside unseen situations and authors. Keep enough variation in genre, form, narrator, quiet and action to catch a fix that only serves one kind of story.
+2. Change one decision where possible. Give the same writer both versions under comparable conditions. Keep the original outputs, failures and measured lengths. If one version gets another draft or an extra clue, say so.
+3. For a professional comparison, use material available for the purpose. Record the source and exact span privately. Give the writer a new situation matching form, viewpoint, tense, length and place in the work. Keep author, source text, solution, identities and distinctive phrases out of the writing context. Check for overlapping language. Keep published excerpts out of shared reports. An access problem is a reason to choose another source.
+4. Normalize presentation equally. Match whole units or take comparable contiguous passages at natural boundaries. Don't pit a whole little story against the middle of a chapter. Avoid giving judges a commission that only one piece answers. Separate **which would you keep?** from **which did a person write?** Use different readers or fresh contexts. Track prior recognition. Keep the key away from readers.
+5. For models, reverse the order in separate fresh contexts. Count a model once per case. A reversal that changes the choice after decoding is unstable. Retain ties, rejections, failures and disagreements. For people, ordinarily show each pair only once per reader, counterbalancing order across readers. Don't tell someone how their first choice scored before they finish.
+6. Inspect a concrete loss, fix its cause and rerun on fresh work. Keep a rule when it helps transfer or repairs a demonstrated failure without damaging adjacent cases. Roll back needless guidance. Check the final installed files, including any references used. Stop a run when the evidence no longer supports another change. Record what would change that judgment.
+
+## Local packets
+
+[blind.py](../scripts/blind.py) uses Python 3 and local files. Make one private JSON manifest per study. Paths are relative to that manifest. The optional brief is shown to readers. In an origin study, control must be the human piece. In a preference study it can be the earlier draft. Use fresh text in each pair.
+
+```json
+[
+  {"id": "midpoint", "control": "old.txt", "candidate": "new.txt", "brief": "Two middle scenes from a mystery."}
+]
+```
+
+Run from the skill directory, using your own private paths.
+
+```sh
+python3 scripts/blind.py pack /path/to/cases.json /path/to/round --mode preference --readers 4
+python3 scripts/blind.py score /path/to/round/key.json /path/to/round/sheet-*/votes.csv
+```
+
+Use a new output folder. Each reader needs only their sheet folder. Read the text and fill out the CSV without changing ticket numbers. The key contains the mapping, word counts and hashes. Keep it private until all votes are in. For a separate attribution round choose `--mode origin`. Add `--mirror` only for model readers with independent contexts. Give each model its own two sheets in separate sessions. A private `--seed` makes a shuffle reproducible.
+
+The scorer requires one response per ticket. A reader who recognizes a piece can enter `skip` with `yes` in the recognition column. It excludes recognized reader–case pairs from the unrecognized counts. With mirrored readings it records an inconsistent pick as changed, including a switch to or from a tie. Look at the individual cases and notes before interpreting totals. Small panels, familiar books, order effects, unequal editing time and shared model habits limit what a result means. A classifier score or a model's confusion cannot establish that real listeners find writing indistinguishable. Report human evidence separately when you have it.

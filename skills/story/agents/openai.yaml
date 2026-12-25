@@ -1,0 +1,4 @@
+interface:
+  display_name: "Story"
+  short_description: "Plan, write, edit and test fiction at any length"
+  default_prompt: "Use $story to help with the next step in my fiction project, keeping the scale and voice I ask for."

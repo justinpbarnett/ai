@@ -1,0 +1,40 @@
+# Editing and continuity
+
+## What to leave alone
+
+Work from the supplied text and the latest accepted decisions. Mark exact lines, POV, tense, chronology, relationships, uncertainty, intentional omissions, voice and limits of this pass. Preserve facts and the difference between what happened, what someone believes and what a listener can infer. An awkward sentence may be the most accurate thing this person has ever said.
+
+- **Reader response.** Locate the moment your interest, expectation or understanding changed. Describe what you believed just before and just after. Separate an observation from a guess at its cause. Give the most useful finding first, quote only what is needed and stop before a rewrite if the writer wants diagnosis.
+- **Developmental edit.** Read for what the whole promises and what it actually delivers. Reverse-outline the relevant span from the pages. Where did a decision stop having consequences, a relationship change offstage or a reveal answer the wrong question? Try moving, losing or lengthening a scene before replacing the premise. Check the repaired version downstream.
+- **Line edit.** Put the writer’s sentence next to the smallest change that solves the problem. Read the neighboring paragraph with both. If restoring the original loses nothing, keep it. A speaker cue can often go before or after the existing line. Try both and listen to the timing. Protect local idiom, unspoken connections, comic delay and the unfashionable thing only this voice would say. Return just the revised passage when requested.
+- **Copyedit or proof.** Stay at the requested level. Check names, time, distances, spelling, punctuation, referents, and any specified house style. Preserve deliberate dialect, fragments and usages. Flag a consequential ambiguity instead of quietly settling it.
+- **Audio pass.** With the page out of view if possible, track who spoke, which person a pronoun identifies, similar-sounding names, acronyms, numbers, and shifts of time and place. Try a plain tag or a different handoff before explaining the exchange. A silent review can flag risks. Only claim listening if audio was played.
+
+For a blocked draft, go to the last action you believe. What move is the plan forcing next? Try the obvious refusal, the other person’s version or the scene half a chapter later. If the later scene works without the bridge, the missing transition may be short. If it depends on a change of heart, give that change real time.
+
+## Sustaining a longer work
+
+Use the writer's existing files and habits first. For short local work, keep context in memory. When a long project needs durable notes, keep them separate from the manuscript and proportional to the risk. Avoid creating a project or changing canon during an experiment.
+
+1. Before a section, read its neighboring pages and the relevant decisions. Find what is physically true, who believes otherwise, how long since the last scene, and the private work that continued offstage.
+2. While writing, keep the provisional future negotiable. Follow discoveries through the affected chapters. For a mystery, track when a fact becomes true, when each character can know it and when the reader first has a fair chance.
+3. After the section, record only changes that later writing could get wrong. Give the source scene for a hard fact. Keep alternatives and unresolved questions labeled. An abandoned variant has no authority.
+4. On a long job, work in coherent sections with a usable stopping point and enough state to resume. Track actual word counts and remaining scope. Continue through the requested extent when possible. Call a sample a sample and identify any work still open.
+
+For example, a single note can be enough.
+
+> Ch. 6, ferry. Jo returned the brass key to Lin. The reader saw the handoff. Sal still thinks Jo has it. The next crossing is Friday. Open question — does the duplicate work?
+
+If the writer changes the handoff, find every later use of the key, every accusation it motivates and the scene in which the reader learns the truth. Update only the affected passages within scope. If asked only to flag problems, list the dependencies and leave the manuscript untouched.
+
+## Verify the delivery
+
+Reread the final version against the actual request. Count the text using the requested unit. Check the exact position and punctuation of locked language, including first and last lines. Keep the author’s spelling and typography where protected. Check that an edit didn’t resolve an uncertainty, explain a joke, invent a motive or add an ending. When the draft needs no change, say so or return it intact as the requested format permits.
+
+Use [check.py](../scripts/check.py) from the skill directory with a plain text file containing just the requested unit, or pass `-` for standard input. It uses whitespace-separated words and literal substrings. Use the writer’s counting convention if it differs.
+
+```sh
+python3 scripts/check.py passage.txt --min 240 --max 320 --first "At noon" --keep "Muir" --last "I went."
+```
+
+Check exactly what the limit applies to. A dialogue budget may exclude narration, and a title may sit outside the story. If long, cut a specific repeated thought or unnecessary transition, then measure again. If short on an edit, give an existing thought time instead of inventing a new fact. Preserve dialect even when a grammar checker would flag it. When requirements genuinely conflict, name the conflict and protect the writer's meaning. Check the final version after every cut.

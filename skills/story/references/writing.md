@@ -1,0 +1,35 @@
+# Writing fiction
+
+## Before you write
+
+What makes this worth telling? What would this person do next if nobody needed a story out of them? Give the other person the same freedom.
+
+If every draft feels familiar, put them aside. In a private note, try one ordinary and one surprising possibility for what else might already be happening here. Pick one and say why somebody cares. Keep it only if it changes what a person notices, attempts or can get away with. In a set of alternatives, vary what causes the trouble before changing names.
+
+For a short story, find the experience that will be complete when the reader stops. Spend time where it changes. For a novel, find a desire that can survive getting what it wants. Let early successes redistribute power, affection, work. In a series, give each installment its own pleasure and reckoning. Let somebody live with the result long enough to want something surprising.
+
+## Inside the telling
+
+Hear the person telling it explain something to somebody who knows them. Let that private voice into the narration, including the descriptions. What would they give the whole afternoon to? What do they hurry over? A person with a trade, an appetite or a grievance will divide up the world differently from you. Let them have their opinions, their plain words, their wrong ideas.
+
+Stay long enough for somebody to actually do the thing. A reader can enjoy a job done well, an old joke or a rude thought. Follow one mind down an interesting side road and back. Let people speak to get something from each other. Check who can know what, who can reach what and how long it takes. Give us the evidence to make our own guess. Put a secret to work before we learn what it means.
+
+A favorite line is weak evidence until you can say what the reader enjoyed. Suppose the listener picked an opening in which a public demand reveals a private courtesy. Try that pleasure again without reusing the family, the demand, the setting or the sentence pattern. Test a different explanation too. Perhaps what caught their ear was how calmly the narrator reported the impossible. Let a second choice distinguish the two.
+
+For an existing voice, compare a quiet passage and a charged one if you have both. Listen for how a thought gets started, where the narrator interrupts it, how much they explain and what changes under pressure. Preserve the differences. In close third person allow the character’s judgments into the sentences. An omniscient teller can have opinions and comic timing of their own.
+
+## When something is hard to write
+
+Pick the problem that applies.
+
+- **An opening.** Start where this particular person gets interested. Try losing the first paragraph if it could open a different book. Test the promise against the page that follows. Can the reader tell why this detail matters to the teller before they understand the whole situation?
+- **Conversation.** Decide what each person thinks the conversation is for. A direct answer can be more startling than evasion. Who has to ask permission? Who grants it unasked? For familiar people, try the thing they do together while they talk. Give the exchange time to go somewhere the starter didn't intend.
+- **Action.** Give the listener a landmark and an intention. Move once through the space at the speed of the slowest essential action. What has the decision maker actually seen by then? If the plan fails, show the fact they read wrong. When it's over, follow the person whose next job got harder.
+- **Discovery.** Make a prediction. Choose a test this person could really perform. Let us notice a result and understand enough to make the next guess with them. An invented rule can defeat the clever person too. When knowing how something works is the pleasure, take your time.
+- **Intimacy.** Let the people have an ordinary, even happy stretch of life. A small kindness can be perfectly understood by the wrong person. In a memory, distinguish what the younger self did from what the teller believes about it today. Feelings can be named outright.
+- **An ending.** Try stopping at the act, then after someone has to live with it. Which gives the intended feeling time to arrive? An excerpt may stop while people are still busy with something that matters beyond this page. A whole story should satisfy the interest it raised even if the future stays open.
+- **A clue.** Try to prove the inference from the page alone. In a lie, find the actual claim, who made it and the fact that contradicts it. Check time, access and the simplest innocent explanation. A clue that somebody knew a room well might establish nothing about when they were last there. Repair only the missing link. Keep the uncertainty the writer wants.
+
+## One hearing
+
+Read without your planning notes. Find the words that do the work you meant them to do. If an important connection exists only in your head, repair the gap. Listen back. Where did the voice become stock fiction? What did you explain a second time? Keep the offhand thing you'd miss. Vary the attention with the experience. A long thought may need a whole breath. Make it possible to follow the people on one hearing. At a change of speaker, time, or place, check what someone without the printed page would know. Say unfamiliar names together. If they collide, revise the names you own or add a natural cue. If two lines sound like one uninterrupted speech, try moving the speaker cue ahead of the first word that needs it. Don't rewrite a good exchange to fix a synthetic voice's pronunciation. Check the actual audio if available and distinguish it from a text read-through.

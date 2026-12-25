@@ -12,6 +12,8 @@ Work from the supplied text and the latest accepted decisions. Mark exact lines,
 
 For a blocked draft, go to the last action you believe. What move is the plan forcing next? Try the obvious refusal, the other person’s version or the scene half a chapter later. If the later scene works without the bridge, the missing transition may be short. If it depends on a change of heart, give that change real time.
 
+When an outline says the city surrenders, the crew mutinies or the family forgives her, find the first person who acts. What can that person do, what would it cost to refuse, and who is still free to say no? Check that the people, evidence and means of acting can reach one another in time. For a chain of exchanges, count what changes hands. Read each proposed version on its own, without borrowing a motive from an alternative.
+
 ## Sustaining a longer work
 
 Use the writer's existing files and habits first. For short local work, keep context in memory. When a long project needs durable notes, keep them separate from the manuscript and proportional to the risk. Avoid creating a project or changing canon during an experiment.

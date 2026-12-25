@@ -10,6 +10,8 @@ import secrets
 from collections import Counter, defaultdict
 from pathlib import Path
 
+import narrate
+
 FIELDS = ["ticket", "choice", "recognized", "note"]
 QUESTIONS = {
     "preference": (
@@ -56,10 +58,13 @@ def read_cases(manifest):
     return cases
 
 
-def pack(manifest, out, mode, readers, mirror=False, seed=None):
+def pack(manifest, out, mode, readers, mirror=False, seed=None, listen=False):
     if readers < 1:
         raise ValueError("Specify at least one reader")
     cases = read_cases(manifest)
+    if out.exists():
+        raise FileExistsError(f"Choose an unused output folder. {out} already exists")
+    audio = narrate.record(cases) if listen else {}
     rng = random.Random(seed if seed is not None else secrets.randbits(128))
     # Each pair occurs equally often in both orders (within one for odd panels).
     first = [0, 1] * (len(cases) // 2) + ([rng.randrange(2)] if len(cases) % 2 else [])
@@ -80,6 +85,7 @@ def pack(manifest, out, mode, readers, mirror=False, seed=None):
             batch = f"sheet-{reader:03d}" + (f"-{reversal + 1}" if mirror else "")
             folder = out / batch
             folder.mkdir(mode=0o700)
+            pairs = []
             pages = [
                 QUESTIONS[mode],
                 "In votes.csv, mark recognized yes if you recognize either "
@@ -104,10 +110,24 @@ def pack(manifest, out, mode, readers, mirror=False, seed=None):
                     if brief:
                         pages.append(brief)
                     pages += ["A", texts[flip], "B", texts[1 - flip]]
+                    if listen:
+                        ordered = [texts[flip], texts[1 - flip]]
+                        pairs.append(
+                            {
+                                "ticket": ticket,
+                                "brief": brief,
+                                "text": ordered,
+                                "audio": [audio[t] for t in ordered],
+                            }
+                        )
                     sheet.writerow([ticket, "", "", ""])
             (folder / "read.txt").write_text(
                 "\n\n".join(pages) + "\n", encoding="utf-8"
             )
+            if listen:
+                (folder / "listen.html").write_text(
+                    narrate.page(mode, pairs), encoding="utf-8"
+                )
     (out / "key.json").write_text(json.dumps(key, indent=2) + "\n", encoding="utf-8")
 
 
@@ -193,6 +213,11 @@ def main():
     create.add_argument("--mode", choices=QUESTIONS, required=True)
     create.add_argument("--readers", required=True, type=int)
     create.add_argument(
+        "--listen",
+        action="store_true",
+        help="Add an offline audio ballot to each sheet using macOS Daniel and ffmpeg",
+    )
+    create.add_argument(
         "--mirror",
         action="store_true",
         help="Second sheet for each model in a fresh context with reversed order",
@@ -207,7 +232,13 @@ def main():
     try:
         if args.command == "pack":
             pack(
-                args.manifest, args.out, args.mode, args.readers, args.mirror, args.seed
+                args.manifest,
+                args.out,
+                args.mode,
+                args.readers,
+                args.mirror,
+                args.seed,
+                listen=args.listen,
             )
             print("Give each reader only their sheet folder. Keep key.json private.")
         else:

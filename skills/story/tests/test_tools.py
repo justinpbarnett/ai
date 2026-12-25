@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from blind import FIELDS, pack, score
@@ -120,6 +121,47 @@ class ReadingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             pack(self.manifest, self.out, "preference", 2)
         self.assertFalse(self.out.exists())
+
+    def test_listening_pages(self):
+        # A literal script tag in a passage must not execute or break the packet.
+        (self.manifest.parent / "control_1.txt").write_text(
+            "We read </script><script> aloud."
+        )
+        with (
+            patch("narrate.shutil.which", return_value="/test"),
+            patch("narrate.narrate", side_effect=lambda s: "spoken " + s) as sound,
+        ):
+            pack(self.manifest, self.out, "preference", 2, seed=42, listen=True)
+        self.assertEqual(sound.call_count, 10)
+        order = {}
+        sheets = sorted(self.out.glob("sheet-*/listen.html"))
+        self.assertEqual(len(sheets), 2)
+        for page in sheets:
+            html = page.read_text(encoding="utf-8")
+            self.assertNotIn("secret-id", html)
+            self.assertNotIn("control_1", html)
+            self.assertNotIn("read </script>", html)
+            payload = html.split('type="application/json">')[1].split("</script>")[0]
+            packet = json.loads(payload)
+            self.assertEqual(packet["mode"], "preference")
+            with page.with_name("votes.csv").open() as f:
+                tickets = [row["ticket"] for row in csv.DictReader(f)]
+            self.assertEqual(tickets, [p["ticket"] for p in packet["pairs"]])
+            for pair in packet["pairs"]:
+                self.assertEqual(set(pair), {"ticket", "brief", "text", "audio"})
+                self.assertEqual(pair["audio"], ["spoken " + t for t in pair["text"]])
+                for i, text in enumerate(pair["text"]):
+                    order.setdefault(text, []).append(i)
+        self.assertEqual(len(order), 10)
+        self.assertTrue(all(sorted(indices) == [0, 1] for indices in order.values()))
+
+    def test_audio_failure_does_not_leave_partial_sheets(self):
+        with patch("narrate.shutil.which", return_value=None):
+            with self.assertRaisesRegex(ValueError, "macOS"):
+                pack(self.manifest, self.out, "origin", 1, listen=True)
+            self.assertFalse(self.out.exists())
+            pack(self.manifest, self.out, "origin", 1)
+            self.assertFalse(any(self.out.glob("sheet-*/listen.html")))
 
 
 class ConstraintTest(unittest.TestCase):

@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; media-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Story · Listening test</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --ink: var(--foreground, light-dark(#14191e, #eef0f4));
+  --quiet: var(--muted-foreground, light-dark(#535c68, #b8c0c9));
+  --rule: var(--border, light-dark(#dddfe3, #373c44));
+  --wash: var(--secondary, light-dark(#eef0f3, #24272d));
+  --line: var(--chart-1, light-dark(#215e99, #94bcf7));
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body { margin: 0; color: var(--ink); font: 15px/1.5 var(--font-sans, system-ui, sans-serif) }
+main { max-width: 680px; margin: 1rem auto; padding: 0 12px }
+h1 { margin: 0; font-size: clamp(18px, 3vw, 21px); line-height: 1.25; letter-spacing: -.02em }
+p { margin: 6px 0 0 }
+header, .row, footer, #options { display: flex; align-items: center; gap: 9px; flex-wrap: wrap }
+header, footer { justify-content: space-between }
+#number, .letter { font: 600 13px/1.5 var(--font-mono, ui-monospace, monospace) }
+#number, #brief, small, summary, .link { color: var(--quiet) }
+#meter { height: 3px; background: var(--wash); margin: 15px 0 4px }
+#fill { height: 100%; background: var(--line) }
+article { padding: 16px 0; border-bottom: 1px solid var(--rule) }
+audio { width: 250px; min-width: 160px; flex: 1; height: 42px }
+summary { cursor: pointer; font-size: 13px; width: fit-content; margin: 5px 0 0 21px }
+details p { white-space: pre-wrap; overflow-wrap: anywhere; font: 18px/1.58 Georgia, serif; margin: 12px 0 0 21px }
+label { display: block; margin: 18px 0 5px; font-weight: 550; font-size: 14px }
+button, textarea {
+  font: inherit; color: inherit; background: transparent;
+  border: 1px solid var(--rule); border-radius: var(--radius, 7px)
+}
+button { padding: 8px 14px; cursor: pointer; font-size: 14px; font-weight: 550 }
+button:hover, button[aria-pressed="true"] { background: var(--wash) }
+button[aria-pressed="true"] { border-color: var(--line) }
+button:disabled { cursor: default; opacity: .45 }
+button:focus-visible, textarea:focus-visible, summary:focus-visible { outline: 2px solid var(--line); outline-offset: 3px }
+.link { border: 0; font-size: 13px; padding: 7px; font-weight: 450 }
+textarea { display: block; width: 100%; padding: 9px 11px; resize: vertical; margin: 0 0 16px }
+textarea::placeholder { color: var(--quiet); opacity: .9 }
+small { font-size: 13px; font-weight: 400 }
+footer { margin: 15px 0 0; border-top: 1px solid var(--rule); padding-top: 14px }
+footer small { flex: 1; min-width: 165px; max-width: 405px }
+#next, #save { color: var(--background, light-dark(white, #17191d)); background: var(--ink); border-color: var(--ink) }
+#done p { margin: 12px 0 20px }
+@media (max-width: 500px) {
+  .row, #options { gap: 5px }
+  button { padding: 8px 10px }
+  audio { min-width: 140px }
+  summary, details p { margin-left: 14px }
+  footer small { flex-basis: 100%; order: 1 }
+}
+</style>
+</head>
+<body>
+<main>
+<section id="round">
+  <header><h1 id="question" tabindex="-1"></h1><span id="number" aria-live="polite"></span></header>
+  <p id="brief"></p>
+  <div id="meter" aria-hidden="true"><div id="fill"></div></div>
+  <div id="samples"></div>
+  <label for="note">Where did it win you over or lose you? <small>Optional</small></label>
+  <textarea rows="2" id="note" placeholder="Mark a moment above to add its time here."></textarea>
+  <div id="options" role="group" aria-labelledby="question"></div>
+  <footer>
+    <small>Same synthetic voice throughout. Save your votes at the end. Closing the page clears them.</small>
+    <button class="link" id="back">Back</button><button id="next" disabled>Next</button>
+  </footer>
+</section>
+<section id="done" hidden>
+  <h1 tabindex="-1" id="end">Ready to save</h1>
+  <p id="summary"></p>
+  <div class="row"><button id="save">Save votes</button><button class="link" id="review">Review choices</button></div>
+  <p><small>Keep the CSV for scoring. No answers or votes leave this device.</small></p>
+</section>
+</main>
+<script id="payload" type="application/json">__PACKET__</script>
+<script>
+const get = id => document.getElementById(id);
+const {mode, pairs} = JSON.parse(get("payload").textContent);
+const origin = mode === "origin";
+const choices = [["A","A"], ["B","B"]];
+if (!origin) choices.push(["tie","Tie"], ["neither","Neither"]);
+choices.push(["skip","I recognize it"]);
+const votes = pairs.map(() => ({pick:"", note:""}));
+const players = [];
+let current = 0;
+get("question").textContent = origin ? "Which was written by a person?" : "Which would you keep?";
+function el(tag, text) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+function select(pick) {
+  votes[current].pick = pick;
+  for (const button of get("options").children) {
+    button.setAttribute("aria-pressed", String(button.value === pick));
+  }
+  get("next").disabled = !pick;
+}
+for (const [value, label] of choices) {
+  const button = el("button", label);
+  button.value = value;
+  if (value === "skip") button.className = "link";
+  button.onclick = () => select(value);
+  get("options").append(button);
+}
+function timestamp(i) {
+  const seconds = Math.floor(players[i].currentTime || 0);
+  const text = "AB"[i] + " " + Math.floor(seconds/60) + ":" + String(seconds%60).padStart(2,"0");
+  const note = get("note");
+  note.value += (note.value ? "\n" : "") + text + " ";
+  votes[current].note = note.value;
+  note.focus();
+}
+function render(moveFocus = false) {
+  for (const player of players) player.pause();
+  players.length = 0;
+  get("samples").replaceChildren();
+  const finished = current === pairs.length;
+  get("done").hidden = !finished;
+  get("round").hidden = finished;
+  if (finished) {
+    const skipped = votes.filter(v => v.pick === "skip").length;
+    get("summary").textContent = (votes.length - skipped) + " of " + votes.length +
+      " pairs ready for scoring. " + skipped + " marked familiar and excluded.";
+    get("end").focus();
+    return;
+  }
+  const pair = pairs[current];
+  get("number").textContent = (current + 1) + " / " + pairs.length;
+  get("fill").style.width = (current + 1) * 100 / pairs.length + "%";
+  get("brief").textContent = pair.brief || (origin ?
+    "One passage was written by a person. The other came from a model." :
+    "Choose the passage you’d keep listening to, or the plan you’d write from.");
+  pair.audio.forEach((src, i) => {
+    const article = el("article");
+    const row = el("div");
+    row.className = "row";
+    const label = el("span", "AB"[i]);
+    label.className = "letter";
+    const player = el("audio");
+    player.controls = true;
+    player.preload = "metadata";
+    player.src = src;
+    player.setAttribute("aria-label", "Passage " + "AB"[i]);
+    player.onplay = () => { for (const other of players) if (other !== player) other.pause() };
+    players.push(player);
+    const mark = el("button", "Mark time");
+    mark.className = "link";
+    mark.setAttribute("aria-label", "Mark time in passage " + "AB"[i]);
+    mark.onclick = () => timestamp(i);
+    row.append(label, player, mark);
+    const text = el("details");
+    text.append(el("summary", "Read " + "AB"[i]), el("p", pair.text[i]));
+    article.append(row, text);
+    get("samples").append(article);
+  });
+  get("note").value = votes[current].note;
+  get("back").disabled = current === 0;
+  get("next").textContent = current === pairs.length - 1 ? "Finish" : "Next";
+  select(votes[current].pick);
+  if (moveFocus) get("question").focus();
+}
+get("note").oninput = () => { votes[current].note = get("note").value };
+get("back").onclick = () => { if (current > 0) { current--; render(true) } };
+get("next").onclick = () => { if (votes[current]?.pick) { current++; render(true) } };
+get("review").onclick = () => { current = 0; render(true) };
+function field(s) {
+  if (/^\s*[=+\-@]/.test(s)) s = "'" + s;
+  return '"' + s.replace(/"/g,'""') + '"';
+}
+get("save").onclick = () => {
+  if (votes.some(v => !v.pick)) return;
+  const rows = ["ticket,choice,recognized,note"];
+  votes.forEach((v,i) => rows.push([pairs[i].ticket, v.pick, v.pick === "skip" ? "yes" : "no", field(v.note)].join(",")));
+  const url = URL.createObjectURL(new Blob([rows.join("\r\n") + "\r\n"], {type:"text/csv;charset=utf-8"}));
+  const a = el("a");
+  a.download = "votes.csv";
+  a.href = url;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+render();
+</script>
+</body>
+</html>

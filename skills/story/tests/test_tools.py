@@ -85,6 +85,60 @@ class ReadingTest(unittest.TestCase):
             tally["unrecognized"], {"human": 6, "generated": 0, "changed": 2}
         )
 
+    def test_matching_voice_with_shared_sample(self):
+        cases = json.loads(self.manifest.read_text())
+        sample = "An earlier page.\n\nThe second paragraph."
+        (self.manifest.parent / "reference.txt").write_text(sample)
+        for case in cases:
+            case["sample"] = "reference.txt"
+        self.manifest.write_text(json.dumps(cases))
+        with (
+            patch("narrate.shutil.which", return_value="/test"),
+            patch("narrate.narrate", side_effect=lambda s: "spoken " + s) as sound,
+        ):
+            pack(self.manifest, self.out, "match", 2, mirror=True, seed=91, listen=True)
+        self.assertEqual(sound.call_count, 11)
+        for page in self.out.glob("sheet-*/listen.html"):
+            html = page.read_text()
+            self.assertNotIn("reference.txt", html)
+            self.assertNotIn("secret-id", html)
+            data = html.split('type="application/json">')[1].split("</script>")[0]
+            packet = json.loads(data)
+            self.assertEqual(packet["mode"], "match")
+            book = page.with_name("read.txt").read_text()
+            for case in packet["pairs"]:
+                reference, a, b = case["text"]
+                self.assertEqual(reference, sample)
+                self.assertEqual(case["audio"], ["spoken " + t for t in case["text"]])
+                self.assertIn(f"Sample\n\n{sample}\n\nA\n\n{a}\n\nB\n\n{b}", book)
+
+        def vote(first):
+            if first.startswith("0"):
+                return "skip", "yes"
+            if first.startswith("1"):
+                return "A", "no"
+            return ("A" if "left" in first else "B", "no")
+
+        tally = score(self.key, self.ballots(vote))
+        self.assertEqual(tally["unrecognized"], {"other": 0, "match": 6, "changed": 2})
+        self.assertEqual(tally["excluded_as_recognized"], 2)
+        with self.assertRaises(ValueError):
+            score(self.key, self.ballots(lambda _: ("tie", "no")))
+
+    def test_hidden_match_requires_independent_reference(self):
+        cases = json.loads(self.manifest.read_text())
+        with self.assertRaisesRegex(ValueError, "sample"):
+            pack(self.manifest, self.out, "match", 1)
+        for target in (cases[0]["control"], cases[-1]["candidate"]):
+            for case in cases:
+                case["sample"] = target
+            self.manifest.write_text(json.dumps(cases))
+            with self.assertRaisesRegex(ValueError, "reused"):
+                pack(self.manifest, self.out, "match", 1)
+        with self.assertRaisesRegex(ValueError, "Unexpected"):
+            pack(self.manifest, self.out, "preference", 1)
+        self.assertFalse(self.out.exists())
+
     def test_ties_and_failures(self):
         pack(self.manifest, self.out, "preference", 1)
         tally = score(

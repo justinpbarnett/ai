@@ -40,3 +40,7 @@ python3 scripts/check.py passage.txt --min 240 --max 320 --first "At noon" --kee
 ```
 
 Check exactly what the limit applies to. A dialogue budget may exclude narration, and a title may sit outside the story. If long, cut a specific repeated thought or unnecessary transition, then measure again. If short on an edit, give an existing thought time instead of inventing a new fact. Preserve dialect even when a grammar checker would flag it. When requirements genuinely conflict, name the conflict and protect the writer's meaning. Check the final version after every cut.
+
+Where an outcome depends on a rule or a physical fact, check the evidence before giving a verdict. Pause just before the disputed event. From what has happened so far, what would a reader reasonably expect to be possible? Establish the time, position, knowledge or amount that matters. Compare that with the words that follow. If they agree, leave them alone. Make sure your judgment follows from the comparison.
+
+For a calculation that carries the scene, write the sum in one unit and check it with a calculator or short program when available. Give each trip its own line. A reply needs the outward journey, time for someone to act and the journey back. Distinguish the event from the moment a character learns of it. For moving bodies, compare positions at the same instant. Check the result against the exact claim, including words like ‘first’, ‘until’ and ‘after’. Keep the working out of the prose unless the reader wants to do the sum too.

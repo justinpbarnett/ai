@@ -4,7 +4,9 @@
 
 What makes this worth telling? What would this person do next if nobody needed a story out of them? Give the other person the same freedom.
 
-If every draft feels familiar, put them aside. In a private note, try one ordinary and one surprising possibility for what else might already be happening here. Pick one and say why somebody cares. Keep it only if it changes what a person notices, attempts or can get away with. In a set of alternatives, vary what causes the trouble before changing names.
+If the writer wants another take, keep the first one in view. What pleasure do they want again? Without names, can one sentence describe how both stories get into trouble and get out? If so, set that particular solution, misunderstanding or revelation aside. Let somebody get what they want early and see who has a problem now. A different route can leave the best part of the idea intact.
+
+When you have no first draft and the idea feels familiar, try one ordinary and one surprising possibility for what else might already be happening here. Pick one and say why somebody cares. Keep it only if it changes what a person notices, attempts or can get away with.
 
 For a short story, find the experience that will be complete when the reader stops. Spend time where it changes. For a novel, find a desire that can survive getting what it wants. Let early successes redistribute power, affection, work. In a series, give each installment its own pleasure and reckoning. Let somebody live with the result long enough to want something surprising.
 
@@ -17,6 +19,10 @@ Stay long enough for somebody to actually do the thing. A reader can enjoy a job
 A favorite line is weak evidence until you can say what the reader enjoyed. Suppose the listener picked an opening in which a public demand reveals a private courtesy. Try that pleasure again without reusing the family, the demand, the setting or the sentence pattern. Test a different explanation too. Perhaps what caught their ear was how calmly the narrator reported the impossible. Let a second choice distinguish the two.
 
 For an existing voice, compare a quiet passage and a charged one if you have both. Listen for how a thought gets started, where the narrator interrupts it, how much they explain and what changes under pressure. Preserve the differences. In close third person allow the character’s judgments into the sentences. An omniscient teller can have opinions and comic timing of their own.
+
+When two narrators sound alike, put a page from each beside the other. Give them the same short incident to tell, with the same facts and outcome. Write both takes together, privately. What would one pass over that the other would stop everything to explain? Take out the names and favorite sayings. Can you still hear who’s who? Bring the useful difference back to the scene. Let them keep what they have in common.
+
+Suppose a pilot lands on a deserted road. The passenger gets out to straighten a road sign. One pilot is still waiting for a word of thanks. The other hopes the passenger can keep busy with that sign for a good long time. Even their accounts of the landing may differ now.
 
 ## When something is hard to write
 

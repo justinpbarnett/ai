@@ -59,7 +59,8 @@ def record(cases):
                 f"--listen needs macOS say and ffmpeg. Missing {command}. "
                 "Omit --listen to create text sheets."
             )
-    return {text: narrate(text) for _, texts in cases.values() for text in texts}
+    unique = dict.fromkeys(text for _, texts in cases.values() for text in texts)
+    return {text: narrate(text) for text in unique}
 
 
 def page(mode, pairs):

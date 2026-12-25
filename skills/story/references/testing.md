@@ -13,6 +13,8 @@ Use the smallest piece that can actually show the effect. A first line tests an 
 - **Audio.** Use the same narrator, speed, level and treatment on both samples. Ask where the listener wanted to rewind and why. After a break, ask what they remember unprompted. Keep the listening result separate from a text judgment.
 - **Edit.** Compare with the input and with leaving it alone. Did the stated problem go away? What did the edit damage? Check protected language with [check.py](../scripts/check.py) and inspect meaning by hand.
 
+For a continuity test, start with a passage whose facts work. Make a copy and alter the one fact that breaks the inference. Read each version in isolation. Ask for the evidence first. Credit a reader for the pair only if they leave the sound passage alone and catch the real conflict in the other. Check their reason. A reader who always demands a fix can look excellent on broken drafts.
+
 ## Run one experiment
 
 1. Save the present instructions, an ordinary strong prompt, briefs and model settings. Set aside unseen situations and authors. Keep enough variation in genre, form, narrator, quiet and action to catch a fix that only serves one kind of story.
@@ -43,10 +45,24 @@ Use a new output folder. Each reader needs only their sheet folder. Read the tex
 
 The scorer requires one response per ticket. A reader who recognizes a piece can enter `skip` with `yes` in the recognition column. It excludes recognized reader–case pairs from the unrecognized counts. With mirrored readings it records an inconsistent pick as changed, including a switch to or from a tie. Look at the individual cases and notes before interpreting totals. Small panels, familiar books, order effects, unequal editing time and shared model habits limit what a result means. A classifier score or a model's confusion cannot establish that real listeners find writing indistinguishable. Report human evidence separately when you have it.
 
+## Can you hear the same voice?
+
+Give a reader one earlier sample and two new accounts of the same event. Which sounds like the same narrator? Use a different event for the sample. Remove names, unique catchphrases and clues that give away the answer. Keep the point of view and facts comparable. To test both narrators, give other readers the second narrator’s earlier sample. A reader who always picks the livelier page will miss one of them.
+
+Use `--mode match` on the pack command above. Each case needs a `sample`, a `candidate` from the matching source and a `control` from the other. A sample can anchor several cases. Entries must be fresh. The tally calls a correct selection `match` and a wrong one `other`. A change of choice under reversal still counts as `changed`. Test preference separately.
+
+```json
+[
+  {"id":"return", "sample":"early.txt", "candidate":"later.txt", "control":"same-event.txt", "brief":"Which passage has the same narrator as the sample?"}
+]
+```
+
+For a collection, try a sample of several pieces from one source and a new pair on different subjects. If readers consistently match the source yet misidentify who wrote it, they’re hearing a recurring choice. A shared commissioning brief, editor, genre or taste could account for it. Ask what they heard and whether it hurts this story before revising anything.
+
 ## Listening by ear
 
 For a short listening session, add `--listen` to the pack command. Generating audio uses the local Daniel voice with macOS `say` and `ffmpeg`. Plain text and CSV work independently. Supply clean speakable text. Choose one listener per sheet and a few pairs at a time. The [audio helper](../scripts/narrate.py) speaks each passage once and embeds it in each relevant [ballot](../assets/listen.html).
 
-Give each listener only their own generated `listen.html`. Open locally in a browser. Play both sides before opening transcripts for an ear test. **Mark time** adds the current position to a private note. Choose a version, tie, neither or recognition as appropriate. **Save votes** exports the completed CSV. Closing the page clears unsaved answers. Score the downloaded CSVs in place of the blank ones. The page holds no key and sends nothing.
+Give each listener only their own generated `listen.html`. Open locally in a browser. For an ear test, play the sample if there is one, then both sides before opening transcripts. **Mark time** adds the current position to a private note. Choose a version, tie, neither or recognition as appropriate. **Save votes** exports the completed CSV. Closing the page clears unsaved answers. Score the downloaded CSVs in place of the blank ones. The page holds no key and sends nothing.
 
 Keep the note with its timestamp. Check the recording for a pronunciation or playback issue before changing prose. Try the smallest repair on the actual passage. Then test the proposed lesson on a different situation, keeping the old instruction as a control.

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Build from Spec"
+  short_description: "Build, exercise and polish a supplied software spec"
+  default_prompt: "Use $build-from-spec to implement the attached spec, test the result in use, and deliver a verified build."

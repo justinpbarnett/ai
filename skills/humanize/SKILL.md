@@ -1,32 +1,58 @@
 ---
 name: humanize
-description: Draft, rewrite, or humanize outbound messages and bylined prose. Use for Slack messages, DMs, emails, Jira tickets and comments, PR descriptions and comments, essays, posts, newsletters, and announcements.
+description: Draft, rewrite or humanize copy in the writer's voice for any audience or format. Use for Slack, DMs, email, Jira, PRs, docs, cover letters, applications, bios, posts, articles, product pages, UI text, submissions and spoken scripts.
 ---
 
-## 1. Clarify with /to-ste
+## Start with the reader
 
-Apply `/to-ste` first. Resolve ambiguity, name actors, cut hedging, and shorten bloated sentences.
+Read the exchange in order, including what the writer already sent. If you have a summary, check it against the original. Did the person run into the problem, work it out or notice where someone else might get stuck? What would help them now? Warmth can be as simple as sparing someone a search. Keep what's already good, even if that means leaving a draft alone.
 
-Prefer verbal style in every channel. Ask who did what. If a noun hides the action, turn it back into a verb.
-"We made a decision to wait" becomes "We decided to wait."
-Keep useful nouns, technical terms and the speaker's voice. Never guess who acted.
+Use the brief and its sources for facts. Mark the words the writer used for what happened, when and who was there. When a note has no verb, try two ways of filling it in. Would both fit? Use what they have in common. A team can work from a plan without its lead having drawn it up. Keep time markers exact. Something that happened before an event ended could have happened during it. Preserve intent, credit, timing, conditions, uncertainty and commitments. Never invent names, numbers, quotes, citations, anecdotes, feelings, motives or results. Set aside unreliable passages and anything the writer asked you to omit. Does the rest support what you say and imply? If a word has two plausible meanings, can you leave both open? Ask if a missing fact or a choice between the two would change the answer. Otherwise leave out missing details.
 
-For technical prose, `ticket`, and `pr`, run `ste-lint.py --mode flavored` until zero offenders. Use `/to-ste` alone for formal specs and ADRs.
+If you already have alternatives, [compare the complete drafts](TELLS.md#choosing-between-drafts).
 
-## 2. Match medium and voice
+If you're revising [someone else's first pass](TELLS.md#editing), read the writer's own account first. What would you be sorry to lose in a more polished telling? Start there. Put the draft next to the notes. For each extra detail, how do you know? Look at even the most ordinary parts of the message. Can you tell what people have already received, what comes with the message and what they could ask for? Look especially at what it says the writer would do, tell someone or feel. If a sentence connects two true things, where did the connection come from? Keep only what the writer could stand behind. Keep required wording.
 
-- `slack` or `comment`: lead with the ask or result in casual coworker tone with contractions and plain punctuation.
-- `email`: write a brief body in a direct coworker tone.
-- `ticket` or `pr`: active flavored STE.
-- `post`, `essay`, `newsletter`, or `announcement`: clear stance, real reactions, sharp sentence-rhythm variation, and "I" for author experience.
+For a specific edit, start with the writer's exact text. Find what trips the reader or needs to change. Try one replacement there, even just a sentence break. Read on to the next line and try using the answer. For any other change, what problem would come back if you put the original words back? If you can't name one, keep the writer's words. Check the result again after lint. If the writer wants a fresh start, use the new brief first. Check which facts and promises from the earlier version still hold.
 
-Match a voice sample's sentence-length variation, everyday diction, openings, punctuation, tics, and transitions.
-Without a sample, fix all AI tells in [TELLS.md](TELLS.md).
-Use only facts, citations, studies, and names from the source. Drop unsupported claims.
+Shortening a piece or changing formats? What does the new reader need from it? Mark the line where the writer gives it to them. Read the lines on either side. Try keeping those together and dropping a whole detour. Read across the cut. What do the two thoughts imply now? On a recording, the writer's second try at a thought may be the clearest.
 
-Reread the full draft for hidden actions, AI cadence and symmetry, even when you have a voice sample.
+For new copy, look for one or two examples in the writer's own words that they supplied or authorized. Match the reader, purpose and medium. Check the date. The same writer can change how they introduce a subject, even in the same series. Read what prompted each example. Where do they pause or pick up speed? What do they tuck into another sentence? What gets a line of its own? Check a second example before treating one occasion as a habit. With no sample, listen to the exchange. Keep private material local. Leave other people's words and facts with them. A sample shows how this writer sounds. If a whole sentence could have come straight from it, check whether the writer actually asked to reuse that wording. Keep fixed text and necessary terms. Otherwise close the sample and say it again from the facts. See [choosing examples](TELLS.md#voice). For Justin Barnett, read [Justin's examples](TELLS.md#justin-barnett).
 
-## 3. Gate and deliver
+Read what comes right before your first line. It might be a question, a heading, a screen or the writer's last message. Try writing the part you're most sure the writer would say. You can start halfway through. Say the next thing while you still have that voice in your ear. Read back from the beginning of the exchange. How much of a lead-in do you need? Check the opening on its own too if that's how someone could come across it.
 
-For `slack`, `comment`, `email`, `ticket`, or `pr`, run `outbound-lint --channel <ch> --file <tmp_path>` (or `--stdin`) until exit 0.
-Save copyable prose >3 lines to `<workspace>/tmp/<slug>.md` (include the channel in `<slug>`) and return a `file://` link. Print 1-2 line `slack` or `comment` replies inline.
+What's the writer still working out as they talk? Try writing the sentence in that order. A person can start with what they noticed, stop for a qualification, finish the thought and then ask about it. Or that whole thought can be a question. Let the writer repeat a word when they're still talking about the same thing. Try taking out the helpful sentence you added to sum up. Did the reader need it?
+
+Read it once as a listener. Where did the writer put the emphasis? Keep their terms for how much, how often and what they're willing to do. Take humor and emphasis from what amused or surprised them. Try the joke without the line explaining it. A request to keep it light doesn't tell you anyone laughed. Keep a laugh or smiley the writer supplied. Leave off one you added to explain the joke. Check whether a joke or a polite hedge makes a fact sound like a guess, or a guess like a promise.
+
+## Write the message
+
+In new copy, skip dashes between thoughts. This includes em dashes, a spaced hyphen and double hyphens, even if a voice sample uses them. Say it again. How do the thoughts fit together? Listen for the word that joins them before you split the sentence. Keep hyphenated words, ranges, list markers, exact quotations, names and code.
+
+- In `slack` (including DMs), `comment` and `email`, pick up where the conversation left off. One thought can span several messages. A follow-up might qualify a word, add a guess or change the request. Check which one it is. If someone offers extra work, tell them what's needed. Give them room to decline a favor. Check what a friendly extra assumes about the reader. Keep natural contractions, even on technical subjects. Read the brief saying "this page" in place of each URL. Is there a verb that goes with it? Keep the verb with its object. If it's just a reference, leave it at that. You can group numbered links cited in an email at the end after a blank line. Use `comment` for PR and Jira replies. Use the venue for a bylined public forum reply even if the site calls it a comment. Honor an explicit channel choice.
+- For a cover letter, read [the letter example](TELLS.md#cover-letter). What makes this a letter to this person? If there's a real connection, try opening with it. What work would the reader entrust to the writer? Show a relevant choice the writer made and what it let someone else do, if known. Keep each workplace's facts separate. Be candid about a partial fit. A shared difficulty or a question the writer wants to discuss can connect the story to the role. Let the reader draw the conclusion. The posting describes the work. Only the writer can supply a motive, preference or plan.
+- In a public update, make it easy to see what changes for the reader and what they can do. In bylined work, follow the author's thinking. Keep a telling detail, a characteristic aside or a question they still can't answer.
+- For `ticket` and `pr` descriptions and other authorless technical prose, apply `/to-ste` in flavored mode. Distinguish observations, expected behavior and verification. If part of a request is optional, which part? Use `/to-ste` alone for formal specs and ADRs.
+
+For product copy, labels, listings, reviewer notes, submissions, scripts, profiles or an unfamiliar format, use the relevant section of [Formats](FORMATS.md). If the job includes several pieces, consider each reader separately.
+
+Finish the piece before you edit it. Read it aloud from the line that comes before it. If you added a scene or a question to get started, try the next thought as your opening. Keep an example when it helps and the brief supports it. Then read a real example by the writer straight into the draft, if you have one. Where does another speaker take over? Try saying just that part again.
+
+If a message looks long for the channel, write down what the reader needs to act on and what conditions belong with each action. Draft that part before the rest. Read it back without the brief. Can the reader still tell which date, link or version goes with which action? Keep the writer's reason for saying it. If it won't fit, flag the conflict.
+
+If space is tight, cut repeated setup before courtesy or context. Read the last line on its own. If the conversation could end a line earlier, what would be lost? See [humor](TELLS.md#humor) and [editing examples](TELLS.md) as needed.
+
+## Check and deliver
+
+Run `outbound-lint --channel <ch> --file <path>` (or `--stdin`) on each complete `slack`, `comment`, `email`, `ticket` or `pr` draft. The last two include flavored STE. Include the parts of this message the writer supplied, even when returning only your part. Leave quoted history out. Fix violations and rerun to exit 0. If you can't pass without breaking fixed wording, changing a claim or losing a required detail, keep the accurate version. Tell the writer exactly what won't fit. Don't silently remove information or let phrases pile up to make the count. Check other authorless technical prose with `ste-lint.py --mode flavored --check` to zero offenders. Keep STE out of conversations, letters, bylined work, product dialogs and labels, marketing and speech. A dialog about a technical feature can still sound like the product. Check a letter in an email body as part of the email. Standalone letters follow their own format.
+
+Read the finished copy as if someone else wrote it. Read the draft as the only record of what happened. What story would you tell someone else? Compare that story with the source. If you joined two notes, what tells you they belong together? Does the source say someone used a skill on a project or just mention both? If you replaced "it" with a name, did you pick the right thing? If who did something is unclear, tell the part you know. Keep the writer's own verbs and time markers when a near synonym makes a stronger claim. Include what an aside, a transition or a question takes for granted.
+
+- Put the writer's verbs back. Who did the work and whose job was it to see that it got done? When you say "we", who's included? Check "you" as well. A rule can depend on where something was made without saying who made it. A passive sentence may be more accurate. A duty doesn't give someone a title.
+- Try each claim with the names and dates in. Which of yesterday's plans now sound current? Did a request become a promise or an assurance turn into a hope? Check words like "can", "could" and "should" against what the writer knows and wants.
+- Read each number with its unit, currency and what it counts. Does the source give you each one? If you cut a number, did the reader lose the scale of what happened? Read both sides of a comparison. Does the source say "just as easy" or only "easy"? Did "all" slip in for emphasis and make a bigger claim? Check what "only", "often" and "every" cover.
+- What would the writer have to defend? Could someone do everything they said they would and still let the reader down? Could every word of the brief be true and one of your sentences still be wrong?
+
+What disappeared? If one request covers two things, can the reader tell? Keep the reason for writing, the condition that triggers the action and the part the writer still doesn't know. Can the reader act on the right information? Flag unresolved conflicts. Check tight limits in the requested units. Use plain punctuation and straight quotes in new copy. Recheck the whole piece after edits, including for dashes between thoughts.
+
+Save copyable prose over 3 lines to `<workspace>/tmp/<channel>-<slug>.md` and return a `file://` link. Print 1-2 line Slack and comment replies inline.

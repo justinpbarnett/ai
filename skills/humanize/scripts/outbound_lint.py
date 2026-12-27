@@ -48,6 +48,14 @@ _SLOP = _phrases(
     "aforementioned|henceforth|therein|whilst|amongst|furthermore|moreover|additionally|"
     "consequently|nevertheless|in conclusion|to summarize|in summary"
 )
+# A filename can contain an underscore. Keep flagging the verb in
+# "these results underscore" and "this underscores".
+_UNDERSCORE_NOUN = re.compile(
+    r"\b(?:an\s+underscore|a\s+(?:leading|trailing|double|single)\s+underscore|"
+    r"the\s+(?:(?:leading|trailing|double|single)\s+)?underscores?|"
+    r"(?:two|three|\d+)\s+underscores)\b",
+    re.I | re.ASCII,
+)
 _FILLER = _phrases(
     "i hope this finds you well|hope this email finds you well|hope you're doing well|"
     "hope you are doing well|i hope this helps|happy to help|glad to help|i'd be happy to|"
@@ -74,8 +82,36 @@ _BULLET = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 _INLINE_HEADER = re.compile(_BULLET.pattern + r"\*\*[^*\n]{1,40}:\*\*")
 _HEADER = re.compile(r"^\s*#{1,6}(?:\s|$)")
 _WORD = re.compile(r"[A-Za-z0-9]+(?:['\u2019-][A-Za-z0-9]+)*")
-_MASK = re.compile(r"(?<=\d)\.(?=\d)|\b(?:e\.g|i\.e|etc|vs|Dr|Mr|Mrs|Ms|Jr|Sr)\.", re.I)
-_SENTENCE_END = re.compile(r"[.!?]+(?:\s|$)")
+# A time can be followed by a zone or a lowercase continuation.
+# Keep the stop in "9 a.m. Can we talk?" as a sentence boundary.
+_MASK = re.compile(
+    r"(?<=\d)\.(?=\d)|\b(?i:e\.g|i\.e|etc|vs|Dr|Mr|Mrs|Ms|Jr|Sr)\.|"
+    r"\b(?i:[ap]\.m\.)(?=[ \t]+(?:[ECMP][DS]?T|UTC|GMT)\b)|"
+    r"\b(?:[A-Za-z]\.){2,}(?=[ \t]+[a-z])"
+)
+_SENTENCE_END = re.compile(r"""[.!?]+(?:["')\]]+(?![ \t]+[a-z]))?(?:\s|$)""")
+_ADDRESSEE = r"(?:,?\s+(?:fellow\s+)?[\w.'-]+)?"
+_GREETING = re.compile(
+    r"(?:hi|hey|hello|dear|good morning|good afternoon|good evening)\b"
+    rf"(?:.*,|{_ADDRESSEE}!)|greetings{_ADDRESSEE}[!,]",
+    re.I,
+)
+# The name belongs on a single line, sometimes separated from the closing by a blank.
+_NAME_PART = r"(?:[\w'-]+|(?:[a-z]\.)+)"
+_NAME_LINE = re.compile(
+    rf"(?!(?:i|we|you)(?:'\w+)?\s){_NAME_PART}(?:[ \t]+{_NAME_PART})*(?:,? [js]r\.)?",
+    re.I,
+)
+_CLOSING = re.compile(
+    r"(?:thanks(?: again)?|thank you|with thanks|greetings|best(?: wishes)?|all the best|cheers|"
+    r"(?:yours )?sincerely|warmly|take care|(?:kind |best |warm )?regards),",
+    re.I,
+)
+_THANKS_LINE = re.compile(r"(?:thanks(?: again)?|thank you)[.!]", re.I)
+_PAIRED_FAREWELL = re.compile(r"[A-Z][a-z]+ and [A-Z][a-z]+,")
+_BARE_URL = re.compile(r"https?://[^/\s]+(?:/\S*)?")
+_NUMBERED_URL = re.compile(r"(\[[0-9]+\])(?:\s*[:=]\s*|\s+)" + _BARE_URL.pattern)
+_CITATION = re.compile(r"\[[0-9]+\](?![:=(])")
 
 
 def _violation(rule: str, match: str, line: int, message: str, *, code: str | None = None) -> dict:
@@ -88,6 +124,7 @@ def scan_ai_slop(text: str) -> list[dict]:
 
 def _scan_phrases(prose: str) -> list[dict]:
     prose = _FLAG.sub("flag", prose.replace("\u2019", "'"))
+    character_ends = {m.end() for m in _UNDERSCORE_NOUN.finditer(prose)}
     hits = []
     for rule, pattern in (
         ("AI_SLOP", _SLOP),
@@ -97,6 +134,8 @@ def _scan_phrases(prose: str) -> list[dict]:
     ):
         offset, line = 0, 1
         for match in pattern.finditer(prose):
+            if pattern is _SLOP and match.end() in character_ends:
+                continue
             group = match.lastindex or 0
             line += prose.count("\n", offset, match.start(group))
             offset = match.start(group)
@@ -110,25 +149,127 @@ def _scan_phrases(prose: str) -> list[dict]:
     return hits
 
 
-def _paragraph_starts(lines: list[str], email: bool) -> list[int]:
+def _signature_name(name: str, *, adjacent: bool) -> bool:
+    """Keep requests like 'Thanks, send me the link' in the body."""
+    if not _NAME_LINE.fullmatch(name):
+        return False
+    parts = name.split()
+    # A lowercase first name often follows the closing directly. Require a
+    # stronger signal after a gap. Some writing systems have no letter case.
+    if adjacent and len(parts) == 1:
+        return name[0].isalpha()
+    for i, part in enumerate(parts):
+        if 0 < i < len(parts) - 1 and part in {
+            "da",
+            "de",
+            "del",
+            "der",
+            "di",
+            "la",
+            "van",
+            "von",
+        }:
+            continue
+        if not part[0].isalpha() or part[0].islower():
+            return False
+    return True
+
+
+def _trim_email_closing(body: list[tuple[int, str]], *, greeted: bool) -> None:
+    if not body:
+        return
+    end, last = body[-1]
+    phrase, comma, name = last.partition(",")
+    if _CLOSING.fullmatch(phrase + comma):
+        if not name or (
+            name[0].isspace() and _signature_name(name.lstrip(), adjacent=True)
+        ):
+            body.pop()
+        return
+    if len(body) < 2:
+        return
+    line, closing = body[-2]
+    if end - line not in (1, 2):
+        return
+    # Two title lines could just as easily be "Read and Sign," and
+    # "Project Brief". Require letter layout and a name with an initial
+    # before treating an unfamiliar phrase as a farewell.
+    if (
+        greeted
+        and end - line == 2
+        and len(body) >= 3
+        and line - body[-3][0] == 2
+        and _PAIRED_FAREWELL.fullmatch(closing)
+        and re.search(r"\b[^\W\d_]\.\s+\S", last)
+        and _signature_name(last, adjacent=False)
+    ):
+        del body[-2:]
+        return
+    # "Thanks!" can end a paragraph. Only treat it as a sign-off with a name.
+    comma_closing = bool(_CLOSING.fullmatch(closing))
+    if not (comma_closing or closing == "--" or _THANKS_LINE.fullmatch(closing)):
+        return
+    if not _signature_name(last, adjacent=comma_closing and end == line + 1):
+        return
+    del body[-2:]
+    # Some mail clients put a signature separator below the writer's closing.
+    if closing == "--" and body:
+        number, courtesy = body[-1]
+        if line - number <= 2 and (
+            _CLOSING.fullmatch(courtesy) or _THANKS_LINE.fullmatch(courtesy)
+        ):
+            body.pop()
+
+
+def _trim_email_references(body: list[tuple[int, str]], raw: list[str]) -> None:
+    """Keep cited URLs with the body for word counts, out of the paragraph count."""
+    if not body or body[-1][0] > len(raw):
+        return
+    labels = set()
+    start = len(body)
+    for number, _ in reversed(body):
+        match = _NUMBERED_URL.fullmatch(raw[number - 1].strip())
+        if not match:
+            break
+        if match[1] in labels or (labels and body[start][0] != number + 1):
+            return
+        labels.add(match[1])
+        start -= 1
+    if labels and start and body[start][0] == body[start - 1][0] + 2:
+        cited = {ref for _, line in body[:start] for ref in _CITATION.findall(line)}
+        if labels <= cited:
+            del body[start:]
+
+
+def _paragraph_starts(lines: list[str], email: bool, source: str = "") -> list[int]:
     """Count contiguous prose runs, keeping the original source line numbers."""
     body = [(i, line.strip()) for i, line in enumerate(lines, 1) if line.strip()]
+    raw = source.splitlines() if email else []
     if email:
         if body and re.match(r"subject:", body[0][1], re.I):
             body.pop(0)
-        if body and re.fullmatch(r"(?:hi|hey|hello|dear)\b.*,", body[0][1], re.I):
+        greeted = bool(body and _GREETING.fullmatch(body[0][1]))
+        if greeted:
             body.pop(0)
-        closing = r"(?:thanks|best|cheers),"
-        if body and re.fullmatch(closing + r"(?:\s+[\w.' -]+)?", body[-1][1], re.I):
-            body.pop()
-        elif len(body) >= 2 and body[-2][0] + 1 == body[-1][0] and re.fullmatch(closing, body[-2][1], re.I):
-            del body[-2:]
+        _trim_email_closing(body, greeted=greeted)
+        _trim_email_references(body, raw)
     starts = []
     previous = -1
     for number, line in body:
         if _BULLET.match(line):
             continue
-        if number != previous + 1:
+        # A single link can sit below the paragraph that introduces it.
+        # Check the source, since the word counter replaces links with "url".
+        attached_link = (
+            previous > 0
+            and number == previous + 2
+            and number <= len(raw)
+            and not raw[number - 2].strip()
+            and (number == len(raw) or not raw[number].strip())
+            and _BARE_URL.fullmatch(raw[number - 1].strip())
+            and not _BARE_URL.fullmatch(raw[previous - 1].strip())
+        )
+        if number != previous + 1 and not attached_link:
             starts.append(number)
         previous = number
     return starts
@@ -185,7 +326,7 @@ def lint_text(text: str, *, channel: str, repo_root: Path = _REPO_ROOT) -> dict[
     sentences = sum(bool(part.strip()) for part in _SENTENCE_END.split(masked))
     bullets = [n for n, line in enumerate(lines, 1) if _BULLET.match(line)]
     email = channel == "email"
-    paragraphs = _paragraph_starts(lines, email)
+    paragraphs = _paragraph_starts(lines, email, text)
     ste = None
 
     if channel in ("ticket", "pr"):

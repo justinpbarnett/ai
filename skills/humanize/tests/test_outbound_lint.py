@@ -1,6 +1,7 @@
 """Channel rules and the executable outbound-lint contract."""
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -32,6 +33,29 @@ def test_humanize_skill_contract():
     forbidden = "\u2018\u2019\u201c\u201d\u2013\u2014\u2015\u2026\u00a0"
     assert not set(forbidden).intersection(text)
     assert lint.outbound_prose.scan_ai_typography(text) == []
+
+
+def test_packaged_writing_guides_are_reachable():
+    """Check local references in the installed skill without fetching any source."""
+    root = SCRIPTS.parent
+    todo = [root / "SKILL.md"]
+    visited = set()
+    while todo:
+        current = todo.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        source = current.read_text(encoding="utf-8")
+        for path, fragment in re.findall(r"\]\(([\w./-]+\.md)(?:#([\w-]+))?\)", source):
+            target = (current.parent / path).resolve()
+            assert target.is_relative_to(root) and target.is_file(), path
+            if fragment:
+                headings = re.findall(
+                    r"^#+ (.+)$", target.read_text(encoding="utf-8"), re.M
+                )
+                assert fragment in {name.lower().replace(" ", "-") for name in headings}
+            todo.append(target)
+    assert {root / "FORMATS.md", root / "TELLS.md"} <= visited
 
 
 def rules(text, channel="slack"):
@@ -79,6 +103,37 @@ def test_count_markdown_versions_and_abbreviations():
 
 
 @pytest.mark.parametrize(
+    "message",
+    [
+        "I'll be there at 9 a.m. tomorrow. I can take the first shift. Does that help?",
+        "It's in the U.S. report. I can't find it in the U.K. one. Can you check?",
+        "I'll be there at 9 a.m. Can I take the first shift? I'm free until noon.",
+        'The dialog asks "Save changes?" I clicked Cancel. The file stayed open.',
+        'I saw "Save changes?" in the dialog. I clicked Cancel. The file stayed open.',
+    ],
+)
+def test_reply_sentences_follow_the_message(message):
+    report = lint.lint_text(message, channel="comment")
+    assert report["passed"] and report["sentences"] == 3
+    assert rules(message + " Thanks!", "comment") == {"SENTENCE_BUDGET"}
+
+
+@pytest.mark.parametrize("channel", ("slack", "comment"))
+@pytest.mark.parametrize("time", ("9 a.m. ET", "4:30 p.m. PDT", "11 A.M. UTC"))
+def test_time_zone_does_not_displace_a_follow_up_question(channel, time):
+    text = f"Does {time} work? I thought we'd have the numbers by then. Is that still right?"
+    result = lint.lint_text(text, channel=channel)
+    assert result["passed"] and result["sentences"] == 3
+    assert rules(text + " I can wait.", channel) == {"SENTENCE_BUDGET"}
+
+
+@pytest.mark.parametrize("next_word", ("ETA", "Either", "Pat"))
+def test_time_before_a_new_sentence_still_counts(next_word):
+    text = f"I can stay until 9 a.m. {next_word} can wait. Can we talk? I'll call."
+    assert rules(text, "slack") == {"SENTENCE_BUDGET"}
+
+
+@pytest.mark.parametrize(
     "phrase",
     [
         "DELVING",
@@ -96,6 +151,32 @@ def test_count_markdown_versions_and_abbreviations():
 )
 def test_buzzwords(phrase):
     assert rules(f"Try {phrase}.") == {"AI_SLOP"}
+
+
+@pytest.mark.parametrize("channel", CASUAL)
+@pytest.mark.parametrize(
+    "text",
+    [
+        "I tried adding a letter but it still doesn't like the underscore.",
+        "Can I use an underscore in a file name?",
+        "I had to remove the trailing underscores.",
+        "Did you mean a leading underscore?",
+        "There are two underscores in that name.",
+    ],
+)
+def test_underscore_as_a_character(text, channel):
+    assert not rules(text, channel)
+    assert not lint.scan_ai_slop(text)
+
+
+def test_literal_underscore_does_not_hide_other_matches():
+    text = "Use an\nunderscore.\nThese results underscore the risk.\nThis underscores why we need a deep dive."
+    hits = lint.scan_ai_slop(text)
+    assert [(v["rule"], v["match"], v["line"]) for v in hits] == [
+        ("AI_SLOP", "underscore", 3),
+        ("AI_SLOP", "underscores", 4),
+        ("AI_SLOP", "deep dive", 4),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -188,6 +269,81 @@ def test_exemptions():
     assert rules("[delve](https://host/ok)") == {"AI_SLOP"}
 
 
+def test_email_can_put_each_destination_on_its_own_line():
+    first = "A few people asked for the survey.\n\nhttps://example.org/poll"
+    second = "You can leave feedback here.\n\nhttps://example.org/feedback"
+    body = f"Hi all,\n\n{first}\n\n{second}\n\nThanks,\nPat"
+    report = lint.lint_text(body, channel="email")
+    inline = lint.lint_text(body.replace("\n\nhttps", " https"), channel="email")
+    assert report["passed"] and report["paragraphs"] == 2
+    assert report["words"] == inline["words"] == 18
+    extra = lint.lint_text(f"{first}\n\n{second}\n\nThe poll closes today.", channel="email")
+    assert [(x["rule"], x["line"]) for x in extra["violations"]] == [("PARAGRAPH_BUDGET", 9)]
+
+
+@pytest.mark.parametrize(
+    "last_block",
+    [
+        "url",
+        "https://example.org/x closes today.",
+        "https://example.org/x\nIt closes today.",
+        "https://example.org/x\n\nhttps://example.org/y",
+        "[Vote here](https://example.org/x)",
+        "Read https://example.org/x",
+        "`https://example.org/x`",
+    ],
+)
+def test_email_link_exception_preserves_other_paragraphs(last_block):
+    text = f"Can you come?\n\nPick a day.\n\n{last_block}"
+    assert rules(text, "email") == {"PARAGRAPH_BUDGET"}
+
+
+def test_link_spacing_only_affects_email_body_layout():
+    link = "https://example.org/results?day=2026-12-25"
+    assert lint.lint_text(link, channel="email")["paragraphs"] == 1
+    assert lint.lint_text(f"Here it is.\n\n{link}", channel="comment")["paragraphs"] == 2
+    assert rules("word " * 120 + "\n\n" + link, "email") == {"WORD_BUDGET"}
+    assert rules(f"Please vote.\n\n- Monday\n\n{link}", "email") == {"PARAGRAPH_BUDGET"}
+
+
+def test_email_can_separate_cited_sources_from_the_last_paragraph():
+    intro = "Hi all,\n\nThe proposal [1] and mockup [2] are ready.\n\nPlease leave comments in the issue [3]."
+    sources = "[1] https://example.org/proposal\n[2] = https://example.org/mockup\n[3]: https://example.org/issue"
+    closing = "\n\nThanks,\nJo"
+    tight, spaced = [
+        lint.lint_text(intro + gap + sources + closing, channel="email")
+        for gap in ("\n", "\n\n")
+    ]
+    assert spaced["passed"] and spaced["paragraphs"] == 2
+    assert spaced["words"] == tight["words"] > lint.lint_text(intro + closing, channel="email")["words"]
+    assert rules(intro + " word" * 110 + "\n\n" + sources, "email") == {"WORD_BUDGET"}
+    assert lint.lint_text(intro + "\n\n" + sources, channel="comment")["paragraphs"] == 4
+
+
+@pytest.mark.parametrize(
+    "references",
+    [
+        "[2] https://example.org/uncited",
+        "[1] https://example.org/source with comments",
+        "[1] https://example.org/source\n[2] https://example.org/another",
+        "[1] https://example.org/source\n[1] https://example.org/duplicate",
+        "[1] https://example.org/source\n\nThis is another request.",
+        "[1] https://example.org/source\nOne more thing.",
+        "[1] url",
+    ],
+)
+def test_email_uncited_links_and_prose_still_count_as_paragraphs(references):
+    body = f"Look at the drawing [1].\n\nDoes it fit?\n\n{references}"
+    assert rules(body, "email") == {"PARAGRAPH_BUDGET"}
+
+
+def test_email_preserves_the_line_number_of_extra_prose_before_references():
+    body = "Hi Jo,\n\nThe map [1] changed.\n\nCan you check it?\n\nI moved the pin.\n\n[1] https://example.org/map"
+    report = lint.lint_text(body, channel="email")
+    assert report["paragraphs"] == 3
+    assert [(x["rule"], x["line"]) for x in report["violations"]] == [("PARAGRAPH_BUDGET", 7)]
+
+
 def test_email_envelope_and_body_budgets():
     envelope = "Subject: Release\n\nHi Sam,\n\n{}\n\nThanks,\nJo"
     intro = "I've checked the logs."
@@ -206,6 +362,233 @@ def test_email_envelope_and_body_budgets():
         "AI_SLOP",
         "AI_TELL_TYPOGRAPHY",
     }
+
+
+@pytest.mark.parametrize(
+    "greeting, signoff",
+    [
+        ("Hi Marta!", "Thanks again,\nAvery"),
+        ("Hi Marta!", "Thanks.\n\nAvery Lee"),
+        ("Hi Marta!", "Thanks!\nAvery"),
+        ("Hi Marta!", "Thank you!\n\nÉlodie de la Cruz"),
+        ("Hi,", "Thanks again.\nA. J. O'Neil"),
+        ("Hi Marta!", "Thank you,\nAvery"),
+        ("Hi,", "Greetings,\n\nLasse"),
+        ("Hey, team!", "Best regards,\nAvery"),
+        ("Good morning, Marta,", "All the best,\nAvery"),
+        ("Dear Marta,", "Sincerely,\nAvery"),
+        ("Dear Marta,", "Yours sincerely,\n\nAvery Lee"),
+        ("Hi Marta,", "Warm regards,\nAvery"),
+        ("Hello Marta,", "Kind regards, Avery"),
+        ("Hi Marta,", "Warmly,\nAvery"),
+        ("Hi Marta,", "Take care,\nAvery"),
+        ("Hi Marta,", "Best wishes,\nAvery"),
+        ("Hi Marta,", "With thanks, Avery"),
+        ("Hi Marta,", "Thanks, A. J. O'Neil"),
+        ("Hi Marta,", "Best,\nAvery Lee Jr."),
+        ("Hi Marta,", "Best,\nAvery Lee, Jr."),
+        ("Hi Marta,", "Thanks,\nAnne-Marie de la Cruz"),
+        ("Hi Marta,", "Regards,\n\nAvery Lee"),
+        ("Hi Marta,", "Take care,\n \nJo"),
+        ("Hi Marta,", "Best,\n\nÉlodie de la Cruz"),
+        ("Hi Marta,", "Best, jo"),
+        ("Hi Marta,", "Thanks,\njo"),
+    ],
+)
+def test_email_courtesies_do_not_displace_body_paragraphs(greeting, signoff):
+    body = (
+        "I don't have the room numbers yet.\n\nCan you send the handout without them?"
+    )
+    message = f"{greeting}\n\n{body}\n\n{signoff}"
+    report = lint.lint_text(message, channel="email")
+    assert report["passed"] and report["paragraphs"] == 2
+    assert report["words"] == len(message.split())
+    extra = message.replace(body, body + "\n\nI can fill them in on Tuesday.")
+    assert rules(extra, "email") == {"PARAGRAPH_BUDGET"}
+
+
+@pytest.mark.parametrize(
+    "opening",
+    ["Greetings fellow readers!", "Hello fellow contributors!", "Greetings, everyone!"],
+)
+def test_greeting_to_a_group_leaves_room_for_two_paragraphs(opening):
+    text = f"{opening}\n\nWe've picked a book.\n\nWho's coming?"
+    result = lint.lint_text(text, channel="email")
+    assert result["passed"] and result["paragraphs"] == 2
+    assert rules(text + "\n\nBring a pencil.", "email") == {"PARAGRAPH_BUDGET"}
+
+
+@pytest.mark.parametrize("closing", ["Peace and Love,", "Pencils and Paper,"])
+def test_paired_farewell_above_a_separate_full_signature(closing):
+    body = "Greetings fellow readers!\n\nWe've picked a book.\n\nWho's coming?"
+    end = f"\n\n{closing}\n\nAvery J. Lee"
+    message = body + end
+    result = lint.lint_text(message, channel="email")
+    assert result["passed"] and result["paragraphs"] == 2
+    assert result["words"] == len(message.split())
+    extra = lint.lint_text(body + "\n\nBring a pencil." + end, channel="email")
+    assert [(x["rule"], x["line"]) for x in extra["violations"]] == [
+        ("PARAGRAPH_BUDGET", 7)
+    ]
+    assert rules("Hello!\n\n" + "book " * 116 + end, "email") == {"WORD_BUDGET"}
+    assert rules(body + "\n\n- One" + end, "email") == {"PARAGRAPH_BUDGET"}
+
+
+@pytest.mark.parametrize(
+    "candidate",
+    [
+        "Please and thanks,\n\nAvery Lee",
+        "Stop and wait,\n\nAvery Lee",
+        "Stop and Wait,\n\nNext Friday",
+        "Read and Sign,\n\nProject Brief",
+        "Peace and Love,\n\nGive Me Space",
+        "Peace and Love,\n\nWe can talk",
+        "Peace and Love,\n\nFriday",
+        "Peace and Love,\n\n3 PM",
+        "Peace and Love,\n\nAvery Lee\nBring a pencil.",
+        "Peace and Love,\n\n\nAvery Lee",
+        "Peace and Love.",
+        "Peace and Love,",
+    ],
+)
+def test_paired_words_need_a_clear_signoff_and_name(candidate):
+    text = "Hi,\n\nI can wait.\n\nAre you free?\n\n" + candidate
+    assert "PARAGRAPH_BUDGET" in rules(text, "email")
+
+
+def test_two_title_lines_without_a_salutation_still_count():
+    text = "We've picked a book.\n\nWho's coming?\n\nPeace and Love,\n\nAvery J. Lee"
+    assert lint.lint_text(text, channel="email")["paragraphs"] == 4
+
+
+@pytest.mark.parametrize("opening", ["Hi, please save me a copy!", "Hey, please wait!"])
+def test_email_opening_with_a_request_is_a_body_paragraph(opening):
+    text = f"{opening}\n\nI'm out today.\n\nI can pick it up tomorrow."
+    assert rules(text, "email") == {"PARAGRAPH_BUDGET"}
+
+
+def test_email_signatures_in_scripts_without_uppercase_letters():
+    body = "I'm out today.\n\nI can pick it up tomorrow."
+    text = f"{body}\n\nRegards,\n\n王 小明"
+    assert lint.lint_text(text, channel="email")["paragraphs"] == 2
+    assert rules(f"Can you wait?\n\n{text}", "email") == {"PARAGRAPH_BUDGET"}
+
+
+@pytest.mark.parametrize(
+    "closing",
+    [
+        "Thanks, I'll bring the notes.",
+        "Thank you, please keep the appointment",
+        "Greetings,\nWe can wait",
+        "Take care,\nI won't be there.",
+        "Thanks, Jo\nPlease save me a seat",
+        "With thanks,\nI'll ask Jo",
+        "Thanks, I will",
+        "Thanks, send me the link",
+        "Thanks, Call me",
+        "With thanks,\nCall me",
+        "Regards,\nSee you Friday",
+        "Thanks, 3 PM",
+        "Thanks! Please save me a seat.",
+        "Thanks.\nWe can help",
+        "Thanks!\nCall me",
+        "Thanks!\nwait",
+        "Thanks.\n3 PM",
+        "Thanks!\nAvery\nWait until noon.",
+        "Thanks again!",
+        "Monday",
+    ],
+)
+def test_email_last_sentence_is_not_a_signature(closing):
+    text = f"I can help.\n\nCan we meet at 10?\n\n{closing}"
+    report = lint.lint_text(text, channel="email")
+    assert report["paragraphs"] == 3
+    assert [(v["rule"], v["line"]) for v in report["violations"]] == [
+        ("PARAGRAPH_BUDGET", 5)
+    ]
+
+
+@pytest.mark.parametrize(
+    "last_line",
+    [
+        "Please save me a seat",
+        "We can meet",
+        "I will",
+        "3 PM",
+        "Call me.",
+        "See you Friday",
+        "Jo\nLee",
+    ],
+)
+def test_email_new_paragraph_after_courtesy_is_still_body(last_line):
+    text = f"Can you wait?\n\nI'll be there soon.\n\nThanks,\n\n{last_line}"
+    report = lint.lint_text(text, channel="email")
+    assert report["paragraphs"] >= 3
+    assert rules(text, "email") == {"PARAGRAPH_BUDGET"}
+
+
+def test_signature_does_not_change_word_or_bullet_limits():
+    words = "go " * 118 + "\n\nRegards,\n\nAvery Lee"
+    assert rules(words, "email") == {"WORD_BUDGET"}
+    lines = (
+        "Please check these.\n\n- One\n- Two\n- Three\n- Four\n\nRegards,\n\nAvery Lee"
+    )
+    assert rules(lines, "email") == {"BULLET_WALL"}
+
+
+@pytest.mark.parametrize(
+    "signature",
+    [
+        "--\nAvery Lee",
+        "-- \nA. B. Chen",
+        "--\nÓscar de la Cruz",
+        "Thanks,\n\n--\nAvery",
+        "Thanks!\n-- \nAvery Lee",
+        "Kind regards,\n--\nÓscar de la Cruz",
+    ],
+)
+def test_email_signature_separator(signature):
+    body = "I can arrive at noon.\n\nCould you cover the morning?"
+    text = f"{body}\n\n{signature}"
+    report = lint.lint_text(text, channel="email")
+    assert report["passed"] and report["paragraphs"] == 2
+    assert report["bullets"] == 0
+    assert report["words"] > lint.lint_text(body, channel="email")["words"]
+    assert rules(f"One more thing.\n\n{text}", "email") == {"PARAGRAPH_BUDGET"}
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [
+        "--\nCall me",
+        "--\nWe can help",
+        "--\nSee you Friday",
+        "--dry-run",
+        "Thanks,\n--\nCall me",
+        "Thank you for confirming.\n--\nAvery",
+        "Thanks,\nPlease wait.\n--\nAvery",
+        "Thanks,\n\n\n--\nAvery",
+    ],
+)
+def test_email_separator_does_not_hide_prose_or_flags(ending):
+    text = f"I can wait.\n\nAre you free?\n\n{ending}"
+    assert "PARAGRAPH_BUDGET" in rules(text, "email")
+
+
+def test_email_list_items_that_could_be_names_still_count():
+    report = lint.lint_text("People\n\n- Ari\n- Andy\n- Drew\n- Cam", channel="email")
+    assert report["bullets"] == 4
+    assert [v["rule"] for v in report["violations"]] == ["BULLET_WALL"]
+
+
+def test_named_signoff_keeps_source_lines_and_word_limit():
+    text = "Hi,\n\nThanks for explaining.\n\nWe have enough time.\n\nOne more thing.\n\nGreetings,\n\nLasse"
+    report = lint.lint_text(text, channel="email")
+    assert report["paragraphs"] == 3
+    assert [(v["rule"], v["line"]) for v in report["violations"]] == [
+        ("PARAGRAPH_BUDGET", 7)
+    ]
+    assert rules("go " * 118 + "\n\nThank you,\nAvery", "email") == {"WORD_BUDGET"}
 
 
 @pytest.mark.parametrize("channel", ("pr", "ticket"))
@@ -254,6 +637,16 @@ def test_ste_requires_all_signals(tmp_path, monkeypatch, passed, dashes, total):
 
 def run_cli(*args, text=""):
     return subprocess.run([CLI, *args], input=text, text=True, capture_output=True)
+
+
+def test_pr_reply_and_description_use_different_checks():
+    reply = "I've checked the preview. I haven't tried the export yet. Can you hold off on merging?"
+    comment = run_cli("--channel", "comment", "--stdin", "--json", text=reply)
+    assert comment.returncode == 0
+    assert json.loads(comment.stdout)["ste"] is None
+    description = run_cli("--channel", "pr", "--stdin", "--json", text=reply)
+    assert description.returncode == 1
+    assert json.loads(description.stdout)["ste"]["offenders"]["contraction"]
 
 
 def test_invalid_ste_cannot_corrupt_cli_json(tmp_path, monkeypatch):

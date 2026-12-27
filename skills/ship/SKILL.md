@@ -1,29 +1,40 @@
 ---
 name: ship
-description: Automated build-verify-repair loop: routes coupled <=4-file work to capped persistent Astra (independent seams to parallel high), gates with local tests, runs blind Opus diff audit, and allows <=1 repair turn.
-argument-hint: "[--base <ref>] [--gate-cmd '<cmd>'] <task brief>"
+description: "Implement a focused change, verify it in use, run local checks and get a blind Opus diff review with at most one repair turn. Use $ship --spec for a full build from a supplied spec followed by the same independent review."
 ---
 
 # Ship
 
-One-command default engineering loop replacing manual `implement -> code-review -> repair` handoffs. Single-context `persistent` beats disjoint slicing on coupled features, while mandatory blind cross-family Opus review eliminates correlated blind-spot HIGH bugs.
+- `$ship fix the login bug` runs the focused workflow.
+- `$ship --spec docs/SPEC.md` runs [build-from-spec](../build-from-spec/SKILL.md) through clean verification, then the independent review below. Accept a brief, attachment or accessible link too.
+- Both accept `--base REF` and `--gate-cmd 'CMD'`. Handle `--spec` here. Pass only the review options below to the Python helper.
 
-Drive classification and blind diff review with `python3 <skill-dir>/scripts/ship_review.py` (see `--help`).
+## Before editing
 
-## 1. Route by Seam Coupling
+Work in an isolated worktree or on the target branch. Preserve existing changes. If a file already has unrelated edits, isolate the task's changes before sending a diff. Identify the expected result, failure cases and nearby behavior to preserve. Give each an observable acceptance check. Reproduce a reported failure through the actual interface when possible.
 
-Run `ship_review.py classify --files <paths...>`:
-- **Coupled `<=4` files sharing state/invariants:** 1 single-context `gpt-6.3-astra` `persistent` worker (capped `<=60m` / `<=2` compactions via `astra-exec`, or `high` for fast turnaround).
-- **Independent seams (`>=3` disjoint directories):** Parallel `gpt-6.3-astra` `high`/`medium` worktrees.
-- **Single-file fix (`<2m`):** 1 `gpt-6.3-astra` `high` worker.
+Set `REVIEW` to this skill's [review script](scripts/ship_review.py). In the target repository root, capture `BASE=$(python3 "$REVIEW" start)` **before the first edit or milestone commit**. Pass any requested `--base REF` to `start`. A new repository with no commits starts at the empty tree. Keep the returned ID fixed through all commits and repairs. On resume, recover the original ID from the run record.
 
-Never rely on Codex `persistent` alone for security/bypass audits (use `~/dev/raven` for deep security sweeps or `/fanout` first for inline guardrail checks).
+## Choose one implementation path
 
-## 2. Build, Gate & Blind Opus Audit
+**Focused work** uses `python3 "$REVIEW" classify --files <paths...>` to route the implementation.
+- Use `gpt-6.3-astra` at high effort for a small single-file fix. Keep coupled work together in one persistent context (up to 60 minutes or two compactions via `astra-exec`, high effort for quick work).
+- Split only genuinely independent changes across isolated high/medium worktrees. Integrate them before testing. Retain separate specialist review for security-sensitive work.
 
-Implement in an isolated worktree/branch, then run `ship_review.py review --repo . --base <ref> --gate-cmd "<cmd>" --out tmp/ship_review.json`. The script fails fast on red local checks (exit `1`), pipes only the raw unified diff to blind `claude -p --model opus`, and writes a SHA-256 `proof_receipt` plus `tmp/ship_review.repair.md` on blockers (exit `3`).
+**Explicit `--spec`** uses the full `$build-from-spec` skill. Read the linked instructions and pass through the original source and constraints. Keep the base ID in its private progress record. Follow its design, implementation, review and clean delivery steps. Its five or more product review rounds are separate from the single repair turn below. Hold the final handoff for the audit.
 
-## 3. Bounded 1-Turn Repair & Escalation
+**Both modes** exercise the actual product through its UI, command, public API or consumer. Check the result and side effects against the acceptance criteria. Replay the original failure after each fix. Reuse current evidence from spec mode. Report missing proof or a blocked check honestly.
 
-- **Exit `0` (`ship_ready: true`, `0` HIGH bugs):** Report worktree/commit, gate output, blind Opus score, and `proof_receipt`.
-- **Exit `3` (blockers found):** Send `tmp/ship_review.repair.md` back to the same thread for **1 repair turn**, then re-run `ship_review.py review --repair-round 1`. Escalate any remaining blocker to the user (never loop past 1 repair).
+## Verify the complete change
+
+Set `GATE` to the requested command or the project's relevant checks, and `REPORT` to a private scratch JSON path. Build the `FILES` array from `git diff --name-status "$BASE"` and `git ls-files --others --exclude-standard`. List exact repository-relative task paths, including deletions, both sides of renames and new untracked source and tests. Exclude unrelated edits, credentials, private notes and generated output.
+
+```bash
+python3 "$REVIEW" review --repo . --base "$BASE" --gate-cmd "$GATE" --out "$REPORT" -- "${FILES[@]}"
+```
+
+First add `--dry-run` before `--` and check that the returned files match the entire implementation. Then run the command above. The gate runs before blind Opus review. Only the scoped diff goes to the reviewer. Keep the spec, prior findings and progress record private. Use only the current live result.
+
+- Exit 1 means local checks failed. Fix and retest before review. Exit 2 means incomplete review. Resolve the cause and recheck the current candidate.
+- On exit 3, give the repair brief to the same implementer for **one targeted repair turn**. Retest the original cases. In spec mode, repeat the affected checks, full final round and clean verification. Rerun review with the original base, updated file list and `--repair-round 1`. Escalate remaining blockers or exit 4 without another repair.
+- Only declare success on exit 0 with current acceptance evidence, a passing gate, `ship_ready: true` and zero HIGH findings. Return one handoff with the result, usage, commit or worktree, checks, review score, `proof_receipt` and any limitations. Include the requested artifacts and private record location for spec builds.

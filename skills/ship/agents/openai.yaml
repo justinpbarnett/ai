@@ -1,0 +1,4 @@
+interface:
+  display_name: "Ship"
+  short_description: "Ship a focused fix or use --spec for a full build"
+  default_prompt: "Use $ship to implement this change, verify it in use and run the independent review."

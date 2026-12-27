@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
+
+import yaml
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
 SCRIPT = SKILL_DIR / "scripts" / "ship_review.py"
@@ -15,10 +18,24 @@ SKILL_MD = SKILL_DIR / "SKILL.md"
 def test_ship_skill_hygiene() -> None:
     text = SKILL_MD.read_text(encoding="utf-8")
     assert text.startswith("---\n")
-    assert "name: ship" in text
+    header = yaml.safe_load(text.split("---\n", 2)[1])
+    assert header["name"] == "ship"
+    assert header["description"].strip()
     assert len(text.splitlines()) <= 50
     for bad in ("\u2014", "\u2013", "\u2018", "\u2019", "\u201c", "\u201d"):
         assert bad not in text
+
+
+def test_spec_handoff_resolves_to_installed_sibling() -> None:
+    text = SKILL_MD.read_text(encoding="utf-8")
+    targets = {SKILL_DIR / path for path in re.findall(r"\]\(([^)]+)\)", text)}
+    assert SCRIPT in targets
+    sibling = SKILL_DIR.parent / "build-from-spec" / "SKILL.md"
+    assert sibling in {path.resolve() for path in targets}
+    header = yaml.safe_load(sibling.read_text(encoding="utf-8").split("---\n", 2)[1])
+    assert header["name"] == "build-from-spec"
+    interface = yaml.safe_load((SKILL_DIR / "agents/openai.yaml").read_text(encoding="utf-8"))["interface"]
+    assert "$ship" in interface["default_prompt"]
 
 
 def test_classify_coupled_vs_independent() -> None:

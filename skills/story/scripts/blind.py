@@ -34,6 +34,19 @@ LABELS = {
     "match": ["other", "match"],
 }
 
+PACK_HELP = """Manifest example (paths relative to the JSON file):
+  [{"id":"ch3","control":"old.txt","candidate":"new.txt","brief":"Scene 3"}]
+
+Use a new output folder. The optional brief is visible to readers.
+  preference   Compare control with candidate. Allow tie and neither.
+  origin       Supply a human control and a generated candidate.
+  match        Add "sample":"early.txt". Candidate matches its source,
+               control does not. Only the sample may recur across pairs.
+
+Use independent sessions for mirrored model readings. Keep the key private.
+Score complete CSVs together:
+  python3 scripts/blind.py score round/key.json round/sheet-*/votes.csv"""
+
 
 def read_cases(manifest, mode="preference"):
     data = json.loads(manifest.read_text(encoding="utf-8-sig"))
@@ -92,7 +105,7 @@ def pack(manifest, out, mode, readers, mirror=False, seed=None, listen=False):
     # Each pair occurs equally often in both orders (within one for odd panels).
     first = [0, 1] * (len(cases) // 2) + ([rng.randrange(2)] if len(cases) % 2 else [])
     rng.shuffle(first)
-    starts = dict(zip(cases, first))
+    starts = dict(zip(cases, first, strict=True))
     key = {"mode": mode, "mirror": mirror, "cases": {}, "tickets": {}}
     for name, (_, texts) in cases.items():
         key["cases"][name] = [
@@ -103,7 +116,7 @@ def pack(manifest, out, mode, readers, mirror=False, seed=None, listen=False):
     for reader in range(1, readers + 1):
         if not mirror and reader % 2 == 1 and reader > 1:
             rng.shuffle(first)
-            starts = dict(zip(cases, first))
+            starts = dict(zip(cases, first, strict=True))
         for reversal in range(1 + int(mirror)):
             batch = f"sheet-{reader:03d}" + (f"-{reversal + 1}" if mirror else "")
             folder = out / batch
@@ -153,7 +166,9 @@ def pack(manifest, out, mode, readers, mirror=False, seed=None, listen=False):
                 (folder / "listen.html").write_text(
                     narrate.page(mode, pairs), encoding="utf-8"
                 )
-    (out / "key.json").write_text(json.dumps(key, indent=2) + "\n", encoding="utf-8")
+    keyfile = out / "key.json"
+    keyfile.touch(mode=0o600, exist_ok=False)
+    keyfile.write_text(json.dumps(key, indent=2) + "\n", encoding="utf-8")
 
 
 def tally(votes, mode):
@@ -231,7 +246,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     create = commands.add_parser(
-        "pack", help="Build an unused folder of anonymous sheets"
+        "pack",
+        help="Build anonymous sheets and see the manifest format",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=PACK_HELP,
     )
     create.add_argument("manifest", type=Path)
     create.add_argument("out", type=Path)
@@ -266,6 +284,8 @@ def main():
                 listen=args.listen,
             )
             print("Give each reader only their sheet folder. Keep key.json private.")
+            if args.listen:
+                print("Open listen.html locally and save votes before closing it.")
         else:
             print(
                 json.dumps(score(args.key, args.ballots), indent=2, ensure_ascii=False)

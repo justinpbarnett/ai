@@ -1,5 +1,6 @@
 import csv
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -42,7 +43,7 @@ class ReadingTest(unittest.TestCase):
             with f.open("w", newline="") as stream:
                 writer = csv.DictWriter(stream, fieldnames=FIELDS)
                 writer.writeheader()
-                for row, item in zip(entries, page):
+                for row, item in zip(entries, page, strict=True):
                     self.assertTrue(item.startswith(row["ticket"]))
                     self.assertNotIn("secret-id", item)
                     self.assertNotIn("candidate", item)
@@ -55,6 +56,9 @@ class ReadingTest(unittest.TestCase):
 
     def test_order_and_scoring(self):
         pack(self.manifest, self.out, "preference", 4, seed=81)
+        if os.name == "posix":
+            self.assertEqual(self.key.stat().st_mode & 0o077, 0)
+        self.assertFalse(any(self.out.glob("sheet-*/key.json")))
         choices = []
 
         def vote(first):
@@ -219,6 +223,52 @@ class ReadingTest(unittest.TestCase):
 
 
 class ConstraintTest(unittest.TestCase):
+    def test_change_exactly_one_span(self):
+        edit = ("Rain. Nobody spoke. Noon.", "Nobody spoke.")
+        self.assertFalse(check("Rain. Eve laughed. Noon.", replace_only=edit)[1])
+        for text in (
+            edit[0],
+            "Rain.  Noon.",
+            "Rain! Eve laughed. Noon.",
+            "Rain. Eve laughed. Noon?",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(check(text, replace_only=edit)[1])
+        self.assertFalse(
+            check("A new end.", replace_only=("A bad end.", "bad end."))[1]
+        )
+        self.assertTrue(check("abab", replace_only=("abaXbab", "X"))[1])
+        for old in ["", "missing", "aa"]:
+            with self.assertRaises(ValueError):
+                check("abc", replace_only=("aaa", old))
+
+    def test_shared_details_in_each_version(self):
+        text = "I sent £8.\r\nI kept the change.\r\n \r\n\r\nShe sent £8."
+        _, issues = check(text, paragraphs=2, keep_each=["sent", "£8"])
+        self.assertFalse(issues)
+        # Two copies in one paragraph cannot compensate for a missing detail.
+        text = "£8, yes, £8.\n\nEight pounds."
+        self.assertEqual(
+            check(text, paragraphs=2, keep_each=["£8"])[1],
+            ["Paragraph 2 missing protected text 1"],
+        )
+        self.assertTrue(check("One\nwrapped line", paragraphs=2)[1])
+        with self.assertRaises(ValueError):
+            check(text, paragraphs=0)
+        with self.assertRaises(ValueError):
+            check(text, keep_each=[""])
+
+    def test_requested_sections_and_excluded_text(self):
+        text = "Book 1\nI liked Book 3.\nBook 2\nTom left."
+        _, issues = check(text, count_lines=[(2, r"Book \d+")], avoid=["Nell"])
+        self.assertFalse(issues)
+        _, issues = check(text, count_lines=[(3, r"Book \d+")], avoid=["Tom"])
+        self.assertEqual(len(issues), 2)
+        with self.assertRaises(ValueError):
+            check(text, count_lines=[(-1, ".+")])
+        with self.assertRaises(ValueError):
+            check(text, avoid=[""])
+
     def test_locked_text_and_range(self):
         text = "  No go.\n“It’s me.”\nBirch.\n"
         self.assertEqual(

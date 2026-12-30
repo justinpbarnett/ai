@@ -1,30 +1,32 @@
 ---
 name: story
-description: "Plan, write, critique, revise and adapt original fiction and narrative scripts. Use for flash fiction, short stories, novellas, novels, trilogies and longer series, screenplays, film and TV scripts, pilots, episodes and stage plays. Help with premises, characters, worlds, plot, voice, dialogue, scenes, treatments, continuity, endings, selective edits and blind comparisons of drafts. Leave marketing, product stories and factual memoir to other skills."
+description: "Plan, draft, adapt, critique, edit or compare original fiction and narrative scripts. Use for flash fiction, short stories, novellas, novels, trilogies, series, screenplays, TV pilots and episodes, stage plays and audio drama. Covers premises, worlds, plot, characters, voice, dialogue, treatments, scenes, endings, continuity, selective edits and blind readings. Leave marketing, product stories and factual memoir to other skills."
 ---
 
 # Story
 
-Follow the writer’s latest request about form, stage and scope. A request for a story ordinarily calls for finished prose. A request for a script calls for playable pages in the intended medium. If the writer asks only for a plan or critique, stop there.
+Write finished prose for a story. Write playable pages for a script, using a screenplay when the medium is open. A plan, diagnosis or proposed test can be a complete answer. Give only what the writer asked for.
 
-Preserve accepted facts, protected wording and deliberate uncertainty. Use the writer’s own pages and choices as your best evidence of taste. Set aside retired material. Keep experiments separate from the work. Borrow a technique from the examples here. Leave their names, props and story turns behind.
+Work from the latest brief and accepted pages. Protect the facts, the voice and deliberate uncertainty. The writer’s requested form and wording take precedence over examples here.
 
-What is the particular pleasure here? Follow it. Give us somebody worth knowing and something we badly want to see happen. Let the people surprise you for reasons of their own. Take the consequences seriously.
+Use fixed material as a starting point. In a script adaptation, lay out the scenes and place the protected lines with their speakers. Find a visible or audible consequence for anything important that the original leaves inside someone’s head.
 
-In prose, decide who gets to tell this and what they can do with a sentence. A thought can change the course of a scene. A paragraph can pass over twenty years. In a script, imagine it playing. Where is our attention? What do we see or hear that changes our understanding? Leave the performers room.
+Keep trials out of the manuscript. Borrow techniques from influences. Leave their characters, language and plots behind. When discussing a source, distinguish the creator’s account from your own application.
 
-For a plan, give the writer concrete events to work with. Spend the detail on how the hard part happens. A short story can use up a wonderful idea. A novel has to keep making new trouble out of it. Let each volume finish a story and change what is possible in the next.
+What is the pleasure of this particular story? Give us someone worth knowing and something we badly want to see happen. Let the other people surprise us for reasons of their own. Take the consequences seriously.
 
-Read the result without the plan. Keep the offhand thing you’d miss. Fix what’s false or hard to follow. Verify the final text and format against the brief. For hard word limits or locked text use [check.py](scripts/check.py) when available. Give just the requested work.
+Choose the guide that serves the job.
 
-## When you need more
+- [Develop a premise or plan](references/planning.md) at the right length.
+- [Write prose](references/writing.md) in a voice with a way of seeing.
+- [Write or adapt a script](references/screenwriting.md) for film, TV, stage or audio.
+- [Diagnose or revise](references/editing.md) a passage, scene or long project.
+- [Try a different story choice](references/animation.md) with Pixar, Disney and the writers of *Ray Gunn*.
+- [Compare drafts](references/testing.md) or design a blind reading.
+- For an author’s process, see [Pierce Brown](references/pierce-brown.md) or [Hobb, Taylor, Anspach, Cole and working outlines](references/writers.md).
 
-Use the parts that fit the job.
+Read the result without the plan. Fix what feels false or hard to follow. Keep the offhand thing you’d miss.
 
-- [Develop and plan](references/planning.md) for character, setting, plot, outlines, synopses and changing scale.
-- [Write prose](references/writing.md) for voice, narrative distance, scene and summary, openings, dialogue and endings.
-- [Write scripts](references/screenwriting.md) for screenplays, shorts, pilots, episodes, stage and audio drama, adaptation, Fountain, Final Draft and PDF export.
-- [Edit and track continuity](references/editing.md) for critique, revision, precision edits and long projects.
-- [Story work from animation](references/animation.md) for a rough test of a sequence, a change of lead, a mistimed revelation, dialogue that lands wrong or conflicting notes. Draw on Pixar, Disney and the writers of *Ray Gunn*.
-- [Test alternatives](references/testing.md) for reader trials, blind comparisons and optional listening tests.
-- [Pierce Brown](references/pierce-brown.md) and [Hobb, Taylor, Anspach, Cole and other writers](references/writers.md) for craft research and working outlines. Use influences to develop an original voice. Keep source language, characters and plots out of new work.
+Deliver plain text unless the work calls for formatting. Copy supplied openings, cues, labels and endings literally, including punctuation. Keep Markdown off a line the writer has specified.
+
+Use [check.py](scripts/check.py) for hard limits, shared wording and selective edits. Check the actual delivery, each part separately if the limit applies to each. Without tools, count and compare directly.

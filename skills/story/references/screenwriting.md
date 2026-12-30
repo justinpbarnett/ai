@@ -1,27 +1,23 @@
 # Screenplays and other scripts
 
-Give the writer the form they asked for. A logline makes the predicament clear in a sentence or two. A beat sheet follows the important turns. A treatment tells the story in prose, including the ending when it’s meant for development. Script pages put the scene in the hands of people who could perform it. Follow an existing script or house template. For a request that just says “script,” use the context to choose a medium. In the absence of other cues, write a screenplay in [master scenes](#format-and-check-the-pages).
+A logline gives the predicament. Beats follow the turns. A treatment tells the story in prose through the ending. Match a supplied script or house style.
 
 ## Find the scene
 
-[John August’s scene exercise](https://johnaugust.com/2007/write-scene) starts with what has to happen and imagines the film without the scene. What would we miss? It might be the only time we see two friends having a good time together. Give that pleasure some room.
+Imagine the film without it. What pleasure or necessity goes missing? It might be the only time we see these friends having fun.
 
-- **Find the way in.** Try the scene once from before the first arrival. Who has had time to prepare? Who thought they’d be alone? Now choose how late we can come in and still catch the important surprise.
-- **Play it through.** Where is everybody? Who sees the envelope change hands? Who hears it tear? Give us the information in the order we can use it. Break the action into paragraphs where attention shifts. [Craig Mazin and August on writing action](https://johnaugust.com/2020/scriptnotes-episode-463-writing-action-transcript) trace geography and sound through a chase.
-- **Give both people a plan.** Why tell this person this thing today? Try the line on the other person. What do they do with it? If the lines are right and the scene still feels wrong, [change the staging](animation.md#keep-the-lines). Use a [parenthetical](https://johnaugust.com/2003/using-parentheticals) when the addressee or an unexpected reading matters. Let the actors find the rest.
-- **Find the cut.** Try leaving on the request. Start the next scene on what it cost to say yes. Then try staying to watch the answer. Where does the audience most want to be? Check the join with both scenes in front of you.
+- Start before the first arrival. Who prepared? Who expected to be alone? Enter as late as you can without losing the surprise.
+- Where is everyone? Who sees the envelope change hands? Who hears it tear? Break the action where attention moves. An action line can have wit and opinions. A vital fact has to reach the audience.
+- Why tell this person today? What do they do with it? If good lines land wrong, [change the staging](animation.md#keep-the-lines). Leave actors room. A parenthetical can clarify an unexpected reading or addressee.
+- Try cutting on a request and opening on what it cost to say yes. Then stay for the answer. Where do we want to be?
 
-An action line can be funny, intimate or opinionated. If the audience must know a fact, give it a way to reach them. A secret printed only in a character description stays with the script reader.
+## Adaptation
 
-## Adapt a story
-
-[David Koepp](https://johnaugust.com/2019/scriptnotes-ep-418-the-one-with-david-koepp) lays out a book in scene cards and finds what can go. He also warns that a dispensable scene might be the reason someone wrote the book. [Emma Thompson’s BAFTA lecture, pp. 6 and 9](https://static.bafta.org/files/emma-thompson-sls-transcript-2350.pdf#page=6) describes what she had to invent and how two scenes could gain force when she removed the one between them.
-
-Find the thing a reader would grieve to lose. How did the prose give it to them? A narrator can lie, skip years, explain a private joke or take a page to admit something. Try a performance, an omission between scenes, a repeated sound or a voice-over that gives us a second account. Respect the writer’s limits on invention. When going the other way, [choose a teller](writing.md#inside-the-telling) who can do something the camera couldn’t.
+What would the reader grieve to lose? Give each scene a discovery. For a private fact, find evidence. “She’d been here before” could become a hand reaching for a light switch in the dark. Is the inference fair? Is the invention allowed? Going the other way, [give the teller a private association](writing.md#what-the-page-can-do).
 
 ### The recital on screen
 
-In [the short telling](animation.md#try-it-in-rough), one sentence covers last spring. Here we spend a few seconds there. Watch what the second chair scrape lets us leave out.
+[One prose sentence](animation.md#rough-test) covers last spring. Here the first scrape teaches us what to dread when we hear the second.
 
 ```fountain
 INT. SCHOOL HALL - NIGHT
@@ -59,40 +55,20 @@ Dad goes back to his chair. He lifts it clear of the floor, moves it in six inch
 He sits.
 ```
 
-If the brief allows just one scene, try starting with Dad already on his way up the steps. Can we tell from Nell’s response whether she wants him there? Keep the earlier scene if the history between them is what makes the moment hurt.
+## Whole scripts
 
-## Shape the whole script
+A short film can follow a single change worth watching in full. For features follow each attempt through a sequence and into its consequences. When the middle repeats, let the plan work. The swimmers save the pool. Now they have until Monday to get it certified by the man they got fired.
 
-**Short or feature.** For a short, give one change its full running time. For a feature, follow the consequences through sequences. What does someone attempt, how far do they get and what will they have to do differently now? Try the joins in [a rough telling](animation.md#try-it-in-rough). Check what the ending lets us see differently about the beginning.
+A pilot can launch the premise, show an ordinary episode or do both. Resolve something now. Can the same tension produce two different stories later? In a serial, what changed for good? Follow each strand alone, then check what’s still in motion across cuts. Match the show’s act breaks.
 
-If the middle keeps repeating, let the plan work. The swimmers win the right to save the pool. Now they have to open it by Monday. Who can certify the repairs? The man they just got fired. A victory can change the kind of scene you get to write.
+**Stage.** Set aside screenplay conventions. Follow the playwright’s speaker labels and style for directions. Who can enter, see or overhear? Try the first line on an entrance if the play loses momentum.
 
-For a full draft, keep a short scene list alongside the pages if useful. Budget space for the big sequences, the consequences and the quiet stretches between them. After a change, [trace who knows what](editing.md#sustaining-a-longer-work) and check the timing of arrivals, cuts and simultaneous action. Read the assembled script through. Replace any remaining summaries with the scenes the writer asked for.
+**Radio.** Separate speech, silence and sound cues. Give a visible change an audible consequence.
 
-When a beat feels forced, remember [Brad Bird asking Robert Towne about *Chinatown*](https://www.slashfilm.com/2305316/ray-gunn-director-brad-bird-robert-towne-screenwriting-lessons/). The manuals could identify the page where something happened. Towne remembered a city he wanted to recover. What got you curious enough to write the scene? Try following that for a while.
+## Delivery
 
-**Pilot or episode.** [Chris Amick](https://residuals.substack.com/p/reader-question-how-do-i-choose-a) distinguishes launching the premise, showing an ordinary episode and doing some of each. Give this episode its own satisfaction. See if the same ongoing difficulty can produce two different stories afterward. In a serial, ask what this episode changes for good. [Francesca Sloane](https://johnaugust.com/2024/scriptnotes-episode-631-adapting-for-television-transcript) describes starting with strangers so eight episodes could take a relationship through its milestones.
+For spec screenplays, use master scenes with few camera instructions. Use present action and uppercase speaker cues. In [Fountain](https://fountain.io/syntax/), leave a blank line before the cue and start dialogue directly beneath it. Use `(O.S.)` for someone nearby but unseen and `(V.O.)` for narration. A new heading implies a cut.
 
-Two sisters clear houses after a death. One promises buyers the entire contents. The other always lets the family take one thing back. In the pilot they sell their own father’s things, then race to recover his answering machine before the buyer erases it. He keeps the machine. They go home with Dad’s greeting on both their phones. Next time, two families claim the same wedding album. Another week the buyer wants to give something back and neither sister can find anybody who’ll admit to owning it.
+Use [screenplay.py](../scripts/screenplay.py) with `uv` to check Fountain or export new PDF or Final Draft files. Preserve the production format on edits. Inspect breaks on the rendered pages. Estimate running time from speech, pauses and action. Distinguish estimates from timed reads.
 
-For an existing show, match its length, cast, continuity, strand balance and act breaks. Trace each strand alone. When you cut away, what is still in motion? On returning, catch us up through the next event. Use teasers, act headings and tags where the show calls for them.
-
-**Stage.** Decide what the audience can see together, who can overhear whom and how long an exit takes. Put necessary business in the directions. In a [Dramatists Guild discussion](https://www.dramatistsguild.com/thedramatist/stage-directions), Steven Dietz recalls director David Ira Goldstein treating each scene’s first line as an entrance. Try it if a play keeps losing momentum in the dark. For a full play, establish cast, time and place. Mark acts and scenes clearly and distinguish cues, dialogue and stage directions throughout. See the [Guild’s play formats](https://www.dramatistsguild.com/script-formats).
-
-**Audio drama.** Separate speech, sound cues and silence. If a change exists only in a visible gesture, find an audible consequence. Match the production’s cue style. The [BBC’s US radio sample](https://downloads.bbc.co.uk/writersroom/scripts/radious.pdf) gives one example.
-
-## Format and check the pages
-
-- For a submission draft, the [Academy’s guide](https://www.oscars.org/nicholl/screenwriting-resources) favors master scenes with few camera instructions and no scene numbers. Keep production numbers and revision marks when editing a shooting script. Preserve the supplied format on a selective edit.
-- [Fountain](https://fountain.io/syntax/) is editable plain text. Use a scene heading such as `INT. HOTEL LOBBY - DAY` for a new place or time. Write action in the present. Introduce a principal character in capitals. Leave a blank line before the uppercase speaker cue. Put dialogue directly beneath it, without quotation marks, then a blank line. Save UTF-8 source without Markdown fences.
-- For a person speaking from the next room, add `(O.S.)` to the speaker cue. For narration, use `(V.O.)`. See the [BBC television example](https://downloads.bbc.co.uk/writersroom/scripts/screenplaytv.pdf). A new heading normally implies the cut. Specify a transition or camera move when the effect depends on it.
-- For a duration target, time the exchange and allow for action, pauses and transitions. A [page count gives a rough estimate](https://johnaugust.com/2020/scriptnotes-episode-442-stop-counting-pages-and-touching-your-face-transcript). Check page limits on the rendered script. Distinguish an estimate from an actual timed read.
-
-When the writer wants files, use their tools if available. For a new Fountain draft, [Screenplain](https://pypi.org/project/screenplain/) can export both formats locally. With `uvx` installed, run the command for the requested format.
-
-```sh
-uvx --from screenplain==0.12.0 screenplain draft.fountain draft.fdx
-uvx --from screenplain==0.12.0 screenplain draft.fountain draft.pdf
-```
-
-Keep the editable source. Let the renderer wrap long lines. Screenplain can preserve a hard return in the middle of an action paragraph. Check that speaker names, parentheticals, dialogue and action survived as the correct elements in Final Draft XML. Inspect the rendered pages for breaks, missing text and stray markup. Compare any locked words against the delivery copy. Avoid converting an existing production file through plain text if that would lose its annotations.
+[Screenwriters, lectures and format guides](sources/scripts.md)

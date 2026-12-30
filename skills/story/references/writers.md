@@ -1,4 +1,4 @@
-# Different ways to make a listener stay
+# Different ways to keep a reader
 
 Use one relevant move. The notes below describe the writers’ practices. The experiments are suggestions for original work. The interviews discuss plot outcomes. Times are approximate.
 
@@ -7,7 +7,7 @@ Use one relevant move. The notes below describe the writers’ practices. The ex
 **Experiment.** Tell a failed errand as the person who ran it, then as the person who remembers sending them. Both can tell the truth. Which part of the event does each make you wait for? Carry one effect of the errand into an ordinary scene years later. Keep the perspective that costs you something interesting to lose.
 
 - In [her HarperVoyager essay on point of view](https://harpervoyagerbooks.co.uk/2012/05/08/author-blog-robin-hobb-on-pov/), a first-person narrator makes selections and edits like a person telling friends about the day. A villain has a case to make, too.
-- [Writing Excuses, Characterization and Differentiation](https://writingexcuses.com/11-bonus-01-characterization-and-differentiation-with-robin-hobb/). Background and labor change what a person distinguishes, their word choices and their attitudes. Try reading a long exchange without the tags to diagnose voices. Restore what the listener needs.
+- [Writing Excuses, Characterization and Differentiation](https://writingexcuses.com/11-bonus-01-characterization-and-differentiation-with-robin-hobb/). Background and labor change what a person distinguishes, their word choices and their attitudes. Try reading a long exchange without the tags to diagnose voices. Restore what the reader needs.
 - [A Dribble of Ink](https://aidanmoher.com/blog/2007/06/interviews/interview-robin-hobb/). Physical and emotional injuries alter future behavior. Geography can force a decision about whose eyes are needed.
 - [Syl R. Martin’s interview](https://sylrmartin.com/portfolio/interviewing-robin-hobb-epic-fantasy-best-selling-author/). A named person arrives with a past and interests beyond the present demand on them.
 - [Darkstars Fantasy News](https://www.fantasy-news.com/2017/12/10/robinhobbinterview/). Age can change the narrator’s judgment of an old act. Writing forward and noting what needs preparation can coexist.
@@ -31,7 +31,7 @@ Use one relevant move. The notes below describe the writers’ practices. The ex
 
 ## Jason Anspach and Nick Cole
 
-**Experiment.** Stage a simple task from the position of the person who must carry it out. Which part of the plan has the boss seen on paper but never tried? Let the crew use familiar terms. Give a new listener a way to follow the plan through action. Then tell the result to someone higher up, who has a defensible reason to care about a different outcome.
+**Experiment.** Stage a simple task from the position of the person who must carry it out. Which part of the plan has the boss seen on paper but never tried? Let the crew use familiar terms. Give a new reader a way to follow the plan through action. Then tell the result to someone higher up, who has a defensible reason to care about a different outcome.
 
 - [Hank Garner, episode 206 08:46](https://www.youtube.com/watch?v=pYsjg-vUrC8&t=526s). The influence of soldiers’ memoirs and biographies. At [the discussion of exposition 16:17](https://www.youtube.com/watch?v=pYsjg-vUrC8&t=977s) the authors talk about where to invest explanation and what to put on the page.
 - [Cole’s interview with J. R. Handley](https://jrhandley.com/2017/07/19/scify-shenanigans-nick-cole/). How much of the first novel came from Anspach, what Cole enjoyed writing, and the value of performing each part while editing aloud.
@@ -51,4 +51,4 @@ Use one relevant move. The notes below describe the writers’ practices. The ex
 
 ## When the influences disagree
 
-Brown’s speed and Hobb’s willingness to dwell can pull in opposite directions. Taylor’s pleasure in explaining a problem can collide with Anspach and Cole’s trust in a reader to pick things up. Choose by the listener’s immediate interest. If someone is working out how to get through a door, let us work it out with them. If the awful question is who will be on the other side, the lock may only need a verb.
+Brown’s speed and Hobb’s willingness to dwell can pull in opposite directions. Taylor’s pleasure in explaining a problem can collide with Anspach and Cole’s trust in a reader to pick things up. Choose by the reader’s immediate interest. If someone is working out how to get through a door, let us work it out with them. If the awful question is who will be on the other side, the lock may only need a verb.

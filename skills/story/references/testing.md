@@ -1,14 +1,16 @@
-# Testing fiction
+# Testing stories and scripts
 
 When the writer wants to choose between drafts, help them choose. Use a larger experiment only when it serves the task. Keep exercises and abandoned trials private and separate from the work. An experiment for a series needn't become part of that series.
 
 ## Define the decision first
 
-Use the smallest piece that can actually show the effect. A first line tests an invitation. It tells you little about carrying a middle or rewarding a second listen.
+Use the smallest piece that can actually show the effect. A first line tests an invitation. It tells you little about carrying a middle or rewarding a second reading.
 
 - **Premise or plan.** Can someone say what the principal characters do and why, where their plans meet and how the ending becomes possible? Check a private outline by trying to draft its hardest transition. Compare a proposal to a proposal, a pre-draft plan to a plan, and a synopsis to a completed work. See [examples from working writers](writers.md#short-and-long-forms).
 - **Short story.** Read the complete piece when testing closure. Ask what changed for the reader, what felt omitted and where attention wandered. Try removing the last paragraph.
 - **Novel or series.** Sample an opening, an ordinary middle chapter, a return after a gap and a payoff. Check the actual intervening decisions. Change one early fact and locate the scenes it affects. See if book two can disappear without changing book three.
+- **Script.** Read the scene once with the action, once with just the dialogue. What did the staging let you understand? What information exists only in a direction no audience member can perceive? Check the previous exit and the next entrance. For a pilot, can you describe both this episode’s result and next week’s problem? Distinguish a desk read from a performance.
+- **Adaptation.** Identify one effect the writer wants to protect. Compare what a reader and a viewer can infer at the corresponding moment. A changed scene can be faithful to the effect. Check separately for factual or wording changes outside the brief.
 - **Voice.** Ask what the teller cares about, then what the person across the room would have noticed instead. Read several unrelated drafts side by side. Do they keep casting the same names, trades and relatives, reaching for the same joke or finishing on the same kind of revelation? Look for a recurring choice that weakens a particular story. If changing names still leaves the same people, try changing what one of them wants from the encounter. Preserve intentional echoes and established identities.
 - **Audio.** Use the same narrator, speed, level and treatment on both samples. Ask where the listener wanted to rewind and why. After a break, ask what they remember unprompted. Keep the listening result separate from a text judgment.
 - **Edit.** Compare with the input and with leaving it alone. Did the stated problem go away? What did the edit damage? Check protected language with [check.py](../scripts/check.py) and inspect meaning by hand.
@@ -43,7 +45,7 @@ python3 scripts/blind.py score /path/to/round/key.json /path/to/round/sheet-*/vo
 
 Use a new output folder. Each reader needs only their sheet folder. Read the text and fill out the CSV without changing ticket numbers. The key contains the mapping, word counts and hashes. Keep it private until all votes are in. For a separate attribution round choose `--mode origin`. Add `--mirror` only for model readers with independent contexts. Give each model its own two sheets in separate sessions. A private `--seed` makes a shuffle reproducible.
 
-The scorer requires one response per ticket. A reader who recognizes a piece can enter `skip` with `yes` in the recognition column. It excludes recognized reader–case pairs from the unrecognized counts. With mirrored readings it records an inconsistent pick as changed, including a switch to or from a tie. Look at the individual cases and notes before interpreting totals. Small panels, familiar books, order effects, unequal editing time and shared model habits limit what a result means. A classifier score or a model's confusion cannot establish that real listeners find writing indistinguishable. Report human evidence separately when you have it.
+The scorer requires one response per ticket. A reader who recognizes a piece can enter `skip` with `yes` in the recognition column. It excludes recognized reader–case pairs from the unrecognized counts. With mirrored readings it records an inconsistent pick as changed, including a switch to or from a tie. Look at the individual cases and notes before interpreting totals. Small panels, familiar books, order effects, unequal editing time and shared model habits limit what a result means. A classifier score or a model's confusion cannot establish that people find two pieces of writing indistinguishable. Report human evidence separately when you have it.
 
 ## Can you hear the same voice?
 
@@ -60,6 +62,8 @@ Use `--mode match` on the pack command above. Each case needs a `sample`, a `can
 For a collection, try a sample of several pieces from one source and a new pair on different subjects. If readers consistently match the source yet misidentify who wrote it, they’re hearing a recurring choice. A shared commissioning brief, editor, genre or taste could account for it. Ask what they heard and whether it hurts this story before revising anything.
 
 ## Listening by ear
+
+Use this pass when the writer asks for narration or an audiobook. With the page out of view, track who spoke, similar names, pronouns, numbers and shifts in place or time. If two lines sound like one speech, try moving a speaker cue ahead of the first word that needs it. Preserve a good exchange when the problem is synthetic pronunciation. A silent read can flag a risk. Claim listening only when audio was played.
 
 For a short listening session, add `--listen` to the pack command. Generating audio uses the local Daniel voice with macOS `say` and `ffmpeg`. Plain text and CSV work independently. Supply clean speakable text. Choose one listener per sheet and a few pairs at a time. The [audio helper](../scripts/narrate.py) speaks each passage once and embeds it in each relevant [ballot](../assets/listen.html).
 

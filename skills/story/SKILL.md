@@ -15,10 +15,12 @@ Keep trials out of the manuscript. Borrow techniques from influences. Leave thei
 
 What is the pleasure of this particular story? Give us someone worth knowing and something we badly want to see happen. Let the other people surprise us for reasons of their own. Take the consequences seriously.
 
+In prose, write for a reader who hasn’t seen the outline. Give us our bearings through what a character is doing and why it matters to them. Name the place or the relationship when a few plain words would help. Let a paragraph carry a thought through to the action it prompts. Save an isolated line of narration for a pause that matters.
+
 Choose the guide that serves the job.
 
 - [Develop a premise or plan](references/planning.md) at the right length.
-- [Write prose](references/writing.md) in a voice with a way of seeing.
+- [Write prose](references/writing.md) for voice, scene, rhythm and transitions.
 - [Write or adapt a script](references/screenwriting.md) for film, TV, stage or audio.
 - [Diagnose or revise](references/editing.md) a passage, scene or long project.
 - [Try a different story choice](references/animation.md) with Pixar, Disney and the writers of *Ray Gunn*.

@@ -1,6 +1,6 @@
 ---
 name: bio
-description: Use for /bio, physique and strength goals, strongman, road running through marathon distance, readiness, workouts and swaps, macro/sodium targets, meal plans, pantry checks, food/label/plate macros, or logging weight/meals/training.
+description: Use for /bio, cutting and lean gains, strength and physique goals, strongman, road running through marathon distance, readiness, workouts and swaps, macro/sodium targets, meal plans, pantry checks, food/label/plate macros, or logging weight/meals/training.
 argument-hint: "[today | swap <reason> | log <metric> <value> [note]]"
 ---
 
@@ -14,11 +14,20 @@ just -f /Users/justin.barnett/dev/workshop/justfile health-coach --json
 hey event week --all --jq '.data[]|{cal:.calendar.name,title,starts_at,ends_at,all_day,location}' || true
 ```
 
-Use local Eastern dates. For training decisions read the relevant sections of `references.plan_path` from the packet. Use `health-coach --days 30 --json` for run progression. Treat `phase`, `hr_zones`, `equipment`, `shoulder_guardrails`, `schedule_policy` and `household_pantry` as constraints.
+Use local Eastern dates. Read the relevant sections of `references.plan_path` for training and nutrition decisions, including "Opening cut and slow muscle gain" for weight changes. Use `health-coach --days 30 --json` for run progression. Treat `phase`, `hr_zones`, `equipment`, `shoulder_guardrails`, `schedule_policy` and `household_pantry` as constraints.
 
 ## 2. Optimize Prescription
 
 Use `schedule_policy.priorities` and the private plan's competition roadmap. Keep physique first. Alternate strongman and road running emphasis while protecting muscle, fueling, sleep and aerobic fitness. Treat HYROX and obstacle races as optional. A physique goal does not imply consent to stage prep.
+
+### Cutting and maintenance
+
+- **Illness.** Honor reported illness over wearable scores. Use `health-log illness 1` on a new illness report and `health-log illness 0` only on confirmed recovery. Log transitions once and refresh the packet. Never infer recovery from a date. Maintain intake through the gradual return until appetite, energy, lifting and a fresh weight baseline are back.
+- **Today's target.** Use `nutrition.target` for the scoreboard and `phase.protein_band_g` for the range. When `weight_trend.cut_status` is present, only `active` permits a deficit. Maintenance overrides scheduled training/rest calories during holds and after completion.
+- **Pace.** Use `weekly_loss_range_lbs` and `next_checkpoint_lbs` from `weight_trend`. Switch to the slower band at each weekly-average checkpoint. Treat the upper end as a ceiling. Preserve lifting and easy mileage. Never force a deadline or lower calories from a single reading.
+- **Review.** Check two weekly averages (at least four distinct weigh-in days each), waist, strength and recovery. A calorie adjustment signal is a suggestion. Keep it separate from the active scoreboard target. Ease the deficit for faster loss and pause it for sustained performance or recovery declines. Hold steady if waist shrinks and lifts hold. Reassess after DEXA. Once complete, follow the plan's maintenance and slow-gain steps.
+
+### Training and meals
 
 - **Progression.** Work from a 10K to a half marathon to a first full. Follow the plan's dates, maintenance periods and recovery checks. Review the first marathon before considering a second per year. Treat tentative events as goals until booked.
 - **Workweek.** Match HEY `515 (Office)` events to `standard_2_office` or `three_office_fallback`. Only after confirmed fully remote work, pass `--remote` to health-coach for the optional morning window. An empty calendar does not activate it. Honor sleep, split-day and heat rules when applicable. Account for desk treadmill wrist undercount on work-from-home days.
@@ -36,7 +45,7 @@ Use `schedule_policy.priorities` and the private plan's competition roadmap. Kee
 
 ## 4. Mobile Replies
 
-Format for narrow mobile screens (~38-42 chars): keep tables/code blocks <=38 chars and <=4 columns, prose short, kcal and macro grams as integers, and one active Target (rest or train) from today's schedule and gate.
+Format for narrow mobile screens (~38-42 chars). Keep tables/code blocks <=38 chars and <=4 columns, prose short, kcal and macro grams as integers, and one active Target (maintenance, rest or train) from today's packet and schedule.
 Reserve SQL names, row IDs, raw specs, UTC timestamps, DB links, and full inventories for explicit debug requests.
 
 ### Nutrition, Meal Plans & Quick-Logs
